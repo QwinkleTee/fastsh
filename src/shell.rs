@@ -667,6 +667,7 @@ struct AstWalkInfo {
     has_unpiped_fetch: bool,
     is_single_fetch: bool,
     sim_cwd: Option<PathBuf>,
+    subst_depth: usize,
 }
 
 fn check_redirect_within_root(
@@ -752,6 +753,22 @@ fn collect_sequence(
                     "[blocked by --root: direct PWD assignment is not allowed under --root]"
                         .to_string(),
                 );
+            }
+            // `uppercase_var_names` cannot reach inside `$(...)` (`Word` has no mutable parts).
+            if info.subst_depth > 0 && ev.name.bytes().any(|b| b.is_ascii_lowercase()) {
+                return Err(format!(
+                    "lowercase assignment `{}=` inside $(...) is not supported: use an UPPERCASE name",
+                    ev.name
+                ));
+            }
+            // Upper-cased, `path=` would overwrite PATH and `pwd=` would change directory.
+            if ev.name.bytes().any(|b| b.is_ascii_lowercase())
+                && (ev.name.eq_ignore_ascii_case("PWD") || std::env::var_os(&ev.name).is_some())
+            {
+                return Err(format!(
+                    "`{}=` collides with an environment variable (names are case-insensitive on Windows): use another name, or `export` to override it",
+                    ev.name
+                ));
             }
             info.has_builtin = true;
             collect_word_subcommands(&ev.value, cwd, root, info)?;
@@ -906,6 +923,7 @@ fn collect_word_subcommands(
     root: Option<&Path>,
     info: &mut AstWalkInfo,
 ) -> Result<(), String> {
+    info.subst_depth += 1;
     for part in word.parts() {
         match part {
             WordPart::Command(sub) => collect_ast_commands(sub, cwd, root, info)?,
@@ -924,7 +942,52 @@ fn collect_word_subcommands(
             _ => {}
         }
     }
+    info.subst_depth -= 1;
     Ok(())
+}
+
+/// deno_task_shell upper-cases names when reading a variable on Windows, but stores `name=value`
+/// and `unset name` as written, so `$name` would expand to nothing.
+fn uppercase_var_names(list: &mut parser::SequentialList) {
+    for item in &mut list.items {
+        uppercase_sequence(&mut item.sequence);
+    }
+}
+
+fn uppercase_sequence(seq: &mut Sequence) {
+    match seq {
+        Sequence::ShellVar(ev) => ev.name.make_ascii_uppercase(),
+        Sequence::Pipeline(p) => uppercase_pipeline(&mut p.inner),
+        Sequence::BooleanList(b) => {
+            uppercase_sequence(&mut b.current);
+            uppercase_sequence(&mut b.next);
+        }
+    }
+}
+
+fn uppercase_pipeline(inner: &mut PipelineInner) {
+    match inner {
+        PipelineInner::Command(c) => uppercase_command(&mut c.inner),
+        PipelineInner::PipeSequence(ps) => {
+            uppercase_command(&mut ps.current.inner);
+            uppercase_pipeline(&mut ps.next);
+        }
+    }
+}
+
+fn uppercase_command(inner: &mut CommandInner) {
+    match inner {
+        CommandInner::Subshell(sub) => uppercase_var_names(sub),
+        CommandInner::Simple(s) => {
+            if s.args.first().and_then(literal_word_text).as_deref() == Some("unset") {
+                for word in s.args.iter_mut().skip(1) {
+                    if let Some(name) = literal_word_text(word).filter(|n| !n.starts_with('-')) {
+                        *word = parser::Word::new_word(&name.to_ascii_uppercase());
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn literal_word_text(word: &parser::Word) -> Option<String> {
@@ -1520,13 +1583,14 @@ async fn run_command_with_root_and_env(
     }
 
     let normalized_cmd = preprocess_command(cmd);
-    let list = parser::parse(&normalized_cmd)
+    let mut list = parser::parse(&normalized_cmd)
         .map_err(|e| anyhow::anyhow!("shell parse error: {e}"))?;
 
     let mut ast_info = AstWalkInfo::default();
     if let Err(msg) = collect_ast_commands(&list, &resolved_cwd, root_owned.as_deref(), &mut ast_info) {
         return Ok(quick_error_output(start, &msg, 1));
     }
+    uppercase_var_names(&mut list);
 
     let stats = Arc::new(ExecStats::default());
     if ast_info.has_builtin {
@@ -7925,6 +7989,29 @@ mod tests {
             }
         }
         let _ = fs::remove_dir_all(&root_dir);
+    }
+
+    #[tokio::test]
+    async fn lowercase_shell_vars_expand() {
+        for (cmd, want) in [
+            ("d=build; echo rm -rf $d/x", "rm -rf build/x"),
+            ("x=$(echo hi); echo $x", "hi"),
+            ("a=1 && b=$a || b=2; echo $b", "1"),
+            ("(n=sub; echo $n)", "sub"),
+            ("v=1; unset v; echo [$v]", "[]"),
+        ] {
+            let out = run_command(cmd, None, None).await.unwrap();
+            assert_eq!(out.stdout.trim_end(), want, "{cmd}: {}", out.stderr);
+        }
+        for cmd in ["path=src; echo $path", "pwd=C:/Windows; pwd"] {
+            let out = run_command(cmd, None, None).await.unwrap();
+            assert_eq!(out.exit_code, 1, "{cmd}: {}", out.stdout);
+            assert!(out.stderr.contains("collides with"), "{}", out.stderr);
+        }
+        // Not reachable through the parser's AST, so it must fail loudly instead of expanding empty.
+        let out = run_command("echo $(q=1; echo $q)", None, None).await.unwrap();
+        assert_eq!(out.exit_code, 1);
+        assert!(out.stderr.contains("inside $(...)"), "{}", out.stderr);
     }
 
     #[tokio::test]
