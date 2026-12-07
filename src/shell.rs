@@ -2480,6 +2480,8 @@ fn run_search_sync(
     let mut builder = RegexMatcherBuilder::new();
     builder.fixed_strings(fixed_strings);
     builder.crlf(true);
+    // Without this, `$` only matches at the end of the whole buffer, not of each line.
+    builder.multi_line(true);
     if ignore_case {
         builder.case_insensitive(true);
     } else if smart_case {
@@ -7924,6 +7926,26 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&root_dir);
     }
+
+    #[tokio::test]
+    async fn search_end_anchor_matches_every_line() {
+        let base = std::env::temp_dir().join(format!("fastsh_anchor_{}", std::process::id()));
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("lf.txt"), "x total\nkeep\n").unwrap();
+        fs::write(base.join("crlf.txt"), "x total\r\nkeep\r\n").unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+        for file in ["lf.txt", "crlf.txt"] {
+            for (cmd, want) in [
+                ("grep 'total$'", "x total"),
+                ("grep -v ' total$'", "keep"),
+                ("rg -N 'total$'", "x total"),
+                ("cat FILE | grep -v ' total$'", "keep"),
+            ] {
+                let cmd = if cmd.contains("FILE") { cmd.replace("FILE", file) } else { format!("{cmd} {file}") };
+                let out = run_command(&cmd, Some(&cwd), None).await.unwrap();
+                assert_eq!(out.stdout.trim_end(), want, "{cmd}: {}", out.stderr);
+            }
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
 }
-
-
