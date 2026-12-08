@@ -15,6 +15,7 @@ anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 deno_task_shell = "0.33"
 encoding_rs = "0.8"
+fnv = "1"
 futures = "0.3"
 glob = "0.3"
 grep-matcher = "0.1"

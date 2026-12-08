@@ -427,6 +427,39 @@ fn build_cmd_batch_command_line(
     Ok(cmdline.encode_utf16().chain(std::iter::once(0)).collect())
 }
 
+fn build_env_block_cached(env: &HashMap<OsString, OsString>) -> Arc<Vec<u16>> {
+    struct CachedEnvBlock {
+        snapshot: Vec<(OsString, OsString)>,
+        block: Arc<Vec<u16>>,
+    }
+    static ENV_BLOCK_CACHE: OnceLock<Mutex<Option<CachedEnvBlock>>> = OnceLock::new();
+    let cache = ENV_BLOCK_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some(entry) = guard.as_ref() {
+            if entry.snapshot.len() == env.len()
+                && entry
+                    .snapshot
+                    .iter()
+                    .all(|(k, v)| env.get(k).is_some_and(|ev| ev == v))
+            {
+                return entry.block.clone();
+            }
+        }
+    }
+    let built = Arc::new(build_env_block(env));
+    let snapshot: Vec<(OsString, OsString)> = env
+        .iter()
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some(CachedEnvBlock {
+            snapshot,
+            block: built.clone(),
+        });
+    }
+    built
+}
+
 fn build_env_block(env: &HashMap<OsString, OsString>) -> Vec<u16> {
     let mut dedup: HashMap<String, (OsString, OsString)> = HashMap::with_capacity(env.len());
     for (k, v) in env {
@@ -612,7 +645,7 @@ fn spawn_win32_process(
 
     let app_w = to_wide_null(actual_prog.as_os_str());
     let cwd_w = to_wide_null(cwd.as_os_str());
-    let env_w = build_env_block(eff_env.as_ref());
+    let env_w = build_env_block_cached(eff_env.as_ref());
 
     let mut si_ex: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
     si_ex.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
