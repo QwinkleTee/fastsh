@@ -611,7 +611,13 @@ pub fn is_builtin_name(name: &str) -> bool {
             | "du"
             | "echo"
             | "env"
+            | "advise"
             | "date"
+            | "disks"
+            | "events"
+            | "ports"
+            | "procs"
+            | "services"
             | "hostname"
             | "printenv"
             | "time"
@@ -1089,6 +1095,12 @@ fn build_custom_commands(
     map.insert("whoami".to_string(), Rc::new(crate::builtins_text::WhoamiCommand { ctx: ctx.clone() }));
     map.insert("printenv".to_string(), Rc::new(crate::builtins_text::PrintenvCommand { ctx: ctx.clone() }));
     map.insert("time".to_string(), Rc::new(TimeCommand { ctx: ctx.clone() }));
+    map.insert("disks".to_string(), Rc::new(crate::builtins_text::DisksCommand { ctx: ctx.clone() }));
+    map.insert("ports".to_string(), Rc::new(crate::builtins_text::PortsCommand { ctx: ctx.clone() }));
+    map.insert("procs".to_string(), Rc::new(crate::builtins_text::ProcsCommand { ctx: ctx.clone() }));
+    map.insert("services".to_string(), Rc::new(crate::builtins_text::ServicesCommand { ctx: ctx.clone() }));
+    map.insert("events".to_string(), Rc::new(crate::builtins_text::EventsCommand { ctx: ctx.clone() }));
+    map.insert("advise".to_string(), Rc::new(crate::builtins_text::AdviseCommand { ctx: ctx.clone() }));
     map.insert("fold".to_string(), Rc::new(FoldCommand { ctx: ctx.clone() }));
     map.insert("compact".to_string(), Rc::new(CompactCommand { ctx: ctx.clone() }));
     map.insert("awk".to_string(), Rc::new(AwkCommand { ctx: ctx.clone() }));
@@ -1699,7 +1711,7 @@ fn is_fast_builtin(name: &str) -> bool {
         name,
         "awk" | "basename" | "cat" | "compact" | "cut" | "diff" | "dirname" | "du" | "echo" | "fd"
             | "fold" | "grep" | "head" | "iconv" | "jq" | "ls" | "nl" | "outline" | "printf" | "pwd"
-            | "date" | "hostname" | "printenv" | "realpath" | "rg" | "sed" | "slice" | "sort" | "stat" | "tail" | "time" | "tr" | "true" | "whoami"
+            | "advise" | "date" | "disks" | "events" | "hostname" | "ports" | "printenv" | "procs" | "realpath" | "services" | "rg" | "sed" | "slice" | "sort" | "stat" | "tail" | "time" | "tr" | "true" | "whoami"
             | "false" | ":" | "uniq" | "wc"
     )
 }
@@ -1707,7 +1719,7 @@ fn is_fast_builtin(name: &str) -> bool {
 fn is_instant_builtin(name: &str) -> bool {
     matches!(
         name,
-        "echo" | "true" | "false" | ":" | "pwd" | "basename" | "dirname" | "realpath" | "date" | "hostname" | "whoami" | "printenv"
+        "echo" | "true" | "false" | ":" | "pwd" | "basename" | "dirname" | "realpath" | "date" | "hostname" | "whoami" | "printenv" | "advise"
     )
 }
 
@@ -7968,6 +7980,12 @@ pub(crate) fn dispatch_subcommand(
             let (c,o,e)=run_with_captured_pipes(|_stdin,stdout,stderr| run_time_sync(args, cwd, env, ctx, stdout, stderr));
             return (c,o,e,false);
         }
+        "disks" => { let (c,o,e)=crate::builtins_text::sysinfo_disks(args); return (c,o,e,false); }
+        "ports" => { let (c,o,e)=crate::builtins_text::sysinfo_ports(args); return (c,o,e,false); }
+        "procs" => { let (c,o,e)=crate::builtins_text::sysinfo_procs(args); return (c,o,e,false); }
+        "services" => { let (c,o,e)=crate::builtins_text::sysinfo_services(args); return (c,o,e,false); }
+        "events" => { let (c,o,e)=crate::builtins_text::sysinfo_events(args); return (c,o,e,false); }
+        "advise" => { let (c,o,e)=crate::builtins_text::sysinfo_advise(args); return (c,o,e,false); }
         _ => {}
     }
 

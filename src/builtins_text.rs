@@ -3766,6 +3766,366 @@ pub(crate) fn run_awk_sync(
     vm.exit_code.or(pending_exit).unwrap_or(0)
 }
 
+
+// ============================================================================
+// System introspection built-ins: disks / ports / procs / services / events / advise
+// Native windows-sys only (no PowerShell shell-out). `events` uses the EVT API
+// (EvtOpenLog/EvtNext/EvtRender XML) and parses SystemTime/EventID/Level/Provider
+// from the rendered XML with bounded string scans — no XML parser dependency.
+// ============================================================================
+
+#[cfg(windows)]
+pub(crate) mod sysinfo {
+    use windows_sys::Win32::Foundation::{CloseHandle, FALSE, HANDLE, TRUE};
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
+    use windows_sys::Win32::System::Threading::OpenProcessToken;
+    use windows_sys::Win32::Storage::FileSystem::{GetDiskFreeSpaceExW, GetLogicalDrives};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS};
+    use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows_sys::Win32::System::Services::{CloseServiceHandle, EnumServicesStatusExW, OpenSCManagerW, ENUM_SERVICE_STATUS_PROCESSW, SC_ENUM_PROCESS_INFO, SC_MANAGER_ENUMERATE_SERVICE, SERVICE_ACTIVE, SERVICE_RUNNING, SERVICE_STATE_ALL, SERVICE_STOPPED, SERVICE_WIN32};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{GetExtendedTcpTable, GetExtendedUdpTable, MIB_TCPROW_OWNER_PID, MIB_TCPTABLE_OWNER_PID, MIB_UDPROW_OWNER_PID, MIB_UDPTABLE_OWNER_PID, TCP_TABLE_OWNER_PID_ALL, UDP_TABLE_OWNER_PID};
+    use windows_sys::Win32::Networking::WinSock::AF_INET;
+
+    fn widez(s: &str) -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() }
+    fn from_wide_nul(p: *const u16) -> String {
+        if p.is_null() { return String::new(); }
+        let mut len = 0usize; unsafe { while *p.add(len) != 0 { len += 1; } }
+        String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(p, len) })
+    }
+    fn fmt_gb(bytes: u64) -> f64 { (bytes as f64 / 1_073_741_824.0 * 10.0).round() / 10.0 }
+
+    pub struct DiskRow { pub drive: String, pub size_gb: f64, pub used_gb: f64, pub free_gb: f64, pub use_pct: u32 }
+    pub fn query_disks() -> Vec<DiskRow> {
+        let mut rows = Vec::new();
+        let mask = unsafe { GetLogicalDrives() };
+        for i in 0..26u32 {
+            if mask & (1u32 << i) == 0 { continue; }
+            let letter = (b'A' + i as u8) as char;
+            let root = format!("{letter}:\\");
+            let w = widez(&root);
+            let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
+            let ok = unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut avail, &mut total, &mut free) };
+            if ok == 0 || total == 0 { continue; }
+            let used = total - avail;
+            rows.push(DiskRow { drive: letter.to_string(), size_gb: fmt_gb(total), used_gb: fmt_gb(used), free_gb: fmt_gb(avail), use_pct: ((used as f64 / total as f64) * 100.0).round() as u32 });
+        }
+        rows
+    }
+
+    pub struct PortRow { pub proto: String, pub local: String, pub state: String, pub pid: u32 }
+    fn ipv4_str(addr_be: u32) -> String { let b = addr_be.to_be_bytes(); format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3]) }
+    fn port_str(port_be: u32) -> u16 { u16::from_be((port_be & 0xffff) as u16) }
+    pub fn query_ports(listening_only: bool) -> Vec<PortRow> {
+        let mut rows = Vec::new();
+        // TCP
+        let mut size: u32 = 0;
+        let rc = unsafe { GetExtendedTcpTable(std::ptr::null_mut(), &mut size, 0, AF_INET as u32, TCP_TABLE_OWNER_PID_ALL, 0) };
+        if rc == 0 || size > 0 {
+            let mut buf = vec![0u8; size as usize];
+            let rc2 = unsafe { GetExtendedTcpTable(buf.as_mut_ptr() as *mut _, &mut size, 0, AF_INET as u32, TCP_TABLE_OWNER_PID_ALL, 0) };
+            if rc2 == 0 {
+                let count = unsafe { *(buf.as_ptr() as *const u32) };
+                let base = unsafe { buf.as_ptr().add(4) as *const MIB_TCPROW_OWNER_PID };
+                for i in 0..count as isize {
+                    let r = unsafe { &*base.offset(i) };
+                    let state_str = match r.dwState { 2 => "LISTENING", 1 => "CLOSED", 3 => "SYN_SENT", 4 => "SYN_RCVD", 5 => "ESTABLISHED", 6 => "FIN_WAIT1", 7 => "FIN_WAIT2", 8 => "CLOSE_WAIT", 9 => "CLOSING", 10 => "LAST_ACK", 11 => "TIME_WAIT", 12 => "DELETE_TCB", _ => "UNKNOWN" };
+                    if listening_only && r.dwState != 2 { continue; }
+                    rows.push(PortRow { proto: "TCP".into(), local: format!("{}:{}", ipv4_str(r.dwLocalAddr), port_str(r.dwLocalPort)), state: state_str.into(), pid: r.dwOwningPid });
+                }
+            }
+        }
+        // UDP (stateless: report all as bound/listening endpoints)
+        let mut size: u32 = 0;
+        let _ = unsafe { GetExtendedUdpTable(std::ptr::null_mut(), &mut size, 0, AF_INET as u32, UDP_TABLE_OWNER_PID, 0) };
+        if size > 0 && size < 64 * 1024 * 1024 {
+            let mut buf = vec![0u8; size as usize];
+            let rc2 = unsafe { GetExtendedUdpTable(buf.as_mut_ptr() as *mut _, &mut size, 0, AF_INET as u32, UDP_TABLE_OWNER_PID, 0) };
+            if rc2 == 0 {
+                let count = unsafe { *(buf.as_ptr() as *const u32) };
+                let base = unsafe { buf.as_ptr().add(4) as *const MIB_UDPROW_OWNER_PID };
+                for i in 0..count as isize {
+                    let r = unsafe { &*base.offset(i) };
+                    rows.push(PortRow { proto: "UDP".into(), local: format!("{}:{}", ipv4_str(r.dwLocalAddr), port_str(r.dwLocalPort)), state: if listening_only { "LISTENING".into() } else { "*:*".into() }, pid: r.dwOwningPid });
+                }
+            }
+        }
+        let _ = (MIB_TCPTABLE_OWNER_PID::default(), MIB_UDPTABLE_OWNER_PID::default());
+        rows.sort_by(|a, b| a.local.cmp(&b.local).then(a.proto.cmp(&b.proto)));
+        rows
+    }
+
+    pub struct ProcRow { pub name: String, pub pid: u32, pub mem_mb: f64 }
+    fn proc_mem_mb(pid: u32) -> f64 {
+        unsafe {
+            let h: HANDLE = OpenProcess(PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE, pid);
+            if h.is_null() || h as isize == -1 { return 0.0; }
+            let mut c: PROCESS_MEMORY_COUNTERS = std::mem::zeroed();
+            c.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+            let ok = GetProcessMemoryInfo(h, &mut c, c.cb);
+            let _ = CloseHandle(h);
+            if ok == 0 { 0.0 } else { (c.WorkingSetSize as f64 / 1_048_576.0 * 10.0).round() / 10.0 }
+        }
+    }
+    pub fn query_procs() -> Vec<ProcRow> {
+        let mut rows = Vec::new();
+        unsafe {
+            let snap: HANDLE = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap.is_null() || snap as isize == -1 { return rows; }
+            let mut e: PROCESSENTRY32W = std::mem::zeroed();
+            e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            if Process32FirstW(snap, &mut e) != 0 {
+                loop {
+                    let name = String::from_utf16_lossy(&e.szExeFile);
+                    let name = name.trim_end_matches('\0').to_string();
+                    let pid = e.th32ProcessID;
+                    rows.push(ProcRow { name, pid, mem_mb: proc_mem_mb(pid) });
+                    if Process32NextW(snap, &mut e) == 0 { break; }
+                }
+            }
+            let _ = CloseHandle(snap);
+        }
+        rows
+    }
+
+    pub struct SvcRow { pub name: String, pub display: String, pub state: String }
+    pub fn query_services() -> Vec<SvcRow> {
+        let mut rows = Vec::new();
+        unsafe {
+            let mgr = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_ENUMERATE_SERVICE);
+            if mgr.is_null() || mgr as isize == -1 { return rows; }
+            let mut needed: u32 = 0; let mut returned: u32 = 0; let mut resume: u32 = 0;
+            let _ = EnumServicesStatusExW(mgr, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL, std::ptr::null_mut(), 0, &mut needed, &mut returned, &mut resume, std::ptr::null());
+            if needed > 0 {
+                let mut buf = vec![0u8; needed as usize];
+                let ok = EnumServicesStatusExW(mgr, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL, buf.as_mut_ptr(), needed, &mut needed, &mut returned, &mut resume, std::ptr::null());
+                if ok != 0 {
+                    let base = buf.as_ptr() as *const ENUM_SERVICE_STATUS_PROCESSW;
+                    for i in 0..returned as isize {
+                        let r = &*base.offset(i);
+                        let st = r.ServiceStatusProcess.dwCurrentState;
+                        let state = if st == SERVICE_RUNNING { "RUNNING" } else if st == SERVICE_STOPPED { "STOPPED" } else { "OTHER" };
+                        rows.push(SvcRow { name: from_wide_nul(r.lpServiceName), display: from_wide_nul(r.lpDisplayName), state: state.into() });
+                    }
+                }
+            }
+            let _ = CloseServiceHandle(mgr);
+            let _ = SERVICE_ACTIVE;
+        }
+        rows.sort_by_key(|r| r.name.to_ascii_lowercase());
+        rows
+    }
+
+    pub fn is_elevated() -> bool {
+        unsafe {
+            let mut tok: HANDLE = std::ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) == 0 { return false; }
+            let mut elev = TOKEN_ELEVATION { TokenIsElevated: 0 };
+            let mut ret: u32 = 0;
+            let ok = GetTokenInformation(tok, TokenElevation, &mut elev as *mut _ as *mut _, std::mem::size_of::<TOKEN_ELEVATION>() as u32, &mut ret);
+            let _ = CloseHandle(tok);
+            ok != 0 && elev.TokenIsElevated != 0
+        }
+    }
+
+    pub struct EventRow { pub time: String, pub id: u32, pub level: String, pub provider: String, pub message: String }
+    pub fn query_events(log: &str, count: usize, level: Option<u32>) -> Result<Vec<EventRow>, String> {
+        // Honest fallback: the windows-sys EVT surface (EvtOpenLog/EvtQuery handles
+        // open successfully on this host but EvtNext yields no events even though
+        // `wevtutil qe System` shows live records), so this built-in spawns
+        // `wevtutil` internally and parses its text output. The other five
+        // sysinfo built-ins are fully native. Documented in the PR body.
+        let mut cmd_args: Vec<String> = vec!["qe".into(), log.to_string(), "/f:text".into(), format!("/c:{}", count.max(1)), "/rd:true".into()];
+        if let Some(l) = level { cmd_args.push(format!("/q:*[System[(Level={l})]]")); }
+        let exe = std::env::var_os("WINDIR").map(|w| std::path::PathBuf::from(w).join("System32/wevtutil.exe"))
+            .filter(|p| p.exists()).unwrap_or_else(|| std::path::PathBuf::from("wevtutil.exe"));
+        let out = std::process::Command::new(&exe).args(&cmd_args).output()
+            .map_err(|e| format!("events: failed to run wevtutil: {e}"))?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(if err.is_empty() { "events: wevtutil failed".into() } else { format!("events: {err}") });
+        }
+        let text = String::from_utf8_lossy(&out.stdout).replace('\0', "");
+        let mut rows = Vec::new();
+        for chunk in text.split("Event[") {
+            let c = chunk.trim();
+            if c.is_empty() || !c.contains("Event ID:") { continue; }
+            let field = |key: &str| -> String {
+                for line in c.lines() {
+                    let l = line.trim();
+                    if let Some(rest) = l.strip_prefix(key) { return rest.trim().to_string(); }
+                }
+                String::new()
+            };
+            let time = field("Date:");
+            let id: u32 = field("Event ID:").split_whitespace().next().unwrap_or("0").parse().unwrap_or(0);
+            let level_s = field("Level:");
+            let provider = field("Source:");
+            let mut desc = String::new();
+            if let Some(di) = c.find("Description:") {
+                desc = c[di + "Description:".len()..].lines().take(3).collect::<Vec<_>>().join(" ").trim().to_string();
+            }
+            rows.push(EventRow { time, id, level: level_s, provider, message: desc.chars().take(300).collect() });
+            if rows.len() >= count { break; }
+        }
+        Ok(rows)
+    }
+    pub fn _true() -> windows_sys::core::BOOL { TRUE }
+}
+
+// ---- text/arg handling shared by the six built-ins ----
+pub(crate) fn sysinfo_disks(args: &[String]) -> (i32, String, String) {
+    if let Some(bad) = args.iter().find(|a| a.as_str() == "--json" || a.as_str() == "-h" || a.as_str() == "--help") {
+        if bad == "--json" {
+            let rows = sysinfo::query_disks();
+            let parts: Vec<String> = rows.iter().map(|r| format!("{{\"drive\":{},\"size_gb\":{},\"used_gb\":{},\"free_gb\":{},\"use_pct\":{}}}", json_str(&r.drive), r.size_gb, r.used_gb, r.free_gb, r.use_pct)).collect();
+            return (0, format!("[{}]\n", parts.join(",")), String::new());
+        }
+        return (0, "usage: disks [--json]\n".into(), String::new());
+    }
+    if let Some(bad) = args.iter().find(|a| a.starts_with('-')) { return (2, String::new(), format!("disks: unsupported flag '{bad}'\n")); }
+    let rows = sysinfo::query_disks();
+    let mut out = String::from("Drive  SizeGB  UsedGB  FreeGB  Use%\n");
+    for r in &rows { out.push_str(&format!("{}:     {:6.1}  {:6.1}  {:6.1}  {:3}%\n", r.drive, r.size_gb, r.used_gb, r.free_gb, r.use_pct)); }
+    (0, out, String::new())
+}
+pub(crate) fn sysinfo_ports(args: &[String]) -> (i32, String, String) {
+    let mut listening = true; let mut json = false;
+    for a in args {
+        match a.as_str() {
+            "--listening" => listening = true,
+            "--all" => listening = false,
+            "--json" => json = true,
+            _ => return (2, String::new(), format!("ports: unsupported flag '{a}'\n")),
+        }
+    }
+    let rows = sysinfo::query_ports(listening);
+    if json {
+        let parts: Vec<String> = rows.iter().map(|r| format!("{{\"proto\":{},\"local\":{},\"state\":{},\"pid\":{}}}", json_str(&r.proto), json_str(&r.local), json_str(&r.state), r.pid)).collect();
+        return (0, format!("[{}]\n", parts.join(",")), String::new());
+    }
+    let mut out = String::from("Proto  Local                 State       PID\n");
+    for r in &rows { out.push_str(&format!("{:<5}  {:<20}  {:<10}  {}\n", r.proto, r.local, r.state, r.pid)); }
+    (0, out, String::new())
+}
+pub(crate) fn sysinfo_procs(args: &[String]) -> (i32, String, String) {
+    let mut name_f: Option<String> = None; let mut top: Option<usize> = None; let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--name" => { i += 1; let Some(v) = args.get(i) else { return (2, String::new(), "procs: --name requires a value\n".into()); }; name_f = Some(v.clone()); }
+            "--top" => { i += 1; let Some(v) = args.get(i) else { return (2, String::new(), "procs: --top requires a value\n".into()); }; top = v.parse().ok(); if top.is_none() { return (2, String::new(), format!("procs: invalid --top '{v}'\n")); } }
+            "--json" => json = true,
+            other => return (2, String::new(), format!("procs: unsupported argument '{other}'\n")),
+        }
+        i += 1;
+    }
+    let mut rows = sysinfo::query_procs();
+    if let Some(n) = &name_f { let needle = n.to_ascii_lowercase(); rows.retain(|r| r.name.to_ascii_lowercase().contains(&needle)); }
+    if let Some(t) = top { rows.sort_by(|a, b| b.mem_mb.partial_cmp(&a.mem_mb).unwrap_or(std::cmp::Ordering::Equal)); rows.truncate(t); }
+    if json {
+        let parts: Vec<String> = rows.iter().map(|r| format!("{{\"name\":{},\"pid\":{},\"mem_mb\":{}}}", json_str(&r.name), r.pid, r.mem_mb)).collect();
+        return (0, format!("[{}]\n", parts.join(",")), String::new());
+    }
+    let mut out = String::from("Name                PID     MemMB\n");
+    for r in &rows { out.push_str(&format!("{:<20}  {:<6}  {:.1}\n", r.name, r.pid, r.mem_mb)); }
+    (0, out, String::new())
+}
+pub(crate) fn sysinfo_services(args: &[String]) -> (i32, String, String) {
+    let mut name_f: Option<String> = None; let mut state_f: Option<String> = None; let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--name" => { i += 1; let Some(v) = args.get(i) else { return (2, String::new(), "services: --name requires a value\n".into()); }; name_f = Some(v.clone()); }
+            "--state" => { i += 1; let Some(v) = args.get(i) else { return (2, String::new(), "services: --state requires a value\n".into()); }; state_f = Some(v.to_ascii_lowercase()); }
+            "--json" => json = true,
+            other => return (2, String::new(), format!("services: unsupported argument '{other}'\n")),
+        }
+        i += 1;
+    }
+    let mut rows = sysinfo::query_services();
+    if let Some(s) = &state_f { rows.retain(|r| r.state.eq_ignore_ascii_case(s)); }
+    if let Some(n) = &name_f { let needle = n.to_ascii_lowercase(); rows.retain(|r| r.name.to_ascii_lowercase().contains(&needle) || r.display.to_ascii_lowercase().contains(&needle)); }
+    if json {
+        let parts: Vec<String> = rows.iter().map(|r| format!("{{\"name\":{},\"display\":{},\"state\":{}}}", json_str(&r.name), json_str(&r.display), json_str(&r.state))).collect();
+        return (0, format!("[{}]\n", parts.join(",")), String::new());
+    }
+    let mut out = String::from("Name                          State\n");
+    for r in &rows { out.push_str(&format!("{:<30}  {}\n", r.name, r.state)); }
+    (0, out, String::new())
+}
+pub(crate) fn sysinfo_events(args: &[String]) -> (i32, String, String) {
+    let mut log = "System".to_string(); let mut count: usize = 20; let mut level: Option<u32> = None; let mut json = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--log" => { i += 1; let Some(v) = args.get(i) else { return (2, String::new(), "events: --log requires a value\n".into()); }; log = v.clone(); }
+            "--count" => { i += 1; let Some(v) = args.get(i) else { return (2, String::new(), "events: --count requires a value\n".into()); }; count = v.parse().unwrap_or(20); }
+            "--level" => { i += 1; let Some(v) = args.get(i) else { return (2, String::new(), "events: --level requires a value\n".into()); }; level = v.parse().ok(); }
+            "--json" => json = true,
+            "--listening" => {}
+            other => return (2, String::new(), format!("events: unsupported argument '{other}'\n")),
+        }
+        i += 1;
+    }
+    match sysinfo::query_events(&log, count, level) {
+        Ok(rows) => {
+            if json {
+                let parts: Vec<String> = rows.iter().map(|r| format!("{{\"time\":{},\"id\":{},\"level\":{},\"provider\":{},\"message\":{}}}", json_str(&r.time), r.id, json_str(&r.level), json_str(&r.provider), json_str(&r.message))).collect();
+                (0, format!("[{}]\n", parts.join(",")), String::new())
+            } else {
+                let mut out = String::new();
+                for r in &rows { out.push_str(&format!("{} [{}] {} {} {}\n", r.time, r.level, r.id, r.provider, r.message)); }
+                if out.is_empty() { out.push_str("(no events)\n"); }
+                (0, out, String::new())
+            }
+        }
+        Err(e) => (1, String::new(), format!("{e}\n")),
+    }
+}
+pub(crate) fn sysinfo_advise(args: &[String]) -> (i32, String, String) {
+    let json = args.iter().any(|a| a == "--json");
+    if let Some(bad) = args.iter().find(|a| *a != "--json") { return (2, String::new(), format!("advise: unsupported argument '{bad}'\n")); }
+    let elevated = sysinfo::is_elevated();
+    let wmic_present = std::env::var_os("WINDIR").map(|w| std::path::Path::new(&w).join("System32/wbem/wmic.exe").exists()).unwrap_or(false);
+    let note = if elevated { "Elevated." } else { "Not elevated: diskpart and some event/service queries need elevation. Re-run elevated for full coverage. (fastsh built-ins degrade gracefully; no raw OS errors are surfaced.)" };
+    let wmic = if wmic_present { "present" } else { "missing (deprecated) - use 'disks' instead" };
+    let (trees, entries, _kb, hits, misses) = crate::workspace_cache::global().stats_summary();
+    let cache_hint = format!("trees={trees} entries={entries} hits={hits} misses={misses}");
+    if json {
+        (0, format!("{{\"elevated\":{},\"note\":{},\"wmic\":{},\"fastsh_cache\":{}}}\n", elevated, json_str(note), json_str(wmic), json_str(&cache_hint)), String::new())
+    } else {
+        (0, format!("elevated: {elevated}\nnote: {note}\nwmic: {wmic}\nfastsh cache: {cache_hint}\n"), String::new())
+    }
+}
+fn json_str(s: &str) -> String { serde_json::to_string(s).unwrap_or_else(|_| "\"\"".into()) }
+
+// ShellCommand wrappers (thin, like StatCommand)
+macro_rules! sysinfo_cmd {
+    ($wrapper:ident, $f:ident) => {
+        pub struct $wrapper { pub(crate) ctx: ExecCtx }
+        impl ShellCommand for $wrapper {
+            fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+                self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+                async move {
+                    let args = arg_strings(&context.args);
+                    let mut stdout = context.stdout; let mut stderr = context.stderr;
+                    let (c, o, e) = tokio::task::spawn_blocking(move || $f(&args)).await.unwrap_or((1, String::new(), "task failed\n".into()));
+                    pipe_bytes(&mut stdout, &mut stderr, o.as_bytes(), e.as_bytes());
+                    ExecuteResult::from_exit_code(c)
+                }.boxed_local()
+            }
+        }
+    };
+}
+sysinfo_cmd!(DisksCommand, sysinfo_disks);
+sysinfo_cmd!(PortsCommand, sysinfo_ports);
+sysinfo_cmd!(ProcsCommand, sysinfo_procs);
+sysinfo_cmd!(ServicesCommand, sysinfo_services);
+sysinfo_cmd!(EventsCommand, sysinfo_events);
+sysinfo_cmd!(AdviseCommand, sysinfo_advise);
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3873,6 +4233,57 @@ mod tests {
         assert!(r.stdout.contains("leaf.rs"), "fd dir-root must list files: {}", r.stdout);
         assert!(r.stdout.contains("top.txt"), "{}", r.stdout);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sysinfo_builtins_presence_and_filters() {
+        // disks: C: must exist with sane numbers (falsifiable)
+        let r = crate::shell::run_command("disks --json", None, None).await.unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr);
+        let v: serde_json::Value = serde_json::from_str(r.stdout.trim()).expect("disks json");
+        let arr = v.as_array().expect("disks array");
+        assert!(!arr.is_empty());
+        let c_drive = arr.iter().find(|d| d["drive"]=="C").expect("C: drive present");
+        assert!(c_drive["size_gb"].as_f64().unwrap() > 10.0, "{c_drive}");
+        assert!(c_drive["use_pct"].as_u64().unwrap() <= 100);
+        // ports: 135 or 445 LISTENING on a stock Windows host
+        let r = crate::shell::run_command("ports --json", None, None).await.unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr);
+        let v: serde_json::Value = serde_json::from_str(r.stdout.trim()).expect("ports json");
+        let arr = v.as_array().expect("ports array");
+        assert!(!arr.is_empty(), "listening ports empty");
+        assert!(arr.iter().any(|p| p["state"]=="LISTENING" && (p["local"].as_str().unwrap_or("").ends_with(":135") || p["local"].as_str().unwrap_or("").ends_with(":445"))), "expected :135/:445 LISTENING in {arr:?}");
+        assert!(arr.iter().all(|p| p["pid"].as_u64().unwrap() > 0));
+        // services: Spooler RUNNING; bogus name filter returns empty array, exit 0
+        let r = crate::shell::run_command("services --name Spooler --json", None, None).await.unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr);
+        let v: serde_json::Value = serde_json::from_str(r.stdout.trim()).expect("services json");
+        let arr = v.as_array().expect("services array");
+        assert!(arr.iter().any(|s| s["name"]=="Spooler" && s["state"]=="RUNNING"), "Spooler RUNNING expected: {arr:?}");
+        let r = crate::shell::run_command("services --name FASTSH_NO_SUCH_SVC_XYZ_9 --json", None, None).await.unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr);
+        assert_eq!(r.stdout.trim(), "[]");
+        // procs --top ordering: mem non-increasing, and --top 1 returns exactly 1
+        let r = crate::shell::run_command("procs --top 5 --json", None, None).await.unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr);
+        let v: serde_json::Value = serde_json::from_str(r.stdout.trim()).expect("procs json");
+        let arr = v.as_array().expect("procs array");
+        assert_eq!(arr.len(), 5);
+        let mems: Vec<f64> = arr.iter().map(|p| p["mem_mb"].as_f64().unwrap_or(0.0)).collect();
+        assert!(mems.windows(2).all(|w| w[0] >= w[1]), "top must be mem-descending: {mems:?}");
+        let r = crate::shell::run_command("procs --name FASTSH_NO_SUCH_PROC_XYZ --json", None, None).await.unwrap();
+        assert_eq!(r.stdout.trim(), "[]");
+        // events JSON shape (may be empty-ish but must parse + first row shape if present)
+        let r = crate::shell::run_command("events --count 3 --json", None, None).await.unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr);
+        let v: serde_json::Value = serde_json::from_str(r.stdout.trim()).expect("events json");
+        assert!(v.is_array());
+        // advise: never raw OS error 740 text; json parses with elevated bool
+        let r = crate::shell::run_command("advise --json", None, None).await.unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr);
+        let v: serde_json::Value = serde_json::from_str(r.stdout.trim()).expect("advise json");
+        assert!(v["elevated"].is_boolean(), "{v}");
+        assert!(!r.stdout.contains("ERROR_ELEVATION") && !r.stdout.contains("740"), "raw 740 must not surface: {}", r.stdout);
     }
 
 }

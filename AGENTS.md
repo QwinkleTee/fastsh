@@ -58,3 +58,4 @@ cargo build --release --locked
 - `stat` appends `mtime=<RFC3339Z>` and `mode=<octal>`.
 - `fd` lone existing-directory positional = search root.
 - `jq` postfix `[n]`/`[a:b]`/`[]` on builtin/paren exprs only.
+- `disks`/`ports`/`procs`/`services`/`advise` are native windows-sys zero-spawn introspection (`--json` supported). `events` falls back to internal `wevtutil` (EVT handles open but EvtNext yields nothing on probed hosts) — documented, not faked.
