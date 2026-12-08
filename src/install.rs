@@ -242,26 +242,26 @@ fn detect_targets(homes: &HomePaths) -> Vec<AgentTarget> {
 }
 
 const AGENT_RULE_CONTENT: &str = r#"# fastsh Usage (Windows)
-- ALWAYS route local shell commands, searches, git commands, builds, tests, and web fetches through `fastsh` MCP (`run`, `run_batch`, `session`) instead of PowerShell or Bash.
+- Route everyday short/fast local tasks (searches, file listing/counts, git, builds, quick tests, log/JSON inspection, and web docs) through `fastsh` MCP (`run`, `run_batch`, `session`) instead of PowerShell or Bash.
 - Batch independent lookups in 1 call with `fastsh/run_batch` (`cwd` + `cmds: [...]`), or chain dependent steps via `jobs: [{id, cmd, after: ["prev"]}]` (`$OUT_prev` / `$FILE_prev`).
 - Built-ins (0ms spawn, 64 MB cached): `rg --counts -F -e pat1 -e pat2`, `fd -e py . | xargs wc -l | grep -v ' total$' | sort -rn | head -n 5`, `awk`, `jq`, `cut`, `tr`, `outline`, `slice file:a-b`, `diff`.
 - Web docs: `fetch <url>` then drill from 1h cache via `--query`, `--find`, `--section`, or `--lines A-B`.
-- Background servers/REPLs: `session(action="start", wait_for="READY"|"port:3000")`, then `read`, `write`, `kill`.
-- Include `# allow-shell` only when an interactive TTY or host-only shell environment variable is strictly required.
+- Background dev servers/REPLs: `session(action="start", wait_for="READY"|"port:3000")`, then `read`, `write`, `kill`.
+- **Large-file I/O & long-running tasks (>30s)** — such as multi-GB hashing/dedup, large file copies/archives, large downloads, or long training/benchmarks: use the host's default built-in shell (with `# allow-shell` in the command or background mode `run_in_background: true`) instead of `fastsh`. Also include `# allow-shell` for interactive TTY or host-only shell env.
 "#;
 
 const AGY_ALWAYS_ON_RULE_CONTENT: &str = r#"---
 trigger: always_on
-description: "Always route local shell commands, searches, git, builds, and web fetches through fastsh MCP."
+description: "Route everyday short/fast local commands, searches, git, builds, and web fetches through fastsh MCP; use native shell for large-file/long (>30s) tasks."
 ---
 
 # fastsh Usage (Windows)
-- ALWAYS route local shell commands, searches, git commands, builds, tests, and web fetches through `fastsh` MCP (`run`, `run_batch`, `session`) instead of PowerShell or Bash.
+- Route everyday short/fast local tasks (searches, file listing/counts, git, builds, quick tests, log/JSON inspection, and web docs) through `fastsh` MCP (`run`, `run_batch`, `session`) instead of PowerShell or Bash.
 - Batch independent lookups in 1 call with `fastsh/run_batch` (`cwd` + `cmds: [...]`), or chain dependent steps via `jobs: [{id, cmd, after: ["prev"]}]` (`$OUT_prev` / `$FILE_prev`).
 - Built-ins (0ms spawn, 64 MB cached): `rg --counts -F -e pat1 -e pat2`, `fd -e py . | xargs wc -l | grep -v ' total$' | sort -rn | head -n 5`, `awk`, `jq`, `cut`, `tr`, `outline`, `slice file:a-b`, `diff`.
 - Web docs: `fetch <url>` then drill from 1h cache via `--query`, `--find`, `--section`, or `--lines A-B`.
-- Background servers/REPLs: `session(action="start", wait_for="READY"|"port:3000")`, then `read`, `write`, `kill`.
-- Include `# allow-shell` only when an interactive TTY or host-only shell environment variable is strictly required.
+- Background dev servers/REPLs: `session(action="start", wait_for="READY"|"port:3000")`, then `read`, `write`, `kill`.
+- **Large-file I/O & long-running tasks (>30s)** — such as multi-GB hashing/dedup, large file copies/archives, large downloads, or long training/benchmarks: use the default built-in `run_command` (with `# allow-shell` in the command or `IsDaemon: true`) instead of `fastsh`. Also include `# allow-shell` for interactive TTY or host-only shell env.
 "#;
 
 const RULE_BLOCK_START: &str = "<!-- fastsh:start -->";
@@ -272,12 +272,12 @@ const DSH_HOOK_START: &str = "# fastsh-hook:start";
 const DSH_HOOK_END: &str = "# fastsh-hook:end";
 
 const DSH_RULE_CONTENT: &str = r#"# fastsh Usage (Windows)
-- ALWAYS route local shell commands, searches, git commands, builds, tests, and web fetches through `fastsh` MCP (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, `mcp__fastsh__session`) instead of built-in `bash` or `pwsh`.
+- Route everyday short/fast local tasks (searches, file listing/counts, git, builds, quick tests, log/JSON inspection, and web docs) through `fastsh` MCP (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, `mcp__fastsh__session`) instead of built-in `bash` or `pwsh`.
 - Batch independent lookups in 1 call with `mcp__fastsh__run_batch` (`cwd` + `cmds: [...]`), or chain dependent steps via `jobs: [{id, cmd, after: ["prev"]}]` (`$OUT_prev` / `$FILE_prev`).
 - Built-ins (0ms spawn, 64 MB cached): `rg --counts -F -e pat1 -e pat2`, `fd -e py . | xargs wc -l | grep -v ' total$' | sort -rn | head -n 5`, `awk`, `jq`, `cut`, `tr`, `outline`, `slice file:a-b`, `diff`.
 - Web docs: `fetch <url>` then drill from 1h cache via `--query`, `--find`, `--section`, or `--lines A-B`.
-- Background servers/REPLs: `mcp__fastsh__session(action="start", wait_for="READY"|"port:3000")`, then `read`, `write`, `kill`.
-- Include `# allow-shell` only when an interactive TTY or host-only shell environment variable is strictly required.
+- Background dev servers/REPLs: `mcp__fastsh__session(action="start", wait_for="READY"|"port:3000")`, then `read`, `write`, `kill`.
+- **Large-file I/O & long-running tasks (>30s)** — such as multi-GB hashing/dedup, large file copies/archives, large downloads, or long training/benchmarks: use DSH's default built-in `pwsh`/`bash` (with `# allow-shell` in the command or `run_in_background: true`) instead of `fastsh`, so native job management handles it without MCP timeouts or polling. Also include `# allow-shell` for interactive TTY or host-only shell env.
 "#;
 
 const DSH_GUARD_JS: &str = r#"// Managed by fastsh (`fastsh install --with-rules`). Remove with `fastsh uninstall`.
@@ -305,7 +305,7 @@ export function apply(ctx) {
     ) {
       return undefined;
     }
-    return 'Blocked by fastsh guard: use fastsh MCP (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, or `mcp__fastsh__session`) instead of built-in `bash`/`pwsh`. Include `# allow-shell` only if an interactive TTY or host-only shell env is strictly required.';
+    return 'Blocked by fastsh guard: use fastsh MCP (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, or `mcp__fastsh__session`) for short/fast tasks instead of built-in `bash`/`pwsh`. Include `# allow-shell` (or set `run_in_background: true`) for large-file/long-running (>30s) tasks, interactive TTY, or host-only shell env.';
   });
 }
 "#;
@@ -341,14 +341,14 @@ fn deny_json(host: HookHost) -> String {
     match host {
         HookHost::Antigravity => serde_json::to_string(&json!({
             "decision": "deny",
-            "reason": "Blocked by fastsh hook: use fastsh MCP (run, run_batch, or session) instead of built-in run_command. Include `# allow-shell` only if an interactive TTY or host-only shell env is strictly required."
+            "reason": "Blocked by fastsh hook: use fastsh MCP (run, run_batch, or session) for short/fast tasks instead of built-in run_command. Include `# allow-shell` (or `IsDaemon: true`) for large-file/long-running (>30s) tasks, interactive TTY, or host-only shell env."
         }))
         .unwrap_or_else(|_| r#"{"decision":"deny","reason":"Use fastsh MCP instead of run_command."}"#.to_string()),
         HookHost::ClaudeCode | HookHost::Zcode => serde_json::to_string(&json!({
             "hookSpecificOutput": {
                 "hookEventName": "PreToolUse",
                 "permissionDecision": "deny",
-                "permissionDecisionReason": "Blocked by fastsh hook: use fastsh MCP (run, run_batch, or session) instead of built-in Bash. Include `# allow-shell` only if an interactive TTY is strictly required."
+                "permissionDecisionReason": "Blocked by fastsh hook: use fastsh MCP (run, run_batch, or session) for short/fast tasks instead of built-in Bash. Include `# allow-shell` (or `run_in_background: true`) for large-file/long-running (>30s) tasks, interactive TTY, or host-only shell env."
             }
         }))
         .unwrap_or_else(|_| "{}".to_string()),

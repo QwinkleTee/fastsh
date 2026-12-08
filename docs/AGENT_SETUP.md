@@ -20,7 +20,7 @@
 
 Restart your client (or reload MCP servers), then run `fastsh doctor`.
 
-- **Enforced by `--with-rules`:** Writes usage rules plus `PreToolUse` enforcement hooks/guards for Antigravity (`hooks.json`), Claude Code (`settings.json`), ZCode (`~/.zcode/cli/config.json`, `fastsh hook zcode`), and DSH (`fastsh-guard.mjs` Cordis guard in `cordis.patch.yml`) to prevent silent PowerShell/Bash fallbacks. Hooks fail open (`ask` / `{}` / allow) on missing binary, daemons, `FASTSH_DISABLE_HOOK=1`, or commands containing `# allow-shell`.
+- **Enforced by `--with-rules`:** Writes usage rules plus `PreToolUse` enforcement hooks/guards for Antigravity (`hooks.json`), Claude Code (`settings.json`), ZCode (`~/.zcode/cli/config.json`, `fastsh hook zcode`), and DSH (`fastsh-guard.mjs` Cordis guard in `cordis.patch.yml`) so everyday short/fast commands do not silently fall back to PowerShell/Bash. Hooks fail open (`ask` / `{}` / allow) on missing binary, background/daemon jobs, `FASTSH_DISABLE_HOOK=1`, or commands containing `# allow-shell` (recommended for large-file I/O and >30s long-running tasks).
 - **Clean uninstall:** Removes `fastsh` MCP entries, installed rules, `fastsh` hook entries, and the Start Menu shortcut (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\fastsh.lnk`):
   ```powershell
   fastsh uninstall
@@ -40,7 +40,8 @@ Paste into rules/instructions for Cursor, Windsurf, Codex CLI, or Claude Desktop
 - Batch independent commands in `run_batch` with top-level `cwd` + `cmds: [...]` (or `jobs: [{id, cmd, after: ["prev"]}]` via `$OUT_prev` / `$FILE_prev`). Keep the default `8,800 B` cap unless you need more.
 - Use zero-spawn built-ins instead of `python -c`: `rg` (`--counts`, `-N -I`), `fd -H --no-ignore -t f`, `fd ... | xargs wc -l | grep -v ' total$' | sort -rn`, `outline`, `slice file:A-B`, `awk`, `jq`, `sed`, `diff`, `stat`, `du`, `compact`.
 - Read web pages in 2 steps: `fetch <url>` for the `L...` map (1-hour cache), then `--query`, `--section`, `--find`, or `--lines A-B` (< 10 ms; `--fresh` bypasses cache).
-- Run servers/watchers via `session(action="start", cmd="...", wait_for="READY"|"port:3000")`, then `read`, `write`, `kill`.
+- Run dev servers/watchers via `session(action="start", cmd="...", wait_for="READY"|"port:3000")`, then `read`, `write`, `kill`.
+- For large-file I/O or long-running tasks (>30s, e.g. multi-GB hashing/dedup, large copies/archives, large downloads, or long training/benchmarks), use the host's default built-in shell (with `# allow-shell` or background mode) so native job management handles them cleanly.
 ```
 
 ---
