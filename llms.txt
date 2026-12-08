@@ -17,7 +17,7 @@
 - `fastsh doctor`: Benchmark built-ins, PS 5.1 baseline, `rg` cache, filesystem, and search config
 - `fastsh install [--dry-run] [--root <dir>] [--with-rules] [--no-hooks]`: Install binary + Start Menu `fastsh.lnk`, patch MCP configs (`.fastsh.bak`), and optionally add `always_on` rules + `PreToolUse` hooks
 - `fastsh uninstall [--dry-run]`: Remove MCP entries, rules, `fastsh` hooks, and `fastsh.lnk`
-- `fastsh hook <antigravity|claude-code>`: Evaluate `PreToolUse` JSON stdin (`# allow-shell` or `FASTSH_DISABLE_HOOK=1` bypasses)
+- `fastsh hook <antigravity|claude-code|zcode>`: Evaluate `PreToolUse` JSON stdin (`# allow-shell` or `FASTSH_DISABLE_HOOK=1` bypasses)
 - `fastsh stats [--window 24h|7d|all] [--json]`: Print summary from `%LOCALAPPDATA%\fastsh\metrics.jsonl`
 - `fastsh ui [--port <n>] [--no-open] [--browser]`: Serve `127.0.0.1` dashboard (also launched on 0-arg double-click)
 - `fastsh mcp [--root <dir>]`: Start stdio MCP server

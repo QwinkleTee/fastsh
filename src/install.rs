@@ -77,6 +77,8 @@ impl HomePaths {
 enum ConfigKind {
     JsonMcpServers,
     CodexToml,
+    ZcodeJson,
+    DshCordisYaml,
 }
 
 #[derive(Debug, Clone)]
@@ -169,6 +171,73 @@ fn detect_targets(homes: &HomePaths) -> Vec<AgentTarget> {
         kind: ConfigKind::CodexToml,
     });
 
+    // 7. ZCode (%USERPROFILE%\.zcode\cli\config.json)
+    let zcode_dir = homes.user_profile.join(".zcode");
+    let zcode_cfg = zcode_dir.join("cli").join("config.json");
+    targets.push(AgentTarget {
+        name: "ZCode",
+        detected: zcode_cfg.is_file() || zcode_dir.is_dir(),
+        config_path: zcode_cfg,
+        kind: ConfigKind::ZcodeJson,
+    });
+
+    // 8. DSH (%USERPROFILE%\.dsh\profiles\web\cordis.patch.yml + optional tui/headless profiles)
+    let dsh_dir = homes.user_profile.join(".dsh");
+    let dsh_profiles_dir = dsh_dir.join("profiles");
+    let dsh_web_cfg = dsh_profiles_dir.join("web").join("cordis.patch.yml");
+    let dsh_tui_cfg = dsh_profiles_dir.join("tui").join("cordis.patch.yml");
+    let dsh_headless_cfg = dsh_profiles_dir.join("headless").join("cordis.patch.yml");
+    let has_dsh_other_profiles = dsh_tui_cfg.is_file() || dsh_headless_cfg.is_file();
+
+    if dsh_web_cfg.is_file() || (dsh_dir.is_dir() && !has_dsh_other_profiles) {
+        targets.push(AgentTarget {
+            name: "DSH",
+            detected: true,
+            config_path: dsh_web_cfg,
+            kind: ConfigKind::DshCordisYaml,
+        });
+        if dsh_tui_cfg.is_file() {
+            targets.push(AgentTarget {
+                name: "DSH TUI",
+                detected: true,
+                config_path: dsh_tui_cfg,
+                kind: ConfigKind::DshCordisYaml,
+            });
+        }
+        if dsh_headless_cfg.is_file() {
+            targets.push(AgentTarget {
+                name: "DSH Headless",
+                detected: true,
+                config_path: dsh_headless_cfg,
+                kind: ConfigKind::DshCordisYaml,
+            });
+        }
+    } else if has_dsh_other_profiles {
+        if dsh_tui_cfg.is_file() {
+            targets.push(AgentTarget {
+                name: "DSH TUI",
+                detected: true,
+                config_path: dsh_tui_cfg,
+                kind: ConfigKind::DshCordisYaml,
+            });
+        }
+        if dsh_headless_cfg.is_file() {
+            targets.push(AgentTarget {
+                name: "DSH Headless",
+                detected: true,
+                config_path: dsh_headless_cfg,
+                kind: ConfigKind::DshCordisYaml,
+            });
+        }
+    } else {
+        targets.push(AgentTarget {
+            name: "DSH",
+            detected: false,
+            config_path: dsh_web_cfg,
+            kind: ConfigKind::DshCordisYaml,
+        });
+    }
+
     targets
 }
 
@@ -195,10 +264,57 @@ description: "Always route local shell commands, searches, git, builds, and web 
 - Include `# allow-shell` only when an interactive TTY or host-only shell environment variable is strictly required.
 "#;
 
+const RULE_BLOCK_START: &str = "<!-- fastsh:start -->";
+const RULE_BLOCK_END: &str = "<!-- fastsh:end -->";
+const DSH_MCP_START: &str = "# fastsh:start";
+const DSH_MCP_END: &str = "# fastsh:end";
+const DSH_HOOK_START: &str = "# fastsh-hook:start";
+const DSH_HOOK_END: &str = "# fastsh-hook:end";
+
+const DSH_RULE_CONTENT: &str = r#"# fastsh Usage (Windows)
+- ALWAYS route local shell commands, searches, git commands, builds, tests, and web fetches through `fastsh` MCP (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, `mcp__fastsh__session`) instead of built-in `bash` or `pwsh`.
+- Batch independent lookups in 1 call with `mcp__fastsh__run_batch` (`cwd` + `cmds: [...]`), or chain dependent steps via `jobs: [{id, cmd, after: ["prev"]}]` (`$OUT_prev` / `$FILE_prev`).
+- Built-ins (0ms spawn, 64 MB cached): `rg --counts -F -e pat1 -e pat2`, `fd -e py . | xargs wc -l | grep -v ' total$' | sort -rn | head -n 5`, `awk`, `jq`, `cut`, `tr`, `outline`, `slice file:a-b`, `diff`.
+- Web docs: `fetch <url>` then drill from 1h cache via `--query`, `--find`, `--section`, or `--lines A-B`.
+- Background servers/REPLs: `mcp__fastsh__session(action="start", wait_for="READY"|"port:3000")`, then `read`, `write`, `kill`.
+- Include `# allow-shell` only when an interactive TTY or host-only shell environment variable is strictly required.
+"#;
+
+const DSH_GUARD_JS: &str = r#"// Managed by fastsh (`fastsh install --with-rules`). Remove with `fastsh uninstall`.
+export const name = 'fastsh-guard';
+export const inject = ['tools'];
+
+export function apply(ctx) {
+  ctx.tools.guard((exec) => {
+    if (process.env.FASTSH_DISABLE_HOOK) return undefined;
+    const toolName = exec?.name;
+    if (toolName !== 'bash' && toolName !== 'pwsh') return undefined;
+    if (!ctx.tools.get('mcp__fastsh__run', exec?.agent)) return undefined;
+    const args = exec?.arguments && typeof exec.arguments === 'object' ? exec.arguments : {};
+    if (args.run_in_background) return undefined;
+    const cmd = String(args.command ?? args.cmd ?? '').trim();
+    if (!cmd) return undefined;
+    const low = cmd.toLowerCase();
+    if (
+      low.includes('# allow-shell') ||
+      low.includes('fastsh_allow_shell') ||
+      low.includes('fastsh.exe') ||
+      low.includes('fastsh-windows') ||
+      low.includes('fastsh install') ||
+      low.includes('fastsh uninstall')
+    ) {
+      return undefined;
+    }
+    return 'Blocked by fastsh guard: use fastsh MCP (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, or `mcp__fastsh__session`) instead of built-in `bash`/`pwsh`. Include `# allow-shell` only if an interactive TTY or host-only shell env is strictly required.';
+  });
+}
+"#;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HookHost {
     Antigravity,
     ClaudeCode,
+    Zcode,
 }
 
 impl HookHost {
@@ -206,8 +322,9 @@ impl HookHost {
         match raw.trim().to_ascii_lowercase().as_str() {
             "antigravity" | "agy" => Ok(Self::Antigravity),
             "claude-code" | "claude" => Ok(Self::ClaudeCode),
+            "zcode" | "zcode-cli" => Ok(Self::Zcode),
             other => Err(format!(
-                "unsupported hook host '{other}' (expected antigravity or claude-code)"
+                "unsupported hook host '{other}' (expected antigravity, claude-code, or zcode)"
             )),
         }
     }
@@ -216,7 +333,7 @@ impl HookHost {
 fn allow_json(host: HookHost) -> String {
     match host {
         HookHost::Antigravity => r#"{"decision":"ask"}"#.to_string(),
-        HookHost::ClaudeCode => "{}".to_string(),
+        HookHost::ClaudeCode | HookHost::Zcode => "{}".to_string(),
     }
 }
 
@@ -227,7 +344,7 @@ fn deny_json(host: HookHost) -> String {
             "reason": "Blocked by fastsh hook: use fastsh MCP (run, run_batch, or session) instead of built-in run_command. Include `# allow-shell` only if an interactive TTY or host-only shell env is strictly required."
         }))
         .unwrap_or_else(|_| r#"{"decision":"deny","reason":"Use fastsh MCP instead of run_command."}"#.to_string()),
-        HookHost::ClaudeCode => serde_json::to_string(&json!({
+        HookHost::ClaudeCode | HookHost::Zcode => serde_json::to_string(&json!({
             "hookSpecificOutput": {
                 "hookEventName": "PreToolUse",
                 "permissionDecision": "deny",
@@ -305,6 +422,30 @@ pub fn evaluate_pre_tool_use_hook(host: HookHost, stdin_json: &str) -> String {
                 .unwrap_or(false);
             (name, cmd, daemon)
         }
+        HookHost::Zcode => {
+            let name = val
+                .get("tool_name")
+                .or_else(|| val.get("toolName"))
+                .and_then(|v| v.as_str());
+            if let Some(n) = name {
+                if n != "Bash" {
+                    return allow_json(host);
+                }
+            }
+            let args = val.get("tool_input").or_else(|| val.get("toolInput"));
+            let cmd = args
+                .and_then(|a| a.get("command"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let daemon = args
+                .and_then(|a| {
+                    a.get("run_in_background")
+                        .or_else(|| a.get("runInBackground"))
+                })
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            (name, cmd, daemon)
+        }
     };
 
     if tool_name.is_none() && cmd.is_empty() {
@@ -339,6 +480,8 @@ fn canonical_agent_meta(target_name: &str) -> (&'static str, &'static str) {
         "Cursor" => ("cursor", "Cursor"),
         "Windsurf" => ("windsurf", "Windsurf"),
         "Codex CLI" => ("codex", "Codex CLI"),
+        "ZCode" => ("zcode", "ZCode"),
+        "DSH" | "DSH TUI" | "DSH Headless" => ("dsh", "DSH"),
         _ => ("other", "Other"),
     }
 }
@@ -356,6 +499,8 @@ fn is_target_configured(t: &AgentTarget) -> bool {
             .and_then(|v| v.get("mcpServers").and_then(|m| m.get("fastsh")).cloned())
             .is_some(),
         ConfigKind::CodexToml => has_codex_fastsh_section(&raw),
+        ConfigKind::ZcodeJson => zcode_json_has_fastsh(&raw),
+        ConfigKind::DshCordisYaml => dsh_cordis_has_fastsh(&raw),
     }
 }
 
@@ -517,6 +662,8 @@ pub fn run_install_with_opts(
         let res = match t.kind {
             ConfigKind::JsonMcpServers => upsert_json_config(&t.config_path, &target_exe, &args),
             ConfigKind::CodexToml => upsert_codex_toml_config(&t.config_path, &target_exe, &args),
+            ConfigKind::ZcodeJson => upsert_zcode_json_config(&t.config_path, &target_exe, &args),
+            ConfigKind::DshCordisYaml => upsert_dsh_cordis_yaml(&t.config_path, &target_exe, &args),
         };
         match res {
             Ok(backed_up) => {
@@ -550,6 +697,15 @@ pub fn run_install_with_opts(
         let gemini_dir = homes.user_profile.join(".gemini");
         let gemini_detected = gemini_dir.is_dir();
         let agy_ide_dir = gemini_dir.join("antigravity");
+        let zcode_dir = homes.user_profile.join(".zcode");
+        let zcode_cfg = zcode_dir.join("cli").join("config.json");
+        let zcode_detected = zcode_cfg.is_file() || zcode_dir.is_dir();
+        let dsh_dir = homes.user_profile.join(".dsh");
+        let dsh_targets: Vec<&AgentTarget> = targets
+            .iter()
+            .filter(|t| t.detected && t.kind == ConfigKind::DshCordisYaml)
+            .collect();
+        let dsh_detected = !dsh_targets.is_empty() || dsh_dir.is_dir();
 
         out.push_str("\nAgent Rules:\n");
         let claude_rules_dir = homes.user_profile.join(".claude").join("rules");
@@ -588,8 +744,36 @@ pub fn run_install_with_opts(
                 }
             }
         }
+        let zcode_rule = zcode_dir.join("AGENTS.md");
+        if zcode_detected {
+            if dry_run {
+                out.push_str(&format!("  ✔ would update {}\n", zcode_rule.display()));
+            } else {
+                match upsert_marked_rule_file(&zcode_rule, AGENT_RULE_CONTENT) {
+                    Ok(bak) => {
+                        let note = if bak { " (backup saved)" } else { "" };
+                        out.push_str(&format!("  ✔ updated {}{}\n", zcode_rule.display(), note));
+                    }
+                    Err(e) => out.push_str(&format!("  ✗ failed {}: {e}\n", zcode_rule.display())),
+                }
+            }
+        }
+        let dsh_rule = dsh_dir.join("AGENTS.md");
+        if dsh_detected {
+            if dry_run {
+                out.push_str(&format!("  ✔ would update {}\n", dsh_rule.display()));
+            } else {
+                match upsert_marked_rule_file(&dsh_rule, DSH_RULE_CONTENT) {
+                    Ok(bak) => {
+                        let note = if bak { " (backup saved)" } else { "" };
+                        out.push_str(&format!("  ✔ updated {}{}\n", dsh_rule.display(), note));
+                    }
+                    Err(e) => out.push_str(&format!("  ✗ failed {}: {e}\n", dsh_rule.display())),
+                }
+            }
+        }
 
-        if !no_hooks && (gemini_detected || claude_detected) {
+        if !no_hooks && (gemini_detected || claude_detected || zcode_detected || !dsh_targets.is_empty()) {
             out.push_str("\nEnforcement Hooks:\n");
             let agy_hooks = gemini_dir.join("config").join("hooks.json");
             if gemini_detected {
@@ -622,6 +806,45 @@ pub fn run_install_with_opts(
                         Err(e) => {
                             out.push_str(&format!("  ✗ failed {}: {e}\n", claude_settings.display()))
                         }
+                    }
+                }
+            }
+            if zcode_detected {
+                if dry_run {
+                    out.push_str(&format!("  ✔ would update {}\n", zcode_cfg.display()));
+                } else {
+                    match upsert_zcode_hook(&zcode_cfg, &target_exe) {
+                        Ok(bak) => {
+                            let note = if bak { " (backup saved)" } else { "" };
+                            out.push_str(&format!("  ✔ updated {}{}\n", zcode_cfg.display(), note));
+                        }
+                        Err(e) => out.push_str(&format!("  ✗ failed {}: {e}\n", zcode_cfg.display())),
+                    }
+                }
+            }
+            for t in &dsh_targets {
+                let guard_file = dsh_guard_path(&t.config_path);
+                if dry_run {
+                    out.push_str(&format!(
+                        "  ✔ would write {} and update {}\n",
+                        guard_file.display(),
+                        t.config_path.display()
+                    ));
+                } else {
+                    match upsert_dsh_guard(&t.config_path) {
+                        Ok(bak) => {
+                            let note = if bak { " (backup saved)" } else { "" };
+                            out.push_str(&format!(
+                                "  ✔ wrote {} and updated {}{}\n",
+                                guard_file.display(),
+                                t.config_path.display(),
+                                note
+                            ));
+                        }
+                        Err(e) => out.push_str(&format!(
+                            "  ✗ failed {}: {e}\n",
+                            t.config_path.display()
+                        )),
                     }
                 }
             }
@@ -658,6 +881,12 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
                 ConfigKind::CodexToml => fs::read_to_string(&t.config_path)
                     .map(|s| has_codex_fastsh_section(&s))
                     .unwrap_or(false),
+                ConfigKind::ZcodeJson => fs::read_to_string(&t.config_path)
+                    .map(|s| zcode_json_has_fastsh(&s))
+                    .unwrap_or(false),
+                ConfigKind::DshCordisYaml => fs::read_to_string(&t.config_path)
+                    .map(|s| dsh_cordis_has_fastsh(&s))
+                    .unwrap_or(false),
             };
             if has_entry {
                 out.push_str(&format!(
@@ -678,6 +907,8 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
         let res = match t.kind {
             ConfigKind::JsonMcpServers => remove_json_config(&t.config_path),
             ConfigKind::CodexToml => remove_codex_toml_config(&t.config_path),
+            ConfigKind::ZcodeJson => remove_zcode_json_config(&t.config_path),
+            ConfigKind::DshCordisYaml => remove_dsh_cordis_yaml(&t.config_path),
         };
         match res {
             Ok(true) => out.push_str(&format!(
@@ -715,7 +946,15 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
             .join("fastsh.md"),
     ];
     let existing_rules: Vec<&PathBuf> = rule_files.iter().filter(|p| p.is_file()).collect();
-    if !existing_rules.is_empty() {
+    let marked_rule_files = [
+        homes.user_profile.join(".zcode").join("AGENTS.md"),
+        homes.user_profile.join(".dsh").join("AGENTS.md"),
+    ];
+    let existing_marked_rules: Vec<&PathBuf> = marked_rule_files
+        .iter()
+        .filter(|p| marked_rule_has_fastsh(p))
+        .collect();
+    if !existing_rules.is_empty() || !existing_marked_rules.is_empty() {
         out.push_str("\nAgent Rules:\n");
         for rule in existing_rules {
             if dry_run {
@@ -727,13 +966,37 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
                 }
             }
         }
+        for rule in existing_marked_rules {
+            if dry_run {
+                out.push_str(&format!("  ✔ would remove fastsh rules from {}\n", rule.display()));
+            } else {
+                match remove_marked_rule_file(rule) {
+                    Ok(true) => out.push_str(&format!(
+                        "  ✔ removed fastsh rules from {}\n",
+                        rule.display()
+                    )),
+                    Ok(false) => {}
+                    Err(e) => out.push_str(&format!("  ✗ failed {}: {e}\n", rule.display())),
+                }
+            }
+        }
     }
 
     let agy_hooks = homes.user_profile.join(".gemini").join("config").join("hooks.json");
     let claude_settings = homes.user_profile.join(".claude").join("settings.json");
+    let zcode_cfg = homes.user_profile.join(".zcode").join("cli").join("config.json");
+    let dsh_hook_targets: Vec<&AgentTarget> = targets
+        .iter()
+        .filter(|t| {
+            t.kind == ConfigKind::DshCordisYaml
+                && (dsh_cordis_has_fastsh_hook_file(&t.config_path)
+                    || dsh_guard_path(&t.config_path).is_file())
+        })
+        .collect();
     let has_agy_hook = antigravity_hooks_has_fastsh(&agy_hooks);
     let has_claude_hook = claude_settings_has_fastsh(&claude_settings);
-    if has_agy_hook || has_claude_hook {
+    let has_zcode_hook = zcode_config_has_fastsh_hook(&zcode_cfg);
+    if has_agy_hook || has_claude_hook || has_zcode_hook || !dsh_hook_targets.is_empty() {
         out.push_str("\nEnforcement Hooks:\n");
         if has_agy_hook {
             if dry_run {
@@ -757,6 +1020,43 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
                     )),
                     Ok(false) => {}
                     Err(e) => out.push_str(&format!("  ✗ failed {}: {e}\n", claude_settings.display())),
+                }
+            }
+        }
+        if has_zcode_hook {
+            if dry_run {
+                out.push_str(&format!("  ✔ would remove fastsh hook from {}\n", zcode_cfg.display()));
+            } else {
+                match remove_zcode_hook(&zcode_cfg) {
+                    Ok(true) => out.push_str(&format!(
+                        "  ✔ removed fastsh hook from {}\n",
+                        zcode_cfg.display()
+                    )),
+                    Ok(false) => {}
+                    Err(e) => out.push_str(&format!("  ✗ failed {}: {e}\n", zcode_cfg.display())),
+                }
+            }
+        }
+        for t in dsh_hook_targets {
+            let guard_file = dsh_guard_path(&t.config_path);
+            if dry_run {
+                out.push_str(&format!(
+                    "  ✔ would remove fastsh guard from {} and {}\n",
+                    t.config_path.display(),
+                    guard_file.display()
+                ));
+            } else {
+                match remove_dsh_guard(&t.config_path) {
+                    Ok(true) => out.push_str(&format!(
+                        "  ✔ removed fastsh guard from {} and {}\n",
+                        t.config_path.display(),
+                        guard_file.display()
+                    )),
+                    Ok(false) => {}
+                    Err(e) => out.push_str(&format!(
+                        "  ✗ failed {}: {e}\n",
+                        t.config_path.display()
+                    )),
                 }
             }
         }
@@ -1772,6 +2072,463 @@ fn remove_codex_toml_config(path: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
+fn zcode_json_has_fastsh(raw: &str) -> bool {
+    serde_json::from_str::<Value>(strip_bom(raw))
+        .ok()
+        .and_then(|v| {
+            v.get("mcp")
+                .and_then(|m| m.get("servers"))
+                .and_then(|s| s.get("fastsh"))
+                .cloned()
+        })
+        .is_some_and(|entry| entry.get("enabled").and_then(|b| b.as_bool()) != Some(false))
+}
+
+fn upsert_zcode_json_config(path: &Path, command: &Path, args: &[String]) -> Result<bool, String> {
+    let mut root_val = read_json_object_or_empty(path)?;
+    let root_obj = root_val
+        .as_object_mut()
+        .ok_or_else(|| "top-level ZCode JSON value must be an object".to_string())?;
+    let mcp_obj = root_obj
+        .entry("mcp")
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .ok_or_else(|| "`mcp` must be a JSON object".to_string())?;
+    let servers_obj = mcp_obj
+        .entry("servers")
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .ok_or_else(|| "`mcp.servers` must be a JSON object".to_string())?;
+
+    let mut entry = servers_obj
+        .get("fastsh")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    entry.insert("type".to_string(), Value::String("stdio".to_string()));
+    entry.insert(
+        "command".to_string(),
+        Value::String(command.to_string_lossy().into_owned()),
+    );
+    entry.insert(
+        "args".to_string(),
+        Value::Array(args.iter().cloned().map(Value::String).collect()),
+    );
+    entry.insert("enabled".to_string(), Value::Bool(true));
+    servers_obj.insert("fastsh".to_string(), Value::Object(entry));
+
+    write_json_pretty(path, &root_val)
+}
+
+fn remove_zcode_json_config(path: &Path) -> Result<bool, String> {
+    let raw = fs::read_to_string(path).map_err(|e| format!("read error: {e}"))?;
+    let trimmed = strip_bom(&raw).trim();
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+    let mut root_val =
+        serde_json::from_str::<Value>(trimmed).map_err(|e| format!("invalid JSON: {e}"))?;
+    let Some(root_obj) = root_val.as_object_mut() else {
+        return Ok(false);
+    };
+    let Some(servers_obj) = root_obj
+        .get_mut("mcp")
+        .and_then(|m| m.as_object_mut())
+        .and_then(|m| m.get_mut("servers"))
+        .and_then(|s| s.as_object_mut())
+    else {
+        return Ok(false);
+    };
+    if servers_obj.remove("fastsh").is_none() {
+        return Ok(false);
+    }
+    let _ = write_json_pretty(path, &root_val)?;
+    Ok(true)
+}
+
+fn is_zcode_fastsh_hook_item(h: &Value) -> bool {
+    let cmd = h
+        .get("command")
+        .and_then(|c| c.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !cmd.contains("fastsh") {
+        return false;
+    }
+    if cmd.contains("hook zcode") {
+        return true;
+    }
+    h.get("args")
+        .and_then(|a| a.as_array())
+        .is_some_and(|arr| {
+            let strs: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
+            strs.windows(2).any(|w| w[0] == "hook" && w[1] == "zcode")
+        })
+}
+
+fn is_zcode_fastsh_hook_entry(entry: &Value) -> bool {
+    entry
+        .get("hooks")
+        .and_then(|v| v.as_array())
+        .is_some_and(|arr| arr.iter().any(is_zcode_fastsh_hook_item))
+}
+
+fn zcode_config_has_fastsh_hook(path: &Path) -> bool {
+    let Ok(val) = read_json_object_or_empty(path) else {
+        return false;
+    };
+    val.get("hooks")
+        .and_then(|h| h.get("events"))
+        .and_then(|e| e.get("PreToolUse"))
+        .and_then(|p| p.as_array())
+        .is_some_and(|arr| arr.iter().any(is_zcode_fastsh_hook_entry))
+}
+
+fn upsert_zcode_hook(path: &Path, target_exe: &Path) -> Result<bool, String> {
+    let mut root_val = read_json_object_or_empty(path)?;
+    let root_obj = root_val
+        .as_object_mut()
+        .ok_or_else(|| "top-level ZCode JSON value must be an object".to_string())?;
+    let hooks_obj = root_obj
+        .entry("hooks")
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .ok_or_else(|| "`hooks` must be a JSON object".to_string())?;
+    hooks_obj.insert("enabled".to_string(), Value::Bool(true));
+    let events_obj = hooks_obj
+        .entry("events")
+        .or_insert_with(|| Value::Object(Map::new()))
+        .as_object_mut()
+        .ok_or_else(|| "`hooks.events` must be a JSON object".to_string())?;
+    let pre_arr = events_obj
+        .entry("PreToolUse")
+        .or_insert_with(|| Value::Array(Vec::new()))
+        .as_array_mut()
+        .ok_or_else(|| "`hooks.events.PreToolUse` must be a JSON array".to_string())?;
+
+    let hook_item = json!({
+        "type": "process",
+        "command": target_exe.to_string_lossy(),
+        "args": ["hook", "zcode"],
+        "timeoutMs": 5000,
+        "onError": "allow"
+    });
+
+    if let Some(existing) = pre_arr.iter_mut().find(|e| is_zcode_fastsh_hook_entry(e)) {
+        if let Some(hooks) = existing.get_mut("hooks").and_then(|v| v.as_array_mut()) {
+            let mut updated_first = false;
+            hooks.retain_mut(|item| {
+                if is_zcode_fastsh_hook_item(item) {
+                    if !updated_first {
+                        *item = hook_item.clone();
+                        updated_first = true;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    true
+                }
+            });
+        }
+    } else {
+        pre_arr.push(json!({
+            "matcher": "Bash",
+            "hooks": [hook_item]
+        }));
+    }
+
+    write_json_pretty(path, &root_val)
+}
+
+fn remove_zcode_hook(path: &Path) -> Result<bool, String> {
+    if !path.is_file() {
+        return Ok(false);
+    }
+    let mut root_val = read_json_object_or_empty(path)?;
+    let Some(root_obj) = root_val.as_object_mut() else {
+        return Ok(false);
+    };
+    let mut changed = false;
+    let mut remove_hooks_obj = false;
+    if let Some(hooks_obj) = root_obj.get_mut("hooks").and_then(|v| v.as_object_mut()) {
+        if let Some(events_obj) = hooks_obj.get_mut("events").and_then(|v| v.as_object_mut()) {
+            if let Some(pre_arr) = events_obj
+                .get_mut("PreToolUse")
+                .and_then(|v| v.as_array_mut())
+            {
+                pre_arr.retain_mut(|entry| {
+                    let Some(hooks) = entry.get_mut("hooks").and_then(|v| v.as_array_mut()) else {
+                        return true;
+                    };
+                    let before = hooks.len();
+                    hooks.retain(|h| !is_zcode_fastsh_hook_item(h));
+                    if hooks.len() == before {
+                        true
+                    } else {
+                        changed = true;
+                        !hooks.is_empty()
+                    }
+                });
+                if pre_arr.is_empty() {
+                    events_obj.remove("PreToolUse");
+                }
+            }
+            if changed && events_obj.is_empty() {
+                let only_defaults = hooks_obj
+                    .keys()
+                    .all(|k| k == "enabled" || k == "events");
+                if only_defaults {
+                    remove_hooks_obj = true;
+                }
+            }
+        }
+    }
+    if !changed {
+        return Ok(false);
+    }
+    if remove_hooks_obj {
+        root_obj.remove("hooks");
+    }
+    let _ = write_json_pretty(path, &root_val)?;
+    Ok(true)
+}
+
+fn yaml_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+fn strip_marked_lines(content: &str, start_marker: &str, end_marker: &str) -> (String, bool) {
+    let mut out: Vec<&str> = Vec::new();
+    let mut inside = false;
+    let mut removed = false;
+    for line in strip_bom(content).lines() {
+        let trimmed = line.trim();
+        if !inside && trimmed == start_marker {
+            inside = true;
+            removed = true;
+            continue;
+        }
+        if inside {
+            if trimmed == end_marker {
+                inside = false;
+            }
+            continue;
+        }
+        out.push(line);
+    }
+    while out.last().is_some_and(|l| l.trim().is_empty()) {
+        out.pop();
+    }
+    let mut joined = out.join("\n");
+    if !joined.is_empty() {
+        joined.push('\n');
+    }
+    (joined, removed)
+}
+
+fn yaml_has_non_comment_entries(content: &str) -> bool {
+    strip_bom(content).lines().any(|line| {
+        let t = line.trim();
+        !t.is_empty() && !t.starts_with('#')
+    })
+}
+
+fn strip_standalone_empty_yaml_array(content: &str) -> String {
+    let non_comment: Vec<&str> = strip_bom(content)
+        .lines()
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && !t.starts_with('#'))
+        .collect();
+    if non_comment.len() == 1 && non_comment[0] == "[]" {
+        let mut kept: Vec<&str> = strip_bom(content)
+            .lines()
+            .filter(|line| line.trim() != "[]")
+            .collect();
+        while kept.last().is_some_and(|l| l.trim().is_empty()) {
+            kept.pop();
+        }
+        let mut joined = kept.join("\n");
+        if !joined.is_empty() {
+            joined.push('\n');
+        }
+        joined
+    } else {
+        content.to_string()
+    }
+}
+
+fn dsh_cordis_has_fastsh(raw: &str) -> bool {
+    let clean = strip_bom(raw);
+    clean.lines().any(|l| l.trim() == DSH_MCP_START)
+        || clean.lines().any(|l| {
+            let t = l.trim();
+            t == "- id: mcp-fastsh" || t == "id: mcp-fastsh"
+        })
+}
+
+fn dsh_cordis_has_fastsh_hook_file(path: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    strip_bom(&raw).lines().any(|l| l.trim() == DSH_HOOK_START)
+}
+
+fn dsh_guard_path(cordis_patch_path: &Path) -> PathBuf {
+    cordis_patch_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join("fastsh-guard.mjs")
+}
+
+fn upsert_dsh_yaml_block(
+    path: &Path,
+    start_marker: &str,
+    end_marker: &str,
+    block: &str,
+) -> Result<bool, String> {
+    let existing = if path.is_file() {
+        fs::read_to_string(path).map_err(|e| format!("read error: {e}"))?
+    } else {
+        String::new()
+    };
+    let backed_up = ensure_backup(path)?;
+    let (without_old, _) = strip_marked_lines(&existing, start_marker, end_marker);
+    let base = strip_standalone_empty_yaml_array(&without_old);
+    let mut final_txt = base;
+    if !final_txt.is_empty() && !final_txt.ends_with('\n') {
+        final_txt.push('\n');
+    }
+    final_txt.push_str(block);
+    if !final_txt.ends_with('\n') {
+        final_txt.push('\n');
+    }
+    atomic_write_text(path, &final_txt)?;
+    Ok(backed_up)
+}
+
+fn remove_dsh_yaml_block(
+    path: &Path,
+    start_marker: &str,
+    end_marker: &str,
+) -> Result<bool, String> {
+    if !path.is_file() {
+        return Ok(false);
+    }
+    let existing = fs::read_to_string(path).map_err(|e| format!("read error: {e}"))?;
+    let (mut cleaned, removed) = strip_marked_lines(&existing, start_marker, end_marker);
+    if !removed {
+        return Ok(false);
+    }
+    if !yaml_has_non_comment_entries(&cleaned) {
+        cleaned.push_str("[]\n");
+    }
+    let _ = ensure_backup(path)?;
+    atomic_write_text(path, &cleaned)?;
+    Ok(true)
+}
+
+fn upsert_dsh_cordis_yaml(path: &Path, command: &Path, args: &[String]) -> Result<bool, String> {
+    let mut block = String::new();
+    block.push_str(DSH_MCP_START);
+    block.push('\n');
+    block.push_str("- insert:\n");
+    block.push_str("    - id: mcp-fastsh\n");
+    block.push_str("      name: '@deepseek-ai/dsh-mcp-client'\n");
+    block.push_str("      config:\n");
+    block.push_str("        serverName: fastsh\n");
+    block.push_str("        transport: stdio\n");
+    block.push_str(&format!(
+        "        command: {}\n",
+        yaml_single_quote(&command.to_string_lossy())
+    ));
+    block.push_str("        args:\n");
+    for arg in args {
+        block.push_str(&format!("          - {}\n", yaml_single_quote(arg)));
+    }
+    block.push_str(DSH_MCP_END);
+    block.push('\n');
+    upsert_dsh_yaml_block(path, DSH_MCP_START, DSH_MCP_END, &block)
+}
+
+fn remove_dsh_cordis_yaml(path: &Path) -> Result<bool, String> {
+    remove_dsh_yaml_block(path, DSH_MCP_START, DSH_MCP_END)
+}
+
+fn upsert_dsh_guard(cordis_patch_path: &Path) -> Result<bool, String> {
+    let guard_file = dsh_guard_path(cordis_patch_path);
+    atomic_write_text(&guard_file, DSH_GUARD_JS)?;
+    let block = format!(
+        "{DSH_HOOK_START}\n- insert:\n    - id: fastsh-guard\n      name: './fastsh-guard.mjs'\n{DSH_HOOK_END}\n"
+    );
+    upsert_dsh_yaml_block(cordis_patch_path, DSH_HOOK_START, DSH_HOOK_END, &block)
+}
+
+fn remove_dsh_guard(cordis_patch_path: &Path) -> Result<bool, String> {
+    let removed_yaml = remove_dsh_yaml_block(cordis_patch_path, DSH_HOOK_START, DSH_HOOK_END)?;
+    let guard_file = dsh_guard_path(cordis_patch_path);
+    let removed_file = if guard_file.is_file() {
+        fs::remove_file(&guard_file)
+            .map_err(|e| format!("failed to remove {}: {e}", guard_file.display()))?;
+        true
+    } else {
+        false
+    };
+    Ok(removed_yaml || removed_file)
+}
+
+fn marked_rule_has_fastsh(path: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    strip_bom(&raw)
+        .lines()
+        .any(|l| l.trim() == RULE_BLOCK_START)
+}
+
+fn upsert_marked_rule_file(path: &Path, content: &str) -> Result<bool, String> {
+    let existing = if path.is_file() {
+        fs::read_to_string(path).map_err(|e| format!("read error: {e}"))?
+    } else {
+        String::new()
+    };
+    let backed_up = ensure_backup(path)?;
+    let (base, _) = strip_marked_lines(&existing, RULE_BLOCK_START, RULE_BLOCK_END);
+    let mut final_txt = base;
+    if !final_txt.is_empty() {
+        if !final_txt.ends_with('\n') {
+            final_txt.push('\n');
+        }
+        final_txt.push('\n');
+    }
+    final_txt.push_str(RULE_BLOCK_START);
+    final_txt.push('\n');
+    final_txt.push_str(content.trim_end());
+    final_txt.push('\n');
+    final_txt.push_str(RULE_BLOCK_END);
+    final_txt.push('\n');
+    atomic_write_text(path, &final_txt)?;
+    Ok(backed_up)
+}
+
+fn remove_marked_rule_file(path: &Path) -> Result<bool, String> {
+    if !path.is_file() {
+        return Ok(false);
+    }
+    let existing = fs::read_to_string(path).map_err(|e| format!("read error: {e}"))?;
+    let (cleaned, removed) = strip_marked_lines(&existing, RULE_BLOCK_START, RULE_BLOCK_END);
+    if !removed {
+        return Ok(false);
+    }
+    if cleaned.trim().is_empty() {
+        fs::remove_file(path).map_err(|e| format!("failed to remove {}: {e}", path.display()))?;
+    } else {
+        let _ = ensure_backup(path)?;
+        atomic_write_text(path, &cleaned)?;
+    }
+    Ok(true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2180,6 +2937,166 @@ mod tests {
         assert_eq!(pre_after_un.len(), 1);
         assert_eq!(pre_after_un[0]["hooks"].as_array().unwrap().len(), 1);
         assert_eq!(pre_after_un[0]["hooks"][0]["command"], "my-custom-guard.sh");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn zcode_and_dsh_install_rules_hooks_and_uninstall_roundtrip() {
+        let (base, homes) = temp_homes("zcode_dsh");
+
+        // Setup ZCode with existing config, sibling MCP server, sibling hook, and user AGENTS.md
+        let zcode_dir = homes.user_profile.join(".zcode");
+        let zcode_cli_dir = zcode_dir.join("cli");
+        fs::create_dir_all(&zcode_cli_dir).unwrap();
+        let zcode_cfg = zcode_cli_dir.join("config.json");
+        fs::write(
+            &zcode_cfg,
+            r#"{
+  "model": "builtin:demo/model",
+  "mcp": {
+    "servers": {
+      "other": {
+        "type": "stdio",
+        "command": "node",
+        "args": ["server.js"],
+        "enabled": true
+      }
+    }
+  },
+  "hooks": {
+    "enabled": true,
+    "events": {
+      "PreToolUse": [
+        {
+          "matcher": "Edit",
+          "hooks": [{ "type": "command", "command": "echo keep" }]
+        }
+      ]
+    }
+  }
+}"#,
+        )
+        .unwrap();
+        let zcode_agents = zcode_dir.join("AGENTS.md");
+        fs::write(&zcode_agents, "# User Global Instructions\nKeep this.\n").unwrap();
+
+        // Setup DSH web (with existing entries) + headless (empty `[]`)
+        let dsh_dir = homes.user_profile.join(".dsh");
+        let dsh_web_dir = dsh_dir.join("profiles").join("web");
+        let dsh_headless_dir = dsh_dir.join("profiles").join("headless");
+        fs::create_dir_all(&dsh_web_dir).unwrap();
+        fs::create_dir_all(&dsh_headless_dir).unwrap();
+        let dsh_web_cfg = dsh_web_dir.join("cordis.patch.yml");
+        fs::write(
+            &dsh_web_cfg,
+            "# User DSH patch\n- id: ui-theme\n  name: '@deepseek-ai/dsh-client-ui-theme'\n  config:\n    preference: dark\n",
+        )
+        .unwrap();
+        let dsh_headless_cfg = dsh_headless_dir.join("cordis.patch.yml");
+        fs::write(&dsh_headless_cfg, "# Empty profile\n[]\n").unwrap();
+
+        let src_exe = std::env::current_exe().unwrap();
+
+        // First test --no-hooks
+        let no_hooks_out =
+            run_install_with_opts(&homes, &src_exe, false, None, true, true).unwrap();
+        assert!(no_hooks_out.contains("ZCode"));
+        assert!(no_hooks_out.contains("DSH"));
+        assert!(!zcode_config_has_fastsh_hook(&zcode_cfg));
+        assert!(!dsh_guard_path(&dsh_web_cfg).exists());
+
+        // Full --with-rules install (twice to verify idempotency)
+        run_install_with_opts(&homes, &src_exe, false, None, true, false).unwrap();
+        run_install_with_opts(&homes, &src_exe, false, None, true, false).unwrap();
+
+        // Verify ZCode config preserved other server, model, sibling hook, and added fastsh MCP + hook
+        let zj: Value = serde_json::from_str(&fs::read_to_string(&zcode_cfg).unwrap()).unwrap();
+        assert_eq!(zj["model"], "builtin:demo/model");
+        assert!(zj["mcp"]["servers"]["other"].is_object());
+        assert_eq!(zj["mcp"]["servers"]["fastsh"]["type"], "stdio");
+        assert_eq!(zj["mcp"]["servers"]["fastsh"]["enabled"], true);
+        assert_eq!(zj["mcp"]["servers"]["fastsh"]["args"][0], "mcp");
+        assert_eq!(zj["hooks"]["enabled"], true);
+        let z_pre = zj["hooks"]["events"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(z_pre.len(), 2);
+        assert!(zcode_config_has_fastsh_hook(&zcode_cfg));
+
+        // Verify ZCode AGENTS.md preserved user text and appended fastsh section once
+        let z_md = fs::read_to_string(&zcode_agents).unwrap();
+        assert!(z_md.contains("# User Global Instructions"));
+        assert_eq!(z_md.matches(RULE_BLOCK_START).count(), 1);
+
+        // Verify DSH web + headless cordis.patch.yml + fastsh-guard.mjs + AGENTS.md
+        let web_yml = fs::read_to_string(&dsh_web_cfg).unwrap();
+        assert!(web_yml.contains("id: ui-theme"));
+        assert_eq!(web_yml.matches(DSH_MCP_START).count(), 1);
+        assert_eq!(web_yml.matches(DSH_HOOK_START).count(), 1);
+        assert!(web_yml.contains("name: '@deepseek-ai/dsh-mcp-client'"));
+        assert!(web_yml.contains("name: './fastsh-guard.mjs'"));
+        assert!(dsh_guard_path(&dsh_web_cfg).is_file());
+
+        let hl_yml = fs::read_to_string(&dsh_headless_cfg).unwrap();
+        assert!(!hl_yml.lines().any(|l| l.trim() == "[]"));
+        assert_eq!(hl_yml.matches(DSH_MCP_START).count(), 1);
+        assert!(dsh_guard_path(&dsh_headless_cfg).is_file());
+
+        let dsh_agents = dsh_dir.join("AGENTS.md");
+        let d_md = fs::read_to_string(&dsh_agents).unwrap();
+        assert!(d_md.contains("mcp__fastsh__run"));
+        assert_eq!(d_md.matches(RULE_BLOCK_START).count(), 1);
+
+        // Verify ZCode PreToolUse hook evaluation (both snake_case and camelCase)
+        assert_eq!(HookHost::parse("zcode").unwrap(), HookHost::Zcode);
+        let z_deny = evaluate_pre_tool_use_hook(
+            HookHost::Zcode,
+            r#"{"toolName":"Bash","toolInput":{"command":"git status"}}"#,
+        );
+        let z_deny_v: Value = serde_json::from_str(&z_deny).unwrap();
+        assert_eq!(z_deny_v["hookSpecificOutput"]["permissionDecision"], "deny");
+        assert_eq!(
+            evaluate_pre_tool_use_hook(
+                HookHost::Zcode,
+                r#"{"tool_name":"Bash","tool_input":{"command":"git push # allow-shell"}}"#,
+            ),
+            "{}"
+        );
+        assert_eq!(
+            evaluate_pre_tool_use_hook(
+                HookHost::Zcode,
+                r#"{"toolName":"Read","toolInput":{"file_path":"a.txt"}}"#,
+            ),
+            "{}"
+        );
+
+        // Uninstall cleanly restores everything
+        let uout = run_uninstall_with_paths(&homes, false).unwrap();
+        assert!(uout.contains("ZCode"));
+        assert!(uout.contains("DSH"));
+
+        let zj_after: Value = serde_json::from_str(&fs::read_to_string(&zcode_cfg).unwrap()).unwrap();
+        assert!(zj_after["mcp"]["servers"]["other"].is_object());
+        assert!(zj_after["mcp"]["servers"].get("fastsh").is_none());
+        let z_pre_after = zj_after["hooks"]["events"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(z_pre_after.len(), 1);
+        assert_eq!(z_pre_after[0]["matcher"], "Edit");
+
+        let z_md_after = fs::read_to_string(&zcode_agents).unwrap();
+        assert!(z_md_after.contains("# User Global Instructions"));
+        assert!(!z_md_after.contains(RULE_BLOCK_START));
+
+        let web_after = fs::read_to_string(&dsh_web_cfg).unwrap();
+        assert!(web_after.contains("id: ui-theme"));
+        assert!(!web_after.contains(DSH_MCP_START));
+        assert!(!web_after.contains(DSH_HOOK_START));
+        assert!(!dsh_guard_path(&dsh_web_cfg).exists());
+
+        let hl_after = fs::read_to_string(&dsh_headless_cfg).unwrap();
+        assert!(hl_after.lines().any(|l| l.trim() == "[]"));
+        assert!(!hl_after.contains(DSH_MCP_START));
+        assert!(!dsh_guard_path(&dsh_headless_cfg).exists());
+
+        assert!(!dsh_agents.exists(), "empty DSH AGENTS.md should be deleted on uninstall");
 
         let _ = fs::remove_dir_all(&base);
     }

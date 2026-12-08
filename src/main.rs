@@ -87,9 +87,9 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Evaluate a PreToolUse hook payload from stdin for antigravity or claude-code
+    /// Evaluate a PreToolUse hook payload from stdin for antigravity, claude-code, or zcode
     Hook {
-        /// Target agent host: antigravity or claude-code
+        /// Target agent host: antigravity, claude-code, or zcode
         host: String,
     },
     /// Start MCP stdio server

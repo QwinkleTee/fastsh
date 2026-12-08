@@ -32,7 +32,7 @@ Strictly **3 tools** (zero `anyOf`/`oneOf`):
 | `src/workspace_cache.rs` | 64 MB LRU cache + overlapped `ReadDirectoryChangesW` watcher (`FASTSH_NO_CACHE=1` disables) |
 | `src/session.rs` | Background `SessionManager` + `fastsh doctor` |
 | `src/web.rs`, `src/digest.rs`, `src/output.rs` | SChannel HTTPS `fetch`, `websearch`, `smart_digest`, SSRF guard, UTF-8 byte capping & spills |
-| `src/install.rs` | Atomic binary install, BOM-safe JSON & Codex TOML config updater, Win32 Start Menu `.lnk`, `--with-rules` & `PreToolUse` `fastsh hook` |
+| `src/install.rs` | Atomic binary install, BOM-safe JSON, Codex TOML, ZCode JSON & DSH Cordis YAML config updater, Win32 Start Menu `.lnk`, `--with-rules` & `PreToolUse` hooks/guards |
 | `src/metrics.rs`, `src/ui.rs`, `src/ui.html` | Privacy-safe `metrics.jsonl` (`FASTSH_NO_METRICS=1`), loopback `127.0.0.1` server + CSRF guard, behavioral dashboard |
 
 ---

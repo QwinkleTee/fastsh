@@ -61,7 +61,7 @@ See [`BENCHMARKS.md`](BENCHMARKS.md) for reproducible commands, recorded video r
 | Rust `std::String` docs | `146.8 KB` | **`2,488 B`** | **59.0×** | `3.5 ms` warm map (`L5–L6058`) |
 | arXiv HTML paper | `132.5 KB` | **`8,389 B`** | **15.8×** | **4/4** buried facts vs `0/4` blind head+tail |
 
-- **Strictly 3 MCP tools (`run`, `run_batch`, `session`):** Zero `anyOf` / `oneOf` schema bloat across Antigravity/Gemini, Claude, Codex, Cursor, and Windsurf. Batching commands into `run_batch` eliminates repeated multi-turn prompt replay overhead — where most of the **~48%** API cost reduction comes from.
+- **Strictly 3 MCP tools (`run`, `run_batch`, `session`):** Zero `anyOf` / `oneOf` schema bloat across Antigravity/Gemini, Claude, Codex, Cursor, Windsurf, ZCode, and DSH. Batching commands into `run_batch` eliminates repeated multi-turn prompt replay overhead — where most of the **~48%** API cost reduction comes from.
 - **100% local savings dashboard (`fastsh ui` / `fastsh stats`):** Press `Win` and search `fastsh`, double-click `fastsh.exe`, or run `fastsh ui` to inspect time saved, estimated money saved (`Gemini` / `Claude` / `ChatGPT` + `K tok / turn`), context trimmed, and categorized command traces strictly on `127.0.0.1` — zero outbound telemetry, zero raw commands stored:
 
 ![fastsh local dashboard — sample multi-week usage view](docs/dashboard.png)
@@ -82,8 +82,8 @@ Get-FileHash .\fastsh-windows-x86_64.exe -Algorithm SHA256
 
 Restart your agent (or reload MCP servers), then run `fastsh doctor` to benchmark your own PC in 1 second.
 
-- **Works with:** Antigravity, Claude Code, Claude Desktop, Cursor, Windsurf, and Codex CLI (saves `.fastsh.bak` backups, leaves existing MCP servers untouched, and adds a Windows Start Menu shortcut so `fastsh` shows up in Windows Search).
-- **Enforced by default (`--with-rules`):** Writes `always_on` usage rules plus lightweight `PreToolUse` enforcement hooks for Antigravity and Claude Code so agents do not silently fall back to PowerShell/Bash (`--no-hooks` installs rules only; add `# allow-shell` or set `FASTSH_DISABLE_HOOK=1` to bypass).
+- **Works with:** Antigravity, Claude Code, Claude Desktop, Cursor, Windsurf, Codex CLI, ZCode, and DSH (DeepSeek Harness) — saves `.fastsh.bak` backups, leaves existing MCP servers untouched, and adds a Windows Start Menu shortcut so `fastsh` shows up in Windows Search.
+- **Enforced by default (`--with-rules`):** Writes usage rules plus lightweight `PreToolUse` enforcement hooks/guards for Antigravity, Claude Code, ZCode, and DSH so agents do not silently fall back to PowerShell/Bash (`--no-hooks` installs rules only; add `# allow-shell` or set `FASTSH_DISABLE_HOOK=1` to bypass).
 - **Reversible & zero-trust:** `fastsh uninstall` cleanly removes MCP entries, rules, `fastsh` hooks, and the Start Menu shortcut. Prebuilt binaries compile on GitHub Actions (not yet Authenticode-signed, so SmartScreen may prompt once) — verify `SHA256SUMS.txt` or build locally in 3 lines:
 
 ```powershell

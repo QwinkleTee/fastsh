@@ -20,7 +20,7 @@
 
 Restart your client (or reload MCP servers), then run `fastsh doctor`.
 
-- **Enforced by `--with-rules`:** Writes `always_on` rules for Antigravity and Claude Code plus `PreToolUse` hooks (`hooks.json` / `settings.json`) calling `fastsh hook <antigravity|claude-code>` to prevent silent PowerShell/Bash fallbacks. Hooks fail open (`ask` / `{}`) on missing binary, daemons, `FASTSH_DISABLE_HOOK=1`, or commands containing `# allow-shell`.
+- **Enforced by `--with-rules`:** Writes usage rules plus `PreToolUse` enforcement hooks/guards for Antigravity (`hooks.json`), Claude Code (`settings.json`), ZCode (`~/.zcode/cli/config.json`, `fastsh hook zcode`), and DSH (`fastsh-guard.mjs` Cordis guard in `cordis.patch.yml`) to prevent silent PowerShell/Bash fallbacks. Hooks fail open (`ask` / `{}` / allow) on missing binary, daemons, `FASTSH_DISABLE_HOOK=1`, or commands containing `# allow-shell`.
 - **Clean uninstall:** Removes `fastsh` MCP entries, installed rules, `fastsh` hook entries, and the Start Menu shortcut (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\fastsh.lnk`):
   ```powershell
   fastsh uninstall
@@ -57,6 +57,8 @@ Print `<FASTSH_EXE>` first (`$env:LOCALAPPDATA\fastsh\fastsh.exe` — clients do
 | **Cursor** | `%USERPROFILE%\.cursor\mcp.json` or `.cursor/mcp.json` | `.cursor/rules/fastsh.mdc` or `AGENTS.md` |
 | **Windsurf** | `%USERPROFILE%\.codeium\windsurf\mcp_config.json` | `.windsurfrules` or `AGENTS.md` |
 | **Codex CLI** | `%USERPROFILE%\.codex\config.toml` *(TOML below)* | `%USERPROFILE%\.codex\AGENTS.md` or `AGENTS.md` |
+| **ZCode** | `%USERPROFILE%\.zcode\cli\config.json` *(JSON below)* | `%USERPROFILE%\.zcode\AGENTS.md` |
+| **DSH** | `%USERPROFILE%\.dsh\profiles\web\cordis.patch.yml` *(YAML below)* | `%USERPROFILE%\.dsh\AGENTS.md` |
 
 JSON clients (add `"--root", "C:\\my\\repo"` to `args` to fence built-ins):
 
@@ -74,6 +76,32 @@ Codex CLI (`config.toml`):
 [mcp_servers.fastsh]
 command = '<FASTSH_EXE>'
 args = ['mcp']
+```
+
+ZCode (`~/.zcode/cli/config.json`):
+
+```json
+{
+  "mcp": {
+    "servers": {
+      "fastsh": { "type": "stdio", "command": "<FASTSH_EXE>", "args": ["mcp"], "enabled": true }
+    }
+  }
+}
+```
+
+DSH (`~/.dsh/profiles/web/cordis.patch.yml`):
+
+```yaml
+- insert:
+    - id: mcp-fastsh
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: fastsh
+        transport: stdio
+        command: '<FASTSH_EXE>'
+        args:
+          - 'mcp'
 ```
 
 ---

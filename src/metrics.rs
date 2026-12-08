@@ -337,6 +337,12 @@ fn resolve_mcp_client_with_env(
     if has_prefix("CODEX_") {
         return "codex".to_string();
     }
+    if has_prefix("ZCODE_") {
+        return "zcode".to_string();
+    }
+    if has_prefix("DSH_") {
+        return "dsh".to_string();
+    }
     "other".to_string()
 }
 
@@ -366,6 +372,17 @@ pub fn normalize_client(raw: &str) -> String {
     if low.contains("codex") {
         return "codex".to_string();
     }
+    if low.contains("zcode") {
+        return "zcode".to_string();
+    }
+    if low == "dsh"
+        || low.starts_with("dsh-")
+        || low.starts_with("dsh_")
+        || low.contains("deepseek-harness")
+        || low.contains("deepseek harness")
+    {
+        return "dsh".to_string();
+    }
     "other".to_string()
 }
 
@@ -377,6 +394,8 @@ fn client_display_name(id: &str) -> String {
         "cursor" => "Cursor".to_string(),
         "windsurf" => "Windsurf".to_string(),
         "codex" => "Codex CLI".to_string(),
+        "zcode" => "ZCode".to_string(),
+        "dsh" => "DSH".to_string(),
         "cli" => "CLI".to_string(),
         _ => "Other".to_string(),
     }
@@ -1687,6 +1706,25 @@ mod tests {
             resolve_mcp_client_with_env("generic-host", Vec::new()),
             "other"
         );
+    }
+
+    #[test]
+    fn resolve_mcp_client_detects_zcode_and_dsh() {
+        assert_eq!(normalize_client("zcode"), "zcode");
+        assert_eq!(normalize_client("zcode-cli"), "zcode");
+        assert_eq!(normalize_client("zcode-mcp"), "zcode");
+        assert_eq!(normalize_client("dsh-mcp-client"), "dsh");
+        assert_eq!(normalize_client("dsh-plugin-mcp"), "dsh");
+        assert_eq!(normalize_client("dsh"), "dsh");
+        assert_eq!(normalize_client("DeepSeek Harness"), "dsh");
+        assert_eq!(client_display_name("zcode"), "ZCode");
+        assert_eq!(client_display_name("dsh"), "DSH");
+
+        let zcode_env = vec![("ZCODE_WORKSPACE_ROOT".to_string(), "C:\\proj".to_string())];
+        assert_eq!(resolve_mcp_client_with_env("", zcode_env), "zcode");
+
+        let dsh_env = vec![("DSH_HOME".to_string(), "C:\\Users\\demo\\.dsh".to_string())];
+        assert_eq!(resolve_mcp_client_with_env("", dsh_env), "dsh");
     }
 
     #[test]
