@@ -24,6 +24,7 @@ grep-searcher = "0.1"
 htmd = "0.7"
 ignore = "0.4"
 memchr = "2.8"
+mimalloc = "0.1"
 parking_lot = "0.12"
 reqwest = { version = "0.13", default-features = false, features = ["native-tls", "http2", "gzip", "brotli", "deflate", "json", "query", "stream", "system-proxy"] }
 rmcp = { version = "3.12", default-features = false, features = ["base64", "macros", "schemars", "server", "transport-io"] }
