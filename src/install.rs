@@ -82,6 +82,7 @@ enum ConfigKind {
     CodexToml,
     DshCordisYaml,
     HermesYaml,
+    Opencode,
 }
 
 #[derive(Debug, Clone)]
@@ -265,6 +266,31 @@ fn detect_targets(homes: &HomePaths) -> Vec<AgentTarget> {
         detected: hermes_cfg.is_file() || hermes_dir.is_dir(),
         config_path: hermes_cfg,
         kind: ConfigKind::HermesYaml,
+    });
+    // 11. opencode: ~/.config/opencode/opencode.jsonc, { "mcp": { "servers": ... } }.
+    let opencode_dir = homes.user_profile.join(".config").join("opencode");
+    let opencode_cfg = opencode_dir.join("opencode.jsonc");
+    targets.push(AgentTarget {
+        id: "opencode",
+        canonical_name: "opencode",
+        name: "opencode",
+        detected: opencode_cfg.is_file() || opencode_dir.is_dir(),
+        config_path: opencode_cfg,
+        kind: ConfigKind::Opencode,
+    });
+    // 12. Muse: ~/.config/muse/settings.json, same {type, command, args} shape as ZCode.
+    let muse_dir = homes.user_profile.join(".config").join("muse");
+    let muse_cfg = muse_dir.join("settings.json");
+    targets.push(AgentTarget {
+        id: "muse",
+        canonical_name: "Muse",
+        name: "Muse",
+        detected: muse_cfg.is_file() || muse_dir.is_dir(),
+        config_path: muse_cfg,
+        kind: ConfigKind::JsonServers {
+            path: MCP_SERVERS_PATH,
+            typed_enabled: true,
+        },
     });
 
     targets
@@ -513,6 +539,7 @@ fn is_target_configured(t: &AgentTarget) -> bool {
         ConfigKind::CodexToml => has_codex_fastsh_section(&raw),
         ConfigKind::DshCordisYaml => dsh_cordis_has_fastsh(&raw),
         ConfigKind::HermesYaml => has_hermes_fastsh(&raw),
+        ConfigKind::Opencode => json_servers_has_fastsh(&raw, &["mcp", "servers"], false),
     }
 }
 
@@ -563,6 +590,7 @@ fn detect_rule_targets(homes: &HomePaths, targets: &[AgentTarget]) -> Vec<RuleTa
         dsh_dir.is_dir() || targets.iter().any(|t| t.detected && t.kind == ConfigKind::DshCordisYaml);
     let grok_dir = homes.user_profile.join(".grok");
     let hermes_dir = hermes_home(homes);
+    let opencode_dir = homes.user_profile.join(".config").join("opencode");
 
     vec![
         RuleTarget::OwnedFile {
@@ -599,6 +627,11 @@ fn detect_rule_targets(homes: &HomePaths, targets: &[AgentTarget]) -> Vec<RuleTa
             path: hermes_dir.join("AGENTS.md"),
             content: AGENT_RULE_CONTENT,
             detected: hermes_dir.is_dir(),
+        },
+        RuleTarget::MarkedBlock {
+            path: opencode_dir.join("AGENTS.md"),
+            content: AGENT_RULE_CONTENT,
+            detected: opencode_dir.is_dir(),
         },
     ]
 }
@@ -791,6 +824,7 @@ pub fn run_install_with_opts(
             ConfigKind::CodexToml => upsert_codex_toml_config(&t.config_path, &target_exe, &args),
             ConfigKind::DshCordisYaml => upsert_dsh_cordis_yaml(&t.config_path, &target_exe, &args),
             ConfigKind::HermesYaml => upsert_hermes_yaml_config(&t.config_path, &target_exe, &args),
+            ConfigKind::Opencode => upsert_opencode_config(&t.config_path, &target_exe, &args),
         };
         match res {
             Ok(backed_up) => {
@@ -953,6 +987,7 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
             ConfigKind::CodexToml => remove_codex_toml_config(&t.config_path),
             ConfigKind::DshCordisYaml => remove_dsh_cordis_yaml(&t.config_path),
             ConfigKind::HermesYaml => remove_hermes_yaml_config(&t.config_path),
+            ConfigKind::Opencode => remove_json_servers(&t.config_path, &["mcp", "servers"]),
         };
         match res {
             Ok(true) => out.push_str(&format!(
@@ -2010,6 +2045,31 @@ fn remove_hermes_yaml_config(path: &Path) -> Result<bool, String> {
 
 
 
+// --- opencode (~/.config/opencode/opencode.jsonc): { "mcp": { "servers": ... } }.
+// Entry shape mirrors what `opencode mcp add` writes: {type, command: [exe, ...args]}.
+
+fn upsert_opencode_config(path: &Path, command: &Path, args: &[String]) -> Result<bool, String> {
+    let mut root_val = read_json_object_or_empty(path)?;
+    if !root_val.is_object() {
+        return Err("top-level JSON value must be an object".to_string());
+    }
+    let servers_obj = json_ensure_obj_path(&mut root_val, &["mcp", "servers"])?;
+    let mut entry = servers_obj
+        .get("fastsh")
+        .and_then(|v| v.as_object())
+        .cloned()
+        .unwrap_or_default();
+    entry.insert("type".to_string(), Value::String("local".to_string()));
+    let mut full = vec![command.to_string_lossy().into_owned()];
+    full.extend(args.iter().cloned());
+    entry.insert(
+        "command".to_string(),
+        Value::Array(full.into_iter().map(Value::String).collect()),
+    );
+    servers_obj.insert("fastsh".to_string(), Value::Object(entry));
+    write_json_pretty(path, &root_val)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CodexSection {
     Root,
@@ -2984,15 +3044,26 @@ mod tests {
         let hermes_cfg = homes.local_appdata.join("Hermes").join("config.yaml");
         fs::create_dir_all(hermes_cfg.parent().unwrap()).unwrap();
         fs::write(&hermes_cfg, "# h\nmodel:\n  default: x\n").unwrap();
+        let opencode_cfg = homes.user_profile.join(".config").join("opencode").join("opencode.jsonc");
+        fs::create_dir_all(opencode_cfg.parent().unwrap()).unwrap();
+        fs::write(&opencode_cfg, "{}").unwrap();
+        let muse_cfg = homes.user_profile.join(".config").join("muse").join("settings.json");
+        fs::create_dir_all(muse_cfg.parent().unwrap()).unwrap();
+        fs::write(&muse_cfg, "{}").unwrap();
         let exe = std::env::current_exe().unwrap();
         let out = run_install_with_opts(&homes, &exe, false, None, true, false).unwrap();
         assert!(out.contains("Grok") && out.contains("Hermes") && out.contains("AGENTS.md"));
+        assert!(out.contains("Muse") && out.contains("opencode"));
         assert!(fs::read_to_string(&grok_cfg).unwrap().contains("[mcp_servers.fastsh]"));
         let hermes_txt = fs::read_to_string(&hermes_cfg).unwrap();
         assert!(has_hermes_fastsh(&hermes_txt) && hermes_txt.contains("# h"));
+        assert!(fs::read_to_string(&opencode_cfg).unwrap().contains("\"type\": \"local\""));
+        assert!(fs::read_to_string(&muse_cfg).unwrap().contains("\"type\": \"stdio\""));
         run_uninstall_with_paths(&homes, false).unwrap();
         assert!(!fs::read_to_string(&grok_cfg).unwrap().contains("fastsh"));
         assert!(!has_hermes_fastsh(&fs::read_to_string(&hermes_cfg).unwrap()));
+        assert!(!fs::read_to_string(&opencode_cfg).unwrap().contains("fastsh"));
+        assert!(!fs::read_to_string(&muse_cfg).unwrap().contains("fastsh"));
         let _ = fs::remove_dir_all(&base);
     }
     #[test]
