@@ -81,6 +81,7 @@ enum ConfigKind {
     },
     CodexToml,
     DshCordisYaml,
+    HermesYaml,
 }
 
 #[derive(Debug, Clone)]
@@ -91,6 +92,15 @@ struct AgentTarget {
     config_path: PathBuf,
     detected: bool,
     kind: ConfigKind,
+}
+
+fn hermes_home(homes: &HomePaths) -> PathBuf {
+    // Fixed default like every other agent (no env override).
+    #[cfg(windows)]
+    let def = homes.local_appdata.join("Hermes");
+    #[cfg(not(windows))]
+    let def = homes.user_profile.join(".hermes");
+    def
 }
 
 fn detect_targets(homes: &HomePaths) -> Vec<AgentTarget> {
@@ -233,6 +243,29 @@ fn detect_targets(homes: &HomePaths) -> Vec<AgentTarget> {
             });
         }
     }
+
+    // 9. Grok (xAI): ~/.grok/config.toml, same [mcp_servers.fastsh] TOML as Codex CLI.
+    let grok_dir = homes.user_profile.join(".grok");
+    let grok_cfg = grok_dir.join("config.toml");
+    targets.push(AgentTarget {
+        id: "grok",
+        canonical_name: "Grok",
+        name: "Grok",
+        detected: grok_cfg.is_file() || grok_dir.is_dir(),
+        config_path: grok_cfg,
+        kind: ConfigKind::CodexToml,
+    });
+    // 10. Hermes (Nous Research, <HERMES_HOME>/config.yaml with an mcp_servers: mapping).
+    let hermes_dir = hermes_home(homes);
+    let hermes_cfg = hermes_dir.join("config.yaml");
+    targets.push(AgentTarget {
+        id: "hermes",
+        canonical_name: "Hermes",
+        name: "Hermes",
+        detected: hermes_cfg.is_file() || hermes_dir.is_dir(),
+        config_path: hermes_cfg,
+        kind: ConfigKind::HermesYaml,
+    });
 
     targets
 }
@@ -479,6 +512,7 @@ fn is_target_configured(t: &AgentTarget) -> bool {
         }
         ConfigKind::CodexToml => has_codex_fastsh_section(&raw),
         ConfigKind::DshCordisYaml => dsh_cordis_has_fastsh(&raw),
+        ConfigKind::HermesYaml => has_hermes_fastsh(&raw),
     }
 }
 
@@ -527,6 +561,8 @@ fn detect_rule_targets(homes: &HomePaths, targets: &[AgentTarget]) -> Vec<RuleTa
     let dsh_dir = homes.user_profile.join(".dsh");
     let dsh_detected =
         dsh_dir.is_dir() || targets.iter().any(|t| t.detected && t.kind == ConfigKind::DshCordisYaml);
+    let grok_dir = homes.user_profile.join(".grok");
+    let hermes_dir = hermes_home(homes);
 
     vec![
         RuleTarget::OwnedFile {
@@ -553,6 +589,16 @@ fn detect_rule_targets(homes: &HomePaths, targets: &[AgentTarget]) -> Vec<RuleTa
             path: dsh_dir.join("AGENTS.md"),
             content: DSH_RULE_CONTENT,
             detected: dsh_detected,
+        },
+        RuleTarget::MarkedBlock {
+            path: grok_dir.join("AGENTS.md"),
+            content: AGENT_RULE_CONTENT,
+            detected: grok_dir.is_dir(),
+        },
+        RuleTarget::MarkedBlock {
+            path: hermes_dir.join("AGENTS.md"),
+            content: AGENT_RULE_CONTENT,
+            detected: hermes_dir.is_dir(),
         },
     ]
 }
@@ -744,6 +790,7 @@ pub fn run_install_with_opts(
             }
             ConfigKind::CodexToml => upsert_codex_toml_config(&t.config_path, &target_exe, &args),
             ConfigKind::DshCordisYaml => upsert_dsh_cordis_yaml(&t.config_path, &target_exe, &args),
+            ConfigKind::HermesYaml => upsert_hermes_yaml_config(&t.config_path, &target_exe, &args),
         };
         match res {
             Ok(backed_up) => {
@@ -905,6 +952,7 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
             ConfigKind::JsonServers { path, .. } => remove_json_servers(&t.config_path, path),
             ConfigKind::CodexToml => remove_codex_toml_config(&t.config_path),
             ConfigKind::DshCordisYaml => remove_dsh_cordis_yaml(&t.config_path),
+            ConfigKind::HermesYaml => remove_hermes_yaml_config(&t.config_path),
         };
         match res {
             Ok(true) => out.push_str(&format!(
@@ -1881,6 +1929,87 @@ fn remove_dsh_guard(cordis_patch_path: &Path) -> Result<bool, String> {
     Ok(removed_yaml || removed_file)
 }
 
+// --- Hermes (<HERMES_HOME>/config.yaml): strip + re-insert `fastsh:` under `mcp_servers:`.
+// Siblings and comments survive; custom fastsh subkeys are reset to command/args.
+fn has_hermes_fastsh(raw: &str) -> bool {
+    strip_bom(raw).lines().any(|l| l.starts_with([' ', '\t']) && l.trim() == "fastsh:")
+}
+
+/// Drop the indented `fastsh:` block (plus deeper children). Returns (kept, removed).
+fn strip_hermes_fastsh(lines: &[String]) -> (Vec<String>, bool) {
+    let mut out = Vec::new();
+    let (mut skipping, mut removed) = (false, false);
+    for line in lines {
+        if line.starts_with([' ', '\t']) && line.trim() == "fastsh:" {
+            (skipping, removed) = (true, true);
+        } else if !skipping || (!line.starts_with([' ', '\t', '#']) && !line.trim().is_empty()) {
+            skipping = false;
+            out.push(line.clone());
+        }
+    }
+    (out, removed)
+}
+
+fn write_yaml_lines(path: &Path, lines: &[String]) -> Result<(), String> {
+    let mut final_txt = lines.join("\n");
+    if !final_txt.is_empty() {
+        final_txt.push('\n');
+    }
+    atomic_write_text(path, &final_txt)
+}
+
+fn upsert_hermes_yaml_config(path: &Path, command: &Path, args: &[String]) -> Result<bool, String> {
+    let backed_up = ensure_backup(path)?;
+    let existing = if path.is_file() {
+        fs::read_to_string(path).map_err(|e| format!("read error: {e}"))?
+    } else {
+        String::new()
+    };
+    let lines: Vec<String> = strip_bom(&existing).lines().map(str::to_string).collect();
+    let (mut kept, _) = strip_hermes_fastsh(&lines);
+    let args_str = args.iter().map(|a| yaml_single_quote(a)).collect::<Vec<_>>().join(", ");
+    let block = [
+        "  fastsh:".to_string(),
+        format!("    command: {}", yaml_single_quote(&command.to_string_lossy())),
+        format!("    args: [{args_str}]"),
+    ];
+    let mut at = None;
+    for (i, l) in kept.iter().enumerate() {
+        if l.starts_with([' ', '\t']) || l.trim().is_empty() || l.trim_start().starts_with('#') {
+            continue;
+        }
+        if l.trim_start().starts_with("mcp_servers:") {
+            kept[i] = "mcp_servers:".to_string();
+            at = Some(i + 1);
+            break;
+        }
+    }
+    if at.is_none() {
+        kept.push(String::new());
+        kept.push("mcp_servers:".to_string());
+    }
+    kept.splice(at.unwrap_or(kept.len()).., block);
+    write_yaml_lines(path, &kept)?;
+    Ok(backed_up)
+}
+
+fn remove_hermes_yaml_config(path: &Path) -> Result<bool, String> {
+    if !path.is_file() {
+        return Ok(false);
+    }
+    let raw = fs::read_to_string(path).map_err(|e| format!("read error: {e}"))?;
+    let lines: Vec<String> = strip_bom(&raw).lines().map(str::to_string).collect();
+    let (kept, removed) = strip_hermes_fastsh(&lines);
+    if !removed { return Ok(false); }
+    let _ = ensure_backup(path)?;
+    write_yaml_lines(path, &kept)?;
+    Ok(true)
+}
+
+
+
+
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CodexSection {
     Root,
@@ -2846,6 +2975,26 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[test]
+    fn grok_and_hermes_roundtrip() {
+        let (base, homes) = temp_homes("gh");
+        let grok_cfg = homes.user_profile.join(".grok").join("config.toml");
+        fs::create_dir_all(grok_cfg.parent().unwrap()).unwrap();
+        fs::write(&grok_cfg, "# c\n[mcp_servers.other]\ncommand = 'o.exe'\n").unwrap();
+        let hermes_cfg = homes.local_appdata.join("Hermes").join("config.yaml");
+        fs::create_dir_all(hermes_cfg.parent().unwrap()).unwrap();
+        fs::write(&hermes_cfg, "# h\nmodel:\n  default: x\n").unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let out = run_install_with_opts(&homes, &exe, false, None, true, false).unwrap();
+        assert!(out.contains("Grok") && out.contains("Hermes") && out.contains("AGENTS.md"));
+        assert!(fs::read_to_string(&grok_cfg).unwrap().contains("[mcp_servers.fastsh]"));
+        let hermes_txt = fs::read_to_string(&hermes_cfg).unwrap();
+        assert!(has_hermes_fastsh(&hermes_txt) && hermes_txt.contains("# h"));
+        run_uninstall_with_paths(&homes, false).unwrap();
+        assert!(!fs::read_to_string(&grok_cfg).unwrap().contains("fastsh"));
+        assert!(!has_hermes_fastsh(&fs::read_to_string(&hermes_cfg).unwrap()));
+        let _ = fs::remove_dir_all(&base);
+    }
     #[test]
     fn dsh_guard_js_matches_rust_allow_tokens_and_disable_hook_semantics() {
         for tok in NATIVE_SHELL_ALLOW_TOKENS {
