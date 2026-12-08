@@ -53,6 +53,8 @@ pub struct HomePaths {
     pub local_appdata: PathBuf,
     pub xdg_config: PathBuf,
     pub hermes_home: PathBuf,
+    /// Pi agent directory (`<agent-dir>`): `PI_CODING_AGENT_DIR`, else `%USERPROFILE%\.pi\agent`.
+    pub pi_agent_home: PathBuf,
 }
 
 impl HomePaths {
@@ -84,12 +86,17 @@ impl HomePaths {
                     user_profile.join(".hermes")
                 }
             });
+        let pi_agent_home = std::env::var_os("PI_CODING_AGENT_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| user_profile.join(".pi").join("agent"));
         Ok(Self {
             user_profile,
             appdata,
             local_appdata,
             xdg_config,
             hermes_home,
+            pi_agent_home,
         })
     }
 }
@@ -335,6 +342,18 @@ fn detect_targets(homes: &HomePaths) -> Vec<AgentTarget> {
         },
     });
 
+    // 13. Pi (<agent-dir>\mcp.json, `mcpServers` stdio; `<agent-dir>` = PI_CODING_AGENT_DIR or ~/.pi/agent)
+    let pi_dir = homes.pi_agent_home.clone();
+    let pi_cfg = pi_dir.join("mcp.json");
+    targets.push(AgentTarget {
+        id: "pi",
+        canonical_name: "Pi",
+        name: "Pi",
+        detected: pi_cfg.is_file() || pi_dir.is_dir(),
+        config_path: pi_cfg,
+        kind: agy_kind,
+    });
+
     targets
 }
 
@@ -407,6 +426,50 @@ export function apply(ctx) {
   });
 }
 "#;
+
+const PI_GUARD_MARKER: &str = "// Managed by fastsh";
+
+const PI_GUARD_TS: &str = r##"// Managed by fastsh (`fastsh install --with-rules`). Remove with `fastsh uninstall`.
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+
+const SHELL_TOOLS = ["bash", "powershell", "pwsh"];
+const ALLOW_TOKENS = [
+  "# allow-shell",
+  "fastsh_allow_shell",
+  "fastsh.exe",
+  "fastsh-windows",
+  "fastsh install",
+  "fastsh uninstall",
+];
+
+function fastshReachable(pi: ExtensionAPI): boolean {
+  try {
+    return pi.getAllTools().some((tool) => tool.name === "mcp__fastsh__run");
+  } catch {
+    return false;
+  }
+}
+
+export default function fastshGuard(pi: ExtensionAPI) {
+  pi.on("tool_call", (event) => {
+    if (!SHELL_TOOLS.includes(event.toolName)) return;
+    const disabled = (process.env.FASTSH_DISABLE_HOOK ?? "").trim();
+    if (disabled && disabled !== "0") return;
+    if (!fastshReachable(pi)) return;
+    const input = (event.input ?? {}) as Record<string, unknown>;
+    if (input.run_in_background || input.runInBackground) return;
+    const cmd = String(input.command ?? "").trim();
+    if (!cmd) return;
+    const low = cmd.toLowerCase();
+    if (ALLOW_TOKENS.some((token) => low.includes(token))) return;
+    return {
+      block: true,
+      reason:
+        "Blocked by fastsh guard: use fastsh MCP (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, or `mcp__fastsh__session`) instead of built-in `bash`/`powershell`. Include `# allow-shell` only if an interactive TTY or host-only shell env is strictly required.",
+    };
+  });
+}
+"##;
 
 const NATIVE_SHELL_ALLOW_TOKENS: &[&str] = &[
     "# allow-shell",
@@ -637,6 +700,8 @@ fn detect_rule_targets(homes: &HomePaths, targets: &[AgentTarget]) -> Vec<RuleTa
     let opencode_detected = opencode_dir.join("opencode.jsonc").is_file()
         || opencode_dir.join("opencode.json").is_file()
         || opencode_dir.is_dir();
+    let pi_dir = &homes.pi_agent_home;
+    let pi_detected = pi_dir.join("mcp.json").is_file() || pi_dir.is_dir();
 
     vec![
         RuleTarget::OwnedFile {
@@ -679,6 +744,11 @@ fn detect_rule_targets(homes: &HomePaths, targets: &[AgentTarget]) -> Vec<RuleTa
             content: AGENT_RULE_CONTENT,
             detected: opencode_detected,
         },
+        RuleTarget::MarkedBlock {
+            path: pi_dir.join("AGENTS.md"),
+            content: AGENT_RULE_CONTENT,
+            detected: pi_detected,
+        },
     ]
 }
 
@@ -690,6 +760,10 @@ enum HookTarget {
     },
     DshGuard {
         cordis_path: PathBuf,
+        detected: bool,
+    },
+    PiGuard {
+        path: PathBuf,
         detected: bool,
     },
 }
@@ -729,6 +803,11 @@ fn detect_hook_targets(homes: &HomePaths, targets: &[AgentTarget]) -> Vec<HookTa
             detected,
         });
     }
+    let pi_dir = &homes.pi_agent_home;
+    hooks.push(HookTarget::PiGuard {
+        path: pi_guard_path(pi_dir),
+        detected: pi_dir.join("mcp.json").is_file() || pi_dir.is_dir(),
+    });
     hooks
 }
 
@@ -949,7 +1028,9 @@ pub fn run_install_with_opts(
         let hook_targets = detect_hook_targets(homes, &targets);
         if !no_hooks
             && hook_targets.iter().any(|h| match h {
-                HookTarget::Json { detected, .. } | HookTarget::DshGuard { detected, .. } => *detected,
+                HookTarget::Json { detected, .. }
+                | HookTarget::DshGuard { detected, .. }
+                | HookTarget::PiGuard { detected, .. } => *detected,
             })
         {
             out.push_str("\nEnforcement Hooks:\n");
@@ -991,6 +1072,21 @@ pub fn run_install_with_opts(
                                     "  ✗ failed {}: {e}\n",
                                     cordis_path.display()
                                 )),
+                            }
+                        }
+                    }
+                    HookTarget::PiGuard { path, detected: true } => {
+                        if dry_run {
+                            out.push_str(&format!("  ✔ would write {}\n", path.display()));
+                        } else {
+                            match upsert_pi_guard(path) {
+                                Ok(bak) => {
+                                    let note = if bak { " (backup saved)" } else { "" };
+                                    out.push_str(&format!("  ✔ wrote {}{}\n", path.display(), note));
+                                }
+                                Err(e) => {
+                                    out.push_str(&format!("  ✗ failed {}: {e}\n", path.display()))
+                                }
                             }
                         }
                     }
@@ -1117,6 +1213,7 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
             HookTarget::DshGuard { cordis_path, .. } => {
                 has_marked_block(cordis_path, DSH_HOOK_START) || dsh_guard_path(cordis_path).is_file()
             }
+            HookTarget::PiGuard { path, .. } => pi_guard_installed(path),
         })
         .collect();
     if !active_hooks.is_empty() {
@@ -1157,6 +1254,19 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
                                 "  ✗ failed {}: {e}\n",
                                 cordis_path.display()
                             )),
+                        }
+                    }
+                }
+                HookTarget::PiGuard { path, .. } => {
+                    if dry_run {
+                        out.push_str(&format!("  ✔ would remove {}\n", path.display()));
+                    } else {
+                        match remove_pi_guard(&path) {
+                            Ok(true) => {
+                                out.push_str(&format!("  ✔ removed {}\n", path.display()))
+                            }
+                            Ok(false) => {}
+                            Err(e) => out.push_str(&format!("  ✗ failed {}: {e}\n", path.display())),
                         }
                     }
                 }
@@ -2136,6 +2246,38 @@ fn remove_dsh_guard(cordis_patch_path: &Path) -> Result<bool, String> {
     Ok(removed_yaml || removed_file)
 }
 
+fn pi_guard_path(pi_agent_dir: &Path) -> PathBuf {
+    pi_agent_dir.join("extensions").join("fastsh-guard.ts")
+}
+
+fn pi_guard_installed(path: &Path) -> bool {
+    fs::read_to_string(path)
+        .map(|raw| strip_bom(&raw).starts_with(PI_GUARD_MARKER))
+        .unwrap_or(false)
+}
+
+fn upsert_pi_guard(path: &Path) -> Result<bool, String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
+    }
+    let backed_up = ensure_backup(path)?;
+    atomic_write_text(path, PI_GUARD_TS)
+        .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+    Ok(backed_up)
+}
+
+fn remove_pi_guard(path: &Path) -> Result<bool, String> {
+    if !path.is_file() {
+        return Ok(false);
+    }
+    if !pi_guard_installed(path) {
+        return Ok(false);
+    }
+    fs::remove_file(path).map_err(|e| format!("failed to remove {}: {e}", path.display()))?;
+    Ok(true)
+}
+
 fn yaml_indent(line: &str) -> usize {
     line.bytes().take_while(|b| *b == b' ' || *b == b'\t').count()
 }
@@ -2880,6 +3022,7 @@ mod tests {
                 appdata: app,
                 local_appdata: loc.clone(),
                 hermes_home: loc.join("hermes"),
+                pi_agent_home: loc.join("pi").join("agent"),
             },
         )
     }
@@ -3643,5 +3786,98 @@ model:
 
         let _ = fs::remove_dir_all(&base);
         let _ = fs::remove_dir_all(&base2);
+    }
+
+    #[test]
+    fn installs_pi_mcp_json_rules_and_guard_extension() {
+        let (base, homes) = temp_homes("pi_agent");
+        let pi_dir = homes.pi_agent_home.clone();
+        fs::create_dir_all(&pi_dir).unwrap();
+        let pi_cfg = pi_dir.join("mcp.json");
+        let orig = r#"{
+  "mcpServers": {
+    "magpie-artifacts": { "command": "magpie.exe", "args": ["mcp", "artifacts"] }
+  }
+}
+"#;
+        fs::write(&pi_cfg, orig).unwrap();
+
+        let src_exe = std::env::current_exe().unwrap();
+        let out = run_install_with_opts(&homes, &src_exe, false, None, true, false).unwrap();
+        assert!(out.contains("Pi "), "out: {out}");
+
+        let val: Value = serde_json::from_str(&fs::read_to_string(&pi_cfg).unwrap()).unwrap();
+        assert!(val["mcpServers"]["magpie-artifacts"].is_object());
+        assert_eq!(val["mcpServers"]["fastsh"]["args"][0], "mcp");
+        assert!(pi_dir.join("mcp.json.fastsh.bak").is_file());
+
+        assert!(has_marked_block(&pi_dir.join("AGENTS.md"), RULE_BLOCK_START));
+        let guard = pi_guard_path(&pi_dir);
+        assert!(pi_guard_installed(&guard));
+        assert!(fs::read_to_string(&guard).unwrap().contains("mcp__fastsh__run"));
+
+        // Reinstall is idempotent for MCP entry and guard file.
+        run_install_with_opts(&homes, &src_exe, false, None, true, false).unwrap();
+        let again: Value = serde_json::from_str(&fs::read_to_string(&pi_cfg).unwrap()).unwrap();
+        assert_eq!(again["mcpServers"]["fastsh"]["command"], val["mcpServers"]["fastsh"]["command"]);
+
+        let uout = run_uninstall_with_paths(&homes, false).unwrap();
+        assert!(uout.contains("Pi "), "uout: {uout}");
+        let after: Value = serde_json::from_str(&fs::read_to_string(&pi_cfg).unwrap()).unwrap();
+        assert!(after["mcpServers"].get("fastsh").is_none());
+        assert!(after["mcpServers"]["magpie-artifacts"].is_object());
+        assert!(!guard.exists());
+        assert!(!has_marked_block(&pi_dir.join("AGENTS.md"), RULE_BLOCK_START));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn uninstall_leaves_user_owned_pi_extension_untouched() {
+        let (base, homes) = temp_homes("pi_user_ext");
+        let guard = pi_guard_path(&homes.pi_agent_home);
+        fs::create_dir_all(guard.parent().unwrap()).unwrap();
+        fs::write(&guard, "export default function mine() {}\n").unwrap();
+
+        run_install_with_opts(&homes, &std::env::current_exe().unwrap(), false, None, true, false)
+            .unwrap();
+        assert!(fs::read_to_string(&guard).unwrap().starts_with(PI_GUARD_MARKER));
+        assert!(guard.with_extension("ts.fastsh.bak").is_file());
+
+        let out = run_uninstall_with_paths(&homes, false).unwrap();
+        assert!(out.contains("removed"));
+        assert!(!guard.exists());
+        // The user's original file survives in the backup made before the guard was written.
+        let bak = guard.with_extension("ts.fastsh.bak");
+        assert!(fs::read_to_string(&bak).unwrap().contains("mine"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn installs_pi_mcp_json_rules_and_guard_extension_dry_run() {
+        let (base, homes) = temp_homes("pi_dry");
+        let pi_dir = homes.pi_agent_home.clone();
+        fs::create_dir_all(&pi_dir).unwrap();
+        let pi_cfg = pi_dir.join("mcp.json");
+        let orig = r#"{"mcpServers":{"other":{"command":"o.exe"}}}"#;
+        fs::write(&pi_cfg, orig).unwrap();
+
+        let out = run_install_with_opts(
+            &homes,
+            &std::env::current_exe().unwrap(),
+            true,
+            None,
+            true,
+            false,
+        )
+        .unwrap();
+        assert!(out.contains("dry-run"));
+        assert!(out.contains("fastsh-guard.ts"), "out: {out}");
+        assert_eq!(fs::read_to_string(&pi_cfg).unwrap(), orig);
+        assert!(!pi_guard_path(&pi_dir).exists());
+        assert!(!pi_dir.join("AGENTS.md").exists());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
