@@ -20,7 +20,7 @@
 
 Restart your client (or reload MCP servers), then run `fastsh doctor`.
 
-- **Enforced by `--with-rules`:** Writes `always_on` rules for Antigravity, Claude Code, ZCode, and DSH plus `PreToolUse` hooks/guards (`hooks.json`, `settings.json`, `.zcode/cli/config.json`, or `fastsh-guard.mjs` + `cordis.patch.yml`) calling `fastsh hook <antigravity|claude-code|zcode>` (or in-process Cordis guard for DSH) to prevent silent PowerShell/Bash fallbacks. Hooks fail open (`ask` / `{}`) on missing binary, daemons, `FASTSH_DISABLE_HOOK=1`, or commands containing `# allow-shell`.
+- **Enforced by `--with-rules`:** Writes `always_on` rules for Antigravity, Claude Code, ZCode, DSH, and Pi plus `PreToolUse` hooks/guards (`hooks.json`, `settings.json`, `.zcode/cli/config.json`, `fastsh-guard.mjs` + `cordis.patch.yml`, or `<agent-dir>\extensions\fastsh-guard.ts`) calling `fastsh hook <antigravity|claude-code|zcode>` (or an in-process guard for DSH and Pi) to prevent silent PowerShell/Bash fallbacks. Hooks fail open (`ask` / `{}` / no-op) on missing binary, daemons, `FASTSH_DISABLE_HOOK=1`, or commands containing `# allow-shell`.
 - **Clean uninstall:** Removes `fastsh` MCP entries, installed rules, `fastsh` hook entries, and the Start Menu shortcut (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\fastsh.lnk`):
   ```powershell
   fastsh uninstall
@@ -59,6 +59,7 @@ Print `<FASTSH_EXE>` first (`$env:LOCALAPPDATA\fastsh\fastsh.exe` — clients do
 | **Codex CLI** | `%USERPROFILE%\.codex\config.toml` *(TOML below)* | `%USERPROFILE%\.codex\AGENTS.md` or `AGENTS.md` |
 | **ZCode** | `%USERPROFILE%\.zcode\cli\config.json` *(ZCode JSON below)* | `%USERPROFILE%\.zcode\AGENTS.md` |
 | **DSH** | `%USERPROFILE%\.dsh\profiles\web\cordis.patch.yml` *(Cordis YAML below)* | `%USERPROFILE%\.dsh\AGENTS.md` |
+| **Pi** | `%USERPROFILE%\.pi\agent\mcp.json` (or `$PI_CODING_AGENT_DIR\mcp.json`) | `%USERPROFILE%\.pi\agent\AGENTS.md` |
 
 JSON clients (add `"--root", "C:\\my\\repo"` to `args` to fence built-ins):
 
@@ -102,6 +103,16 @@ DSH (`~/.dsh/profiles/web/cordis.patch.yml`):
         command: '<FASTSH_EXE>'
         args:
           - 'mcp'
+```
+
+Pi (`<agent-dir>\mcp.json`, same `mcpServers` shape as the JSON example above; add `"$schema": "https://pi.dev/schemas/mcp.schema.json"` for editor validation):
+
+```json
+{
+  "mcpServers": {
+    "fastsh": { "command": "<FASTSH_EXE>", "args": ["mcp"] }
+  }
+}
 ```
 
 ---
