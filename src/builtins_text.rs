@@ -908,6 +908,38 @@ impl ShellCommand for StatCommand {
     }
 }
 
+pub(crate) fn format_rfc3339_utc(secs_since_epoch: i64) -> String {
+    let days = secs_since_epoch.div_euclid(86_400i64);
+    let rem = secs_since_epoch.rem_euclid(86_400i64);
+    let (hour, min, sec) = (rem / 3600, (rem % 3600) / 60, rem % 60);
+    let z = days + 719_468i64;
+    let era = if z >= 0 { z } else { z - 146_096i64 } / 146_097i64;
+    let doe = z - era * 146_097i64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096i64) / 365;
+    let doy = doe - (365i64 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let y = yoe + era * 400i64 + if m <= 2 { 1 } else { 0 };
+    format!("{y:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
+#[cfg(unix)]
+fn format_mode_octal(meta: &fs::Metadata) -> String {
+    use std::os::unix::fs::MetadataExt;
+    format!("{:04o}", meta.mode() & 0o7777)
+}
+#[cfg(not(unix))]
+fn format_mode_octal(meta: &fs::Metadata) -> String {
+    use std::os::windows::fs::MetadataExt;
+    let mut mode = if meta.permissions().readonly() { 0o444u32 } else { 0o666u32 };
+    if meta.is_dir() {
+        mode |= 0o111;
+    }
+    let _ = meta.file_attributes();
+    format!("{mode:04o}")
+}
+
 pub(crate) fn run_stat_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, String, String) {
     let mut show_lines = false;
     let mut paths = Vec::new();
@@ -953,14 +985,20 @@ pub(crate) fn run_stat_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32,
                 } else {
                     "other"
                 };
+                let mtime = meta
+                    .modified()
+                    .ok()
+                    .map(|st| format_rfc3339_utc(st.duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64))
+                    .unwrap_or_else(|| "unknown".to_string());
+                let mode_str = format_mode_octal(&meta);
                 if show_lines && meta.is_file() {
                     let lines = workspace_cache::global()
                         .read_file_verified(&full)
                         .map(|b| memchr::memchr_iter(b'\n', &b).count())
                         .unwrap_or(0);
-                    out.push_str(&format!("{p}\t{kind}\t{}\t{lines} lines\n", meta.len()));
+                    out.push_str(&format!("{p}\t{kind}\t{}\t{lines} lines\tmtime={mtime}\tmode={mode_str}\n", meta.len()));
                 } else {
-                    out.push_str(&format!("{p}\t{kind}\t{} bytes\n", meta.len()));
+                    out.push_str(&format!("{p}\t{kind}\t{} bytes\tmtime={mtime}\tmode={mode_str}\n", meta.len()));
                 }
             }
             Err(e) => {
@@ -1667,6 +1705,143 @@ pub(crate) fn run_env_sync(
         }
         pipe_bytes(stdout, stderr, out.as_bytes(), b"");
         0
+    }
+}
+
+
+pub struct DateCommand { pub(crate) ctx: ExecCtx }
+impl ShellCommand for DateCommand {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+        async move {
+            let args = arg_strings(&context.args);
+            let mut stdout = context.stdout; let mut stderr = context.stderr;
+            let (c,o,e)=run_date_sync(&args);
+            pipe_bytes(&mut stdout,&mut stderr,o.as_bytes(),e.as_bytes());
+            ExecuteResult::from_exit_code(c)
+        }.boxed_local()
+    }
+}
+pub(crate) fn run_date_sync(args: &[String]) -> (i32,String,String) {
+    let mut utc=false; let mut fmt: Option<String>=None; let mut i=0;
+    while i<args.len() {
+        let a=&args[i];
+        if a=="-u"||a=="--utc"||a=="--universal" { utc=true; }
+        else if a=="-I"||a=="--iso-8601"||a=="-Iseconds" { fmt=Some("iso".into()); }
+        else if let Some(f)=a.strip_prefix('+') { fmt=Some(f.to_string()); }
+        else if a.starts_with('-') && a.len()>1 && !a.starts_with("--") {
+            for ch in a[1..].chars() { match ch { 'u'=>utc=true, 'I'=>fmt=Some("iso".into()), _=>return (1,String::new(),format!("date: unsupported flag '-{ch}'\n")) } }
+        } else if a.starts_with('-') { return (1,String::new(),format!("date: unsupported flag '{a}'\n")); }
+        else { return (1,String::new(),format!("date: unsupported operand '{a}'\n")); }
+        i+=1;
+    }
+    let _=utc; // output is always UTC RFC3339 (host-local offset not probed); -u is accepted for compatibility
+    let secs = SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+    let iso = format_rfc3339_utc(secs);
+    let _is_iso = fmt.as_deref()==Some("iso");
+    // Custom +FORMAT: support %Y %m %d %H %M %S %s %% %FT%T %TZ minimal expansion over the ISO string parts.
+    let out = match &fmt {
+        None => format!("{iso}\n"),
+        Some(f) if f=="iso" => format!("{}\n", &iso[..19.min(iso.len())]),
+        Some(f) => {
+            let (date,time)=iso.split_at(10); let time=&time[1..9];
+            let subst=[("%Y",&date[0..4]),("%m",&date[5..7]),("%d",&date[8..10]),("%H",&time[0..2]),("%M",&time[3..5]),("%S",&time[6..8]),("%FT%T",&iso[..19]),("%%","%")];
+            let mut s=f.clone(); for (k,v) in subst { s=s.replace(k,v); }
+            // %s needs secs; replace after others (avoid clobbering)
+            s=s.replace("%s",&secs.to_string());
+            format!("{s}\n")
+        }
+    };
+    (0,out,String::new())
+}
+
+pub struct HostnameCommand { pub(crate) ctx: ExecCtx }
+impl ShellCommand for HostnameCommand {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+        async move {
+            let args = arg_strings(&context.args);
+            let mut stdout = context.stdout; let mut stderr = context.stderr;
+            let (c,o,e)=run_hostname_sync(&args);
+            pipe_bytes(&mut stdout,&mut stderr,o.as_bytes(),e.as_bytes());
+            ExecuteResult::from_exit_code(c)
+        }.boxed_local()
+    }
+}
+pub(crate) fn run_hostname_sync(args: &[String]) -> (i32,String,String) {
+    if args.iter().any(|a| a=="-f"||a=="--fqdn"||a=="-F") { return (0,format!("{}\n",hostname_string()),String::new()); }
+    if !args.is_empty() && args.iter().all(|a| a.starts_with('-')) && args.iter().any(|a| !matches!(a.as_str(),"-f"|"--fqdn"|"-F"|"-s"|"--short"|"-I"|"--all-ip-addresses")) {
+        let bad=args.iter().find(|a| !matches!(a.as_str(),"-f"|"--fqdn"|"-F"|"-s"|"--short"|"-I"|"--all-ip-addresses")).unwrap();
+        return (1,String::new(),format!("hostname: unsupported flag '{bad}'\n"));
+    }
+    (0,format!("{}\n",hostname_string()),String::new())
+}
+fn hostname_string() -> String {
+    std::env::var("COMPUTERNAME").ok().filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_string())
+}
+
+pub struct WhoamiCommand { pub(crate) ctx: ExecCtx }
+impl ShellCommand for WhoamiCommand {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+        async move {
+            let mut stdout = context.stdout; let mut stderr = context.stderr;
+            let (c,o,e)=run_whoami_sync(&arg_strings(&context.args));
+            pipe_bytes(&mut stdout,&mut stderr,o.as_bytes(),e.as_bytes());
+            ExecuteResult::from_exit_code(c)
+        }.boxed_local()
+    }
+}
+pub(crate) fn run_whoami_sync(args: &[String]) -> (i32,String,String) {
+    if args.iter().any(|a| a.starts_with('-') && !matches!(a.as_str(),"--help"|"-h")) {
+        return (1,String::new(),"whoami: unsupported flag\n".to_string());
+    }
+    let user = std::env::var("USERNAME").unwrap_or_default();
+    let domain = std::env::var("USERDOMAIN").unwrap_or_default();
+    let out = if user.is_empty() { "unknown\n".to_string() } else if domain.is_empty() { format!("{user}\n") } else { format!("{domain}\\{user}\n") };
+    (0,out,String::new())
+}
+
+pub struct PrintenvCommand { pub(crate) ctx: ExecCtx }
+impl ShellCommand for PrintenvCommand {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+        let ctx=self.ctx.clone();
+        async move {
+            let args = arg_strings(&context.args);
+            let env_orig = context.state.env_vars().clone();
+            let mut stdout = context.stdout; let mut stderr = context.stderr;
+            let code = tokio::task::spawn_blocking(move || {
+                run_printenv_sync(&args,&env_orig,&ctx,&mut stdout,&mut stderr)
+            }).await.unwrap_or(1);
+            ExecuteResult::from_exit_code(code)
+        }.boxed_local()
+    }
+}
+pub(crate) fn run_printenv_sync(args: &[String], env_orig: &HashMap<std::ffi::OsString,std::ffi::OsString>, ctx: &ExecCtx, stdout: &mut ShellPipeWriter, stderr: &mut ShellPipeWriter) -> i32 {
+    let _=ctx;
+    let mut names: Vec<String>=Vec::new(); let mut after=false;
+    for a in args {
+        if !after && a=="--" { after=true; continue; }
+        if !after && a.starts_with('-') && a.len()>1 { let _=stderr.write_line(&format!("printenv: unsupported flag '{a}'")); return 125; }
+        names.push(a.clone());
+    }
+    let proc_env: HashMap<std::ffi::OsString,std::ffi::OsString> = std::env::vars_os().collect();
+    let lookup_env: &HashMap<std::ffi::OsString,std::ffi::OsString> = if env_orig.is_empty() { &proc_env } else { env_orig };
+    if names.is_empty() {
+        let mut pairs: Vec<(String,String)>=lookup_env.iter().map(|(k,v)|(k.to_string_lossy().into_owned(),v.to_string_lossy().into_owned())).collect();
+        pairs.sort_by(|a,b| a.0.cmp(&b.0));
+        let mut out=String::new(); for (k,v) in pairs { out.push_str(&format!("{k}={v}\n")); }
+        let _=stdout.write_all(out.as_bytes()); 0
+    } else {
+        let mut code=0; let mut out=String::new();
+        for n in &names {
+            let hit=lookup_env.iter().find(|(k,_)| k.to_string_lossy().eq_ignore_ascii_case(n));
+            match hit { Some((_,v))=> out.push_str(&format!("{}\n",v.to_string_lossy())), None=> code=1 }
+        }
+        if !out.is_empty() { let _=stdout.write_all(out.as_bytes()); }
+        code
     }
 }
 
@@ -3645,4 +3820,59 @@ mod tests {
         assert_eq!(pinned_res.exit_code, 0, "stderr: {}", pinned_res.stderr);
         assert_eq!(pinned_res.stdout, "5\n");
     }
+    #[test]
+    fn stat_reports_mtime_and_mode_fields() {
+        let dir = std::env::temp_dir().join(format!("fastsh_stat_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("x.txt"); std::fs::write(&f, "hello\n").unwrap();
+        let ctx = crate::shell::ExecCtx { stats: std::sync::Arc::new(crate::shell::ExecStats::default()), root: None, abort_event: None, allowed_read_files: std::sync::Arc::new(Vec::new()) };
+        let (c,out,err)=run_stat_sync(&["x.txt".to_string()], &dir, &ctx);
+        assert_eq!(c,0,"{err}"); assert!(out.contains("bytes"),"{out}");
+        assert!(out.contains("mtime="), "stat must include mtime: {out}");
+        assert!(out.contains("mode="), "stat must include mode: {out}");
+        // RFC3339 shape YYYY-MM-DDTHH:MM:SSZ and sane year
+        let mtime = out.split("mtime=").nth(1).unwrap().split_whitespace().next().unwrap();
+        assert!(mtime.len()==20 && mtime.ends_with('Z') && mtime.as_bytes()[4]==b'-', "{mtime}");
+        assert!(mtime.starts_with("20"), "{mtime}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn date_hostname_whoami_printenv_zero_spawn() {
+        let (c,out,_) = run_date_sync(&["-u".into()]);
+        assert_eq!(c,0); assert!(out.contains('T') && out.trim_end().ends_with('Z'), "{out}");
+        let (c,out,_) = run_date_sync(&["+%Y-%m-%d".into()]);
+        assert_eq!(c,0); let s=out.trim(); assert!(s.len()==10 && &s[4..5]=="-" && s.starts_with("20"), "{s}");
+        let (c,out,_) = run_hostname_sync(&[]);
+        assert_eq!(c,0); assert!(!out.trim().is_empty(), "{out}");
+        let (c,out,_) = run_whoami_sync(&[]);
+        assert_eq!(c,0); assert!(!out.trim().is_empty(), "{out}");
+    }
+    #[tokio::test]
+    async fn printenv_via_shell_and_time_and_jq_postfix_and_fd_dir_root() {
+        // printenv: set via env assignment is uppercase-only in this shell; use PATH which exists
+        let r = crate::shell::run_command("printenv PATH", None, None).await.unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr); assert!(!r.stdout.trim().is_empty());
+        let r = crate::shell::run_command("printenv FASTSH_TEST_MISSING_XYZ_9", None, None).await.unwrap();
+        assert_eq!(r.exit_code, 1);
+        // time wraps a builtin and reports elapsed on stderr
+        let r = crate::shell::run_command("time echo hi", None, None).await.unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr); assert!(r.stdout.contains("hi"));
+        assert!(r.stderr.contains("real"), "time must report real on stderr: {}", r.stderr);
+        // jq postfix
+        let r = crate::shell::run_command(r#"echo '{"a":1,"b":2,"c":3}' | jq -c to_entries[0]"#, None, None).await.unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr); assert!(r.stdout.contains(r#""key":"a""#), "{}", r.stdout);
+        let r = crate::shell::run_command(r#"echo '{"a":1,"b":2,"c":3}' | jq -c keys_unsorted[0:2][]"#, None, None).await.unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr); assert!(r.stdout.contains(r#""a""#) && r.stdout.contains(r#""b""#), "{}", r.stdout);
+        // fd: lone existing-dir positional is a root, not a pattern (regression)
+        let dir = std::env::temp_dir().join(format!("fastsh_fd_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir); std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/leaf.rs"), "x").unwrap(); std::fs::write(dir.join("top.txt"), "y").unwrap();
+        let cmd = format!("fd -H --no-ignore -t f {}", dir.display());
+        let r = crate::shell::run_command(&cmd, None, None).await.unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr);
+        assert!(r.stdout.contains("leaf.rs"), "fd dir-root must list files: {}", r.stdout);
+        assert!(r.stdout.contains("top.txt"), "{}", r.stdout);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
 }

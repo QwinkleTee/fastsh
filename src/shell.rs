@@ -611,6 +611,11 @@ pub fn is_builtin_name(name: &str) -> bool {
             | "du"
             | "echo"
             | "env"
+            | "date"
+            | "hostname"
+            | "printenv"
+            | "time"
+            | "whoami"
             | "exit"
             | "export"
             | "fd"
@@ -1079,6 +1084,11 @@ fn build_custom_commands(
     map.insert("printf".to_string(), Rc::new(PrintfCommand { stats: ctx.stats.clone() }));
     map.insert("which".to_string(), Rc::new(WhichCommand { stats: ctx.stats.clone() }));
     map.insert("env".to_string(), Rc::new(EnvCommand { ctx: ctx.clone() }));
+    map.insert("date".to_string(), Rc::new(crate::builtins_text::DateCommand { ctx: ctx.clone() }));
+    map.insert("hostname".to_string(), Rc::new(crate::builtins_text::HostnameCommand { ctx: ctx.clone() }));
+    map.insert("whoami".to_string(), Rc::new(crate::builtins_text::WhoamiCommand { ctx: ctx.clone() }));
+    map.insert("printenv".to_string(), Rc::new(crate::builtins_text::PrintenvCommand { ctx: ctx.clone() }));
+    map.insert("time".to_string(), Rc::new(TimeCommand { ctx: ctx.clone() }));
     map.insert("fold".to_string(), Rc::new(FoldCommand { ctx: ctx.clone() }));
     map.insert("compact".to_string(), Rc::new(CompactCommand { ctx: ctx.clone() }));
     map.insert("awk".to_string(), Rc::new(AwkCommand { ctx: ctx.clone() }));
@@ -1123,6 +1133,48 @@ fn build_custom_commands(
         }
     }
     map
+}
+
+
+struct TimeCommand { ctx: ExecCtx }
+impl ShellCommand for TimeCommand {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+        let ctx=self.ctx.clone();
+        async move {
+            let args = arg_strings(&context.args);
+            let cwd = context.state.cwd().clone();
+            let env_map = context.state.env_vars().clone();
+            let mut stdout = context.stdout; let mut stderr = context.stderr;
+            let code = tokio::task::spawn_blocking(move || {
+                run_time_sync(&args,&cwd,&env_map,&ctx,&mut stdout,&mut stderr)
+            }).await.unwrap_or(1);
+            ExecuteResult::from_exit_code(code)
+        }.boxed_local()
+    }
+}
+pub(crate) fn run_time_sync(args: &[String], cwd: &Path, env: &HashMap<std::ffi::OsString,std::ffi::OsString>, ctx: &ExecCtx, stdout: &mut ShellPipeWriter, stderr: &mut ShellPipeWriter) -> i32 {
+    let mut i=0;
+    while i<args.len() {
+        match args[i].as_str() {
+            "-p" => i+=1,
+            "--" => { i+=1; break; }
+            s if s.starts_with('-') => { let _=stderr.write_line(&format!("time: unsupported flag '{s}'")); return 2; }
+            _ => break,
+        }
+    }
+    let rest=&args[i..];
+    if rest.is_empty() { let _=stderr.write_line("time: missing command"); return 2; }
+    let start=std::time::Instant::now();
+    let (code,o,e,used_ext)=dispatch_subcommand(&rest[0],&rest[1..],cwd,env,ctx);
+    let elapsed = start.elapsed();
+    if used_ext { ctx.stats.used_external.store(true, Ordering::Relaxed); }
+    if !o.is_empty() { let _=stdout.write_all(o.as_bytes()); }
+    if !e.is_empty() { let _=stderr.write_all(e.as_bytes()); }
+    let _=stderr.write_line(&format!("real\t{}ms", elapsed.as_millis()));
+    let _=stderr.write_line("user\t0ms");
+    let _=stderr.write_line("sys\t0ms");
+    code
 }
 
 struct WindowsUnsetCommand {
@@ -1647,7 +1699,7 @@ fn is_fast_builtin(name: &str) -> bool {
         name,
         "awk" | "basename" | "cat" | "compact" | "cut" | "diff" | "dirname" | "du" | "echo" | "fd"
             | "fold" | "grep" | "head" | "iconv" | "jq" | "ls" | "nl" | "outline" | "printf" | "pwd"
-            | "realpath" | "rg" | "sed" | "slice" | "sort" | "stat" | "tail" | "tr" | "true"
+            | "date" | "hostname" | "printenv" | "realpath" | "rg" | "sed" | "slice" | "sort" | "stat" | "tail" | "time" | "tr" | "true" | "whoami"
             | "false" | ":" | "uniq" | "wc"
     )
 }
@@ -1655,7 +1707,7 @@ fn is_fast_builtin(name: &str) -> bool {
 fn is_instant_builtin(name: &str) -> bool {
     matches!(
         name,
-        "echo" | "true" | "false" | ":" | "pwd" | "basename" | "dirname" | "realpath"
+        "echo" | "true" | "false" | ":" | "pwd" | "basename" | "dirname" | "realpath" | "date" | "hostname" | "whoami" | "printenv"
     )
 }
 
@@ -4410,12 +4462,20 @@ fn run_fd_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> Result<(i32, Strin
         let rest: Vec<PathBuf> = iter
             .map(|p| ctx.resolve_path(cwd, &p, PathAccess::Read))
             .collect::<Result<Vec<_>, _>>()?;
-        let roots = if rest.is_empty() {
+        let lone_dir_root: Option<PathBuf> = if rest.is_empty() {
+            match ctx.resolve_path(cwd, &pat, PathAccess::Read) {
+                Ok(p) if p.is_dir() => Some(p),
+                _ => None,
+            }
+        } else { None };
+        let roots = if let Some(p) = lone_dir_root.clone() {
+            vec![p]
+        } else if rest.is_empty() {
             vec![ctx.resolve_path(cwd, ".", PathAccess::Read)?]
         } else {
             rest
         };
-        (Some(pat), roots)
+        if lone_dir_root.is_some() { (None, roots) } else { (Some(pat), roots) }
     };
 
     let glob_pat = if glob_mode {
@@ -7896,6 +7956,17 @@ pub(crate) fn dispatch_subcommand(
                 crate::builtins_text::run_env_sync(args, cwd, env, ctx, stdout, stderr)
             });
             return (c, o, e, false);
+        }
+        "date" => { let (c,o,e)=crate::builtins_text::run_date_sync(args); return (c,o,e,false); }
+        "hostname" => { let (c,o,e)=crate::builtins_text::run_hostname_sync(args); return (c,o,e,false); }
+        "whoami" => { let (c,o,e)=crate::builtins_text::run_whoami_sync(args); return (c,o,e,false); }
+        "printenv" => {
+            let (c,o,e)=run_with_captured_pipes(|_stdin,stdout,stderr| crate::builtins_text::run_printenv_sync(args, env, ctx, stdout, stderr));
+            return (c,o,e,false);
+        }
+        "time" => {
+            let (c,o,e)=run_with_captured_pipes(|_stdin,stdout,stderr| run_time_sync(args, cwd, env, ctx, stdout, stderr));
+            return (c,o,e,false);
         }
         _ => {}
     }

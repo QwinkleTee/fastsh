@@ -602,7 +602,76 @@ fn parse_jq_expr_depth(raw: &str, depth: usize) -> Result<JqExpr, String> {
         return parse_jq_path_chain(s);
     }
 
+    // Postfix on a builtin/paren expr, e.g. `to_entries[0]`, `keys_unsorted[0:3][]`.
+    // Grammar stays bounded: scan each top-level '[' ... ']' group (with optional '?')
+    // and pipe the prefix expr into Index/Slice/Iter stages. No new filter language.
+    if let Some(expr) = parse_jq_postfix(s, depth)? {
+        return Ok(expr);
+    }
+
     Err(format!("jq: unsupported filter '{s}'"))
+}
+
+
+fn parse_jq_postfix(s: &str, depth: usize) -> Result<Option<JqExpr>, String> {
+    // Find first top-level '[' that is not at position 0.
+    let bytes = s.as_bytes();
+    let mut paren = 0i32; let mut brack = 0i32; let mut brace = 0i32;
+    let mut quote = false; let mut esc = false;
+    let mut first_brack: Option<usize> = None;
+    for (i, ch) in s.char_indices() {
+        if esc { esc = false; continue; }
+        if quote { if ch == '\\' { esc = true; } else if ch == '"' { quote = false; } continue; }
+        match ch {
+            '"' => quote = true,
+            '(' => paren += 1, ')' => paren -= 1,
+            '{' => brace += 1, '}' => brace -= 1,
+            '[' => {
+                if paren == 0 && brack == 0 && brace == 0 && i > 0 { first_brack = Some(i); break; }
+                brack += 1;
+            }
+            ']' => brack -= 1,
+            _ => {}
+        }
+        let _ = bytes;
+    }
+    let Some(start) = first_brack else { return Ok(None) };
+    let prefix = s[..start].trim();
+    if prefix.is_empty() { return Ok(None) }
+    // Prefix must be a bare builtin name or a parenthesised expr — nothing else,
+    // to keep this from swallowing arbitrary unsupported filters.
+    let prefix_ok = (prefix.starts_with('(') && prefix.ends_with(')'))
+        || (prefix.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+    if !prefix_ok { return Ok(None) }
+    let mut expr = parse_jq_expr_depth(prefix, depth + 1)?;
+    // Remainder must be a sequence of bracket groups with optional '?'.
+    let mut rest = &s[start..];
+    let mut any = false;
+    while !rest.is_empty() {
+        if !rest.starts_with('[') { return Err(format!("jq: unsupported filter '{s}'")); }
+        let rel_end = find_matching_delim(rest, '[', ']').ok_or("jq: unmatched '['")?;
+        let inner = rest[1..rel_end].trim();
+        let mut after = &rest[rel_end + 1..];
+        let opt = if after.starts_with('?') { after = &after[1..]; true } else { false };
+        let stage = if inner.is_empty() {
+            JqExpr::Iter(opt)
+        } else if inner.starts_with('"') && inner.ends_with('"') {
+            let name = serde_json::from_str::<String>(inner).map_err(|e| format!("jq: {e}"))?;
+            JqExpr::Field(name, opt)
+        } else if let Some((a, b)) = inner.split_once(':') {
+            let st = if a.trim().is_empty() { None } else { Some(a.trim().parse::<isize>().map_err(|_| "jq: bad slice")?) };
+            let en = if b.trim().is_empty() { None } else { Some(b.trim().parse::<isize>().map_err(|_| "jq: bad slice")?) };
+            JqExpr::Slice(st, en, opt)
+        } else if let Ok(idx) = inner.parse::<isize>() {
+            JqExpr::Index(idx, opt)
+        } else {
+            return Err(format!("jq: unsupported index '[{inner}]'"));
+        };
+        expr = JqExpr::Pipe(Box::new(expr), Box::new(stage));
+        any = true;
+        rest = after;
+    }
+    Ok(if any { Some(expr) } else { None })
 }
 
 fn find_matching_delim(s: &str, open: char, close: char) -> Option<usize> {

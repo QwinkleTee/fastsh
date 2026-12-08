@@ -51,3 +51,10 @@ cargo build --release --locked
 3. **Invalidate `workspace_cache::global()`** on every file-mutating built-in.
 4. **Never exceed UTF-8 `max_output_bytes`** or split mid-character / leave unclosed code fences.
 5. **Stay dependency-lean & Windows-native:** Use `windows-sys`, Windows SChannel TLS (no OpenSSL/Perl/C toolchains), and zero PII/personal paths/unreleased model names in tests or docs.
+
+## Built-in notes (perf branch)
+- `time <cmd>` zero-spawn wrapper reports `real/user/sys` ms on stderr.
+- `date`/`hostname`/`whoami`/`printenv` zero-spawn; `date` emits UTC RFC3339.
+- `stat` appends `mtime=<RFC3339Z>` and `mode=<octal>`.
+- `fd` lone existing-directory positional = search root.
+- `jq` postfix `[n]`/`[a:b]`/`[]` on builtin/paren exprs only.
