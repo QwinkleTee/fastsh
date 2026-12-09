@@ -519,7 +519,7 @@ fn render_rule_content(
     );
     if always_on_frontmatter {
         out.push_str(
-            "- Antigravity subagents and `/swarm` workers: enable MCP via `define_subagent(..., EnableMCPTools: true)` or `TypeName: \"self\"`, and invoke `call_mcp_tool` (`ServerName: \"fastsh\"`). If a subagent or worker has no MCP tools, run `fastsh run \"<cmd>\"` (or `& \"$env:LOCALAPPDATA\\fastsh\\fastsh.exe\" run \"<cmd>\"`) instead of writing raw PowerShell.\n",
+            "- Antigravity subagents and `/swarm` workers: enable MCP via `define_subagent(..., EnableMCPTools: true)` or `TypeName: \"self\"`, and invoke `call_mcp_tool` (`ServerName: \"fastsh\"`). If a subagent or worker has no MCP tools, run `fastsh run \"<cmd>\"` or `fastsh batch --cwd \"<dir>\" \"<cmd1>\" \"<cmd2>\"` (supports `--stdin`, or invoke via `& \"$env:LOCALAPPDATA\\fastsh\\fastsh.exe\"`) instead of writing raw PowerShell.\n",
         );
     }
     if include_allow_shell {
@@ -669,7 +669,7 @@ fn deny_json(host: HookHost) -> String {
     match host {
         HookHost::Antigravity => serde_json::to_string(&json!({
             "decision": "deny",
-            "reason": "Blocked by fastsh hook: use call_mcp_tool with ServerName \"fastsh\" (run, run_batch, or session) instead of built-in run_command. In subagents or /swarm workers without MCP tools, run `fastsh run \"<cmd>\"` (or `& \"$env:LOCALAPPDATA\\fastsh\\fastsh.exe\" run \"<cmd>\"`). Include `# allow-shell` only if an interactive TTY or host-only shell env is strictly required."
+            "reason": "Blocked by fastsh hook: use call_mcp_tool with ServerName \"fastsh\" (run, run_batch, or session) instead of built-in run_command. In subagents or /swarm workers without MCP tools, run `fastsh run \"<cmd>\"` or `fastsh batch --cwd \"<dir>\" \"<cmd1>\" \"<cmd2>\"` (supports `--stdin`, or invoke via `& \"$env:LOCALAPPDATA\\fastsh\\fastsh.exe\"`). Include `# allow-shell` only if an interactive TTY or host-only shell env is strictly required."
         }))
         .unwrap_or_else(|_| r#"{"decision":"deny","reason":"Use fastsh MCP instead of run_command."}"#.to_string()),
         HookHost::ClaudeCode | HookHost::Zcode => serde_json::to_string(&json!({
@@ -712,13 +712,171 @@ fn is_direct_fastsh_cli_invocation(low: &str) -> bool {
     matches!(rest.and_then(|r| r.as_bytes().first()), Some(b' ' | b'\t'))
 }
 
-fn should_allow_native_shell(cmd: &str, is_daemon: bool) -> bool {
+fn is_ps_smart_quote(c: char) -> bool {
+    matches!(c, '\u{2018}'..='\u{201F}')
+}
+
+/// Strips a single leading PowerShell single-quoted literal (`'...'` with `''` escaping,
+/// or `@'[ \t]*\r?\n...` terminated by the first column-0 `'@` after `\n` or bare `\r`)
+/// and returns the remaining slice immediately after the closing delimiter.
+/// Fail-closed: rejects double-quoted literals (`"..."` / `@"..."@`), Unicode smart quotes
+/// (`\u{2018}`..=`\u{201F}`), non-whitespace after `@'` before newline, and unclosed literals.
+fn strip_ps_single_quoted_literal(s: &str) -> Option<&str> {
+    if let Some(after_open) = s.strip_prefix("@'") {
+        let ws_end = after_open
+            .bytes()
+            .position(|b| !matches!(b, b' ' | b'\t'))?;
+        let after_ws = &after_open[ws_end..];
+        let body = after_ws
+            .strip_prefix("\r\n")
+            .or_else(|| after_ws.strip_prefix('\n'))?;
+        let bytes = body.as_bytes();
+        let mut at_line_start = true;
+        let mut i = 0;
+        while i < bytes.len() {
+            if at_line_start && bytes[i..].starts_with(b"'@") {
+                if body[..i].chars().any(is_ps_smart_quote) {
+                    return None;
+                }
+                return Some(&body[i + 2..]);
+            }
+            match bytes[i] {
+                b'\n' | b'\r' => at_line_start = true,
+                _ => at_line_start = false,
+            }
+            i += 1;
+        }
+        return None;
+    }
+
+    if let Some(after_open) = s.strip_prefix('\'') {
+        let bytes = after_open.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                if after_open[..i].chars().any(is_ps_smart_quote) {
+                    return None;
+                }
+                return Some(&after_open[i + 1..]);
+            }
+            i += 1;
+        }
+        return None;
+    }
+
+    None
+}
+
+/// Verifies that the right-hand side of a literal pipe is a single clean direct `fastsh` CLI
+/// invocation with no chained commands, pipelines, redirections, subexpressions, or backticks.
+fn is_clean_fastsh_pipe_rhs(rhs: &str) -> bool {
+    if rhs.chars().any(is_ps_smart_quote) {
+        return false;
+    }
+    let body = match rhs.strip_prefix('&') {
+        Some(after_amp) => {
+            let trimmed = after_amp.trim_start_matches([' ', '\t']);
+            if trimmed.starts_with('&') {
+                return false;
+            }
+            trimmed
+        }
+        None => rhs,
+    };
+    let after_bin = body
+        .strip_prefix("fastsh")
+        .or_else(|| body.strip_prefix("\"fastsh\""))
+        .or_else(|| body.strip_prefix("'fastsh'"));
+    if !matches!(
+        after_bin.and_then(|r| r.as_bytes().first()),
+        Some(b' ' | b'\t')
+    ) {
+        return false;
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Quote {
+        None,
+        Single,
+        Double,
+    }
+
+    let bytes = body.as_bytes();
+    let mut quote = Quote::None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if matches!(b, b'\r' | b'\n' | 0) {
+            return false;
+        }
+        match quote {
+            Quote::None => match b {
+                b'\'' => quote = Quote::Single,
+                b'"' => quote = Quote::Double,
+                // Reject PowerShell `--%` stop-parsing token (disables `'` quoting while still honoring `|`).
+                b'-' if bytes[i..].starts_with(b"--%") => return false,
+                b';' | b'|' | b'&' | b'>' | b'<' | b'(' | b')' | b'{' | b'}' | b'`' | b'$' => {
+                    return false;
+                }
+                _ => {}
+            },
+            Quote::Single => {
+                if b == b'\'' {
+                    if bytes.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                        continue;
+                    }
+                    quote = Quote::None;
+                }
+            }
+            Quote::Double => match b {
+                b'`' => return false,
+                b'$' if bytes.get(i + 1) == Some(&b'(') => return false,
+                b'"' => {
+                    if bytes.get(i + 1) == Some(&b'"') {
+                        if i > 0 && bytes[i - 1] == b'\\' {
+                            return false;
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    quote = Quote::None;
+                }
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    quote == Quote::None
+}
+
+fn is_literal_pipe_to_fastsh_cli(low: &str) -> bool {
+    let Some(after_lhs) = strip_ps_single_quoted_literal(low) else {
+        return false;
+    };
+    let after_ws = after_lhs.trim_start_matches([' ', '\t']);
+    let Some(after_pipe) = after_ws.strip_prefix('|') else {
+        return false;
+    };
+    if after_pipe.starts_with('|') {
+        return false;
+    }
+    let rhs = after_pipe.trim_start_matches([' ', '\t']);
+    is_clean_fastsh_pipe_rhs(rhs)
+}
+
+fn should_allow_native_shell_for_host(host: HookHost, cmd: &str, is_daemon: bool) -> bool {
     let trimmed = cmd.trim();
     if trimmed.is_empty() || is_daemon {
         return true;
     }
     let low = trimmed.to_ascii_lowercase();
     is_direct_fastsh_cli_invocation(&low)
+        || (host == HookHost::Antigravity && is_literal_pipe_to_fastsh_cli(&low))
         || NATIVE_SHELL_ALLOW_TOKENS.iter().any(|tok| low.contains(tok))
 }
 
@@ -792,7 +950,7 @@ fn evaluate_pre_tool_use_hook_with_homes(
     if tool_name.is_none() && cmd.is_empty() {
         return allow_json(host);
     }
-    if should_allow_native_shell(cmd, is_daemon) {
+    if should_allow_native_shell_for_host(host, cmd, is_daemon) {
         return allow_json(host);
     }
     deny_json(host)
@@ -5562,6 +5720,8 @@ model:
         assert!(agy_rule.contains("ServerName: \"fastsh\""), "{agy_rule}");
         assert!(agy_rule.contains("EnableMCPTools: true"), "{agy_rule}");
         assert!(agy_rule.contains("fastsh run"), "{agy_rule}");
+        assert!(agy_rule.contains("fastsh batch"), "{agy_rule}");
+        assert!(agy_rule.contains("--stdin"), "{agy_rule}");
 
         let claude_rule = render_rule_content(false, true, true);
         assert!(!claude_rule.contains("EnableMCPTools"), "{claude_rule}");
@@ -5569,15 +5729,262 @@ model:
         let deny = deny_json(HookHost::Antigravity);
         assert!(deny.contains("call_mcp_tool"), "{deny}");
         assert!(deny.contains("fastsh run"), "{deny}");
+        assert!(deny.contains("fastsh batch"), "{deny}");
+        assert!(deny.contains("--stdin"), "{deny}");
 
-        assert!(should_allow_native_shell("fastsh run \"rg foo src\"", false));
-        assert!(should_allow_native_shell("& fastsh run \"echo ok\"", false));
-        assert!(should_allow_native_shell("\"fastsh\" doctor", false));
-        assert!(should_allow_native_shell(
+        assert!(should_allow_native_shell_for_host(
+            HookHost::Antigravity,
+            "fastsh run \"rg foo src\"",
+            false
+        ));
+        assert!(should_allow_native_shell_for_host(
+            HookHost::Antigravity,
+            "& fastsh run \"echo ok\"",
+            false
+        ));
+        assert!(should_allow_native_shell_for_host(
+            HookHost::Antigravity,
+            "\"fastsh\" doctor",
+            false
+        ));
+        assert!(should_allow_native_shell_for_host(
+            HookHost::Antigravity,
             "& \"$env:LOCALAPPDATA\\fastsh\\fastsh.exe\" run \"echo ok\"",
             false
         ));
-        assert!(!should_allow_native_shell("echo fastsh", false));
-        assert!(!should_allow_native_shell("Get-ChildItem", false));
+        assert!(!should_allow_native_shell_for_host(
+            HookHost::Antigravity,
+            "echo fastsh",
+            false
+        ));
+        assert!(!should_allow_native_shell_for_host(
+            HookHost::Antigravity,
+            "Get-ChildItem",
+            false
+        ));
+    }
+
+    #[test]
+    fn hook_allows_clean_ps_literal_pipes_and_blocks_smuggling() {
+        let allowed = [
+            // Single-quoted literals piped to `fastsh batch --stdin`
+            r#"'["echo a","echo b"]' | fastsh batch --stdin"#,
+            r#"'[{"cmd":"echo ''hi''"},{"cmd":"echo $HOME","timeout_ms":5000}]' | fastsh batch --stdin --max-concurrency 4 --timeout-ms 15000"#,
+            "'[\n  \"echo a\",\n  \"echo b\"\n]' | & fastsh batch --stdin",
+            r#"'["echo a"]'|fastsh batch --stdin"#,
+            r#"'["echo a"]' | "fastsh" batch --stdin --cwd "C:\Users\Alice (Work)\repo""#,
+            r#"'["echo a"]' | 'fastsh' batch --stdin --cwd 'C:\Users\Alice (Work)\repo'"#,
+            r#"'["echo a"]' | FASTSH batch --stdin"#,
+            // Single-quoted PowerShell here-strings (LF, CRLF, trailing spaces/tabs on header, indented `'@`, shell metachars inside literal body)
+            "@'\n[{\"cmd\":\"echo hi | wc -l; echo $(ok)\"},{\"cmd\":\"echo $HOME\",\"timeout_ms\":5000}]\n'@ | fastsh batch --stdin --max-concurrency 4",
+            "@'\r\n[\"echo a\"]\r\n'@ | fastsh batch --stdin",
+            "@'   \t\r\n[\"echo a\"]\r\n'@ | & \"fastsh\" batch --stdin --cwd \"C:\\Users\\Alice (Work)\\repo\"",
+            "@'\n  '@\n[\"echo a\"]\n'@ | fastsh batch --stdin",
+            "@'\n'@ | fastsh batch --stdin",
+            // Bash direct heredoc continues to pass via direct invocation
+            "fastsh batch --stdin <<'EOF'\n[\"echo a\"]\nEOF",
+        ];
+        for cmd in allowed {
+            assert!(
+                should_allow_native_shell_for_host(HookHost::Antigravity, cmd, false),
+                "expected ALLOW for: {cmd:?}"
+            );
+        }
+
+        let denied = [
+            // Double-quoted literals / here-strings execute subexpressions in PowerShell
+            r#""$(calc)" | fastsh batch --stdin"#,
+            "@\"\n$(calc)\n\"@ | fastsh batch --stdin",
+            // Non-literal LHS commands
+            r#"echo '["echo a"]' | fastsh batch --stdin"#,
+            r#"Get-Content jobs.json | fastsh batch --stdin"#,
+            r#"(calc) | fastsh batch --stdin"#,
+            r#"calc; '["echo a"]' | fastsh batch --stdin"#,
+            r#"'["a"]' + $(calc) | fastsh batch --stdin"#,
+            // Unicode smart single quotes (\u{2018}..\u{201B}) close ASCII PS single-quoted literals/here-strings
+            "'foo\u{2018} ; calc ; ' | fastsh batch --stdin",
+            "'foo\u{2019} ; calc ; ' | fastsh batch --stdin",
+            "'foo\u{201A} ; calc ; ' | fastsh batch --stdin",
+            "'foo\u{201B} ; calc ; ' | fastsh batch --stdin",
+            "\u{2018}foo\u{2019} | fastsh batch --stdin",
+            "@'\nfoo\n\u{2019}@ ; calc\n'@ | fastsh batch --stdin",
+            // Unicode smart double quotes (\u{201C}..\u{201F}) expand `$(...)` on RHS in PS 5.1
+            "'[\"a\"]' | fastsh batch --cwd \u{201C}$(calc)\u{201D} --stdin",
+            "'[\"a\"]' | fastsh batch --cwd \u{201E}$(calc)\u{201D} --stdin",
+            // Bare `\r'@` premature here-string terminator smuggling in PS 5.1
+            "@'\nfoo\r'@ ; calc ; @'\n'@ | fastsh batch --stdin",
+            // Column-0 `'@` inside body followed by smuggled command
+            "@'\n'@ ; calc\n'@ | fastsh batch --stdin",
+            // Non-whitespace between `@'` and newline, or bare `\r` without `\n` in header
+            "@'x\n[\"a\"]\n'@ | fastsh batch --stdin",
+            "@'\r[\"a\"]\r'@ | fastsh batch --stdin",
+            // Non-whitespace or newline between `'@` and `|`
+            "@'\n[\"a\"]\n'@ + $(calc) | fastsh batch --stdin",
+            "@'\n[\"a\"]\n'@; calc | fastsh batch --stdin",
+            "@'\n[\"a\"]\n'@\n| fastsh batch --stdin",
+            // Double pipe / semicolon / unclosed LHS
+            r#"'["a"]' || fastsh batch --stdin"#,
+            r#"'["a"]'; fastsh batch --stdin"#,
+            r#"'["a"] | fastsh batch --stdin"#,
+            "@'\n[\"a\"] | fastsh batch --stdin",
+            // PowerShell `--%` stop-parsing disables `'` quoting while still honoring `|`
+            r#"'["a"]' | fastsh batch --% '| whoami #'"#,
+            r#"'["a"]' | fastsh --% ' | whoami #'"#,
+            "'[\"a\"]' | fastsh batch\u{00A0}--%\u{00A0}' | whoami #'",
+            // RHS command chaining, redirection, subexpressions, scriptblocks, backticks, unquoted `$`
+            r#"'["a"]' | fastsh batch --stdin; whoami"#,
+            r#"'["a"]' | fastsh batch --stdin | Out-Null"#,
+            r#"'["a"]' | fastsh batch --stdin & whoami"#,
+            r#"'["a"]' | fastsh batch --stdin && whoami"#,
+            r#"'["a"]' | fastsh batch --stdin > out.txt"#,
+            r#"'["a"]' | fastsh batch --stdin 2>&1"#,
+            r#"'["a"]' | fastsh batch --stdin < in.txt"#,
+            "'[\"a\"]' | fastsh batch --stdin\nwhoami",
+            "'[\"a\"]' | fastsh batch --stdin\r\nwhoami",
+            r#"'["a"]' | fastsh batch --stdin (whoami)"#,
+            r#"'["a"]' | fastsh batch --stdin $(whoami)"#,
+            r#"'["a"]' | fastsh batch --stdin { whoami }"#,
+            "'[\"a\"]' | fastsh batch --stdin `whoami`",
+            "'[\"a\"]' | fastsh batch --stdin `\n; whoami",
+            r#"'["a"]' | fastsh batch --cwd $env:TEMP --stdin"#,
+            // RHS double-quoted subexpression, backtick, backslash-quote smuggling, and unclosed quotes
+            r#"'["a"]' | fastsh batch --cwd "$(whoami)" --stdin"#,
+            "'[\"a\"]' | fastsh batch --cwd \"a`b\" --stdin",
+            r#"'["a"]' | fastsh batch --cwd "C:\repo\" ; whoami ; "" --stdin"#,
+            r#"'["a"]' | fastsh batch --cwd "a\"" ; whoami ; "a\"" --stdin"#,
+            r#"'["a"]' | fastsh batch --cwd "unclosed --stdin"#,
+            r#"'["a"]' | fastsh batch --cwd 'unclosed --stdin"#,
+            // RHS malformed call operator / dot-sourcing / non-fastsh target
+            r#"'["a"]' | && fastsh batch --stdin"#,
+            r#"'["a"]' | & & fastsh batch --stdin"#,
+            r#"'["a"]' | . fastsh batch --stdin"#,
+            r#"'["a"]' | fastsh-evil batch --stdin"#,
+            r#"'["a"]' | fastsh"#,
+            r#"'["a"]' | powershell -Command whoami"#,
+        ];
+        for cmd in denied {
+            assert!(
+                !should_allow_native_shell_for_host(HookHost::Antigravity, cmd, false),
+                "expected DENY for: {cmd:?}"
+            );
+        }
+
+        // Bash hosts (`ClaudeCode` and `Zcode`) MUST NOT allow PowerShell literal pipes:
+        // `'id'` / `'/bin/sh'` executes a binary in Bash and `@'\n'; id; '\n'@` breaks single quotes.
+        let bash_denied = [
+            "@'\n'; id; '\n'@ | fastsh batch --stdin",
+            r#"'id' | fastsh batch --stdin"#,
+            r#"'/bin/sh' | fastsh batch --stdin"#,
+            r#"'["echo a"]' | fastsh batch --stdin"#,
+        ];
+        let bash_heredoc = "fastsh batch --stdin <<'EOF'\n[\"echo a\"]\nEOF";
+        for host in [HookHost::ClaudeCode, HookHost::Zcode] {
+            for cmd in bash_denied {
+                assert!(
+                    !should_allow_native_shell_for_host(host, cmd, false),
+                    "expected DENY on {host:?} for: {cmd:?}"
+                );
+            }
+            assert!(
+                should_allow_native_shell_for_host(host, bash_heredoc, false),
+                "expected ALLOW on {host:?} for Bash heredoc"
+            );
+        }
+
+        // End-to-end PreToolUse hook JSON checks across Antigravity, Claude Code, and ZCode
+        let (base, homes) = temp_homes("agy_literal_pipe_hook");
+        let agy_cfg = homes
+            .user_profile
+            .join(".gemini")
+            .join("config")
+            .join("mcp_config.json");
+        fs::create_dir_all(agy_cfg.parent().unwrap()).unwrap();
+        fs::write(
+            &agy_cfg,
+            r#"{"mcpServers":{"fastsh":{"command":"fastsh.exe","args":["mcp"]}}}"#,
+        )
+        .unwrap();
+        let cc_cfg = homes.user_profile.join(".claude.json");
+        fs::write(
+            &cc_cfg,
+            r#"{"mcpServers":{"fastsh":{"command":"fastsh.exe","args":["mcp"]}}}"#,
+        )
+        .unwrap();
+        let zc_cfg = homes
+            .user_profile
+            .join(".zcode")
+            .join("cli")
+            .join("config.json");
+        fs::create_dir_all(zc_cfg.parent().unwrap()).unwrap();
+        fs::write(
+            &zc_cfg,
+            r#"{"mcp":{"servers":{"fastsh":{"type":"stdio","command":"fastsh.exe","args":["mcp"],"enabled":true}}}}"#,
+        )
+        .unwrap();
+
+        let ok_payload = serde_json::to_string(&json!({
+            "toolCall": {
+                "name": "run_command",
+                "args": {
+                    "CommandLine": "@'\n[{\"cmd\":\"echo hi\"}]\n'@ | fastsh batch --stdin"
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            evaluate_pre_tool_use_hook_with_homes(HookHost::Antigravity, &ok_payload, Some(&homes)),
+            allow_json(HookHost::Antigravity)
+        );
+
+        for bad_cmd in [
+            "@'\nfoo\r'@ ; calc ; @'\n'@ | fastsh batch --stdin",
+            r#"'["a"]' | fastsh batch --% '| whoami #'"#,
+        ] {
+            let bad_payload = serde_json::to_string(&json!({
+                "toolCall": {
+                    "name": "run_command",
+                    "args": { "CommandLine": bad_cmd }
+                }
+            }))
+            .unwrap();
+            let bad_resp = evaluate_pre_tool_use_hook_with_homes(
+                HookHost::Antigravity,
+                &bad_payload,
+                Some(&homes),
+            );
+            assert!(
+                bad_resp.contains(r#""decision":"deny""#),
+                "expected deny for {bad_cmd:?}: {bad_resp}"
+            );
+            assert!(bad_resp.contains("fastsh batch"), "{bad_resp}");
+        }
+
+        for host in [HookHost::ClaudeCode, HookHost::Zcode] {
+            for cmd in bash_denied {
+                let payload = serde_json::to_string(&json!({
+                    "tool_name": "Bash",
+                    "tool_input": { "command": cmd }
+                }))
+                .unwrap();
+                let resp = evaluate_pre_tool_use_hook_with_homes(host, &payload, Some(&homes));
+                let v: Value = serde_json::from_str(&resp).unwrap();
+                assert_eq!(
+                    v["hookSpecificOutput"]["permissionDecision"], "deny",
+                    "expected deny on {host:?} for {cmd:?}, got {resp}"
+                );
+            }
+            let allow_payload = serde_json::to_string(&json!({
+                "tool_name": "Bash",
+                "tool_input": { "command": bash_heredoc }
+            }))
+            .unwrap();
+            assert_eq!(
+                evaluate_pre_tool_use_hook_with_homes(host, &allow_payload, Some(&homes)),
+                "{}",
+                "expected allow on {host:?} for Bash heredoc"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
