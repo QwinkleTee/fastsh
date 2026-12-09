@@ -1215,11 +1215,40 @@ impl WorkspaceCache {
         best.map(|(_, dw)| dw)
     }
 
+    // Zero-syscall watched-hit probe: watched inserts are canonical-keyed, so an
+    // exact raw-key + active (watcher_id, epoch) match preserves 9dd496f invariants.
+    fn with_raw_watched<T>(
+        &self,
+        path: &Path,
+        f: impl FnOnce(&ContentLru, &str, u64, u64) -> Option<T>,
+    ) -> Option<T> {
+        with_lru_key(path, |key| {
+            let dw = self.covering_watcher_for_lkey(key)?;
+            let shard = self.content_shard(key);
+            let out = f(&shard.lru.read(), key, dw.id, dw.content_epoch.load(Ordering::Acquire))?;
+            shard.hits.fetch_add(1, Ordering::Relaxed);
+            Some(out)
+        })
+    }
+
+    fn probe_raw_watched_bytes(&self, path: &Path) -> Option<Arc<Vec<u8>>> {
+        self.with_raw_watched(path, |lru, key, wid, ep| lru.get_checked_watched(key, wid, ep))
+    }
+
+    fn probe_raw_watched_search(&self, path: &Path, text_mode: bool) -> Option<SearchReadResult> {
+        self.with_raw_watched(path, |lru, key, wid, ep| {
+            match lru.get_search_checked_watched(key, wid, ep) {
+                Some(SearchReadResult::SkipBinary) if text_mode => None,
+                other => other,
+            }
+        })
+    }
+
     /// Fast O(1) read-lock cache lookup returning `None` on miss (used for cache-only fast path).
     pub fn get_cached_bytes(&self, path: &Path) -> Option<Arc<Vec<u8>>> {
-        if !self.is_enabled() || is_symlink_or_reparse(path) {
-            return None;
-        }
+        if !self.is_enabled() { return None; }
+        if let Some(bytes) = self.probe_raw_watched_bytes(path) { return Some(bytes); }
+        if is_symlink_or_reparse(path) { return None; }
         let canon = canonical_key(path);
         if canon != path && is_symlink_or_reparse(&canon) {
             return None;
@@ -1333,9 +1362,9 @@ impl WorkspaceCache {
 
     /// Fast hot-walk file read when `ReadDirectoryChangesW` guarantees eviction on writes.
     pub fn read_file_for_watched_walk(&self, path: &Path) -> std::io::Result<Arc<Vec<u8>>> {
-        if !self.is_enabled() || is_symlink_or_reparse(path) {
-            return fs::read(path).map(Arc::new);
-        }
+        if !self.is_enabled() { return fs::read(path).map(Arc::new); }
+        if let Some(hit) = self.probe_raw_watched_bytes(path) { return Ok(hit); }
+        if is_symlink_or_reparse(path) { return fs::read(path).map(Arc::new); }
         let canon = canonical_key(path);
         if is_symlink_or_reparse(&canon) {
             return fs::read(&canon).map(Arc::new);
@@ -1394,10 +1423,9 @@ impl WorkspaceCache {
         path: &Path,
         text_mode: bool,
     ) -> std::io::Result<SearchReadResult> {
-        let enabled = self.is_enabled();
-        if !enabled || is_symlink_or_reparse(path) {
-            return Ok(SearchReadResult::StreamFromDisk);
-        }
+        if !self.is_enabled() { return Ok(SearchReadResult::StreamFromDisk); }
+        if let Some(res) = self.probe_raw_watched_search(path, text_mode) { return Ok(res); }
+        if is_symlink_or_reparse(path) { return Ok(SearchReadResult::StreamFromDisk); }
         let canon = canonical_key(path);
         if canon != path && is_symlink_or_reparse(&canon) {
             return Ok(SearchReadResult::StreamFromDisk);
@@ -2289,12 +2317,24 @@ mod tests {
         // Now test binary rewrite under a watched walk
         let f_bin = base.join("turns_bin.txt");
         fs::write(&f_bin, "text_v1\n").unwrap();
-        let _ = cache.begin_watched_walk(&base).unwrap();
+        let (dw, _) = cache.begin_watched_walk(&base).unwrap();
         assert_eq!(&*cache.read_file_for_watched_walk(&f_bin).unwrap(), b"text_v1\n");
         assert!(cache.get_cached_bytes(&f_bin).is_some());
 
-        // Overwrite with binary bytes containing NUL and wait/read via watched walk
+        // Overwrite with binary bytes containing NUL; watcher invalidation is
+        // async, so wait (bounded) for the epoch bump before reading back.
+        let ep_before = dw.content_epoch.load(Ordering::Acquire);
         fs::write(&f_bin, [0u8, 1, 2, 3]).unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while dw.content_epoch.load(Ordering::Acquire) == ep_before
+            && std::time::Instant::now() < deadline
+        {
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            dw.content_epoch.load(Ordering::Acquire) != ep_before,
+            "watcher did not invalidate after binary rewrite"
+        );
         let bin_read = cache.read_file_for_watched_walk(&f_bin).unwrap();
         assert_eq!(&*bin_read, &[0u8, 1, 2, 3]);
         assert!(
@@ -2563,5 +2603,64 @@ mod tests {
         cache.unwatch_root(&base);
         cache.clear_all();
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn raw_probe_watched_hit_and_fallback_semantics() {
+        let raw = std::env::temp_dir().join(format!("fastsh_wcache_rawprobe_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&raw);
+        for d in ["sub", "real", "outside"] { fs::create_dir_all(raw.join(d)).unwrap(); }
+        fs::write(raw.join("sub/note.txt"), "probe_payload\n").unwrap();
+        fs::write(raw.join("plain.txt"), "unwatched_payload\n").unwrap();
+        fs::write(raw.join("real/small.bin"), b"ELF\x00\x01\x02\x03").unwrap();
+        fs::write(raw.join("outside/secret.txt"), "outside_v1\n").unwrap();
+        let junc = raw.join("real").join("junc");
+        let st = std::process::Command::new("cmd").args(["/d", "/c", "mklink", "/J"])
+            .arg(&junc).arg(raw.join("outside")).output().unwrap();
+        assert!(st.status.success(), "mklink /J failed: {:?}", st);
+        let base = canonical_key(&raw);
+        let note = base.join("sub/note.txt");
+        let (plain, bin) = (base.join("plain.txt"), base.join("real/small.bin"));
+        let (via, link) = (base.join("real").join("junc").join("secret.txt"), base.join("real").join("junc"));
+        let alias = base.join("sub/../sub/note.txt");
+        let cache = WorkspaceCache::with_capacity(true, MAX_CACHE_CONTENT_BYTES);
+        let (dw, _) = cache.begin_watched_walk(&base).unwrap();
+        assert_eq!(&*cache.read_file_for_watched_walk(&note).unwrap(), b"probe_payload\n");
+        assert!(matches!(cache.probe_raw_watched_bytes(&note), Some(b) if &*b == b"probe_payload\n"));
+        let (_, _, _, h0, _) = cache.stats_summary();
+        assert_eq!(&*cache.get_cached_bytes(&note).unwrap(), b"probe_payload\n");
+        assert_eq!(&*cache.read_file_for_watched_walk(&note).unwrap(), b"probe_payload\n");
+        assert!(matches!(cache.read_or_probe_for_search(&note, false).unwrap(),
+            SearchReadResult::Bytes(b) if &*b == b"probe_payload\n"));
+        assert!(cache.stats_summary().3 >= h0 + 3);
+        assert!(cache.probe_raw_watched_bytes(&alias).is_none());
+        assert_eq!(&*cache.get_cached_bytes(&alias).unwrap(), b"probe_payload\n");
+        assert!(cache.probe_raw_watched_bytes(Path::new("note.txt")).is_none());
+        assert!(cache.get_cached_bytes(Path::new("note.txt")).is_none());
+        let _ = cache.read_file_verified(&plain).unwrap();
+        assert!(cache.probe_raw_watched_bytes(&plain).is_none());
+        assert_eq!(&*cache.get_cached_bytes(&plain).unwrap(), b"unwatched_payload\n");
+        assert!(matches!(cache.read_or_probe_for_search(&bin, false).unwrap(), SearchReadResult::SkipBinary));
+        assert!(cache.probe_raw_watched_bytes(&bin).is_none());
+        assert!(matches!(cache.probe_raw_watched_search(&bin, false), Some(SearchReadResult::SkipBinary)));
+        assert!(cache.probe_raw_watched_search(&bin, true).is_none());
+        assert!(cache.get_cached_bytes(&bin).is_none());
+        assert!(matches!(cache.read_or_probe_for_search(&bin, true).unwrap(),
+            SearchReadResult::Bytes(b) if &*b == b"ELF\x00\x01\x02\x03"));
+        assert_eq!(&*cache.read_file_for_watched_walk(&via).unwrap(), b"outside_v1\n");
+        assert!(cache.probe_raw_watched_bytes(&via).is_none());
+        assert!(cache.get_cached_bytes(&link).is_none());
+        dw.content_epoch.fetch_add(1, Ordering::AcqRel);
+        assert!(cache.probe_raw_watched_bytes(&note).is_none());
+        assert!(cache.get_cached_bytes(&note).is_none());
+        assert_eq!(&*cache.read_file_for_watched_walk(&note).unwrap(), b"probe_payload\n");
+        assert!(cache.probe_raw_watched_bytes(&note).is_some());
+        cache.invalidate_file_mutation(&note, false);
+        assert!(cache.probe_raw_watched_bytes(&note).is_none());
+        assert!(cache.get_cached_bytes(&note).is_none());
+        cache.unwatch_root(&base);
+        cache.clear_all();
+        let _ = std::process::Command::new("cmd").args(["/d", "/c", "rmdir"]).arg(&link).output();
+        let _ = fs::remove_dir_all(&raw);
     }
 }
