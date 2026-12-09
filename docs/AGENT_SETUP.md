@@ -56,6 +56,7 @@ Print `<FASTSH_EXE>` first (`$env:LOCALAPPDATA\fastsh\fastsh.exe` — clients do
 | **Claude Code** | `%USERPROFILE%\.claude.json` (`claude mcp add fastsh -- "<FASTSH_EXE>" mcp`) | `%USERPROFILE%\.claude\rules\fastsh.md` or `CLAUDE.md` |
 | **Claude Desktop** | `%APPDATA%\Claude\claude_desktop_config.json` | Project / Custom Instructions |
 | **Cursor** | `%USERPROFILE%\.cursor\mcp.json` or `.cursor/mcp.json` | `.cursor/rules/fastsh.mdc` or `AGENTS.md` |
+| **Devin** (Desktop + Next) | `%APPDATA%\devin\mcp_config.json` *(shared by both channels; `devin mcp add -s user fastsh -- "<FASTSH_EXE>" mcp`)* | `.windsurf/rules/fastsh.md` |
 | **Windsurf** | `%USERPROFILE%\.codeium\windsurf\mcp_config.json` | `.windsurfrules` or `AGENTS.md` |
 | **Codex CLI** | `%USERPROFILE%\.codex\config.toml` *(TOML below)* | `%USERPROFILE%\.codex\AGENTS.md` or `AGENTS.md` |
 | **ZCode** | `%USERPROFILE%\.zcode\cli\config.json` *(ZCode JSON below)* | `%USERPROFILE%\.zcode\AGENTS.md` |
@@ -67,7 +68,7 @@ Print `<FASTSH_EXE>` first (`$env:LOCALAPPDATA\fastsh\fastsh.exe` — clients do
 | **Oh-My-Pi** | `%USERPROFILE%\.omp\agent\mcp.json` *(or `profiles\<OMP_PROFILE>\agent\mcp.json`; standard JSON shape below)* | `%USERPROFILE%\.omp\agent\AGENTS.md` |
 | **Pi** | `%PI_CODING_AGENT_DIR%\mcp.json` *(default `%USERPROFILE%\.pi\agent\mcp.json`; standard JSON shape below)* | `%PI_CODING_AGENT_DIR%\AGENTS.md` |
 
-Standard JSON clients (`Antigravity`, `Claude Code`, `Claude Desktop`, `Cursor`, `Windsurf`, `Oh-My-Pi`, `Pi`; add `"--root", "C:\\my\\repo"` to `args` to fence built-ins):
+Standard JSON clients (`Antigravity`, `Claude Code`, `Claude Desktop`, `Cursor`, `Devin`, `Windsurf`, `Oh-My-Pi`, `Pi`; add `"--root", "C:\\my\\repo"` to `args` to fence built-ins):
 
 ```json
 {

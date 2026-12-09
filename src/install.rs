@@ -3475,6 +3475,42 @@ mod tests {
     }
 
     #[test]
+    fn devin_install_only_writes_shared_user_mcp_config_and_uninstall_keeps_siblings() {
+        let (base, homes) = temp_homes("devin");
+        let exe = std::env::current_exe().unwrap();
+        #[cfg(windows)]
+        let devin_dir = homes.appdata.join("devin");
+        #[cfg(not(windows))]
+        let devin_dir = homes.xdg_config.join("devin");
+        fs::create_dir_all(&devin_dir).unwrap();
+        let devin_cfg = devin_dir.join("mcp_config.json");
+        fs::write(
+            &devin_cfg,
+            r#"{"mcpServers":{"rea":{"command":"node.exe","args":["rea.mjs","mcp"],"env":{"K":"V"}}}}"#,
+        )
+        .unwrap();
+
+        let only = ["devin".to_string()];
+        let out = run_install_filtered(&homes, &exe, false, None, false, false, Some(&only)).unwrap();
+        assert!(out.contains("Devin") && out.contains("mcp_config.json"), "out: {out}");
+        let val: Value = serde_json::from_str(&fs::read_to_string(&devin_cfg).unwrap()).unwrap();
+        let fastsh = val["mcpServers"]["fastsh"].as_object().unwrap();
+        assert!(fastsh["command"].as_str().unwrap().ends_with("fastsh.exe"));
+        assert_eq!(fastsh["args"], json!(["mcp"]));
+        assert!(!fastsh.contains_key("type"));
+        assert_eq!(val["mcpServers"]["rea"]["env"]["K"], "V");
+        assert!(detect_targets(&homes)
+            .iter()
+            .any(|t| t.id == "devin" && t.detected && is_target_configured(t)));
+
+        run_uninstall_with_paths(&homes, false).unwrap();
+        let after: Value = serde_json::from_str(&fs::read_to_string(&devin_cfg).unwrap()).unwrap();
+        assert!(after["mcpServers"].get("fastsh").is_none());
+        assert_eq!(after["mcpServers"]["rea"]["command"], "node.exe");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn handles_utf8_bom_subkeys_codex_multiline_and_rule_cleanup() {
         let (base, homes) = temp_homes("bom_subkeys");
 
