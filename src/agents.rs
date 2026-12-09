@@ -143,8 +143,17 @@ pub struct AgentSpec {
 const MCP_SERVERS_PATH: &[&str] = &["mcpServers"];
 const MCP_NESTED_SERVERS_PATH: &[&str] = &["mcp", "servers"];
 
-/// Canonical registry of all 14 supported coding agents.
-/// Ordering matters: `claude-code` MUST precede `claude-desktop`, and `oh-my-pi` MUST precede `pi`.
+/// Devin's user-level MCP file: `%APPDATA%\devin\mcp_config.json` on Windows,
+/// `~/.config/devin/mcp_config.json` elsewhere.
+const DEVIN_BASE: HomeBase = if cfg!(windows) {
+    HomeBase::AppData
+} else {
+    HomeBase::XdgConfig
+};
+
+/// Canonical registry of all 15 supported coding agents.
+/// Ordering matters: `claude-code` MUST precede `claude-desktop`, `devin` MUST precede `windsurf`,
+/// and `oh-my-pi` MUST precede `pi`.
 pub const AGENTS: &[AgentSpec] = &[
     // 1. Antigravity
     AgentSpec {
@@ -299,7 +308,32 @@ pub const AGENTS: &[AgentSpec] = &[
         rules: &[],
         hook: None,
     },
-    // 5. Windsurf
+    // 5. Devin (Devin Desktop and Devin - Next share the Devin CLI user-level MCP file).
+    //    Ordered before Windsurf: Devin Desktop is built on Windsurf, so its own markers win.
+    AgentSpec {
+        id: "devin",
+        display_name: "Devin",
+        default_preset: None,
+        client_matchers: &[ClientMatcher::Contains("devin")],
+        runtime_env_rules: &[RuntimeEnvRule::RuntimePrefix("DEVIN_")],
+        config: AgentConfigSpec {
+            label: "Devin",
+            base: DEVIN_BASE,
+            rel_dir: &["devin"],
+            detect_rel_dir: None,
+            file_name: "mcp_config.json",
+            preferred_alt_file_name: None,
+            detect_mode: DetectMode::FileOrDir,
+            kind: ConfigKindSpec::JsonServers {
+                path: MCP_SERVERS_PATH,
+                shape: JsonServerShape::Standard,
+                ensure_schema_version: None,
+            },
+        },
+        rules: &[],
+        hook: None,
+    },
+    // 6. Windsurf
     AgentSpec {
         id: "windsurf",
         display_name: "Windsurf",
@@ -329,7 +363,7 @@ pub const AGENTS: &[AgentSpec] = &[
         rules: &[],
         hook: None,
     },
-    // 6. Codex CLI
+    // 7. Codex CLI
     AgentSpec {
         id: "codex",
         display_name: "Codex CLI",
@@ -349,7 +383,7 @@ pub const AGENTS: &[AgentSpec] = &[
         rules: &[],
         hook: None,
     },
-    // 7. ZCode
+    // 8. ZCode
     AgentSpec {
         id: "zcode",
         display_name: "ZCode",
@@ -384,7 +418,7 @@ pub const AGENTS: &[AgentSpec] = &[
             rel_path: &[".zcode", "cli", "config.json"],
         }),
     },
-    // 8. DSH
+    // 9. DSH
     AgentSpec {
         id: "dsh",
         display_name: "DSH",
@@ -419,7 +453,7 @@ pub const AGENTS: &[AgentSpec] = &[
             rel_path: &[".dsh", "profiles"],
         }),
     },
-    // 9. Grok
+    // 10. Grok
     AgentSpec {
         id: "grok",
         display_name: "Grok",
@@ -446,7 +480,7 @@ pub const AGENTS: &[AgentSpec] = &[
         }],
         hook: None,
     },
-    // 10. Hermes
+    // 11. Hermes
     AgentSpec {
         id: "hermes",
         display_name: "Hermes",
@@ -475,7 +509,7 @@ pub const AGENTS: &[AgentSpec] = &[
         }],
         hook: None,
     },
-    // 11. OpenCode
+    // 12. OpenCode
     AgentSpec {
         id: "opencode",
         display_name: "OpenCode",
@@ -506,7 +540,7 @@ pub const AGENTS: &[AgentSpec] = &[
         }],
         hook: None,
     },
-    // 12. Muse
+    // 13. Muse
     AgentSpec {
         id: "muse",
         display_name: "Muse",
@@ -535,7 +569,7 @@ pub const AGENTS: &[AgentSpec] = &[
         rules: &[],
         hook: None,
     },
-    // 13. Oh-My-Pi (ordered before pi)
+    // 14. Oh-My-Pi (ordered before pi)
     AgentSpec {
         id: "oh-my-pi",
         display_name: "Oh-My-Pi",
@@ -574,7 +608,7 @@ pub const AGENTS: &[AgentSpec] = &[
             rel_path: &["extensions", "fastsh-guard.ts"],
         }),
     },
-    // 14. Pi
+    // 15. Pi
     AgentSpec {
         id: "pi",
         display_name: "Pi",
@@ -746,8 +780,8 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn registry_has_14_unique_agents_in_canonical_order() {
-        assert_eq!(AGENTS.len(), 14);
+    fn registry_has_15_unique_agents_in_canonical_order() {
+        assert_eq!(AGENTS.len(), 15);
         let ids: Vec<&str> = AGENTS.iter().map(|a| a.id).collect();
         assert_eq!(
             ids,
@@ -756,6 +790,7 @@ mod tests {
                 "claude-code",
                 "claude-desktop",
                 "cursor",
+                "devin",
                 "windsurf",
                 "codex",
                 "zcode",
@@ -770,10 +805,10 @@ mod tests {
         );
 
         let unique_ids: HashSet<&str> = ids.iter().copied().collect();
-        assert_eq!(unique_ids.len(), 14);
+        assert_eq!(unique_ids.len(), 15);
 
         let unique_names: HashSet<&str> = AGENTS.iter().map(|a| a.display_name).collect();
-        assert_eq!(unique_names.len(), 14);
+        assert_eq!(unique_names.len(), 15);
     }
 
     #[test]
@@ -882,6 +917,25 @@ mod tests {
         assert_eq!(normalize_client("oh-my-pi"), "oh-my-pi");
         assert_eq!(normalize_client("omp-cli"), "oh-my-pi");
         assert_eq!(normalize_client("unknown-host"), "other");
+        assert_eq!(normalize_client("devin"), "devin");
+        assert_eq!(normalize_client("Devin - Next"), "devin");
+        assert_eq!(display_name("devin"), "Devin");
+        // Devin Desktop is built on Windsurf: its runtime markers win over Windsurf/Codeium ones.
+        assert_eq!(
+            resolve_mcp_client_with_env(
+                "",
+                vec![
+                    ("DEVIN_SESSION_ID".to_string(), "s1".to_string()),
+                    ("WINDSURF_SESSION_ID".to_string(), "w1".to_string()),
+                ],
+            ),
+            "devin"
+        );
+        // Static Devin settings (`DEVIN_MODEL`) are not runtime markers.
+        assert_eq!(
+            resolve_mcp_client_with_env("", vec![("DEVIN_MODEL".to_string(), "opus".to_string())]),
+            "other"
+        );
 
         assert_eq!(display_name("cli"), "CLI");
         assert_eq!(display_name("codex"), "Codex CLI");

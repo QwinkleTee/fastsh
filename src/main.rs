@@ -90,6 +90,9 @@ enum Commands {
         /// Skip installing PreToolUse enforcement hooks when using --with-rules
         #[arg(long)]
         no_hooks: bool,
+        /// Only configure these agents (comma-separated ids, e.g. claude-code,zcode)
+        #[arg(long, value_delimiter = ',')]
+        only: Option<Vec<String>>,
     },
     /// Remove fastsh from detected AI coding agent configs
     Uninstall {
@@ -755,7 +758,8 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             root,
             with_rules,
             no_hooks,
-        } => match install::run_install_opts(dry_run, root.as_deref(), with_rules, no_hooks) {
+            only,
+        } => match install::run_install_opts(dry_run, root.as_deref(), with_rules, no_hooks, only.as_deref()) {
             Ok(msg) => println!("{msg}"),
             Err(e) => {
                 eprintln!("install error: {e}");
