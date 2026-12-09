@@ -700,7 +700,7 @@ static BUILTIN_REGISTRY: &[BuiltinSpec] = &[
     BuiltinSpec::full("du", Some(|c, _, _| Some(Rc::new(DuCommand { ctx: c.clone() }))), d_du, DirectTier::Fast, false, false),
     BuiltinSpec::full("basename", Some(|c, _, _| Some(Rc::new(PathUtilCommand { ctx: c.clone(), kind: PathUtilKind::Basename }))), d_path_util, DirectTier::Instant, false, false),
     BuiltinSpec::full("dirname", Some(|c, _, _| Some(Rc::new(PathUtilCommand { ctx: c.clone(), kind: PathUtilKind::Dirname }))), d_path_util, DirectTier::Instant, false, false),
-    BuiltinSpec::full("realpath", Some(|c, _, _| Some(Rc::new(PathUtilCommand { ctx: c.clone(), kind: PathUtilKind::Realpath }))), d_path_util, DirectTier::Instant, false, false),
+    BuiltinSpec::full("realpath", Some(|c, _, _| Some(Rc::new(PathUtilCommand { ctx: c.clone(), kind: PathUtilKind::Realpath }))), d_path_util, DirectTier::Fast, false, false),
     BuiltinSpec::full("touch", Some(|c, _, _| Some(Rc::new(TouchCommand { ctx: c.clone() }))), d_touch, DirectTier::None, false, false),
     BuiltinSpec::full("printf", Some(|c, _, _| Some(Rc::new(PrintfCommand { stats: c.stats.clone() }))), d_printf, DirectTier::Fast, false, false),
     BuiltinSpec::full("which", Some(|c, _, _| Some(Rc::new(WhichCommand { stats: c.stats.clone() }))), d_which, DirectTier::None, false, false),
@@ -1614,12 +1614,61 @@ fn quick_error_output(start: Instant, msg: &str, exit_code: i32) -> RunOutput {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Counts commands claimed by `try_direct_builtin`. Thread-local because
+    /// `#[tokio::test]` defaults to a current-thread runtime, so the test body
+    /// and the dispatch run on the same thread while parallel tests stay isolated.
+    static DIRECT_BUILTIN_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn direct_builtin_hits() -> usize {
+    DIRECT_BUILTIN_HITS.with(|hits| hits.get())
+}
+
+#[cfg(test)]
+pub(super) fn reset_direct_builtin_hits() {
+    DIRECT_BUILTIN_HITS.with(|hits| hits.set(0));
+}
+
+/// Assembles a `RunOutput` from the shared stats, matching the deno path's
+/// field population exactly.
+fn direct_run_output(
+    start: Instant,
+    exit_code: i32,
+    stdout: String,
+    stderr: String,
+    stats: &ExecStats,
+) -> RunOutput {
+    let elapsed = start.elapsed();
+    RunOutput {
+        stdout,
+        stderr,
+        exit_code,
+        elapsed_ms: elapsed.as_millis(),
+        elapsed_us: elapsed.as_micros(),
+        used_builtin: stats.used_builtin.load(Ordering::Relaxed),
+        used_external: stats.used_external.load(Ordering::Relaxed),
+        reaped_helpers: stats.reaped_helpers.load(Ordering::Relaxed),
+        timed_out: stats.timed_out.load(Ordering::Relaxed),
+        web_tag: stats.web_tag.lock().ok().and_then(|g| g.clone()),
+        hint: stats.hint.lock().ok().and_then(|g| g.clone()),
+        source_ref: stats.source_ref.lock().ok().and_then(|g| g.clone()),
+        web_raw_bytes: stats.web_raw_bytes.load(Ordering::Relaxed),
+        web_hits: stats.web_hits.load(Ordering::Relaxed),
+        web_cached_hits: stats.web_cached_hits.load(Ordering::Relaxed),
+    }
+}
+
 async fn try_direct_builtin(
     list: &SequentialList,
     cwd: &Path,
     root: Option<&Path>,
     allowed_read_files: &Arc<Vec<PathBuf>>,
     start: Instant,
+    timeout_ms: Option<u64>,
+    cancel: Option<&CancelHandle>,
 ) -> anyhow::Result<Option<RunOutput>> {
     let Some((name, args)) = literal_simple_command(list) else {
         return Ok(None);
@@ -1637,10 +1686,47 @@ async fn try_direct_builtin(
     }
     let stats = Arc::new(ExecStats::default());
     stats.used_builtin.store(true, Ordering::Relaxed);
+    #[cfg(test)]
+    DIRECT_BUILTIN_HITS.with(|hits| hits.set(hits.get() + 1));
+
+    // A cancel that arrived before dispatch must short-circuit, exactly like
+    // the deno path's cancel branch (124, not a timeout).
+    if cancel.is_some_and(CancelHandle::is_cancelled) {
+        return Ok(Some(direct_run_output(
+            start,
+            124,
+            String::new(),
+            String::new(),
+            &stats,
+        )));
+    }
+
+    // A zero deadline is deterministic: no thread is spawned and the result is
+    // a timeout for both tiers (pre-cancel above still wins with timed_out=false).
+    if timeout_ms == Some(0) {
+        stats.timed_out.store(true, Ordering::Release);
+        stats.abort_flag.store(true, Ordering::Release);
+        return Ok(Some(direct_run_output(
+            start,
+            124,
+            String::new(),
+            String::new(),
+            &stats,
+        )));
+    }
+
+    let watch = cancel.is_some() || timeout_ms.is_some();
+    // Only the Fast tier can be interrupted mid-flight; Instant builtins are
+    // O(1) and stay inline. Zero-cancel CLI runs create no event at all.
+    let abort_event = if spec.direct_tier == DirectTier::Fast && watch {
+        runner_win::create_manual_reset_event().ok().map(Arc::new)
+    } else {
+        None
+    };
     let ctx = ExecCtx {
         stats: stats.clone(),
         root: root.map(|p| p.to_path_buf()),
-        abort_event: None,
+        abort_event: abort_event.clone(),
         allowed_read_files: Arc::clone(allowed_read_files),
     };
     let (exit_code, stdout, stderr, used_external) = if spec.direct_tier == DirectTier::Instant {
@@ -1649,11 +1735,58 @@ async fn try_direct_builtin(
         let cwd_owned = cwd.to_path_buf();
         let lower_owned = lower.clone();
         let ctx_owned = ctx.clone();
-        tokio::task::spawn_blocking(move || {
+        let mut handle = tokio::task::spawn_blocking(move || {
             dispatch_subcommand(&lower_owned, &args, &cwd_owned, &HashMap::new(), &ctx_owned, None)
-        })
-        .await
-        .map_err(|e| anyhow::anyhow!("direct builtin task failed: {e}"))?
+        });
+        if !watch {
+            handle
+                .await
+                .map_err(|e| anyhow::anyhow!("direct builtin task failed: {e}"))?
+        } else {
+            enum RaceOutcome {
+                Done(Result<(i32, String, String, bool), tokio::task::JoinError>),
+                Cancelled,
+                TimedOut,
+            }
+            let cancel_fut = async {
+                match cancel {
+                    Some(c) => c.cancelled().await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            let timeout_fut = async {
+                match timeout_ms {
+                    Some(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            let outcome = tokio::select! {
+                res = &mut handle => RaceOutcome::Done(res),
+                _ = cancel_fut => RaceOutcome::Cancelled,
+                _ = timeout_fut => RaceOutcome::TimedOut,
+            };
+            match outcome {
+                RaceOutcome::Done(res) => res
+                    .map_err(|e| anyhow::anyhow!("direct builtin task failed: {e}"))?,
+                aborted @ (RaceOutcome::Cancelled | RaceOutcome::TimedOut) => {
+                    // Client cancel leaves `timed_out` false; deadline expiry
+                    // sets both, matching the deno path's two branches.
+                    let is_timeout = matches!(aborted, RaceOutcome::TimedOut);
+                    if is_timeout {
+                        stats.timed_out.store(true, Ordering::Release);
+                    }
+                    stats.abort_flag.store(true, Ordering::Release);
+                    if let Some(ref ev) = abort_event {
+                        runner_win::signal_event(ev);
+                    }
+                    match tokio::time::timeout(Duration::from_millis(120), &mut handle).await {
+                        Ok(Ok((_, out, err, used_ext))) => (124, out, err, used_ext),
+                        Ok(Err(join_err)) => return Err(join_err.into()),
+                        Err(_elapsed) => (124, String::new(), String::new(), false),
+                    }
+                }
+            }
+        }
     };
     if used_external {
         stats.used_external.store(true, Ordering::Relaxed);
@@ -1663,25 +1796,22 @@ async fn try_direct_builtin(
     } else {
         exit_code
     };
-    let elapsed = start.elapsed();
-    Ok(Some(RunOutput {
-        stdout,
-        stderr,
-        exit_code,
-        used_builtin: true,
-        timed_out: false,
-        elapsed_ms: elapsed.as_millis(),
-        elapsed_us: elapsed.as_micros(),
-        used_external: stats.used_external.load(Ordering::Relaxed),
-        reaped_helpers: stats.reaped_helpers.load(Ordering::Relaxed),
-        web_tag: stats.web_tag.lock().ok().and_then(|g| g.clone()),
-        hint: stats.hint.lock().ok().and_then(|g| g.clone()),
-        source_ref: stats.source_ref.lock().ok().and_then(|g| g.clone()),
-        web_raw_bytes: stats.web_raw_bytes.load(Ordering::Relaxed),
-        web_hits: stats.web_hits.load(Ordering::Relaxed),
-        web_cached_hits: stats.web_cached_hits.load(Ordering::Relaxed),
-    }))
+    let exit_code = if stats.timed_out.load(Ordering::Relaxed)
+        || stats.abort_flag.load(Ordering::Relaxed)
+    {
+        124
+    } else {
+        exit_code
+    };
+    Ok(Some(direct_run_output(
+        start, exit_code, stdout, stderr, &stats,
+    )))
 }
+
+/// Upper bound for caller-supplied timeouts: one year, safely below Windows
+/// `Instant` overflow, Tokio's ~2.17-year timer-wheel cap, and the deno path's
+/// `ms + 200` arithmetic.
+const MAX_TIMEOUT_MS: u64 = 365 * 24 * 60 * 60 * 1_000;
 
 pub(super) async fn run_command_with_root_env_and_files_cancel(
     cmd: &str,
@@ -1692,6 +1822,7 @@ pub(super) async fn run_command_with_root_env_and_files_cancel(
     allowed_read_files: Vec<PathBuf>,
     cancel: Option<CancelHandle>,
 ) -> anyhow::Result<RunOutput> {
+    let timeout_ms = timeout_ms.map(|ms| ms.min(MAX_TIMEOUT_MS));
     let start = Instant::now();
     let root_owned = root
         .map(|r| canonicalize_clean(r).map_err(|_| blocked_root_err()))
@@ -1735,16 +1866,15 @@ pub(super) async fn run_command_with_root_env_and_files_cancel(
         return Ok(quick_error_output(start, &msg, 1));
     }
     let allowed_read_files = Arc::new(allowed_read_files);
-    if timeout_ms.is_none()
-        && cancel.is_none()
-        && extra_env.is_none_or(|env| env.is_empty())
-    {
+    if extra_env.is_none_or(|env| env.is_empty()) {
         if let Some(out) = try_direct_builtin(
             &list,
             &resolved_cwd,
             root_owned.as_deref(),
             &allowed_read_files,
             start,
+            timeout_ms,
+            cancel.as_ref(),
         )
         .await?
         {

@@ -1906,6 +1906,179 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn direct_builtin_fast_path_runs_when_cancel_handle_is_supplied() {
+        super::exec::reset_direct_builtin_hits();
+        let r = run_command_with_root_cancel("echo ok", None, None, None, Some(CancelHandle::new()))
+            .await
+            .unwrap();
+        assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
+        assert_eq!(r.stdout.trim(), "ok");
+        assert_eq!(
+            super::exec::direct_builtin_hits(),
+            1,
+            "Instant tier must use try_direct_builtin"
+        );
+
+        super::exec::reset_direct_builtin_hits();
+        let r = run_command_with_root_cancel(
+            "wc -l Cargo.toml",
+            None,
+            None,
+            None,
+            Some(CancelHandle::new()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
+        assert!(!r.stdout.trim().is_empty());
+        assert_eq!(
+            super::exec::direct_builtin_hits(),
+            1,
+            "Fast tier must use try_direct_builtin"
+        );
+    }
+
+    #[tokio::test]
+    async fn pre_cancelled_direct_builtin_returns_124_without_timeout_flag() {
+        for cmd in ["echo ok", "wc -l Cargo.toml"] {
+            let cancel = CancelHandle::new();
+            cancel.cancel();
+            super::exec::reset_direct_builtin_hits();
+            let r = run_command_with_root_cancel(cmd, None, None, None, Some(cancel))
+                .await
+                .unwrap();
+            assert_eq!(r.exit_code, 124, "{cmd}");
+            assert!(!r.timed_out, "{cmd}");
+            assert!(r.stdout.is_empty(), "{cmd}: {}", r.stdout);
+            assert!(r.stderr.is_empty(), "{cmd}: {}", r.stderr);
+            assert!(r.used_builtin, "{cmd}");
+            assert_eq!(super::exec::direct_builtin_hits(), 1, "{cmd}");
+        }
+    }
+
+    #[tokio::test]
+    async fn mid_flight_cancel_of_cooperative_fast_builtin_returns_124_not_timed_out() {
+        let cancel = CancelHandle::new();
+        let trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            trigger.cancel();
+        });
+        super::exec::reset_direct_builtin_hits();
+        let t0 = Instant::now();
+        let r = run_command_with_root_cancel(
+            "awk 'BEGIN { while (1) {} }'",
+            None,
+            None,
+            None,
+            Some(cancel),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.exit_code, 124, "stderr: {}", r.stderr);
+        assert!(!r.timed_out);
+        assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+        assert_eq!(super::exec::direct_builtin_hits(), 1);
+    }
+
+    #[tokio::test]
+    async fn timeout_of_cooperative_fast_builtin_returns_124_timed_out() {
+        super::exec::reset_direct_builtin_hits();
+        let t0 = Instant::now();
+        let r = run_command_with_root_cancel(
+            "awk 'BEGIN { while (1) {} }'",
+            None,
+            Some(50),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.exit_code, 124, "stderr: {}", r.stderr);
+        assert!(r.timed_out);
+        assert!(t0.elapsed() < Duration::from_secs(2), "{:?}", t0.elapsed());
+        assert_eq!(super::exec::direct_builtin_hits(), 1);
+    }
+
+    #[tokio::test]
+    async fn cancel_before_deadline_is_not_timed_out_but_deadline_expiry_is() {
+        // Early client cancel with a far deadline: 124, timed_out == false.
+        let cancel = CancelHandle::new();
+        let trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            trigger.cancel();
+        });
+        super::exec::reset_direct_builtin_hits();
+        let r = run_command_with_root_cancel(
+            "awk 'BEGIN { while (1) {} }'",
+            None,
+            Some(2_000),
+            None,
+            Some(cancel),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.exit_code, 124, "stderr: {}", r.stderr);
+        assert!(!r.timed_out, "client cancel must not report timed_out");
+        assert_eq!(super::exec::direct_builtin_hits(), 1);
+
+        // Deadline expiry with an un-cancelled handle: 124, timed_out == true.
+        super::exec::reset_direct_builtin_hits();
+        let r = run_command_with_root_cancel(
+            "awk 'BEGIN { while (1) {} }'",
+            None,
+            Some(50),
+            None,
+            Some(CancelHandle::new()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.exit_code, 124, "stderr: {}", r.stderr);
+        assert!(r.timed_out, "deadline expiry must report timed_out");
+        assert_eq!(super::exec::direct_builtin_hits(), 1);
+    }
+
+    #[tokio::test]
+    async fn zero_timeout_is_deterministic_for_instant_and_fast_direct_builtins() {
+        for cmd in ["echo ok", "wc -l Cargo.toml"] {
+            super::exec::reset_direct_builtin_hits();
+            let r = run_command_with_root_cancel(cmd, None, Some(0), None, None)
+                .await
+                .unwrap();
+            assert_eq!(r.exit_code, 124, "{cmd}");
+            assert!(r.timed_out, "{cmd}");
+            assert_eq!(super::exec::direct_builtin_hits(), 1, "{cmd}");
+        }
+    }
+
+    #[tokio::test]
+    async fn pre_cancelled_beats_zero_timeout_and_reports_no_timeout() {
+        let cancel = CancelHandle::new();
+        cancel.cancel();
+        super::exec::reset_direct_builtin_hits();
+        let r = run_command_with_root_cancel("echo ok", None, Some(0), None, Some(cancel))
+            .await
+            .unwrap();
+        assert_eq!(r.exit_code, 124);
+        assert!(!r.timed_out);
+        assert_eq!(super::exec::direct_builtin_hits(), 1);
+    }
+
+    #[tokio::test]
+    async fn max_timeout_does_not_panic_or_block_instant_and_fast_direct_builtins() {
+        for cmd in ["echo ok", "wc -l Cargo.toml"] {
+            super::exec::reset_direct_builtin_hits();
+            let r = run_command_with_root_cancel(cmd, None, Some(u64::MAX), None, None)
+                .await
+                .unwrap();
+            assert_eq!(r.exit_code, 0, "{cmd}: {}", r.stderr);
+            assert!(!r.timed_out, "{cmd}");
+            assert_eq!(super::exec::direct_builtin_hits(), 1, "{cmd}");
+        }
+    }
+
+    #[tokio::test]
     async fn env_preserves_piped_stdin_and_dispatches_all_builtins_in_process() {
         let base = std::env::temp_dir().join(format!("fastsh_env_pipe_dispatch_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
