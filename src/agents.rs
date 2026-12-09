@@ -15,6 +15,10 @@ pub enum HomeBase {
     XdgConfig,
     HermesHome,
     CodexHome,
+    /// Directory holding Claude Code's `.claude.json`: `CLAUDE_CONFIG_DIR` if set, else the user profile.
+    ClaudeJsonDir,
+    /// Claude Code config directory (`rules/`, `settings.json`): `CLAUDE_CONFIG_DIR` if set, else `~/.claude`.
+    ClaudeConfigDir,
     PiAgentHome,
     OmpAgentHome,
 }
@@ -234,7 +238,7 @@ pub const AGENTS: &[AgentSpec] = &[
         ],
         config: AgentConfigSpec {
             label: "Claude Code",
-            base: HomeBase::UserProfile,
+            base: HomeBase::ClaudeJsonDir,
             rel_dir: &[],
             detect_rel_dir: None,
             file_name: ".claude.json",
@@ -247,8 +251,8 @@ pub const AGENTS: &[AgentSpec] = &[
             },
         },
         rules: &[AgentRuleSpec {
-            base: HomeBase::UserProfile,
-            rel_path: &[".claude", "rules", "fastsh.md"],
+            base: HomeBase::ClaudeConfigDir,
+            rel_path: &["rules", "fastsh.md"],
             format: RuleFormat::OwnedFile {
                 always_on_frontmatter: false,
                 mcp_prefixed: false,
@@ -257,8 +261,8 @@ pub const AGENTS: &[AgentSpec] = &[
         }],
         hook: Some(AgentHookSpec {
             kind: AgentHookKind::JsonClaudeCode,
-            base: HomeBase::UserProfile,
-            rel_path: &[".claude", "settings.json"],
+            base: HomeBase::ClaudeConfigDir,
+            rel_path: &["settings.json"],
         }),
     },
     // 3. Claude Desktop

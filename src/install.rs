@@ -39,6 +39,10 @@ pub struct HomePaths {
     pub hermes_home: PathBuf,
     /// Codex CLI directory: `CODEX_HOME` (with `~` expansion), else `%USERPROFILE%\.codex`.
     pub codex_home: PathBuf,
+    /// Directory holding Claude Code's `.claude.json`: `CLAUDE_CONFIG_DIR` (with `~` expansion), else `%USERPROFILE%`.
+    pub claude_json_dir: PathBuf,
+    /// Claude Code config directory for `rules\` and `settings.json`: `CLAUDE_CONFIG_DIR`, else `%USERPROFILE%\.claude`.
+    pub claude_config_dir: PathBuf,
     /// Pi agent directory: `PI_CODING_AGENT_DIR` (with `~` expansion), else `%USERPROFILE%\.pi\agent`.
     pub pi_agent_home: PathBuf,
     /// Oh-My-Pi agent directory: `PI_CONFIG_DIR` (default `.omp`) + optional `OMP_PROFILE` -> `.../agent`.
@@ -215,6 +219,17 @@ fn resolve_codex_home(user_profile: &Path, codex_home_env: Option<&str>) -> Path
         .unwrap_or_else(|| user_profile.join(".codex"))
 }
 
+/// Returns `(claude_json_dir, claude_config_dir)`.
+///
+/// Claude Code keeps `.claude.json` in the user profile and `rules\` / `settings.json`
+/// in `~\.claude` by default. When `CLAUDE_CONFIG_DIR` is set, all of them live in that directory.
+fn resolve_claude_dirs(user_profile: &Path, claude_config_dir_env: Option<&str>) -> (PathBuf, PathBuf) {
+    match claude_config_dir_env.and_then(|v| expand_tilde_env(v, user_profile)) {
+        Some(dir) => (dir.clone(), dir),
+        None => (user_profile.to_path_buf(), user_profile.join(".claude")),
+    }
+}
+
 fn expand_tilde_env(raw: &str, user_profile: &Path) -> Option<PathBuf> {
     let t = raw.trim();
     if t.is_empty() {
@@ -264,6 +279,9 @@ impl HomePaths {
             });
         let codex_home_env = std::env::var("CODEX_HOME").ok();
         let codex_home = resolve_codex_home(&user_profile, codex_home_env.as_deref());
+        let claude_config_dir_env = std::env::var("CLAUDE_CONFIG_DIR").ok();
+        let (claude_json_dir, claude_config_dir) =
+            resolve_claude_dirs(&user_profile, claude_config_dir_env.as_deref());
         let pi_agent_home = std::env::var("PI_CODING_AGENT_DIR")
             .ok()
             .and_then(|v| expand_tilde_env(&v, &user_profile))
@@ -285,6 +303,8 @@ impl HomePaths {
             xdg_config,
             hermes_home,
             codex_home,
+            claude_json_dir,
+            claude_config_dir,
             pi_agent_home,
             omp_agent_home,
             dsh_profile,
@@ -298,6 +318,8 @@ impl HomePaths {
             HomeBase::XdgConfig => &self.xdg_config,
             HomeBase::HermesHome => &self.hermes_home,
             HomeBase::CodexHome => &self.codex_home,
+            HomeBase::ClaudeJsonDir => &self.claude_json_dir,
+            HomeBase::ClaudeConfigDir => &self.claude_config_dir,
             HomeBase::PiAgentHome => &self.pi_agent_home,
             HomeBase::OmpAgentHome => &self.omp_agent_home,
         }
@@ -3711,6 +3733,8 @@ mod tests {
             HomePaths {
                 xdg_config: up.join(".config"),
                 codex_home: up.join(".codex"),
+                claude_json_dir: up.clone(),
+                claude_config_dir: up.join(".claude"),
                 user_profile: up,
                 appdata: app,
                 local_appdata: loc.clone(),
@@ -5235,6 +5259,62 @@ model:
             resolve_codex_home(up, Some(r"D:\codex-home")),
             PathBuf::from(r"D:\codex-home")
         );
+    }
+
+    #[test]
+    fn resolve_claude_dirs_uses_claude_config_dir_or_defaults() {
+        let up = Path::new(r"C:\Users\tester");
+        let default = (up.to_path_buf(), up.join(".claude"));
+        assert_eq!(resolve_claude_dirs(up, None), default);
+        assert_eq!(resolve_claude_dirs(up, Some("")), default);
+        assert_eq!(resolve_claude_dirs(up, Some("   ")), default);
+        assert_eq!(
+            resolve_claude_dirs(up, Some("~/claude-alt")),
+            (up.join("claude-alt"), up.join("claude-alt"))
+        );
+        assert_eq!(
+            resolve_claude_dirs(up, Some(r"E:\claude-cfg")),
+            (PathBuf::from(r"E:\claude-cfg"), PathBuf::from(r"E:\claude-cfg"))
+        );
+    }
+
+    #[test]
+    fn claude_config_dir_install_writes_config_rules_and_hook_into_custom_dir() {
+        let (base, mut homes) = temp_homes("claude_config_dir");
+        let custom = base.join("custom_claude");
+        fs::create_dir_all(&custom).unwrap();
+        homes.claude_json_dir = custom.clone();
+        homes.claude_config_dir = custom.clone();
+
+        let claude_json = custom.join(".claude.json");
+        fs::write(&claude_json, r#"{"numStartups":7}"#).unwrap();
+
+        let exe = std::env::current_exe().unwrap();
+        let out = run_install_with_opts(&homes, &exe, false, None, true, false).unwrap();
+        assert!(out.contains("Claude Code"), "{out}");
+
+        let cj: Value = serde_json::from_str(strip_bom(&fs::read_to_string(&claude_json).unwrap())).unwrap();
+        assert_eq!(cj["numStartups"], 7);
+        assert!(cj["mcpServers"]["fastsh"].is_object());
+
+        let rule = custom.join("rules").join("fastsh.md");
+        let settings = custom.join("settings.json");
+        assert!(rule.is_file());
+        assert!(fs::read_to_string(&settings).unwrap().contains("hook claude-code"));
+
+        // Nothing may land in the default locations.
+        assert!(!homes.user_profile.join(".claude.json").exists());
+        assert!(!homes.user_profile.join(".claude").exists());
+
+        let uout = run_uninstall_with_paths(&homes, false).unwrap();
+        assert!(uout.contains("removed"), "{uout}");
+        assert!(!rule.exists());
+        assert!(!fs::read_to_string(&settings).unwrap().contains("hook claude-code"));
+        let cj_after: Value =
+            serde_json::from_str(strip_bom(&fs::read_to_string(&claude_json).unwrap())).unwrap();
+        assert!(cj_after["mcpServers"].get("fastsh").is_none());
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
