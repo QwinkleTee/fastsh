@@ -679,11 +679,35 @@ pub fn preprocess_command(cmd: &str) -> String {
                     }
                 }
 
+                // Inside double quotes POSIX only lets a backslash escape `$`, `` ` ``, `"`,
+                // `\` and newline. deno_task_shell also eats it before `(`, `)`, `~` and `'`,
+                // and keeps `\\` as two characters. Spell those literal backslashes as
+                // `"'\'"` (close the double quote, a single-quoted backslash, reopen) so
+                // `rg "f\(x"` and `"a\\b"` mean what they mean in bash.
                 if cur == b'\\' && i + 1 < bytes.len() {
+                    match bytes[i + 1] {
+                        b'\\' => {
+                            out.push_str("\"'\\'\"");
+                            i += 2;
+                            continue;
+                        }
+                        b'(' | b')' | b'~' | b'\'' => {
+                            out.push_str("\"'\\'\"");
+                            i += 1;
+                            continue;
+                        }
+                        _ => {}
+                    }
                     let next_ch = cmd[i + 1..].chars().next().unwrap();
                     out.push('\\');
                     out.push(next_ch);
                     i += 1 + next_ch.len_utf8();
+                    continue;
+                }
+                // `~` is literal inside double quotes; deno_task_shell would expand it.
+                if cur == b'~' {
+                    out.push_str("\\~");
+                    i += 1;
                     continue;
                 }
 
@@ -1572,6 +1596,9 @@ pub(super) struct AstWalkInfo {
     pub sim_cwd: Option<PathBuf>,
     pub subst_depth: usize,
     pub extra_env_upper: HashSet<String>,
+    /// Bash-only command words seen (`declare`, `source`, unsupported `set` options, ...):
+    /// the whole command is routed to Git Bash when any are present.
+    pub bash_words: Vec<String>,
 }
 
 fn check_redirect_within_root(
@@ -1998,6 +2025,15 @@ fn collect_command(
             }
             if let Some(first) = simple.args.first() {
                 if let Some(name) = literal_word_text(first) {
+                    if crate::compat::bash_only_command(&name) {
+                        info.bash_words.push(name.clone());
+                    } else if name == "set" {
+                        let rest: Option<Vec<String>> =
+                            simple.args.iter().skip(1).map(literal_word_text).collect();
+                        if !rest.as_deref().is_some_and(crate::compat::set_args_supported) {
+                            info.bash_words.push("set options".to_string());
+                        }
+                    }
                     if is_builtin_name(&name) {
                         let lower = name.to_ascii_lowercase();
                         if is_control_flow_builtin(&lower, root.is_some()) {

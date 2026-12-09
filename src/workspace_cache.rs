@@ -1292,6 +1292,10 @@ impl WorkspaceCache {
 
     /// Reads file bytes with metadata validation against the hot CLOCK cache.
     pub fn read_file_verified(&self, path: &Path) -> std::io::Result<Arc<Vec<u8>>> {
+        // `/dev/null` is rewritten to `NUL`; the device has no metadata, so read it as empty.
+        if path.file_name().is_some_and(|n| n.eq_ignore_ascii_case("NUL")) {
+            return Ok(Arc::new(Vec::new()));
+        }
         if !self.is_enabled() {
             return fs::read(path).map(Arc::new);
         }

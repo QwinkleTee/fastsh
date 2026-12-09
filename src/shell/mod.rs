@@ -4,7 +4,7 @@ mod fence;
 mod fs_ops;
 mod preprocess;
 pub(crate) mod search;
-mod text_ops;
+pub(crate) mod text_ops;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -26,6 +26,8 @@ pub(crate) use fs_ops::{
     arg_strings, format_path_display, read_text_inputs, stdin_is_connected,
 };
 pub use preprocess::preprocess_command;
+pub(crate) use search::search_args_supported;
+pub(crate) use text_ops::sed_script_supported;
 
 /// Cancellation handle wired to MCP `RequestContext.ct` or batch cancellation.
 #[derive(Clone, Default)]
@@ -84,10 +86,28 @@ pub struct ExecStats {
     pub web_raw_bytes: AtomicUsize,
     pub web_hits: AtomicUsize,
     pub web_cached_hits: AtomicUsize,
+    /// Delegations to real tools, e.g. `rg --json → rg.exe` or `bash (${...})`.
+    pub fallbacks: Mutex<Vec<String>>,
+    /// A built-in hit an unimplemented flag/construct and no real tool was available.
+    pub unsupported: AtomicBool,
+}
+
+impl ExecStats {
+    pub(crate) fn note_fallback(&self, note: String) {
+        if let Ok(mut g) = self.fallbacks.lock() {
+            if !g.contains(&note) {
+                g.push(note);
+            }
+        }
+    }
+
+    pub(crate) fn take_fallbacks(&self) -> Vec<String> {
+        self.fallbacks.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default()
+    }
 }
 
 /// Output of a single `run_command` execution.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct RunOutput {
     pub stdout: String,
     pub stderr: String,
@@ -104,6 +124,10 @@ pub struct RunOutput {
     pub web_raw_bytes: usize,
     pub web_hits: usize,
     pub web_cached_hits: usize,
+    /// Delegations to real tools (tier 1 same-named executable, tier 2 Git Bash).
+    pub fallbacks: Vec<String>,
+    /// A built-in could not honor a flag/construct and no real tool was available.
+    pub unsupported: bool,
 }
 
 impl RunOutput {
@@ -124,6 +148,9 @@ impl RunOutput {
             parts.push("closed 1 background helper".to_string());
         } else if self.reaped_helpers > 1 {
             parts.push(format!("closed {} background helpers", self.reaped_helpers));
+        }
+        if !self.fallbacks.is_empty() {
+            parts.push(format!("via {}", self.fallbacks.join(", ")));
         }
         if let Some(ref h) = self.hint {
             if !h.is_empty() {
@@ -918,7 +945,7 @@ mod tests {
         let cwd_str = base.to_string_lossy().into_owned();
 
         fs::write(base.join("ctx.txt"), "before\nhit_αβ\nafter\n").unwrap();
-        let rg_c = run_command("rg -C 1 hit_ ctx.txt", Some(&cwd_str), None).await.unwrap();
+        let rg_c = run_command("rg -n -C 1 hit_ ctx.txt", Some(&cwd_str), None).await.unwrap();
         assert_eq!(rg_c.exit_code, 0);
         assert!(rg_c.stdout.contains("1-before"));
         assert!(rg_c.stdout.contains("2:hit_αβ"));
@@ -926,7 +953,7 @@ mod tests {
 
         let rg_o = run_command("rg -o 'αβ' ctx.txt", Some(&cwd_str), None).await.unwrap();
         assert_eq!(rg_o.exit_code, 0);
-        assert_eq!(rg_o.stdout.trim(), "2:αβ");
+        assert_eq!(rg_o.stdout.trim(), "αβ");
 
         let fd_0 = run_command("fd -t f -0 .", Some(&cwd_str), None).await.unwrap();
         assert_eq!(fd_0.exit_code, 0);
@@ -1308,12 +1335,14 @@ mod tests {
         );
         assert_eq!(
             preprocess_command(r#"echo "foo\\" > /dev/null"#),
-            r#"echo "foo\\" > NUL"#
+            r#"echo "foo"'\'"" > NUL"#
         );
         assert_eq!(
             preprocess_command(r#"echo "foo\\"; ls /f/bar"#),
-            r#"echo "foo\\"; ls F:/bar"#
+            r#"echo "foo"'\'""; ls F:/bar"#
         );
+        let bs = run_command(r#"echo "foo\\" "a\(b\)" "c\$d""#, Some(&cwd), None).await.unwrap();
+        assert_eq!(bs.stdout.replace("\r\n", "\n"), "foo\\ a\\(b\\) c$d\n");
         let sed_out = run_command(r#"sed "/a/d" data.txt"#, Some(&cwd), None)
             .await
             .unwrap();
@@ -1390,12 +1419,15 @@ mod tests {
         fs::write(base.join("lf.txt"), "x total\nkeep\n").unwrap();
         fs::write(base.join("crlf.txt"), "x total\r\nkeep\r\n").unwrap();
         let cwd = base.to_string_lossy().into_owned();
+        // Like real rg (and unlike grep), `$` does not match before a CR unless --crlf.
+        let rg_crlf = run_command("rg -N 'total$' crlf.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(rg_crlf.exit_code, 1, "{}", rg_crlf.stdout);
         for file in ["lf.txt", "crlf.txt"] {
             for (cmd, want) in [
                 ("grep 'total$'", "x total"),
                 ("grep -v ' total$'", "keep"),
                 ("grep '^keep'", "keep"),
-                ("rg -N 'total$'", "x total"),
+                ("rg -N --crlf 'total$'", "x total"),
                 ("cat FILE | grep -v ' total$'", "keep"),
             ] {
                 let full_cmd = if cmd.contains("FILE") {
@@ -1429,15 +1461,24 @@ mod tests {
             assert_eq!(out.stdout.trim_end(), want, "{cmd}: {}", out.stderr);
         }
 
-        for cmd in ["path=src; echo $path", "pwd=C:/Windows; pwd"] {
+        // With Git Bash these run there (bash keeps `path` and `PATH` apart); without it
+        // fastsh refuses instead of clobbering the Windows variable.
+        for (cmd, bash_out, err) in [
+            ("path=src; echo $path", Some("src"), "collides with"),
+            ("pwd=C:/Windows; pwd", None, "collides with"),
+            ("echo $(q=1; echo $q)", Some("1"), "inside $(...)"),
+        ] {
             let out = run_command(cmd, None, None).await.unwrap();
-            assert_eq!(out.exit_code, 1, "{cmd}: {}", out.stdout);
-            assert!(out.stderr.contains("collides with"), "{cmd}: {}", out.stderr);
+            if out.fallbacks.is_empty() {
+                assert_eq!(out.exit_code, 1, "{cmd}: {}", out.stdout);
+                assert!(out.stderr.contains(err), "{cmd}: {}", out.stderr);
+            } else {
+                assert_eq!(out.exit_code, 0, "{cmd}: {}", out.stderr);
+                if let Some(want) = bash_out {
+                    assert_eq!(out.stdout.trim_end(), want, "{cmd}");
+                }
+            }
         }
-
-        let sub = run_command("echo $(q=1; echo $q)", None, None).await.unwrap();
-        assert_eq!(sub.exit_code, 1);
-        assert!(sub.stderr.contains("inside $(...)"), "{}", sub.stderr);
 
         let batch = run_batch(
             vec![
@@ -1462,8 +1503,12 @@ mod tests {
         )
         .await;
         let b_res = batch.results[1].as_ref().unwrap();
-        assert_eq!(b_res.exit_code, 1);
-        assert!(b_res.stderr.contains("collides with"), "{}", b_res.stderr);
+        if b_res.fallbacks.is_empty() {
+            assert_eq!(b_res.exit_code, 1);
+            assert!(b_res.stderr.contains("collides with"), "{}", b_res.stderr);
+        } else {
+            assert_eq!(b_res.stdout.trim_end(), "bad", "{}", b_res.stderr);
+        }
     }
 
     #[tokio::test]
@@ -1655,6 +1700,40 @@ mod tests {
         );
 
         workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn sed_in_place_keeps_crlf_native_and_delegated_and_loops_run_natively() {
+        let base = std::env::temp_dir().join(format!("fastsh_sed_crlf_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+        fs::write(base.join("n.txt"), b"\xef\xbb\xbfl1\r\nl2\r\nl3\r\n").unwrap();
+        fs::write(base.join("d.txt"), b"l1\r\nl2\r\n").unwrap();
+        fs::write(base.join("lf.txt"), b"l1\nl2\n").unwrap();
+
+        let r = run_command("sed -i '2d' n.txt && sed -i 's/l1/L1/' lf.txt", Some(&cwd), None).await.unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr);
+        assert_eq!(fs::read(base.join("n.txt")).unwrap(), b"\xef\xbb\xbfl1\r\nl3\r\n");
+        assert_eq!(fs::read(base.join("lf.txt")).unwrap(), b"L1\nl2\n");
+
+        // `y` is not built in: GNU sed runs, then CRLF is restored.
+        let r = run_command("sed -i 'y/l/L/' d.txt", Some(&cwd), None).await.unwrap();
+        if !r.fallbacks.is_empty() {
+            assert_eq!(fs::read(base.join("d.txt")).unwrap(), b"L1\r\nL2\r\n", "{r:?}");
+        }
+
+        let r = run_command(
+            "for f in n.txt lf.txt; do wc -l $f; done | sort; printf ' a b c\\n' | while read x y; do echo \"[$x|$y]\"; done",
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr);
+        assert!(r.fallbacks.iter().all(|f| !f.contains("bash (")), "{:?}", r.fallbacks);
+        assert_eq!(r.stdout.replace("\r\n", "\n"), "2 lf.txt\n2 n.txt\n[a|b c]\n");
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -2159,8 +2238,8 @@ mod tests {
         let head3 = run_command("head -3 lines.txt", Some(&cwd), None).await.unwrap();
         assert_eq!(head3.stdout.replace("\r\n", "\n"), "1\n2\n3\n");
 
-        // rg --color and --color=never without consuming pattern
-        let rg_c1 = run_command("rg --color '^5$' lines.txt", Some(&cwd), None)
+        // rg --color VALUE / --color=never keep the pattern (bare `--color` takes a value, like real rg)
+        let rg_c1 = run_command("rg --color never '^5$' lines.txt", Some(&cwd), None)
             .await
             .unwrap();
         assert_eq!(rg_c1.exit_code, 0, "stderr: {}", rg_c1.stderr);
@@ -2204,7 +2283,7 @@ mod tests {
             preprocess_command(r#"ls "\\server\share\\""#),
             r#"ls "//server/share/""#
         );
-        assert_eq!(preprocess_command(r#"echo "\\""#), r#"echo "\\""#);
+        assert_eq!(preprocess_command(r#"echo "\\""#), r#"echo ""'\'"""#);
         assert_eq!(preprocess_command(r#"cat \\?\C:\foo"#), r#"cat \\?\C:\foo"#);
         assert_eq!(preprocess_command("sed /a/d file.txt"), "sed /a/d file.txt");
         assert_eq!(
@@ -2357,7 +2436,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(r_rg.exit_code, 0, "stderr: {}", r_rg.stderr);
-        assert_eq!(r_rg.stdout.trim(), "1:hello");
+        assert_eq!(r_rg.stdout.trim(), "hello");
         assert!(!r_rg.used_external);
         assert!(r_rg.used_builtin);
 
@@ -2831,13 +2910,13 @@ mod tests {
         assert!(!r_fd_pat.stdout.contains("lib.rs"));
 
         // 4. Warm `rg` with SIMD fast-reject still matches `^hello$` on CRLF files and skips non-matching cached files
-        let r_rg1 = run_command("rg -n \"^hello$\" apps/src", Some(&cwd), None)
+        let r_rg1 = run_command("rg -n --crlf \"^hello$\" apps/src", Some(&cwd), None)
             .await
             .unwrap();
         assert_eq!(r_rg1.exit_code, 0, "stderr: {}", r_rg1.stderr);
         assert!(r_rg1.stdout.contains("2:hello"), "{}", r_rg1.stdout);
 
-        let r_rg2 = run_command("rg -n \"^hello$\" apps/src", Some(&cwd), None)
+        let r_rg2 = run_command("rg -n --crlf \"^hello$\" apps/src", Some(&cwd), None)
             .await
             .unwrap();
         assert_eq!(r_rg2.exit_code, 0, "stderr: {}", r_rg2.stderr);

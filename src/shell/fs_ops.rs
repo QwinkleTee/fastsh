@@ -46,6 +46,18 @@ pub(crate) fn arg_strings(args: &[OsString]) -> Vec<String> {
         .collect()
 }
 
+/// POSIX-style text for an I/O error, as coreutils and grep print it.
+pub(crate) fn posix_io_error(e: &std::io::Error) -> String {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => "No such file or directory".to_string(),
+        std::io::ErrorKind::PermissionDenied => "Permission denied".to_string(),
+        std::io::ErrorKind::AlreadyExists => "File exists".to_string(),
+        _ if e.raw_os_error() == Some(3) => "No such file or directory".to_string(),
+        _ if e.raw_os_error() == Some(267) => "Not a directory".to_string(),
+        _ => e.to_string(),
+    }
+}
+
 pub(crate) fn format_path_display(base: &Path, path: &Path) -> String {
     if let Ok(rel) = path.strip_prefix(base) {
         let s = rel.to_string_lossy().replace('\\', "/");
@@ -118,7 +130,7 @@ pub(crate) fn read_text_inputs(
             match workspace_cache::global().read_file_verified(&full) {
                 Ok(b) => b,
                 Err(e) => {
-                    let _ = stderr.write_line(&format!("{cmd_name}: {f}: {e}"));
+                    let _ = stderr.write_line(&format!("{cmd_name}: {f}: {}", posix_io_error(&e)));
                     return Err(2);
                 }
             }
@@ -146,7 +158,7 @@ const LS_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("sort_size", Some('S'), None),
     FlagSpec::flag("sort_time", Some('t'), None),
     FlagSpec::flag("dir_only", Some('d'), Some("directory")),
-    FlagSpec::flag("classify", Some('F'), Some("classify")),
+    FlagSpec::flag("slash", Some('p'), None),
 ];
 
 pub(super) struct LsCommand {
@@ -197,6 +209,7 @@ struct LsOpts {
     sort_size: bool,
     sort_time: bool,
     dir_only: bool,
+    slash: bool,
 }
 
 pub(super) fn run_ls_sync(
@@ -216,6 +229,7 @@ pub(super) fn run_ls_sync(
         sort_size: parsed.has("sort_size"),
         sort_time: parsed.has("sort_time"),
         dir_only: parsed.has("dir_only"),
+        slash: parsed.has("slash"),
     };
     let mut targets = parsed.into_positionals();
     if targets.is_empty() {
@@ -234,7 +248,7 @@ pub(super) fn run_ls_sync(
             Ok(p) => p,
             Err(msg) => {
                 err.push_str(&format!("{msg}\n"));
-                exit_code = 1;
+                exit_code = 2;
                 continue;
             }
         };
@@ -243,15 +257,17 @@ pub(super) fn run_ls_sync(
                 if opts.dir_only || !meta.is_dir() {
                     files.push((t.clone(), resolved, meta));
                 } else {
-                    dirs.push((t.clone(), resolved));
+                    dirs.push((t.clone(), resolved, meta));
                 }
             }
             Err(e) => {
-                err.push_str(&format!("ls: cannot access '{t}': {e}\n"));
-                exit_code = 1;
+                err.push_str(&format!("ls: cannot access '{t}': {}\n", posix_io_error(&e)));
+                exit_code = 2;
             }
         }
     }
+    // GNU ls lists file operands first, then directories, each group sorted.
+    sort_ls_entries(&mut dirs, opts);
 
     if !files.is_empty() {
         sort_ls_entries(&mut files, opts);
@@ -262,7 +278,7 @@ pub(super) fn run_ls_sync(
 
     let show_headers = targets.len() > 1 || opts.recursive;
     let mut visited: HashSet<PathBuf> = HashSet::new();
-    for (idx, (display, dir_path)) in dirs.iter().enumerate() {
+    for (idx, (display, dir_path, _)) in dirs.iter().enumerate() {
         if !files.is_empty() || idx > 0 {
             out.push('\n');
         }
@@ -306,7 +322,7 @@ fn list_dir_recursive(
     let read_dir = match fs::read_dir(dir_path) {
         Ok(rd) => rd,
         Err(e) => {
-            err.push_str(&format!("ls: cannot open '{display}': {e}\n"));
+            err.push_str(&format!("ls: cannot open directory '{display}': {}\n", posix_io_error(&e)));
             *exit_code = 1;
             return;
         }
@@ -363,19 +379,17 @@ fn sort_ls_entries(entries: &mut [(String, PathBuf, fs::Metadata)], opts: LsOpts
             let tb = b.2.modified().unwrap_or(UNIX_EPOCH);
             tb.cmp(&ta).then_with(|| a.0.cmp(&b.0))
         } else {
-            a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase())
+            // Git Bash defaults to C.UTF-8, where ls collates by code point.
+            a.0.cmp(&b.0)
         };
         if opts.reverse { ord.reverse() } else { ord }
     });
 }
 
 fn format_ls_entry(out: &mut String, name: &str, meta: &fs::Metadata, opts: LsOpts) {
+    let suffix = if opts.slash && meta.is_dir() { "/" } else { "" };
     if !opts.long {
-        if meta.is_dir() {
-            out.push_str(&format!("{name}/\n"));
-        } else {
-            out.push_str(&format!("{name}\n"));
-        }
+        out.push_str(&format!("{name}{suffix}\n"));
         return;
     }
 
@@ -401,7 +415,6 @@ fn format_ls_entry(out: &mut String, name: &str, meta: &fs::Metadata, opts: LsOp
         .ok()
         .map(format_system_time)
         .unwrap_or_else(|| "---- -- -- --:--".to_string());
-    let suffix = if meta.is_dir() { "/" } else { "" };
     out.push_str(&format!("{kind}{ro}{ro}{ro} {size_str:>8} {mtime} {name}{suffix}\n"));
 }
 
@@ -1129,6 +1142,7 @@ pub(super) fn run_wc_sync(
     let mut total = WcCounts::default();
     let mut rows: Vec<(WcCounts, Option<String>)> = Vec::new();
     let mut exit_code = 0;
+    let mut first_failed = false;
     let parallel = files.len() > 1 && files.iter().all(|f| f != "-");
     if parallel {
         let n = std::thread::available_parallelism()
@@ -1168,7 +1182,7 @@ pub(super) fn run_wc_sync(
         if ctx.stats.abort_flag.load(Ordering::Relaxed) {
             return 124;
         }
-        for (f, res) in files.iter().zip(loaded) {
+        for (idx, (f, res)) in files.iter().zip(loaded).enumerate() {
             match res {
                 Ok(c) => {
                     total.lines += c.lines;
@@ -1181,12 +1195,13 @@ pub(super) fn run_wc_sync(
                 Err(msg) => {
                     let _ = stderr.write_line(&msg);
                     exit_code = 1;
+                    first_failed |= idx == 0;
                 }
             }
         }
     }
     if !parallel {
-        for f in &files {
+        for (idx, f) in files.iter().enumerate() {
             if ctx.stats.abort_flag.load(Ordering::Relaxed) {
                 return 124;
             }
@@ -1205,6 +1220,7 @@ pub(super) fn run_wc_sync(
                     Err(msg) => {
                         let _ = stderr.write_line(&msg);
                         exit_code = 1;
+                        first_failed |= idx == 0;
                         continue;
                     }
                 }
@@ -1214,6 +1230,7 @@ pub(super) fn run_wc_sync(
                     Err(msg) => {
                         let _ = stderr.write_line(&msg);
                         exit_code = 1;
+                        first_failed |= idx == 0;
                         continue;
                     }
                 };
@@ -1234,6 +1251,7 @@ pub(super) fn run_wc_sync(
                         }
                         let _ = stderr.write_line(&msg);
                         exit_code = 1;
+                        first_failed |= idx == 0;
                         continue;
                     }
                 }
@@ -1247,28 +1265,33 @@ pub(super) fn run_wc_sync(
         }
     }
 
-    let multi = rows.len() > 1;
+    let multi = files.len() > 1;
     let only_one_metric = [show_l, show_w, show_c, show_m, show_max]
         .iter()
         .filter(|&&b| b)
         .count()
         == 1;
+    // GNU wc column width: 1 for a single operand with a single counter; otherwise the
+    // digit count of the summed regular-file sizes, at least 7 when any input is a pipe.
+    let width = if (files.len() == 1 && only_one_metric) || first_failed {
+        1
+    } else {
+        let regular_total: usize = rows
+            .iter()
+            .filter(|(_, n)| n.as_deref().is_some_and(|n| n != "-"))
+            .map(|(c, _)| c.bytes)
+            .sum();
+        let min_width = if files.iter().any(|f| f == "-") { 7 } else { 1 };
+        regular_total.to_string().len().max(min_width)
+    };
 
     for (counts, name) in &rows {
-        let line = format_wc_row(
-            *counts,
-            name.as_deref(),
-            show_l,
-            show_w,
-            show_c,
-            show_m,
-            show_max,
-            only_one_metric && name.is_none(),
-        );
+        let name = name.as_deref().filter(|n| *n != "-" || multi);
+        let line = format_wc_row(*counts, name, show_l, show_w, show_c, show_m, show_max, width);
         let _ = stdout.write_line(&line);
     }
     if multi {
-        let line = format_wc_row(total, Some("total"), show_l, show_w, show_c, show_m, show_max, false);
+        let line = format_wc_row(total, Some("total"), show_l, show_w, show_c, show_m, show_max, width);
         let _ = stdout.write_line(&line);
     }
 
@@ -1284,6 +1307,9 @@ struct WcCounter {
     cur_line_len: usize,
     utf8_tail: [u8; 4],
     utf8_tail_len: usize,
+    /// `wc -L` decoder: code point being assembled and continuation bytes still expected.
+    max_cp: u32,
+    max_need: u8,
 }
 
 impl WcCounter {
@@ -1297,6 +1323,54 @@ impl WcCounter {
             cur_line_len: 0,
             utf8_tail: [0u8; 4],
             utf8_tail_len: 0,
+            max_cp: 0,
+            max_need: 0,
+        }
+    }
+
+    /// GNU `wc -L`: widest line in display columns. Tabs advance to the next multiple of
+    /// 8, CR/FF reset the column, other control characters take no space.
+    fn update_max(&mut self, b: u8) {
+        if self.max_need > 0 {
+            if (0x80..=0xBF).contains(&b) {
+                self.max_cp = (self.max_cp << 6) | u32::from(b & 0x3F);
+                self.max_need -= 1;
+                if self.max_need == 0 {
+                    if let Some(c) = char::from_u32(self.max_cp) {
+                        if !c.is_control() {
+                            self.cur_line_len += unicode_display_width(c);
+                        }
+                    } else {
+                        self.cur_line_len += 1;
+                    }
+                }
+                return;
+            }
+            // Truncated sequence: one replacement character, then handle `b` afresh.
+            self.max_need = 0;
+            self.cur_line_len += 1;
+        }
+        match b {
+            b'\n' | b'\r' | 0x0c => {
+                self.counts.max_line = self.counts.max_line.max(self.cur_line_len);
+                self.cur_line_len = 0;
+            }
+            b'\t' => self.cur_line_len += 8 - (self.cur_line_len % 8),
+            0x00..=0x1F | 0x7F => {}
+            0x20..=0x7E => self.cur_line_len += 1,
+            0xC2..=0xDF => {
+                self.max_cp = u32::from(b & 0x1F);
+                self.max_need = 1;
+            }
+            0xE0..=0xEF => {
+                self.max_cp = u32::from(b & 0x0F);
+                self.max_need = 2;
+            }
+            0xF0..=0xF4 => {
+                self.max_cp = u32::from(b & 0x07);
+                self.max_need = 3;
+            }
+            _ => self.cur_line_len += 1,
         }
     }
 
@@ -1383,12 +1457,7 @@ impl WcCounter {
         if self.need_words || self.need_max {
             for &b in chunk {
                 if self.need_max {
-                    if b == b'\n' {
-                        self.counts.max_line = self.counts.max_line.max(self.cur_line_len);
-                        self.cur_line_len = 0;
-                    } else if b != b'\r' {
-                        self.cur_line_len += 1;
-                    }
+                    self.update_max(b);
                 }
                 if self.need_words {
                     if b.is_ascii_whitespace() {
@@ -1407,6 +1476,9 @@ impl WcCounter {
 
     fn finish(mut self) -> WcCounts {
         if self.need_max {
+            if self.max_need > 0 {
+                self.cur_line_len += 1;
+            }
             self.counts.max_line = self.counts.max_line.max(self.cur_line_len);
         }
         if self.need_chars && self.utf8_tail_len > 0 {
@@ -1433,7 +1505,7 @@ fn count_wc_reader<R: Read>(
         match reader.read(&mut buf) {
             Ok(0) => return Ok(Some(counter.finish())),
             Ok(got) => counter.update(&buf[..got]),
-            Err(e) => return Err(format!("wc: {display}: {e}")),
+            Err(e) => return Err(format!("wc: {display}: {}", posix_io_error(&e))),
         }
     }
 }
@@ -1463,7 +1535,7 @@ fn count_wc_file(
         return count_wc(&cached, need_words, need_chars, need_max, abort_flag)
             .ok_or_else(|| "wc: aborted".to_string());
     }
-    let mut file = File::open(full).map_err(|e| format!("wc: {display}: {e}"))?;
+    let mut file = File::open(full).map_err(|e| format!("wc: {display}: {}", posix_io_error(&e)))?;
     count_wc_reader(&mut file, display, need_words, need_chars, need_max, abort_flag)?
         .ok_or_else(|| "wc: aborted".to_string())
 }
@@ -1497,7 +1569,7 @@ fn format_wc_row(
     show_c: bool,
     show_m: bool,
     show_max: bool,
-    compact_single: bool,
+    width: usize,
 ) -> String {
     let mut vals = Vec::new();
     if show_l {
@@ -1515,12 +1587,9 @@ fn format_wc_row(
     if show_max {
         vals.push(c.max_line);
     }
-    if compact_single && vals.len() == 1 {
-        return vals[0].to_string();
-    }
     let mut out = vals
         .iter()
-        .map(|v| format!("{v:>7}"))
+        .map(|v| format!("{v:>width$}"))
         .collect::<Vec<_>>()
         .join(" ");
     if let Some(n) = name {
@@ -1528,6 +1597,21 @@ fn format_wc_row(
         out.push_str(n);
     }
     out
+}
+
+fn unicode_display_width(c: char) -> usize {
+    let cp = c as u32;
+    let wide = matches!(cp,
+        0x1100..=0x115F | 0x2E80..=0x303E | 0x3041..=0x33FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF
+        | 0xA000..=0xA4CF | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF | 0xFE30..=0xFE4F | 0xFF00..=0xFF60
+        | 0xFFE0..=0xFFE6 | 0x1F300..=0x1F64F | 0x1F900..=0x1F9FF | 0x20000..=0x3FFFD);
+    if wide {
+        2
+    } else if matches!(cp, 0x0300..=0x036F | 0x200B..=0x200F) {
+        0
+    } else {
+        1
+    }
 }
 
 // ============================================================================

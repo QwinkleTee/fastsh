@@ -1709,6 +1709,8 @@ mod tests {
             ms: 1,
             slowest_ms: 1,
             slowest_op: None,
+            fallback: 0,
+            unsupported: 0,
         };
 
         metrics::record_event_to_path(&tmp, &mk_ev(1000));

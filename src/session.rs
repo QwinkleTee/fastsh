@@ -1342,6 +1342,27 @@ pub async fn run_doctor() -> String {
         }
     }
 
+    // Tier 1 (same-named real tool) and tier 2 (Git Bash) targets for commands the
+    // built-ins or deno_task_shell cannot run faithfully.
+    report.push_str("\nCompatibility fallback:\n");
+    if crate::compat::fallback_disabled() {
+        report.push_str("  status  -> disabled by FASTSH_NO_FALLBACK (unsupported input fails with a hint)\n");
+    } else {
+        report.push_str("  status  -> enabled (always off under --root)\n");
+    }
+    match crate::compat::bash_path() {
+        Some(p) => report.push_str(&format!("  bash    -> {}\n", p.display())),
+        None => report.push_str("  bash    -> not found (bash-only syntax fails with a hint; set FASTSH_BASH)\n"),
+    }
+    let env = crate::runner_win::cached_process_env();
+    let cwd = std::env::current_dir().unwrap_or_default();
+    for tool in ["rg", "jq", "grep", "sed", "find"] {
+        match crate::compat::resolve_real_tool(tool, &cwd, &env) {
+            Some(p) => report.push_str(&format!("  {tool:<7} -> {}\n", p.display())),
+            None => report.push_str(&format!("  {tool:<7} -> not found (unsupported flags fail with a hint)\n")),
+        }
+    }
+
     let total_ms = total_start.elapsed().as_millis();
     report.push_str(&format!("\n[{total_ms}ms · doctor]"));
     report

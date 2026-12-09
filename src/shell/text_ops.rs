@@ -353,9 +353,12 @@ fn compare_key_val(
     let ord = if spec.human || spec.numeric {
         ka.num.total_cmp(&kb.num)
     } else if spec.ignore_case {
-        sa.to_ascii_lowercase().cmp(&sb.to_ascii_lowercase())
+        // GNU -f folds to upper case, so `_` sorts after letters.
+        sa.bytes()
+            .map(|c| c.to_ascii_uppercase())
+            .cmp(sb.bytes().map(|c| c.to_ascii_uppercase()))
     } else {
-        sa.cmp(sb)
+        sa.as_bytes().cmp(sb.as_bytes())
     };
     if spec.reverse {
         ord.reverse()
@@ -445,13 +448,12 @@ pub(super) fn run_sort_sync(
                 return ord;
             }
         }
-        let tie = if global_spec.ignore_case && !has_explicit_keys {
-            a.line
-                .to_ascii_lowercase()
-                .cmp(&b.line.to_ascii_lowercase())
-        } else {
-            a.line.cmp(&b.line)
-        };
+        // GNU last-resort comparison: byte-wise whole line, disabled by -u so the
+        // first input line of an equal run survives deduplication.
+        if unique {
+            return std::cmp::Ordering::Equal;
+        }
+        let tie = a.line.as_bytes().cmp(b.line.as_bytes());
         if global_spec.reverse {
             tie.reverse()
         } else {
@@ -819,6 +821,11 @@ fn bre_to_ere_parens(pat: &str) -> String {
         }
     }
     out
+}
+
+/// Whether the built-in sed can run `script` (compat delegates to the real sed otherwise).
+pub(crate) fn sed_script_supported(script: &str, extended: bool) -> Result<(), String> {
+    parse_sed_script(script, extended, &mut None).map(|_| ())
 }
 
 fn parse_sed_script(

@@ -159,6 +159,9 @@ DSH (`~/.dsh/profiles/web/cordis.patch.yml`):
 | `FASTSH_LOCALES_DIR` | Override custom `fastsh ui` JSON locale pack directory (default `%LOCALAPPDATA%\fastsh\locales`) | `C:\path\to\locales` |
 | `FASTSH_NO_DOUBLE_CLICK_UI` | Disable 0-arg Explorer double-click `fastsh ui` launch (`1`/`true`/`yes`/`on`) | `1` |
 | `FASTSH_DISABLE_HOOK` | Bypass `fastsh hook` / guard enforcement (any value except `0`/`false`/`no`/`off`; or use `# allow-shell`) | `1` |
+| `FASTSH_NO_FALLBACK` | Never delegate to the real tool or Git Bash; unsupported flags/syntax fail with a hint instead (always off under `--root`) | `1` |
+| `FASTSH_BASH` | Git Bash used for bash-only syntax (default `<Git>\bin\bash.exe`) | `D:\Git\bin\bash.exe` |
+| `FASTSH_GIT_ROOT` | Git for Windows root used to find `bash.exe` and `usr\bin` tools | `D:\Git` |
 | `HERMES_HOME` | Override Hermes agent config directory (supports `~`; default `%LOCALAPPDATA%\hermes`) | `~/.hermes` |
 | `XDG_CONFIG_HOME` | Override XDG config root for OpenCode & Muse (supports `~`; default `%USERPROFILE%\.config`) | `~/.config` |
 | `PI_CODING_AGENT_DIR` | Override Pi agent config directory (supports `~`; default `%USERPROFILE%\.pi\agent`) | `~/.pi/agent` |

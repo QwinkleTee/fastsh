@@ -130,9 +130,7 @@ fn d_echo(
     _ctx: &ExecCtx,
     _stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    let mut s = args.join(" ");
-    s.push('\n');
-    (0, s, String::new())
+    (0, crate::builtins_text::echo_output(args), String::new())
 }
 
 fn d_true(
@@ -753,7 +751,14 @@ static BUILTIN_REGISTRY: &[BuiltinSpec] = &[
         false,
         true,
     ),
-    BuiltinSpec::full("echo", None, d_echo, DirectTier::Instant, true, true),
+    BuiltinSpec::full(
+        "echo",
+        Some(|c, _, _| Some(Rc::new(crate::builtins_text::EchoCommand { stats: c.stats.clone() }))),
+        d_echo,
+        DirectTier::Instant,
+        true,
+        true,
+    ),
     BuiltinSpec::full("true", None, d_true, DirectTier::Instant, true, true),
     BuiltinSpec::full("false", None, d_false, DirectTier::Instant, true, true),
     BuiltinSpec::full(":", None, d_true, DirectTier::Instant, true, true),
@@ -843,14 +848,81 @@ struct OptOutBuiltinCommand {
 impl ShellCommand for OptOutBuiltinCommand {
     fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
         if is_builtin_opted_out_state(self.spec, &context.state) {
-            ExternalWinCommand {
-                command_name: self.spec.name.to_string(),
-                ctx: self.ctx.clone(),
-                deadline: self.deadline,
-            }
-            .execute(context)
+            ExternalWinCommand::new(self.spec.name.to_string(), self.ctx.clone(), self.deadline)
+                .execute(context)
         } else {
             self.builtin.execute(context)
+        }
+    }
+}
+
+/// Tier-1 guard around a built-in that shadows a real tool: when the invocation uses a
+/// flag the built-in does not implement faithfully, run the real tool instead.
+struct CompatShim {
+    name: String,
+    inner: Rc<dyn ShellCommand>,
+    ctx: ExecCtx,
+    deadline: Option<Instant>,
+}
+
+impl ShellCommand for CompatShim {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        let args = arg_strings(&context.args);
+        if let Some(reason) = crate::compat::delegate_reason(&self.name, &args) {
+            if crate::compat::fallback_allowed(self.ctx.root.is_some()) {
+                let exe = crate::compat::resolve_real_tool(
+                    &self.name,
+                    context.state.cwd(),
+                    context.state.env_vars(),
+                );
+                if let Some(exe) = exe {
+                    self.ctx.stats.note_fallback(fallback_note(&self.name, &reason, &exe));
+                    let crlf_files = if self.name == "sed" {
+                        crate::compat::sed_inplace_crlf_files(&args, context.state.cwd())
+                    } else {
+                        Vec::new()
+                    };
+                    let ext = ExternalWinCommand {
+                        command_name: self.name.clone(),
+                        ctx: self.ctx.clone(),
+                        deadline: self.deadline,
+                        fixed_exe: Some(exe),
+                        invalidate_cache: crate::compat::mutates_files(&self.name),
+                    };
+                    let fut = ext.execute(context);
+                    if crlf_files.is_empty() {
+                        return fut;
+                    }
+                    return Box::pin(async move {
+                        let res = fut.await;
+                        crate::compat::restore_crlf(&crlf_files);
+                        res
+                    });
+                }
+            }
+            note_unsupported(&self.ctx, &self.name, &reason);
+        }
+        self.inner.execute(context)
+    }
+}
+
+fn fallback_note(name: &str, reason: &str, exe: &Path) -> String {
+    let file = exe.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+    format!("{name} {reason} → {file}")
+}
+
+fn note_unsupported(ctx: &ExecCtx, name: &str, reason: &str) {
+    ctx.stats.unsupported.store(true, Ordering::Relaxed);
+    let why = if ctx.root.is_some() {
+        "real tools are not used under --root".to_string()
+    } else if crate::compat::fallback_disabled() {
+        "fallback disabled by FASTSH_NO_FALLBACK".to_string()
+    } else {
+        format!("install the real `{name}` (or Git for Windows) for automatic fallback")
+    };
+    if let Ok(mut h) = ctx.stats.hint.lock() {
+        if h.is_none() {
+            *h = Some(format!("{name}: {reason} is not built in; {why}"));
         }
     }
 }
@@ -892,6 +964,16 @@ fn build_custom_commands(
     for spec in BUILTIN_REGISTRY {
         if let Some(factory) = spec.deno_factory {
             if let Some(cmd) = factory(ctx, info, deadline) {
+                let cmd: Rc<dyn ShellCommand> = if crate::compat::shadows_real_tool(spec.name) {
+                    Rc::new(CompatShim {
+                        name: spec.name.to_string(),
+                        inner: cmd,
+                        ctx: ctx.clone(),
+                        deadline,
+                    })
+                } else {
+                    cmd
+                };
                 let wrapped: Rc<dyn ShellCommand> = if spec.control_flow {
                     cmd
                 } else {
@@ -927,11 +1009,7 @@ fn build_custom_commands(
         if !map.contains_key(ext_name) {
             map.insert(
                 ext_name.clone(),
-                Rc::new(ExternalWinCommand {
-                    command_name: ext_name.clone(),
-                    ctx: ctx.clone(),
-                    deadline,
-                }),
+                Rc::new(ExternalWinCommand::new(ext_name.clone(), ctx.clone(), deadline)),
             );
         }
     }
@@ -1126,12 +1204,7 @@ impl ShellCommand for DynExecCommand {
                 return cmd.execute(context);
             }
         }
-        ExternalWinCommand {
-            command_name: cmd_str,
-            ctx: self.ctx.clone(),
-            deadline: self.deadline,
-        }
-        .execute(context)
+        ExternalWinCommand::new(cmd_str, self.ctx.clone(), self.deadline).execute(context)
     }
 }
 
@@ -1469,6 +1542,23 @@ struct ExternalWinCommand {
     command_name: String,
     ctx: ExecCtx,
     deadline: Option<Instant>,
+    /// Pre-resolved executable (tier-1 delegation of a built-in to the real tool).
+    fixed_exe: Option<PathBuf>,
+    /// Drop the workspace cache afterwards (delegated file-mutating built-ins).
+    invalidate_cache: bool,
+}
+
+impl ExternalWinCommand {
+    fn new(command_name: String, ctx: ExecCtx, deadline: Option<Instant>) -> Self {
+        Self { command_name, ctx, deadline, fixed_exe: None, invalidate_cache: false }
+    }
+}
+
+fn not_found_message(command_name: &str, msg: &str) -> String {
+    match crate::compat::powershell_hint(command_name) {
+        Some(hint) => format!("{msg}\n{hint}"),
+        None => msg.to_string(),
+    }
 }
 
 impl ShellCommand for ExternalWinCommand {
@@ -1477,6 +1567,8 @@ impl ShellCommand for ExternalWinCommand {
         let command_name = self.command_name.clone();
         let ctx = self.ctx.clone();
         let deadline = self.deadline;
+        let fixed_exe = self.fixed_exe.clone();
+        let invalidate_cache = self.invalidate_cache;
 
         async move {
             if let Some(code) = context.state.kill_signal().aborted_code() {
@@ -1496,14 +1588,29 @@ impl ShellCommand for ExternalWinCommand {
 
             let stats_for_ext = ctx.stats.clone();
             let abort_ev = ctx.abort_event.clone();
+            let has_root = ctx.root.is_some();
             let code = tokio::task::spawn_blocking(move || {
-                let exe = match runner_win::resolve_executable(OsStr::new(&command_name), &cwd, &env) {
+                let resolved = match fixed_exe {
+                    Some(p) => Ok(p),
+                    None => crate::compat::resolve_command(&command_name, &cwd, &env, has_root),
+                };
+                let exe = match resolved {
                     Ok(p) => p,
                     Err(msg) => {
-                        let _ = stderr.write_line(&msg);
+                        let _ = stderr.write_line(&not_found_message(&command_name, &msg));
                         return if msg.contains("command not found") { 127 } else { 1 };
                     }
                 };
+                let env = crate::compat::tool_env(&exe, &env).unwrap_or(env);
+                struct CacheGuard(bool);
+                impl Drop for CacheGuard {
+                    fn drop(&mut self) {
+                        if self.0 {
+                            workspace_cache::global().clear_all();
+                        }
+                    }
+                }
+                let _cache_guard = CacheGuard(invalidate_cache);
                 match runner_win::run_external(
                     &exe,
                     &args,
@@ -1611,6 +1718,8 @@ fn quick_error_output(start: Instant, msg: &str, exit_code: i32) -> RunOutput {
         web_raw_bytes: 0,
         web_hits: 0,
         web_cached_hits: 0,
+        fallbacks: Vec::new(),
+        unsupported: false,
     }
 }
 
@@ -1628,6 +1737,10 @@ async fn try_direct_builtin(
     let Some(spec) = BUILTIN_REGISTRY.iter().find(|b| b.name == lower) else {
         return Ok(None);
     };
+    if crate::compat::shadows_real_tool(&lower) && crate::compat::delegate_reason(&lower, &args).is_some() {
+        // Delegation (or the unsupported-flag diagnostics) happens on the full shell path.
+        return Ok(None);
+    }
     if spec.direct_tier == DirectTier::None
         || (spec.case_sensitive_deno && name != lower)
         || (lower == "pwd" && args.iter().any(|a| a.starts_with('-')))
@@ -1680,6 +1793,8 @@ async fn try_direct_builtin(
         web_raw_bytes: stats.web_raw_bytes.load(Ordering::Relaxed),
         web_hits: stats.web_hits.load(Ordering::Relaxed),
         web_cached_hits: stats.web_cached_hits.load(Ordering::Relaxed),
+        fallbacks: stats.take_fallbacks(),
+        unsupported: stats.unsupported.load(Ordering::Relaxed),
     }))
 }
 
@@ -1718,10 +1833,25 @@ pub(super) async fn run_command_with_root_env_and_files_cancel(
     }
 
     let normalized_cmd = preprocess_command(cmd);
-    let arith_cmd =
-        preprocess_arithmetic(&normalized_cmd).map_err(anyhow::Error::msg)?;
-    let mut list =
-        parser::parse(&arith_cmd).map_err(|e| anyhow::anyhow!("shell parse error: {e}"))?;
+    // Tier 2: syntax deno_task_shell cannot execute faithfully goes to Git Bash.
+    let mut bash_reason: Option<String> =
+        crate::compat::bash_only_syntax(&normalized_cmd).map(str::to_string);
+    let mut parse_error: Option<String> = None;
+    let parsed = if bash_reason.is_some() {
+        None
+    } else {
+        // Arithmetic errors (overflow, division by zero, malformed `$((...))`) fail closed
+        // like upstream instead of letting bash silently wrap; only parser gaps go to bash.
+        let arith = preprocess_arithmetic(&normalized_cmd).map_err(anyhow::Error::msg)?;
+        match parser::parse(&arith).map_err(|e| format!("shell parse error: {e}")) {
+            Ok(l) => Some(l),
+            Err(msg) => {
+                bash_reason = Some(first_line(&msg).to_string());
+                parse_error = Some(msg);
+                None
+            }
+        }
+    };
 
     let mut ast_info = AstWalkInfo::default();
     if let Some(extra) = extra_env {
@@ -1730,10 +1860,52 @@ pub(super) async fn run_command_with_root_env_and_files_cancel(
             .map(|k| k.to_string_lossy().to_ascii_uppercase())
             .collect();
     }
-    if let Err(msg) = collect_ast_commands(&list, &resolved_cwd, root_owned.as_deref(), &mut ast_info)
-    {
-        return Ok(quick_error_output(start, &msg, 1));
+    if let Some(ref l) = parsed {
+        match collect_ast_commands(l, &resolved_cwd, root_owned.as_deref(), &mut ast_info) {
+            Err(msg) if msg.starts_with("[blocked by --root") => {
+                return Ok(quick_error_output(start, &msg, 1));
+            }
+            Err(msg) => {
+                parse_error = Some(msg.clone());
+                bash_reason = Some(msg);
+            }
+            Ok(()) => {
+                if let Some(word) = ast_info.bash_words.first() {
+                    bash_reason = Some(format!("`{word}`"));
+                }
+            }
+        }
     }
+    let Some(mut list) = parsed.filter(|_| bash_reason.is_none()) else {
+        // `for` / `while read` loops whose pieces fastsh runs natively skip Git Bash.
+        if let Some(script) = crate::loops::plan(cmd) {
+            if loop_pieces_native(&script, &resolved_cwd, root_owned.as_deref()) {
+                return run_loop_script(
+                    &script,
+                    &resolved_cwd,
+                    timeout_ms,
+                    root_owned.as_deref(),
+                    extra_env,
+                    cancel,
+                    start,
+                )
+                .await;
+            }
+        }
+        let reason = bash_reason.unwrap_or_default();
+        return Ok(run_bash_fallback(
+            cmd,
+            &resolved_cwd,
+            timeout_ms,
+            root_owned.is_some(),
+            extra_env,
+            cancel,
+            start,
+            &reason,
+            parse_error.as_deref(),
+        )
+        .await);
+    };
     let allowed_read_files = Arc::new(allowed_read_files);
     if timeout_ms.is_none()
         && cancel.is_none()
@@ -1984,7 +2156,347 @@ pub(super) async fn run_command_with_root_env_and_files_cancel(
         web_raw_bytes: stats.web_raw_bytes.load(Ordering::Relaxed),
         web_hits: stats.web_hits.load(Ordering::Relaxed),
         web_cached_hits: stats.web_cached_hits.load(Ordering::Relaxed),
+        fallbacks: stats.take_fallbacks(),
+        unsupported: stats.unsupported.load(Ordering::Relaxed),
     })
+}
+
+fn first_line(s: &str) -> &str {
+    s.lines().next().unwrap_or(s)
+}
+
+// ============================================================================
+// Native `for` / `while read` loops (crate::loops) and the Git Bash tier
+// ============================================================================
+
+/// The shell text a loop script runs for its `for` word list.
+fn loop_words_cmd(words: &str) -> String {
+    format!("printf '%s\\0' _ {words}")
+}
+
+/// The shell text that feeds a loop's captured output into its `done | CONSUMER`.
+fn loop_consumer_cmd(tmp: &Path, consumer: &str) -> String {
+    format!("cat '{}' | {consumer}", tmp.to_string_lossy().replace('\\', "/"))
+}
+
+/// Whether every piece of a loop script runs natively (no Git Bash syntax, parses,
+/// no bash-only command words), so running it piecewise matches bash.
+fn loop_pieces_native(script: &crate::loops::Script, cwd: &Path, root: Option<&Path>) -> bool {
+    let mut texts: Vec<String> = Vec::new();
+    for (_, item) in &script.items {
+        match item {
+            crate::loops::Item::Plain(t) => texts.push(t.clone()),
+            crate::loops::Item::Loop(l) => {
+                texts.push(l.body.clone());
+                match &l.kind {
+                    crate::loops::LoopKind::For { words, .. } => texts.push(loop_words_cmd(words)),
+                    crate::loops::LoopKind::WhileRead { producer, .. } => texts.push(producer.clone()),
+                }
+                if let Some(c) = &l.consumer {
+                    texts.push(loop_consumer_cmd(Path::new("x"), c));
+                }
+            }
+        }
+    }
+    texts.iter().all(|t| {
+        let n = preprocess_command(t);
+        if crate::compat::bash_only_syntax(&n).is_some() {
+            return false;
+        }
+        let Ok(arith) = preprocess_arithmetic(&n) else { return false };
+        let Ok(list) = parser::parse(&arith) else { return false };
+        let mut info = AstWalkInfo::default();
+        collect_ast_commands(&list, cwd, root, &mut info).is_ok() && info.bash_words.is_empty()
+    })
+}
+
+/// Accumulates the output of the pieces of a loop script.
+#[derive(Default)]
+struct LoopAcc {
+    out: RunOutput,
+}
+
+impl LoopAcc {
+    fn absorb(&mut self, r: RunOutput, keep_stdout: bool) -> i32 {
+        if keep_stdout {
+            self.out.stdout.push_str(&r.stdout);
+        }
+        self.out.stderr.push_str(&r.stderr);
+        self.out.used_builtin |= r.used_builtin;
+        self.out.used_external |= r.used_external;
+        self.out.reaped_helpers += r.reaped_helpers;
+        self.out.timed_out |= r.timed_out;
+        self.out.unsupported |= r.unsupported;
+        self.out.web_raw_bytes += r.web_raw_bytes;
+        self.out.web_hits += r.web_hits;
+        self.out.web_cached_hits += r.web_cached_hits;
+        if self.out.hint.is_none() {
+            self.out.hint = r.hint;
+        }
+        for f in r.fallbacks {
+            if !self.out.fallbacks.contains(&f) {
+                self.out.fallbacks.push(f);
+            }
+        }
+        r.exit_code
+    }
+}
+
+type BoxedRun<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<RunOutput>> + Send + 'a>>;
+
+/// One piece of a loop script, through the normal native path.
+fn loop_sub_run<'a>(
+    cmd: String,
+    cwd: &'a Path,
+    deadline: Option<Instant>,
+    root: Option<&'a Path>,
+    env: Option<HashMap<OsString, OsString>>,
+    files: Vec<PathBuf>,
+    cancel: Option<CancelHandle>,
+) -> BoxedRun<'a> {
+    Box::pin(async move {
+        let remaining =
+            deadline.map(|d| d.saturating_duration_since(Instant::now()).as_millis() as u64);
+        if remaining == Some(0) {
+            return Ok(RunOutput { exit_code: 124, timed_out: true, ..Default::default() });
+        }
+        let cwd_s = cwd.to_string_lossy().into_owned();
+        let env = env.filter(|e| !e.is_empty());
+        run_command_with_root_env_and_files_cancel(
+            &cmd,
+            Some(&cwd_s),
+            remaining,
+            root,
+            env.as_ref(),
+            files,
+            cancel,
+        )
+        .await
+    })
+}
+
+/// Runs a [`crate::loops::Script`]: plain pieces, word lists, producers, loop bodies and
+/// consumers each through the native path, loop variables passed in the environment.
+fn run_loop_script<'a>(
+    script: &'a crate::loops::Script,
+    cwd: &'a Path,
+    timeout_ms: Option<u64>,
+    root: Option<&'a Path>,
+    extra_env: Option<&'a HashMap<OsString, OsString>>,
+    cancel: Option<CancelHandle>,
+    start: Instant,
+) -> BoxedRun<'a> {
+    use crate::loops::{Item, Join, LoopKind};
+    Box::pin(async move {
+        let deadline = timeout_ms.map(|ms| start + Duration::from_millis(ms));
+        let base_env: HashMap<OsString, OsString> = extra_env.cloned().unwrap_or_default();
+        let cancelled = || cancel.as_ref().is_some_and(CancelHandle::is_cancelled);
+        let mut acc = LoopAcc::default();
+        let mut last = 0;
+        for (join, item) in &script.items {
+            if (*join == Join::And && last != 0) || (*join == Join::Or && last == 0) {
+                continue;
+            }
+            if acc.out.timed_out || cancelled() {
+                break;
+            }
+            match item {
+                Item::Plain(t) => {
+                    let r = loop_sub_run(t.clone(), cwd, deadline, root, Some(base_env.clone()), Vec::new(), cancel.clone()).await?;
+                    last = acc.absorb(r, true);
+                }
+                Item::Loop(l) => {
+                    // The loop's input: one value per iteration, each a set of variables.
+                    let mut iterations: Vec<Vec<(String, String)>> = Vec::new();
+                    match &l.kind {
+                        LoopKind::For { var, words } => {
+                            let r = loop_sub_run(loop_words_cmd(words), cwd, deadline, root, Some(base_env.clone()), Vec::new(), cancel.clone()).await?;
+                            let text = r.stdout.clone();
+                            acc.absorb(r, false);
+                            let globbed = words.contains(['*', '?', '[']) && !words.contains('\\');
+                            let mut vals: Vec<&str> = text.split('\0').collect();
+                            vals.pop();
+                            for v in vals.into_iter().skip(1) {
+                                let v = if globbed { v.replace('\\', "/") } else { v.to_string() };
+                                iterations.push(vec![(var.clone(), v)]);
+                            }
+                        }
+                        LoopKind::WhileRead { vars, raw, keep_ifs, producer } => {
+                            let r = loop_sub_run(producer.clone(), cwd, deadline, root, Some(base_env.clone()), Vec::new(), cancel.clone()).await?;
+                            let text = r.stdout.clone();
+                            acc.absorb(r, false);
+                            for line in crate::loops::input_lines(&text, *raw) {
+                                let fields = crate::loops::read_fields(&line, vars.len(), *raw, *keep_ifs);
+                                iterations.push(vars.iter().cloned().zip(fields).collect());
+                            }
+                        }
+                    }
+                    let mut body_out = String::new();
+                    let mut code = 0;
+                    for vars in iterations {
+                        if acc.out.timed_out || cancelled() {
+                            break;
+                        }
+                        let mut env = base_env.clone();
+                        for (k, v) in vars {
+                            env.insert(OsString::from(k), OsString::from(v));
+                        }
+                        let r = loop_sub_run(l.body.clone(), cwd, deadline, root, Some(env), Vec::new(), cancel.clone()).await?;
+                        body_out.push_str(&r.stdout);
+                        code = acc.absorb(r, false);
+                    }
+                    match &l.consumer {
+                        None => {
+                            acc.out.stdout.push_str(&body_out);
+                            last = code;
+                        }
+                        Some(consumer) => {
+                            let nanos = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_nanos())
+                                .unwrap_or(0);
+                            let tmp = std::env::temp_dir()
+                                .join(format!("fastsh-loop-{}-{nanos}.txt", std::process::id()));
+                            std::fs::write(&tmp, body_out.as_bytes())?;
+                            let r = loop_sub_run(
+                                loop_consumer_cmd(&tmp, consumer),
+                                cwd,
+                                deadline,
+                                root,
+                                Some(base_env.clone()),
+                                vec![tmp.clone()],
+                                cancel.clone(),
+                            )
+                            .await;
+                            let _ = std::fs::remove_file(&tmp);
+                            last = acc.absorb(r?, true);
+                        }
+                    }
+                }
+            }
+        }
+        let mut out = acc.out;
+        if out.timed_out || cancelled() {
+            last = 124;
+        }
+        out.exit_code = last;
+        let elapsed = start.elapsed();
+        out.elapsed_ms = elapsed.as_millis();
+        out.elapsed_us = elapsed.as_micros();
+        Ok(out)
+    })
+}
+
+/// Tier 2: runs the whole command in Git Bash (still isolated in a Job Object with the
+/// 150 ms orphan-pipe close). Without Git Bash, or under `--root`, fails explicitly instead
+/// of letting `deno_task_shell` misexecute it.
+#[allow(clippy::too_many_arguments)]
+async fn run_bash_fallback(
+    cmd: &str,
+    cwd: &Path,
+    timeout_ms: Option<u64>,
+    has_root: bool,
+    extra_env: Option<&HashMap<OsString, OsString>>,
+    cancel: Option<CancelHandle>,
+    start: Instant,
+    reason: &str,
+    parse_error: Option<&str>,
+) -> RunOutput {
+    let bash = crate::compat::bash_path().filter(|_| crate::compat::fallback_allowed(has_root));
+    let Some(bash) = bash else {
+        let why = if has_root {
+            "bash fallback is disabled under --root"
+        } else if crate::compat::fallback_disabled() {
+            "bash fallback disabled by FASTSH_NO_FALLBACK"
+        } else {
+            "Git Bash not found; install Git for Windows or set FASTSH_BASH to run full bash syntax"
+        };
+        let base = parse_error
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("fastsh: {reason} needs bash"));
+        let mut out = quick_error_output(
+            start,
+            &format!("{base}\nhint: {why}"),
+            if parse_error.is_some() { 1 } else { 2 },
+        );
+        out.unsupported = true;
+        return out;
+    };
+    let script = crate::compat::command_for_bash(cmd);
+    let mut env = runner_win::cached_process_env();
+    if let Some(extra) = extra_env {
+        for (k, v) in extra {
+            env.retain(|existing, _| {
+                !existing.to_string_lossy().eq_ignore_ascii_case(&k.to_string_lossy())
+            });
+            env.insert(k.clone(), v.clone());
+        }
+    }
+    let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
+    let cwd_owned = cwd.to_path_buf();
+    let bash_owned = bash.to_path_buf();
+    let abort = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let abort_event = runner_win::create_manual_reset_event().ok().map(Arc::new);
+    let cancel_task = cancel.map(|c| {
+        let abort = abort.clone();
+        let ev = abort_event.clone();
+        tokio::spawn(async move {
+            c.cancelled().await;
+            abort.store(true, Ordering::Relaxed);
+            if let Some(ref ev) = ev {
+                runner_win::signal_event(ev);
+            }
+        })
+    });
+    let abort_run = abort.clone();
+    let ev_run = abort_event.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        let args = [OsString::from("-c"), OsString::from(script)];
+        runner_win::run_external::<std::io::Empty>(
+            &bash_owned,
+            &args,
+            &cwd_owned,
+            &env,
+            None,
+            deadline,
+            &abort_run,
+            ev_run.as_deref(),
+        )
+    })
+    .await;
+    if let Some(t) = cancel_task {
+        t.abort();
+    }
+    let elapsed = start.elapsed();
+    let note = format!("bash ({})", truncate_note(reason));
+    match res {
+        Ok(Ok(ext)) => RunOutput {
+            stdout: String::from_utf8_lossy(&ext.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&ext.stderr).into_owned(),
+            exit_code: if abort.load(Ordering::Relaxed) { 124 } else { ext.exit_code },
+            elapsed_ms: elapsed.as_millis(),
+            elapsed_us: elapsed.as_micros(),
+            used_builtin: false,
+            used_external: true,
+            reaped_helpers: ext.reaped_helpers,
+            timed_out: ext.timed_out,
+            fallbacks: vec![note],
+            ..Default::default()
+        },
+        Ok(Err(msg)) => quick_error_output(start, &format!("bash fallback failed: {msg}"), 1),
+        Err(e) => quick_error_output(start, &format!("bash fallback task failed: {e}"), 1),
+    }
+}
+
+fn truncate_note(s: &str) -> String {
+    let s = first_line(s);
+    if s.chars().count() <= 48 {
+        s.to_string()
+    } else {
+        let cut: String = s.chars().take(45).collect();
+        format!("{cut}...")
+    }
 }
 
 fn run_with_captured_pipes<F>(stdin_opt: Option<ShellPipeReader>, f: F) -> (i32, String, String)

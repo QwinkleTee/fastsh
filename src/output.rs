@@ -1653,6 +1653,8 @@ mod tests {
             web_raw_bytes: 0,
             web_hits: 0,
             web_cached_hits: 0,
+            fallbacks: Vec::new(),
+            unsupported: false,
         }
     }
 

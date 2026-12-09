@@ -1032,7 +1032,9 @@ pub(crate) fn run_nl_sync(
     for line in lines {
         let clean = line.trim_end_matches('\r');
         if !number_empty && clean.trim().is_empty() {
-            out.push_str(&format!("{:>width$}{sep}{clean}\n", ""));
+            // GNU nl pads unnumbered lines with spaces for the number and the separator.
+            let pad = width + sep.chars().count();
+            out.push_str(&format!("{:pad$}{clean}\n", ""));
         } else {
             out.push_str(&format!("{num:>width$}{sep}{clean}\n"));
             num += 1;
@@ -1632,6 +1634,111 @@ pub(crate) fn run_touch_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32
         }
     }
     (code, String::new(), err)
+}
+
+/// Bash-compatible `echo`: leading words made only of `-n`/`-e`/`-E` letters are
+/// options (like bash's builtin); `-e` interprets backslash escapes, `\c` stops output.
+pub(crate) fn echo_output(args: &[String]) -> String {
+    let mut newline = true;
+    let mut escapes = false;
+    let mut idx = 0;
+    while idx < args.len() {
+        let a = &args[idx];
+        if a.len() < 2 || !a.starts_with('-') || !a[1..].chars().all(|c| matches!(c, 'n' | 'e' | 'E')) {
+            break;
+        }
+        for c in a[1..].chars() {
+            match c {
+                'n' => newline = false,
+                'e' => escapes = true,
+                _ => escapes = false,
+            }
+        }
+        idx += 1;
+    }
+    let mut out = String::new();
+    for (i, a) in args[idx..].iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        if escapes {
+            if echo_unescape(a, &mut out) {
+                return out;
+            }
+        } else {
+            out.push_str(a);
+        }
+    }
+    if newline {
+        out.push('\n');
+    }
+    out
+}
+
+/// Appends `s` with echo -e escapes expanded. Returns true when `\c` was seen.
+fn echo_unescape(s: &str, out: &mut String) -> bool {
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c != '\\' || i + 1 >= chars.len() {
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        match chars[i] {
+            'a' => out.push('\x07'),
+            'b' => out.push('\x08'),
+            'c' => return true,
+            'e' | 'E' => out.push('\x1b'),
+            'f' => out.push('\x0c'),
+            'n' => out.push('\n'),
+            'r' => out.push('\r'),
+            't' => out.push('\t'),
+            'v' => out.push('\x0b'),
+            '\\' => out.push('\\'),
+            '0' => {
+                let mut v = 0u32;
+                let mut n = 0;
+                while n < 3 && i + 1 < chars.len() && ('0'..='7').contains(&chars[i + 1]) {
+                    i += 1;
+                    v = v * 8 + chars[i].to_digit(8).unwrap_or(0);
+                    n += 1;
+                }
+                out.push(char::from_u32(v & 0xff).unwrap_or('\0'));
+            }
+            'x' if i + 1 < chars.len() && chars[i + 1].is_ascii_hexdigit() => {
+                let mut v = 0u32;
+                let mut n = 0;
+                while n < 2 && i + 1 < chars.len() && chars[i + 1].is_ascii_hexdigit() {
+                    i += 1;
+                    v = v * 16 + chars[i].to_digit(16).unwrap_or(0);
+                    n += 1;
+                }
+                out.push(char::from_u32(v).unwrap_or('\0'));
+            }
+            other => {
+                out.push('\\');
+                out.push(other);
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+pub struct EchoCommand {
+    pub stats: Arc<ExecStats>,
+}
+
+impl ShellCommand for EchoCommand {
+    fn execute(&self, mut context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.stats.used_builtin.store(true, Ordering::Relaxed);
+        let out = echo_output(&arg_strings(&context.args));
+        let _ = context.stdout.write_all(out.as_bytes());
+        Box::pin(futures::future::ready(ExecuteResult::from_exit_code(0)))
+    }
 }
 
 pub struct PrintfCommand {
@@ -4243,6 +4350,11 @@ fn parse_awk_expr(toks: &[AwkTok]) -> Result<AwkExpr, String> {
     Ok(expr)
 }
 
+/// Whether the built-in awk can run `src` (compat delegates to the real awk otherwise).
+pub(crate) fn awk_program_supported(src: &str) -> Result<(), String> {
+    parse_awk_program(src).map(|_| ())
+}
+
 fn parse_awk_program(src: &str) -> Result<Vec<AwkRule>, String> {
     let toks = tokenize_awk(src)?;
     let mut rules = Vec::new();
@@ -5119,10 +5231,18 @@ mod tests {
             "awk 'BEGIN { /unterminated }'",
             "awk 'BEGIN { nope_fn(1) }'",
             "awk -v bad_no_eq '{print}'",
-            deep_awk.as_str(),
         ] {
             let r = crate::shell::run_command(bad_cmd, None, None).await.unwrap();
-            assert_eq!(r.exit_code, 2, "expected exit 2 for `{bad_cmd}`, got out=`{}` err=`{}`", r.stdout, r.stderr);
+            // Native awk rejects these with 2; when real awk is available it gets them and exits 1.
+            assert_ne!(r.exit_code, 0, "expected failure for `{bad_cmd}`, got out=`{}` err=`{}`", r.stdout, r.stderr);
+            assert!(r.stdout.is_empty(), "`{bad_cmd}`: {}", r.stdout);
+        }
+        // Past the native nesting limit: native fails closed, real awk (when present) evaluates it.
+        let deep = crate::shell::run_command(&deep_awk, None, None).await.unwrap();
+        if deep.fallbacks.is_empty() {
+            assert_eq!(deep.exit_code, 2, "{}", deep.stderr);
+        } else {
+            assert_eq!(deep.stdout.trim_end(), "1", "{}", deep.stderr);
         }
     }
 

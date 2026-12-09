@@ -18,7 +18,7 @@ use grep_searcher::{
 use ignore::overrides::{Override, OverrideBuilder};
 use ignore::{WalkBuilder, WalkState};
 
-use crate::args::{FlagSpec, ParseOptions, ParsedValue, PosixArgParser};
+use crate::args::{FlagSpec, ParseOptions, PosixArgParser};
 use crate::encoding::{
     fallback_encoding_from_env_map, file_needs_fallback, for_each_decoded_line,
     for_each_decoded_slice_line, probe_needs_fallback, resolve_encoding_mode, to_grep_encoding,
@@ -692,88 +692,6 @@ impl WorkspaceWalk {
 // Built-in: `rg` / `grep` (parallel `WorkspaceWalk` + `grep-searcher` + `grep-regex`)
 // ============================================================================
 
-const RG_FLAGS: &[FlagSpec] = &[
-    FlagSpec::flag("ignore_case", Some('i'), Some("ignore-case")),
-    FlagSpec::flag("smart_case", Some('S'), Some("smart-case")),
-    FlagSpec::flag("case_sensitive", Some('s'), Some("case-sensitive")),
-    FlagSpec::flag("fixed_strings", Some('F'), Some("fixed-strings")),
-    FlagSpec::flag("word_regexp", Some('w'), Some("word-regexp")),
-    FlagSpec::flag("invert_match", Some('v'), Some("invert-match")),
-    FlagSpec::flag("line_number", Some('n'), Some("line-number")),
-    FlagSpec::flag("no_line_number", Some('N'), Some("no-line-number")),
-    FlagSpec::flag("files_with_matches", Some('l'), Some("files-with-matches")),
-    FlagSpec::flag("count", Some('c'), Some("count")),
-    FlagSpec::flag("counts", None, Some("counts")),
-    FlagSpec::flag("files", None, Some("files")),
-    FlagSpec::flag("quiet", Some('q'), Some("quiet")),
-    FlagSpec::flag("only_matching", Some('o'), Some("only-matching")),
-    FlagSpec::flag("hidden", Some('.'), Some("hidden")),
-    FlagSpec::flag("no_ignore", Some('u'), Some("no-ignore")).with_aliases(&["no-ignore-vcs"]),
-    FlagSpec::flag("with_filename", Some('H'), Some("with-filename")),
-    FlagSpec::flag("no_filename", Some('h'), Some("no-filename")),
-    FlagSpec::flag("no_filename", Some('I'), None),
-    FlagSpec::flag("text", Some('a'), Some("text")),
-    FlagSpec::flag("recursive", Some('r'), Some("recursive")),
-    FlagSpec::flag("recursive", Some('R'), None),
-    FlagSpec::flag("extended_regexp", None, Some("extended-regexp")),
-    FlagSpec::flag("no_heading", None, Some("no-heading")),
-    FlagSpec::flag("heading", None, Some("heading")),
-    FlagSpec::flag("column", None, Some("column")),
-    FlagSpec::flag("stats", None, Some("stats")),
-    FlagSpec::opt_str("color", None, Some("color")),
-    FlagSpec::str("sort", None, Some("sort")),
-    FlagSpec::str("glob", Some('g'), Some("glob")),
-    FlagSpec::str("type", Some('t'), Some("type")),
-    FlagSpec::u64_range("max_count", Some('m'), Some("max-count"), 0, u64::MAX),
-    FlagSpec::usize_range("max_depth", None, Some("max-depth"), 0, usize::MAX),
-    FlagSpec::usize_range("before_context", Some('B'), Some("before-context"), 0, usize::MAX),
-    FlagSpec::usize_range("after_context", Some('A'), Some("after-context"), 0, usize::MAX),
-    FlagSpec::usize_range("context", Some('C'), Some("context"), 0, usize::MAX),
-    FlagSpec::str("regexp", Some('e'), Some("regexp")),
-    FlagSpec::str("encoding", Some('E'), Some("encoding")),
-];
-
-const GREP_FLAGS: &[FlagSpec] = &[
-    FlagSpec::flag("ignore_case", Some('i'), Some("ignore-case")),
-    FlagSpec::flag("smart_case", Some('S'), Some("smart-case")),
-    FlagSpec::flag("case_sensitive", Some('s'), Some("case-sensitive")),
-    FlagSpec::flag("fixed_strings", Some('F'), Some("fixed-strings")),
-    FlagSpec::flag("word_regexp", Some('w'), Some("word-regexp")),
-    FlagSpec::flag("invert_match", Some('v'), Some("invert-match")),
-    FlagSpec::flag("line_number", Some('n'), Some("line-number")),
-    FlagSpec::flag("no_line_number", Some('N'), Some("no-line-number")),
-    FlagSpec::flag("files_with_matches", Some('l'), Some("files-with-matches")),
-    FlagSpec::flag("count", Some('c'), Some("count")),
-    FlagSpec::flag("counts", None, Some("counts")),
-    FlagSpec::flag("files", None, Some("files")),
-    FlagSpec::flag("quiet", Some('q'), Some("quiet")),
-    FlagSpec::flag("only_matching", Some('o'), Some("only-matching")),
-    FlagSpec::flag("hidden", Some('.'), Some("hidden")),
-    FlagSpec::flag("no_ignore", Some('u'), Some("no-ignore")).with_aliases(&["no-ignore-vcs"]),
-    FlagSpec::flag("with_filename", Some('H'), Some("with-filename")),
-    FlagSpec::flag("no_filename", Some('h'), Some("no-filename")),
-    FlagSpec::flag("no_filename", Some('I'), None),
-    FlagSpec::flag("text", Some('a'), Some("text")),
-    FlagSpec::flag("recursive", Some('r'), Some("recursive")),
-    FlagSpec::flag("recursive", Some('R'), None),
-    FlagSpec::flag("extended_regexp", Some('E'), Some("extended-regexp")),
-    FlagSpec::flag("no_heading", None, Some("no-heading")),
-    FlagSpec::flag("heading", None, Some("heading")),
-    FlagSpec::flag("column", None, Some("column")),
-    FlagSpec::flag("stats", None, Some("stats")),
-    FlagSpec::opt_str("color", None, Some("color")),
-    FlagSpec::str("sort", None, Some("sort")),
-    FlagSpec::str("glob", Some('g'), Some("glob")),
-    FlagSpec::str("type", Some('t'), Some("type")),
-    FlagSpec::u64_range("max_count", Some('m'), Some("max-count"), 0, u64::MAX),
-    FlagSpec::usize_range("max_depth", None, Some("max-depth"), 0, usize::MAX),
-    FlagSpec::usize_range("before_context", Some('B'), Some("before-context"), 0, usize::MAX),
-    FlagSpec::usize_range("after_context", Some('A'), Some("after-context"), 0, usize::MAX),
-    FlagSpec::usize_range("context", Some('C'), Some("context"), 0, usize::MAX),
-    FlagSpec::str("regexp", Some('e'), Some("regexp")),
-    FlagSpec::str("encoding", None, Some("encoding")),
-];
-
 pub(super) struct SearchCommand {
     pub is_rg: bool,
     pub ctx: ExecCtx,
@@ -964,6 +882,7 @@ fn search_slice_matches(
     Ok((count, out, binary_offset))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_searcher(
     bin_det: BinaryDetection,
     invert_match: bool,
@@ -972,10 +891,16 @@ fn build_searcher(
     max_count: Option<u64>,
     grep_encoding: Option<grep_searcher::Encoding>,
     bom_sniffing: bool,
+    crlf: bool,
 ) -> grep_searcher::Searcher {
     let mut b = SearcherBuilder::new();
+    let line_term = if crlf {
+        grep_matcher::LineTerminator::crlf()
+    } else {
+        grep_matcher::LineTerminator::byte(b'\n')
+    };
     b.binary_detection(bin_det)
-        .line_terminator(grep_matcher::LineTerminator::crlf())
+        .line_terminator(line_term)
         .line_number(true)
         .invert_match(invert_match)
         .before_context(before_ctx)
@@ -1134,6 +1059,369 @@ fn search_one_file(
     Ok(None)
 }
 
+/// Parsed `rg` / `grep` invocation. Every field corresponds to behavior the built-in
+/// implements faithfully; anything else is reported as `SearchArgError::Unsupported`
+/// (and the compat layer delegates the command to the real tool).
+pub(crate) struct SearchArgs {
+    case_mode: CaseMode,
+    fixed_strings: bool,
+    word_regexp: bool,
+    line_regexp: bool,
+    invert_match: bool,
+    show_line_numbers: Option<bool>,
+    files_with_matches: bool,
+    count_only: bool,
+    per_pattern_counts: bool,
+    files_mode: bool,
+    quiet: bool,
+    only_matching: bool,
+    text_mode: bool,
+    encoding_mode: EncodingMode,
+    hidden: bool,
+    no_ignore: bool,
+    force_heading: Option<bool>,
+    max_count: Option<u64>,
+    max_depth: Option<usize>,
+    before_ctx: usize,
+    after_ctx: usize,
+    globs: Vec<String>,
+    types: Vec<String>,
+    patterns: Vec<String>,
+    positional: Vec<String>,
+    /// grep: `-E` (ERE) instead of the default BRE.
+    extended: bool,
+    /// grep: `-r` / `-R`.
+    recursive: bool,
+    /// `--no-messages` (grep `-s`): drop per-file error messages.
+    no_messages: bool,
+    /// rg `--crlf`: let `$` match before `\r\n` (grep always strips the CR).
+    crlf: bool,
+}
+
+pub(crate) enum SearchArgError {
+    /// A flag the built-in does not implement faithfully (delegate to the real tool).
+    Unsupported(String),
+    /// A malformed invocation the real tool would reject as well.
+    Invalid(i32, String),
+}
+
+fn parse_num<T: std::str::FromStr>(cmd: &str, flag: &str, v: Option<&String>) -> Result<T, SearchArgError> {
+    let v = v.ok_or_else(|| SearchArgError::Invalid(2, format!("{cmd}: {flag} requires a value")))?;
+    v.parse()
+        .map_err(|_| SearchArgError::Invalid(2, format!("{cmd}: invalid {flag} value '{v}'")))
+}
+
+fn color_value_ok(v: &str) -> bool {
+    matches!(v, "never" | "auto")
+}
+
+fn take_short_val(
+    chars: &[char],
+    j: usize,
+    args: &[String],
+    i: &mut usize,
+    cmd_name: &str,
+    flag: &str,
+) -> Result<String, SearchArgError> {
+    if j + 1 < chars.len() {
+        Ok(chars[j + 1..].iter().collect())
+    } else {
+        *i += 1;
+        args.get(*i)
+            .cloned()
+            .ok_or_else(|| SearchArgError::Invalid(2, format!("{cmd_name}: {flag} requires a value")))
+    }
+}
+
+pub(crate) fn parse_search_args(is_rg: bool, args: &[String]) -> Result<SearchArgs, SearchArgError> {
+    use SearchArgError::{Invalid, Unsupported};
+    let cmd = if is_rg { "rg" } else { "grep" };
+    let mut p = SearchArgs {
+        case_mode: CaseMode::Sensitive,
+        fixed_strings: false,
+        word_regexp: false,
+        line_regexp: false,
+        invert_match: false,
+        show_line_numbers: None,
+        files_with_matches: false,
+        count_only: false,
+        per_pattern_counts: false,
+        files_mode: false,
+        quiet: false,
+        only_matching: false,
+        text_mode: false,
+        encoding_mode: EncodingMode::Auto,
+        hidden: !is_rg,
+        no_ignore: !is_rg,
+        force_heading: None,
+        max_count: None,
+        max_depth: None,
+        before_ctx: 0,
+        after_ctx: 0,
+        globs: Vec::new(),
+        types: Vec::new(),
+        patterns: Vec::new(),
+        positional: Vec::new(),
+        extended: false,
+        recursive: false,
+        no_messages: false,
+        crlf: false,
+    };
+    let mut after_dashdash = false;
+    let mut unrestricted = 0;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if !after_dashdash && arg == "--" {
+            after_dashdash = true;
+            i += 1;
+            continue;
+        }
+        if !after_dashdash && arg.starts_with("--") {
+            let (name, inline) = match arg.split_once('=') {
+                Some((n, v)) => (n, Some(v.to_string())),
+                None => (arg, None),
+            };
+            // value for flags that take one: inline `--x=v` or the next argument
+            let value = |i: &mut usize| -> Option<String> {
+                if inline.is_some() {
+                    inline.clone()
+                } else {
+                    *i += 1;
+                    args.get(*i).cloned()
+                }
+            };
+            match (name, is_rg) {
+                ("--ignore-case", _) => p.case_mode = CaseMode::Insensitive,
+                ("--fixed-strings", _) => p.fixed_strings = true,
+                ("--word-regexp", _) => p.word_regexp = true,
+                ("--line-regexp", _) => p.line_regexp = true,
+                ("--invert-match", _) => p.invert_match = true,
+                ("--line-number", _) => p.show_line_numbers = Some(true),
+                ("--files-with-matches", _) => p.files_with_matches = true,
+                ("--count", _) => p.count_only = true,
+                ("--quiet", _) => p.quiet = true,
+                ("--silent", false) => p.quiet = true,
+                ("--only-matching", _) => p.only_matching = true,
+                ("--with-filename", _) => p.force_heading = Some(true),
+                ("--no-filename", _) => p.force_heading = Some(false),
+                ("--text", _) => p.text_mode = true,
+                ("--no-messages", _) => p.no_messages = true,
+                ("--smart-case", true) => p.case_mode = CaseMode::Smart,
+                ("--case-sensitive", true) => p.case_mode = CaseMode::Sensitive,
+                ("--no-line-number", true) => p.show_line_numbers = Some(false),
+                ("--counts", true) => p.per_pattern_counts = true,
+                ("--files", true) => p.files_mode = true,
+                ("--hidden", true) => p.hidden = true,
+                ("--no-ignore" | "--no-ignore-vcs", true) => p.no_ignore = true,
+                ("--no-heading" | "--no-config", true) => {}
+                ("--crlf", true) => p.crlf = true,
+                ("--no-crlf", true) => p.crlf = false,
+                ("--extended-regexp", false) => p.extended = true,
+                ("--basic-regexp", false) => p.extended = false,
+                ("--recursive" | "--dereference-recursive", false) => p.recursive = true,
+                ("--color" | "--colour", false) if inline.as_deref().is_none_or(color_value_ok) => {}
+                ("--color" | "--colour", true) => {
+                    let v = value(&mut i).unwrap_or_default();
+                    if !color_value_ok(&v) {
+                        return Err(Unsupported(format!("{name} {v}")));
+                    }
+                }
+                ("--threads", true) => {
+                    let _: usize = parse_num(cmd, name, value(&mut i).as_ref())?;
+                }
+                ("--glob", true) => {
+                    let g = value(&mut i).ok_or_else(|| Invalid(2, format!("{cmd}: --glob requires a value")))?;
+                    p.globs.push(g);
+                }
+                ("--type", true) => {
+                    let t = value(&mut i).ok_or_else(|| Invalid(2, format!("{cmd}: --type requires a value")))?;
+                    p.types.push(t.to_ascii_lowercase());
+                }
+                ("--max-count", _) => p.max_count = Some(parse_num(cmd, name, value(&mut i).as_ref())?),
+                ("--max-depth", true) => p.max_depth = Some(parse_num(cmd, name, value(&mut i).as_ref())?),
+                ("--before-context", _) => p.before_ctx = parse_num(cmd, name, value(&mut i).as_ref())?,
+                ("--after-context", _) => p.after_ctx = parse_num(cmd, name, value(&mut i).as_ref())?,
+                ("--context", _) => {
+                    let n: usize = parse_num(cmd, name, value(&mut i).as_ref())?;
+                    p.before_ctx = n;
+                    p.after_ctx = n;
+                }
+                ("--regexp", _) => {
+                    let v = value(&mut i).ok_or_else(|| Invalid(2, format!("{cmd}: --regexp requires a pattern")))?;
+                    p.patterns.push(v);
+                }
+                ("--encoding", true) => {
+                    let v = value(&mut i).ok_or_else(|| Invalid(2, format!("{cmd}: --encoding requires an encoding name")))?;
+                    p.encoding_mode = resolve_encoding_mode(&v).map_err(|e| Invalid(2, format!("{cmd}: {e}")))?;
+                }
+                _ => return Err(Unsupported(name.to_string())),
+            }
+            i += 1;
+            continue;
+        }
+        if !after_dashdash && arg.starts_with('-') && arg.len() > 1 {
+            let chars: Vec<char> = arg[1..].chars().collect();
+            let mut j = 0;
+            while j < chars.len() {
+                let c = chars[j];
+                // short flags taking a value: rest of the cluster or the next argument
+                let takes_value = matches!(c, 'm' | 'A' | 'B' | 'C' | 'e')
+                    || (is_rg && matches!(c, 'E' | 'g' | 't' | 'j'));
+                if takes_value {
+                    let flag = format!("-{c}");
+                    let val = take_short_val(&chars, j, args, &mut i, cmd, &flag)?;
+                    let num = |v: &str| -> Result<usize, SearchArgError> {
+                        v.parse().map_err(|_| Invalid(2, format!("{cmd}: invalid {flag} '{v}'")))
+                    };
+                    match c {
+                        'm' => p.max_count = Some(num(&val)? as u64),
+                        'A' => p.after_ctx = num(&val)?,
+                        'B' => p.before_ctx = num(&val)?,
+                        'C' => {
+                            let n = num(&val)?;
+                            p.before_ctx = n;
+                            p.after_ctx = n;
+                        }
+                        'e' => p.patterns.push(val),
+                        'E' => {
+                            p.encoding_mode = resolve_encoding_mode(&val).map_err(|e| Invalid(2, format!("{cmd}: {e}")))?;
+                        }
+                        'g' => p.globs.push(val),
+                        't' => p.types.push(val.to_ascii_lowercase()),
+                        _ => {
+                            num(&val)?; // -j threads: output is identical
+                        }
+                    }
+                    break;
+                }
+                match (c, is_rg) {
+                    ('i', _) => p.case_mode = CaseMode::Insensitive,
+                    ('F', _) => p.fixed_strings = true,
+                    ('w', _) => p.word_regexp = true,
+                    ('x', _) => p.line_regexp = true,
+                    ('v', _) => p.invert_match = true,
+                    ('n', _) => p.show_line_numbers = Some(true),
+                    ('l', _) => p.files_with_matches = true,
+                    ('c', _) => p.count_only = true,
+                    ('q', _) => p.quiet = true,
+                    ('o', _) => p.only_matching = true,
+                    ('H', _) => p.force_heading = Some(true),
+                    ('a', _) => p.text_mode = true,
+                    ('S', true) => p.case_mode = CaseMode::Smart,
+                    ('s', true) => p.case_mode = CaseMode::Sensitive,
+                    ('N', true) => p.show_line_numbers = Some(false),
+                    ('I', true) => p.force_heading = Some(false),
+                    ('.', true) => p.hidden = true,
+                    ('u', true) => {
+                        unrestricted += 1;
+                        p.no_ignore = true;
+                        if unrestricted >= 2 {
+                            p.hidden = true;
+                        }
+                        if unrestricted >= 3 {
+                            p.text_mode = true;
+                        }
+                    }
+                    ('h', false) => p.force_heading = Some(false),
+                    ('s', false) => p.no_messages = true,
+                    ('r' | 'R', false) => p.recursive = true,
+                    ('E', false) => p.extended = true,
+                    ('G', false) => p.extended = false,
+                    _ => return Err(Unsupported(format!("-{c}"))),
+                }
+                j += 1;
+            }
+            i += 1;
+            continue;
+        }
+        p.positional.push(arg.to_string());
+        i += 1;
+    }
+    Ok(p)
+}
+
+/// Patterns as the matcher sees them: grep BRE/ERE translated to Rust syntax, `-x`
+/// applied. Returns the patterns and whether they are still fixed strings.
+fn finalize_search_patterns(
+    is_rg: bool,
+    patterns: Vec<String>,
+    fixed_strings: bool,
+    extended: bool,
+    line_regexp: bool,
+) -> Result<(Vec<String>, bool), String> {
+    let mut out = Vec::with_capacity(patterns.len());
+    for pat in patterns {
+        let rust = if fixed_strings {
+            if line_regexp { crate::compat::regex_escape(&pat) } else { pat }
+        } else if is_rg {
+            pat
+        } else {
+            crate::compat::posix_to_rust_regex(&pat, !extended)?
+        };
+        out.push(if line_regexp { format!("^(?:{rust})$") } else { rust });
+    }
+    Ok((out, fixed_strings && !line_regexp))
+}
+
+/// Pre-execution check used by the compatibility layer.
+pub(crate) fn search_args_supported(is_rg: bool, args: &[String]) -> Result<(), String> {
+    let p = match parse_search_args(is_rg, args) {
+        Ok(p) => p,
+        Err(SearchArgError::Unsupported(tok)) => return Err(tok),
+        Err(SearchArgError::Invalid(..)) => return Ok(()),
+    };
+    if is_rg || p.files_mode {
+        return Ok(());
+    }
+    let mut patterns = p.patterns;
+    if patterns.is_empty() {
+        match p.positional.into_iter().next() {
+            Some(pat) => patterns.push(pat),
+            None => return Ok(()),
+        }
+    }
+    let (pats, fixed) = finalize_search_patterns(false, patterns, p.fixed_strings, p.extended, p.line_regexp)
+        .map_err(|e| format!("pattern ({e})"))?;
+    let mut builder = RegexMatcherBuilder::new();
+    builder.fixed_strings(fixed);
+    builder
+        .build_many(&pats)
+        .map(|_| ())
+        .map_err(|_| "pattern syntax".to_string())
+}
+
+/// Longest operand root containing `path`, and `path` spelled from that operand as typed.
+pub(crate) fn find_display_path(roots: &[(String, PathBuf)], path: &Path) -> Option<(usize, String)> {
+    let (idx, (disp, root)) = roots
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, r))| path.starts_with(r))
+        .max_by_key(|(_, (_, r))| r.as_os_str().len())?;
+    let rest = path.strip_prefix(root).ok()?;
+    let rest: Vec<String> = rest.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    if rest.is_empty() {
+        return Some((idx, disp.clone()));
+    }
+    let joined = rest.join("/");
+    if disp.ends_with('/') || disp.ends_with('\\') {
+        Some((idx, format!("{disp}{joined}")))
+    } else {
+        Some((idx, format!("{disp}/{joined}")))
+    }
+}
+
+/// Output path for a searched file: relative to the operand as typed when paths were
+/// given (`grep -r x .` prints `./src/a`), otherwise relative to the cwd.
+pub(crate) fn operand_display(operands: &[(String, PathBuf)], cwd: &Path, path: &Path) -> String {
+    if !operands.is_empty() {
+        if let Some((_, s)) = find_display_path(operands, path) {
+            return s;
+        }
+    }
+    format_path_display(cwd, path)
+}
+
 pub(super) fn run_search_sync(
     is_rg: bool,
     args: &[String],
@@ -1143,79 +1431,95 @@ pub(super) fn run_search_sync(
     env: Option<&HashMap<OsString, OsString>>,
     ctx: &ExecCtx,
 ) -> Result<(i32, String, String), (i32, String)> {
-    let stats = &ctx.stats;
     let cmd_name = if is_rg { "rg" } else { "grep" };
-    let specs = if is_rg { RG_FLAGS } else { GREP_FLAGS };
-    let parsed = PosixArgParser::parse(cmd_name, specs, args, ParseOptions::default())
-        .map_err(|e| (2, e))?;
+    let mut parsed = parse_search_args(is_rg, args).map_err(|e| match e {
+        SearchArgError::Unsupported(tok) => (2, format!("{cmd_name}: unsupported flag '{tok}'")),
+        SearchArgError::Invalid(code, msg) => (code, msg),
+    })?;
+    let no_messages = parsed.no_messages;
+    let quiet = parsed.quiet;
 
-    let case_mode = match parsed.last_of(&["ignore_case", "case_sensitive", "smart_case"]) {
-        Some("ignore_case") => CaseMode::Insensitive,
-        Some("smart_case") => CaseMode::Smart,
-        _ => CaseMode::Sensitive,
-    };
-    let fixed_strings = parsed.has("fixed_strings");
-    let word_regexp = parsed.has("word_regexp");
-    let invert_match = parsed.has("invert_match");
-    let show_line_numbers = match parsed.last_of(&["line_number", "no_line_number"]) {
-        Some("line_number") => Some(true),
-        Some("no_line_number") => Some(false),
-        _ => None,
-    };
-    let files_with_matches = parsed.has("files_with_matches");
-    let count_only = parsed.has("count");
-    let per_pattern_counts = parsed.has("counts");
-    let files_mode = parsed.has("files");
-    let quiet = parsed.has("quiet");
-    let only_matching = parsed.has("only_matching");
-    let text_mode = parsed.has("text");
-    let encoding_mode = if let Some(enc_name) = parsed.last_str("encoding") {
-        resolve_encoding_mode(enc_name).map_err(|e| (2, format!("{cmd_name}: {e}")))?
-    } else {
-        EncodingMode::Auto
-    };
-    let hidden = if is_rg {
-        parsed.has("hidden")
-    } else {
-        true
-    };
-    let no_ignore = if is_rg {
-        parsed.has("no_ignore")
-    } else {
-        true
-    };
-    let force_heading = match parsed.last_of(&["with_filename", "no_filename"]) {
-        Some("with_filename") => Some(true),
-        Some("no_filename") => Some(false),
-        _ => None,
-    };
-    let max_count = parsed.last_u64("max_count");
-    let max_depth = parsed.last_usize("max_depth");
-    let mut before_ctx: usize = 0;
-    let mut after_ctx: usize = 0;
-    for (id, val) in parsed.occurrences() {
-        match (id, val) {
-            ("before_context", ParsedValue::Usize(n)) => before_ctx = *n,
-            ("after_context", ParsedValue::Usize(n)) => after_ctx = *n,
-            ("context", ParsedValue::Usize(n)) => {
-                before_ctx = *n;
-                after_ctx = *n;
+    // GNU grep: without -r, directories are errors and no path means stdin.
+    let mut dir_errors = String::new();
+    if !is_rg && !parsed.recursive && !parsed.files_mode {
+        let pattern_slots = usize::from(parsed.patterns.is_empty());
+        if parsed.positional.len() <= pattern_slots && !has_stdin {
+            return Ok((1, String::new(), String::new()));
+        }
+        let mut kept = Vec::with_capacity(parsed.positional.len());
+        for (idx, a) in std::mem::take(&mut parsed.positional).into_iter().enumerate() {
+            if idx >= pattern_slots && a != "-" && super::fence::resolve_arg_path(cwd, &a).is_dir() {
+                dir_errors.push_str(&format!("grep: {a}: Is a directory\n"));
+            } else {
+                kept.push(a);
             }
-            _ => {}
+        }
+        parsed.positional = kept;
+        if !dir_errors.is_empty() && parsed.positional.len() <= pattern_slots {
+            let err = if no_messages { String::new() } else { dir_errors };
+            return Ok((2, String::new(), err));
         }
     }
-    let globs: Vec<String> = parsed.strs("glob").into_iter().map(str::to_string).collect();
-    let types: Vec<String> = parsed
-        .strs("type")
-        .into_iter()
-        .map(|t| t.to_ascii_lowercase())
-        .collect();
-    let mut patterns: Vec<String> = parsed
-        .strs("regexp")
-        .into_iter()
-        .map(str::to_string)
-        .collect();
-    let positional = parsed.into_positionals();
+
+    match run_search_parsed(is_rg, parsed, cwd, has_stdin, stdin, env, ctx) {
+        Ok((code, out, err)) => {
+            let mut err = if no_messages { String::new() } else { err };
+            let mut code = code;
+            if !dir_errors.is_empty() {
+                if !no_messages {
+                    err.insert_str(0, &dir_errors);
+                }
+                if !(quiet && code == 0) {
+                    code = 2;
+                }
+            }
+            Ok((code, out, err))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn run_search_parsed(
+    is_rg: bool,
+    parsed: SearchArgs,
+    cwd: &Path,
+    has_stdin: bool,
+    stdin: &mut ShellPipeReader,
+    env: Option<&HashMap<OsString, OsString>>,
+    ctx: &ExecCtx,
+) -> Result<(i32, String, String), (i32, String)> {
+    let stats = &ctx.stats;
+    let cmd_name = if is_rg { "rg" } else { "grep" };
+    let SearchArgs {
+        case_mode,
+        fixed_strings,
+        word_regexp,
+        line_regexp,
+        invert_match,
+        show_line_numbers,
+        files_with_matches,
+        count_only,
+        per_pattern_counts,
+        files_mode,
+        quiet,
+        only_matching,
+        text_mode,
+        encoding_mode,
+        hidden,
+        no_ignore,
+        force_heading,
+        max_count,
+        max_depth,
+        before_ctx,
+        after_ctx,
+        globs,
+        types,
+        mut patterns,
+        positional,
+        extended,
+        crlf,
+        ..
+    } = parsed;
 
     let mut pos_iter = positional.into_iter();
     if !files_mode && patterns.is_empty() {
@@ -1225,6 +1529,9 @@ pub(super) fn run_search_sync(
         patterns.push(pat);
     }
     let path_args: Vec<String> = pos_iter.collect();
+    let (patterns, fixed_strings) =
+        finalize_search_patterns(is_rg, patterns, fixed_strings, extended, line_regexp)
+            .map_err(|e| (2, format!("{cmd_name}: unsupported pattern: {e}")))?;
 
     let path_error_code = if is_rg { 2 } else { 1 };
     if files_mode {
@@ -1244,10 +1551,12 @@ pub(super) fn run_search_sync(
         .into_iter()
         .map(|p| if p.is_dir() { canonicalize_clean(&p).unwrap_or(p) } else { p })
         .collect();
-        return run_rg_files(&roots, cwd, hidden, no_ignore, max_depth, &globs, &types, ctx);
+        let operands: Vec<(String, PathBuf)> =
+            path_args.iter().cloned().zip(roots.iter().cloned()).collect();
+        return run_rg_files(&roots, &operands, cwd, hidden, no_ignore, max_depth, &globs, &types, ctx);
     }
 
-    let roots: Vec<PathBuf> = if path_args.is_empty() && has_stdin {
+    let mut roots: Vec<PathBuf> = if path_args.is_empty() && has_stdin {
         Vec::new()
     } else if path_args.is_empty() {
         vec![ctx
@@ -1265,6 +1574,38 @@ pub(super) fn run_search_sync(
     .into_iter()
     .map(|p| if p.is_dir() { canonicalize_clean(&p).unwrap_or(p) } else { p })
     .collect();
+    // Explicit operands: output paths keep the operand as typed (`./src/x` for `.`), and a
+    // missing operand is an error (exit 2) while the others are still searched.
+    let single_file = path_args.len() <= 1 && roots.len() == 1 && roots[0].is_file();
+    let mut operand_errs = String::new();
+    let mut operands: Vec<(String, PathBuf)> = Vec::new();
+    if !path_args.is_empty() {
+        let mut kept = Vec::with_capacity(roots.len());
+        for (a, r) in path_args.iter().zip(roots.iter()) {
+            match fs::metadata(r) {
+                Ok(_) => {
+                    operands.push((a.clone(), r.clone()));
+                    kept.push(r.clone());
+                }
+                Err(e) => operand_errs
+                    .push_str(&format!("{cmd_name}: {a}: {}\n", super::fs_ops::posix_io_error(&e))),
+            }
+        }
+        roots = kept;
+        if roots.is_empty() {
+            return Ok((2, String::new(), operand_errs));
+        }
+    }
+    let with_operand_errs = |res: Result<(i32, String, String), (i32, String)>| {
+        res.map(|(code, out, err)| {
+            if operand_errs.is_empty() {
+                (code, out, err)
+            } else {
+                let code = if quiet && code == 0 { 0 } else { 2 };
+                (code, out, format!("{operand_errs}{err}"))
+            }
+        })
+    };
 
     let fallback_enc = if encoding_mode == EncodingMode::Auto {
         fallback_encoding_from_env_map(env)
@@ -1273,7 +1614,7 @@ pub(super) fn run_search_sync(
     };
 
     if per_pattern_counts {
-        return run_rg_counts(
+        return with_operand_errs(run_rg_counts(
             cwd,
             &roots,
             &patterns,
@@ -1291,12 +1632,14 @@ pub(super) fn run_search_sync(
             has_stdin,
             stdin,
             ctx,
-        );
+        ));
     }
 
+    // grep (and Git Bash's grep) treat a trailing CR as line end; rg only with --crlf.
+    let line_crlf = !is_rg || crlf;
     let mut builder = RegexMatcherBuilder::new();
     builder.fixed_strings(fixed_strings);
-    builder.crlf(true);
+    builder.crlf(line_crlf);
     // Enable `(?m)` so `^` and `$` match every line boundary rather than whole-buffer ends.
     builder.multi_line(true);
     case_mode.apply(&mut builder);
@@ -1348,6 +1691,7 @@ pub(super) fn run_search_sync(
             max_count,
             searcher_enc,
             if use_fb { false } else { bom_sniffing },
+            line_crlf,
         );
         let (match_count, mut out, binary_offset) = search_slice_matches(
             &mut searcher,
@@ -1381,9 +1725,9 @@ pub(super) fn run_search_sync(
         return Err((2, "grep: no input paths or stdin provided".to_string()));
     }
 
-    let single_file = roots.len() == 1 && roots[0].is_file();
     let show_prefix = force_heading.unwrap_or(!single_file);
-    let line_nums = show_line_numbers.unwrap_or(is_rg);
+    // Like rg/grep writing to a pipe (not a TTY): no line numbers unless -n.
+    let line_nums = show_line_numbers.unwrap_or(false);
 
     let walk_cfg = WalkConfig {
         roots: &roots,
@@ -1432,6 +1776,7 @@ pub(super) fn run_search_sync(
                 max_count,
                 explicit_grep_enc.clone(),
                 bom_sniffing,
+                line_crlf,
             );
             let explicit_searcher = if !text_mode && !explicit_files.is_empty() {
                 Some(build_searcher(
@@ -1442,6 +1787,7 @@ pub(super) fn run_search_sync(
                     max_count,
                     explicit_grep_enc.clone(),
                     bom_sniffing,
+                    line_crlf,
                 ))
             } else {
                 None
@@ -1456,6 +1802,7 @@ pub(super) fn run_search_sync(
                         max_count,
                         Some(ge),
                         false,
+                        line_crlf,
                     )
                 })
             } else {
@@ -1479,9 +1826,14 @@ pub(super) fn run_search_sync(
             } else {
                 &mut ws.walk_searcher
             };
+            let display = if operands.is_empty() {
+                entry.rel_path.clone()
+            } else {
+                operand_display(&operands, cwd, &entry.abs_path)
+            };
             match search_one_file(
                 &entry.abs_path,
-                &entry.rel_path,
+                &display,
                 preloaded,
                 is_explicit,
                 entry.watched,
@@ -1501,12 +1853,17 @@ pub(super) fn run_search_sync(
                 &found_any,
                 &stats.abort_flag,
             ) {
-                Ok(Some(chunk)) => ws.local.push((entry.rel_path.clone(), chunk)),
-                Ok(None) => {}
+                Ok(Some(chunk)) => ws.local.push((display, chunk)),
+                Ok(None) => {
+                    if count_only && !is_rg && !quiet && !files_with_matches {
+                        // GNU grep -c reports every file it searched, zero counts included.
+                        let line = if show_prefix { format!("{display}:0\n") } else { "0\n".to_string() };
+                        ws.local.push((display, line));
+                    }
+                }
                 Err(err) => {
                     if is_rg {
-                        ws.local_errs
-                            .push(format!("{cmd_name}: {}: {err}\n", entry.rel_path));
+                        ws.local_errs.push(format!("{cmd_name}: {display}: {err}\n"));
                     }
                 }
             }
@@ -1539,14 +1896,10 @@ pub(super) fn run_search_sync(
             err_out.push_str(e);
         }
     }
-    let code = search_exit_code(
-        found_any.load(Ordering::Relaxed),
-        quiet,
-        is_rg && !err_out.is_empty(),
-    );
+    let code = search_exit_code(found_any.load(Ordering::Relaxed), quiet, !err_out.is_empty());
     if quiet {
         let err_out = if is_rg { err_out } else { String::new() };
-        return Ok((code, String::new(), err_out));
+        return with_operand_errs(Ok((code, String::new(), err_out)));
     }
 
     let mut collected = results.into_inner().map_err(|_| (2, "lock poisoned".to_string()))?;
@@ -1556,7 +1909,7 @@ pub(super) fn run_search_sync(
         out.push_str(&chunk);
     }
 
-    Ok((code, out, err_out))
+    with_operand_errs(Ok((code, out, err_out)))
 }
 
 #[cfg(test)]
@@ -1626,6 +1979,7 @@ pub(super) fn search_cached_tree(
                     max_count,
                     explicit_grep_enc_worker,
                     bom_sniffing,
+                    true,
                 );
                 let mut fallback_searcher = if encoding_mode == EncodingMode::Auto {
                     fallback_enc.and_then(to_grep_encoding).map(|ge| {
@@ -1637,6 +1991,7 @@ pub(super) fn search_cached_tree(
                             max_count,
                             Some(ge),
                             false,
+                            true,
                         )
                     })
                 } else {
@@ -1955,6 +2310,7 @@ fn run_rg_counts(
 #[allow(clippy::too_many_arguments)]
 fn run_rg_files(
     roots: &[PathBuf],
+    operands: &[(String, PathBuf)],
     cwd: &Path,
     hidden: bool,
     no_ignore: bool,
@@ -1981,7 +2337,17 @@ fn run_rg_files(
     for e in outcome.errors {
         err_out.push_str(&format!("rg: {e}\n"));
     }
-    let mut list: Vec<String> = outcome.files.into_iter().map(|f| f.rel_path).collect();
+    let mut list: Vec<String> = outcome
+        .files
+        .into_iter()
+        .map(|f| {
+            if operands.is_empty() {
+                f.rel_path
+            } else {
+                operand_display(operands, cwd, &f.abs_path)
+            }
+        })
+        .collect();
     list.sort();
     emit_skipped_hint(&ctx.stats, outcome.skipped_ignored, "--hidden --no-ignore");
     let code = search_exit_code(!list.is_empty(), false, !err_out.is_empty());
@@ -2249,12 +2615,12 @@ impl ShellCommand for FindCommand {
                     }
                     Err(e) => {
                         let _ = stderr.write_line(&format!("find: {e}"));
-                        if e.starts_with("[blocked by --root") { 1 } else { 2 }
+                        1
                     }
                 }
             })
             .await
-            .unwrap_or(2);
+            .unwrap_or(1);
             ExecuteResult::from_exit_code(code)
         }
         .boxed_local()
@@ -2268,23 +2634,35 @@ pub(super) fn run_find_sync(
     ctx: &ExecCtx,
 ) -> Result<(i32, String, String), String> {
     let stats = &ctx.stats;
-    let mut roots = Vec::new();
+    // (operand as typed, resolved path): output keeps the operand prefix like GNU find.
+    let mut operands: Vec<(String, PathBuf)> = Vec::new();
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
-        if a.starts_with('-') || a == "!" {
+        if (a.starts_with('-') && a.len() > 1) || a == "!" || a == "(" {
             break;
         }
-        roots.push(ctx.resolve_path(cwd, a, PathAccess::Read)?);
+        operands.push((a.clone(), ctx.resolve_path(cwd, a, PathAccess::Read)?));
         i += 1;
     }
-    if roots.is_empty() {
-        roots.push(ctx.resolve_path(cwd, ".", PathAccess::Read)?);
+    if operands.is_empty() {
+        operands.push((".".to_string(), ctx.resolve_path(cwd, ".", PathAccess::Read)?));
     }
-    let roots: Vec<PathBuf> = roots
-        .into_iter()
-        .map(|p| if p.is_dir() { canonicalize_clean(&p).unwrap_or(p) } else { p })
-        .collect();
+    let mut early_err = String::new();
+    let mut exit_code = 0;
+    let mut roots: Vec<(String, PathBuf)> = Vec::new();
+    for (disp, path) in operands {
+        match fs::symlink_metadata(&path) {
+            Ok(_) => {
+                let path = if path.is_dir() { canonicalize_clean(&path).unwrap_or(path) } else { path };
+                roots.push((disp, path));
+            }
+            Err(e) => {
+                early_err.push_str(&format!("find: '{disp}': {}\n", super::fs_ops::posix_io_error(&e)));
+                exit_code = 1;
+            }
+        }
+    }
 
     let mut max_depth: Option<usize> = None;
     let mut min_depth: usize = 0;
@@ -2384,18 +2762,24 @@ pub(super) fn run_find_sync(
         }
     }
 
+    if roots.is_empty() {
+        return Ok((exit_code, String::new(), early_err));
+    }
+    let root_paths: Vec<PathBuf> = roots.iter().map(|(_, p)| p.clone()).collect();
     let permit = WalkPermit::acquire();
-    let wb = build_walk(&roots, false, true, true, max_depth, false, permit.threads());
+    let wb = build_walk(&root_paths, false, true, true, max_depth, false, permit.threads());
 
-    let out_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let out_paths = Arc::new(Mutex::new(Vec::<(usize, String)>::new()));
+    let walk_errors = Arc::new(AtomicBool::new(false));
     let type_filter = Arc::new(type_filter);
     let name_filters = Arc::new(name_filters);
     let path_filters = Arc::new(path_filters);
     let cwd_owned = cwd.to_path_buf();
+    let roots_shared = Arc::new(roots);
 
     struct FlushFind {
-        local: Vec<String>,
-        shared: Arc<Mutex<Vec<String>>>,
+        local: Vec<(usize, String)>,
+        shared: Arc<Mutex<Vec<(usize, String)>>>,
     }
     impl Drop for FlushFind {
         fn drop(&mut self) {
@@ -2414,6 +2798,8 @@ pub(super) fn run_find_sync(
         let path_filters = path_filters.clone();
         let cwd_owned = cwd_owned.clone();
         let ctx_worker = ctx.clone();
+        let roots = roots_shared.clone();
+        let walk_errors = walk_errors.clone();
         let mut flush = FlushFind {
             local: Vec::new(),
             shared: out_paths,
@@ -2425,7 +2811,10 @@ pub(super) fn run_find_sync(
             }
             let e = match entry {
                 Ok(e) => e,
-                Err(_) => return WalkState::Continue,
+                Err(_) => {
+                    walk_errors.store(true, Ordering::Relaxed);
+                    return WalkState::Continue;
+                }
             };
             if e.depth() < min_depth {
                 return WalkState::Continue;
@@ -2440,6 +2829,9 @@ pub(super) fn run_find_sync(
             }
             let path = e.path();
             let ft = e.file_type();
+            let Some((root_idx, rel)) = find_display_path(&roots, path) else {
+                return WalkState::Continue;
+            };
 
             if let Some((neg, tc)) = *type_filter {
                 let m = match tc {
@@ -2453,7 +2845,11 @@ pub(super) fn run_find_sync(
                 }
             }
 
-            let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            let file_name = if e.depth() == 0 {
+                find_operand_basename(&rel)
+            } else {
+                path.file_name().and_then(|n| n.to_str()).unwrap_or("")
+            };
             let file_name_lower = file_name.to_ascii_lowercase();
             for (neg, ci, pat) in name_filters.iter() {
                 let m = if *ci {
@@ -2466,14 +2862,13 @@ pub(super) fn run_find_sync(
                 }
             }
 
-            let rel = format_path_display(&cwd_owned, path);
             for (neg, pat) in path_filters.iter() {
                 if pat.matches(&rel) == *neg {
                     return WalkState::Continue;
                 }
             }
 
-            flush.local.push(rel);
+            flush.local.push((root_idx, rel));
             WalkState::Continue
         })
     });
@@ -2481,16 +2876,27 @@ pub(super) fn run_find_sync(
     if stats.abort_flag.load(Ordering::Relaxed) {
         return Ok((124, String::new(), String::new()));
     }
-    let mut list = out_paths.lock().map_err(|_| "lock poisoned".to_string())?;
-    list.sort();
+    let mut keyed = std::mem::take(&mut *out_paths.lock().map_err(|_| "lock poisoned".to_string())?);
+    // Pre-order with siblings in NTFS directory order (case-insensitive), as GNU find prints.
+    keyed.sort_by(|a, b| {
+        a.0.cmp(&b.0).then_with(|| {
+            let ka = a.1.split('/').map(|c| (c.to_lowercase(), c));
+            let kb = b.1.split('/').map(|c| (c.to_lowercase(), c));
+            ka.cmp(kb)
+        })
+    });
+    let list: Vec<String> = keyed.into_iter().map(|(_, p)| p).collect();
+    if walk_errors.load(Ordering::Relaxed) {
+        exit_code = 1;
+    }
 
     if let Some((prog, tpl, batch_plus)) = exec_cmd {
         if list.is_empty() {
-            return Ok((0, String::new(), String::new()));
+            return Ok((exit_code, String::new(), early_err));
         }
-        let mut overall_code = 0;
+        let mut overall_code = exit_code;
         let mut all_out = String::new();
-        let mut all_err = String::new();
+        let mut all_err = early_err;
         if batch_plus {
             let mut full_args = Vec::new();
             let mut substituted = false;
@@ -2509,7 +2915,10 @@ pub(super) fn run_find_sync(
             if used_ext {
                 stats.used_external.store(true, Ordering::Relaxed);
             }
-            overall_code = code;
+            // GNU find: a failing `-exec ... +` command makes find exit 1.
+            if code != 0 {
+                overall_code = 1;
+            }
             all_out.push_str(&o);
             all_err.push_str(&e);
         } else {
@@ -2518,13 +2927,10 @@ pub(super) fn run_find_sync(
                     return Ok((124, all_out, all_err));
                 }
                 let full_args: Vec<String> = tpl.iter().map(|t| t.replace("{}", item)).collect();
-                let (code, o, e, used_ext) =
-                    dispatch_subcommand(&prog, &full_args, cwd, env, ctx, None);
+                // `-exec ... ;` is a test: its status filters, it never changes find's exit code.
+                let (_, o, e, used_ext) = dispatch_subcommand(&prog, &full_args, cwd, env, ctx, None);
                 if used_ext {
                     stats.used_external.store(true, Ordering::Relaxed);
-                }
-                if code != 0 {
-                    overall_code = code;
                 }
                 all_out.push_str(&o);
                 all_err.push_str(&e);
@@ -2537,7 +2943,15 @@ pub(super) fn run_find_sync(
     if !out.is_empty() {
         out.push('\n');
     }
-    Ok((0, out, String::new()))
+    Ok((exit_code, out, early_err))
+}
+
+fn find_operand_basename(disp: &str) -> &str {
+    let trimmed = disp.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return "/";
+    }
+    trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed)
 }
 
 // Keep unused-import lints quiet on platforms/configs where NoError isn't directly named

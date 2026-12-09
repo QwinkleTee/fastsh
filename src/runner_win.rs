@@ -482,6 +482,7 @@ fn build_command_line(program: &Path, args: &[OsString]) -> Result<Vec<u16>, Str
     if has_embedded_nul(program.as_os_str()) {
         return Err("program path contains embedded NUL".to_string());
     }
+    let msys = is_msys_program(program);
     let mut cmdline = String::new();
     append_quoted_arg(&mut cmdline, program.as_os_str());
     for a in args {
@@ -489,7 +490,11 @@ fn build_command_line(program: &Path, args: &[OsString]) -> Result<Vec<u16>, Str
             return Err("process argument contains embedded NUL".to_string());
         }
         cmdline.push(' ');
-        append_quoted_arg(&mut cmdline, a);
+        if msys {
+            append_msys_arg(&mut cmdline, a);
+        } else {
+            append_quoted_arg(&mut cmdline, a);
+        }
     }
     let wide: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
     if wide.len() > MAX_WIN32_CMDLINE_UTF16 {
@@ -499,6 +504,101 @@ fn build_command_line(program: &Path, args: &[OsString]) -> Result<Vec<u16>, Str
         ));
     }
     Ok(wide)
+}
+
+/// An MSYS2 / Git for Windows program (`usr\bin\*.exe`, and the `bin\bash.exe` launcher
+/// that hands its command line to one).
+fn is_msys_program(program: &Path) -> bool {
+    let Some(dir) = program.parent() else { return false };
+    dir.join("msys-2.0.dll").is_file()
+        || dir.parent().is_some_and(|root| root.join("usr").join("bin").join("msys-2.0.dll").is_file())
+}
+
+/// The MSYS runtime rebuilds `argv` itself: outside double quotes it expands globs
+/// (`*.rs`, `{a,b}`) and drops backslash escapes (`\(` becomes `(`), and inside them it
+/// still turns `\\` into `\`. Quote every argument and double every backslash so the
+/// program receives exactly the argument fastsh passes.
+fn append_msys_arg(out: &mut String, arg: &OsStr) {
+    out.push('"');
+    for ch in arg.to_string_lossy().chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// `python -I` / `-E` ignore the `PYTHONUTF8` / `PYTHONIOENCODING` variables that keep
+/// Python's piped stdout in UTF-8, so non-ASCII output fails with a cp1252
+/// `UnicodeEncodeError`. Prepend `-X utf8` (honoured in isolated mode) unless the
+/// command line already chooses a `-X utf8` mode.
+fn python_isolated_utf8_args(program: &Path, args: &[OsString]) -> Option<Vec<OsString>> {
+    let stem = program.file_stem()?.to_str()?.to_ascii_lowercase();
+    if !matches!(stem.as_str(), "python" | "python3" | "pythonw") {
+        return None;
+    }
+    let mut isolated = false;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].to_string_lossy();
+        if a == "--" || a == "-" || !a.starts_with('-') {
+            break;
+        }
+        if a == "-X" || a == "-W" {
+            if a == "-X" && args.get(i + 1).is_some_and(|v| v.to_string_lossy().starts_with("utf8")) {
+                return None;
+            }
+            i += 2;
+            continue;
+        }
+        if a.starts_with("-Xutf8") {
+            return None;
+        }
+        if a.starts_with("-X") || a.starts_with("-W") || a.starts_with("--") {
+            i += 1;
+            continue;
+        }
+        let flags: String = a[1..].chars().take_while(|c| !matches!(c, 'c' | 'm')).collect();
+        if flags.contains('I') || flags.contains('E') {
+            isolated = true;
+        }
+        if flags.len() + 1 < a.len() {
+            break;
+        }
+        i += 1;
+    }
+    if !isolated {
+        return None;
+    }
+    let mut out = vec![OsString::from("-X"), OsString::from("utf8")];
+    out.extend(args.iter().cloned());
+    Some(out)
+}
+
+/// Opens the `NUL` device for reading: the stdin of a child that gets no input. A pipe
+/// would make tools like `rg` search (empty) stdin instead of the working directory.
+fn open_null_device() -> Result<OwnedHandle, String> {
+    let name: Vec<u16> = "NUL".encode_utf16().chain(std::iter::once(0)).collect();
+    let h = unsafe {
+        CreateFileW(
+            name.as_ptr(),
+            windows_sys::Win32::Foundation::GENERIC_READ,
+            windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ
+                | windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE,
+            null(),
+            OPEN_EXISTING,
+            0,
+            null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE || h.is_null() {
+        return Err(format!("CreateFileW(NUL) failed: OS error {}", unsafe {
+            GetLastError()
+        }));
+    }
+    Ok(OwnedHandle(h))
 }
 
 fn append_cmd_batch_arg(out: &mut String, arg: &OsStr) -> Result<(), String> {
@@ -798,6 +898,8 @@ fn resolve_direct_launch(
         let cmdline = build_cmd_batch_command_line(&comspec, program, args)?;
         Ok((comspec, cmdline))
     } else {
+        let utf8_args = python_isolated_utf8_args(program, args);
+        let args = utf8_args.as_deref().unwrap_or(args);
         Ok((program.to_path_buf(), build_command_line(program, args)?))
     }
 }
@@ -1316,8 +1418,20 @@ impl ManagedChild {
         cwd: &Path,
         env: &HashMap<OsString, OsString>,
     ) -> Result<Self, String> {
+        Self::spawn_with(program, args, cwd, env, false)
+    }
+
+    /// [`Self::spawn`] with `null_stdin`: the child's stdin is the `NUL` device instead of
+    /// a pipe, and there is no stdin writer.
+    pub(crate) fn spawn_with(
+        program: &Path,
+        args: &[OsString],
+        cwd: &Path,
+        env: &HashMap<OsString, OsString>,
+        null_stdin: bool,
+    ) -> Result<Self, String> {
         let (actual_prog, cmdline_w) = resolve_direct_launch(program, args, env)?;
-        Self::spawn_inner(&actual_prog, cmdline_w, cwd, env)
+        Self::spawn_inner(&actual_prog, cmdline_w, cwd, env, null_stdin)
     }
 
     pub(crate) fn spawn_cmd_raw(
@@ -1326,7 +1440,7 @@ impl ManagedChild {
         env: &HashMap<OsString, OsString>,
     ) -> Result<Self, String> {
         let (comspec, cmdline_w) = build_cmd_raw_launch(command, env)?;
-        Self::spawn_inner(&comspec, cmdline_w, cwd, env)
+        Self::spawn_inner(&comspec, cmdline_w, cwd, env, false)
     }
 
     fn spawn_inner(
@@ -1334,6 +1448,7 @@ impl ManagedChild {
         cmdline_w: Vec<u16>,
         cwd: &Path,
         env: &HashMap<OsString, OsString>,
+        null_stdin: bool,
     ) -> Result<Self, String> {
         let iocp_raw = unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, null_mut(), 0, 1) };
         if iocp_raw.is_null() {
@@ -1364,7 +1479,12 @@ impl ManagedChild {
             ));
         }
 
-        let (stdin_read, stdin_write) = create_pipe_pair()?;
+        let (stdin_read, stdin_write) = if null_stdin {
+            (open_null_device()?, None)
+        } else {
+            let (r, w) = create_pipe_pair()?;
+            (r, Some(w))
+        };
         let (stdout_read, stdout_write, _) = create_overlapped_pipe_pair()?;
         let (stderr_read, stderr_write, _) = create_overlapped_pipe_pair()?;
 
@@ -1401,7 +1521,7 @@ impl ManagedChild {
         Ok(Self {
             stdout_slot: Some(PipeReadSlot::new(stdout_read)),
             stderr_slot: Some(PipeReadSlot::new(stderr_read)),
-            stdin_write: Some(stdin_write),
+            stdin_write,
             process,
             job,
             iocp,
@@ -1851,11 +1971,11 @@ fn run_external_with_cap<R: Read + Send + 'static>(
         });
     }
 
-    let mut child = ManagedChild::spawn(program, args, cwd, env)?;
-    let stdin_handle = child.take_stdin_write().expect("stdin_write");
+    let mut child = ManagedChild::spawn_with(program, args, cwd, env, stdin_reader.is_none())?;
+    let stdin_handle = child.take_stdin_write();
 
-    let stdin_thread = match stdin_reader {
-        Some(mut reader) => Some(thread::spawn(move || {
+    let stdin_thread = match (stdin_reader, stdin_handle) {
+        (Some(mut reader), Some(stdin_handle)) => Some(thread::spawn(move || {
             let mut buf = [0u8; 16 * 1024];
             loop {
                 match reader.read(&mut buf) {
@@ -1869,10 +1989,7 @@ fn run_external_with_cap<R: Read + Send + 'static>(
             }
             drop(stdin_handle);
         })),
-        None => {
-            drop(stdin_handle);
-            None
-        }
+        _ => None,
     };
 
     let mut stdout_sink = PipeSink::capped(max_pipe_bytes);
@@ -2383,5 +2500,39 @@ mod tests {
         let b3 = build_env_block_cached(&env2);
         assert!(!Arc::ptr_eq(&b1, &b3), "mutated env map must rebuild block");
         assert_ne!(*b1, *b3);
+    }
+
+    #[test]
+    fn msys_programs_get_every_arg_quoted_with_doubled_backslashes() {
+        let base = std::env::temp_dir().join(format!("fastsh_rw_msys_{}", std::process::id()));
+        let bin = base.join("usr").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("msys-2.0.dll"), b"").unwrap();
+        let args = [OsString::from(r"s/l\(1\)/L\1/"), OsString::from("*.rs"), OsString::from(r#"a"b\"#)];
+        for prog in [bin.join("sed.exe"), base.join("bin").join("bash.exe")] {
+            let wide = build_command_line(&prog, &args).unwrap();
+            let text = String::from_utf16_lossy(&wide[..wide.len() - 1]);
+            assert!(text.ends_with(r#" "s/l\\(1\\)/L\\1/" "*.rs" "a\"b\\""#), "{text}");
+        }
+        // other programs keep the Microsoft C runtime convention
+        let wide = build_command_line(Path::new(r"C:\tools\rg.exe"), &args).unwrap();
+        let text = String::from_utf16_lossy(&wide[..wide.len() - 1]);
+        assert!(text.ends_with(r#" s/l\(1\)/L\1/ *.rs "a\"b\\""#), "{text}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn python_isolated_mode_gets_x_utf8() {
+        let py = Path::new(r"C:\Python313\python.exe");
+        let a = |v: &[&str]| v.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(
+            python_isolated_utf8_args(py, &a(&["-I", "s.py"])).unwrap(),
+            a(&["-X", "utf8", "-I", "s.py"])
+        );
+        assert!(python_isolated_utf8_args(py, &a(&["-IBc", "print(1)"])).is_some());
+        assert!(python_isolated_utf8_args(py, &a(&["-E", "-X", "utf8", "s.py"])).is_none());
+        assert!(python_isolated_utf8_args(py, &a(&["s.py", "-I"])).is_none());
+        assert!(python_isolated_utf8_args(py, &a(&["-c", "print(1)"])).is_none());
+        assert!(python_isolated_utf8_args(Path::new("py.exe"), &a(&["-I", "s.py"])).is_none());
     }
 }

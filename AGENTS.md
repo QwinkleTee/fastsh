@@ -28,6 +28,9 @@ Strictly **3 tools** (zero `anyOf`/`oneOf`):
 | `build.rs` + `assets/fastsh.ico` | Zero-crate Win32 `.res` icon embedding for `fastsh.exe` |
 | `src/main.rs` | Clap CLI + `rmcp` stdio MCP server (`run`, `run_batch`, `session`) |
 | `src/shell.rs` | `deno_task_shell` POSIX execution, Windows paths, `--root` fence, DAG `run_batch`, core built-ins |
+| `src/compat.rs` | Three-tier routing: native built-in → same-named real tool (`delegate_reason`) → Git Bash (`bash_only_syntax`); POSIX BRE/ERE → Rust regex |
+| `src/loops.rs` | Plans simple `for` / `while read` loops into pieces `shell::run_loop_script` runs natively; anything with carried shell state, nesting or bash-only syntax returns `None` and keeps the Git Bash fallback |
+| `tests/compat_diff.rs`, `tests/compat_corpus.txt` | Differential test: every corpus command through `fastsh run --raw` vs Git Bash (stdout + exit code) |
 | `src/builtins_text.rs`, `src/builtins_code.rs`, `src/diff.rs`, `src/encoding.rs` | `awk`, `xargs`, `jq`, `outline`, `slice`, Myers `diff`, `iconv` & `rg -E/--encoding` transcoding, `fold`, `compact`, etc. |
 | `src/runner_win.rs` | Isolated `CreateProcessW`, Job Objects, 150 ms orphan-pipe close, `NTFS`/`ReFS` check |
 | `src/workspace_cache.rs` | 64 MB LRU cache + overlapped `ReadDirectoryChangesW` watcher (`FASTSH_NO_CACHE=1` disables) |
@@ -53,4 +56,5 @@ cargo build --release --locked
 2. **Route all built-in paths through `--root`:** `ctx.resolve_path(..., PathAccess::Read | Write | Unlink)`. Note that `--root` / `FASTSH_ROOT` is a built-in FS fence + `cwd` guardrail (not an OS process/network sandbox for spawned external binaries), and `fetch` enforces `LoopbackOnly` on direct `fetch` vs `Strict` (blocking loopback + IMDS/RFC1918) on cross-origin redirects and `websearch --fetch`.
 3. **Invalidate `workspace_cache::global()`** on every file-mutating built-in.
 4. **Never exceed UTF-8 `max_output_bytes`** or split mid-character / leave unclosed code fences.
-5. **Stay dependency-lean & Windows-native:** Use `windows-sys`, Windows SChannel TLS (no OpenSSL/Perl/C toolchains), and zero PII/personal paths/unreleased model names in tests or docs.
+5. **Same name = same behavior, delegation, or an explicit failure:** A built-in that shadows a real tool must match it (stdout + exit code) or report the flag in `compat::delegate_reason` so the real tool runs instead; never return silently different output. Add a `tests/compat_corpus.txt` case for each behavior change and run `cargo test --test compat_diff -- --nocapture` (set `FASTSH_COMPAT_RG=<rg path>` to include `rg` cases). A delegated tool gets `NUL` as stdin when nothing is piped in (so real `rg` searches the directory, not an empty pipe), and one taken from Git's `usr\bin` gets that directory prepended to its `PATH` (`compat::tool_env`). Arguments to MSYS programs (Git's `usr\bin`, Git Bash) are always double-quoted with doubled backslashes (`runner_win::append_msys_arg`): the MSYS runtime otherwise globs them and drops escapes. The differential test quotes its Git Bash reference the same way. `$((...))` stays native: arithmetic errors fail closed instead of going to bash.
+6. **Stay dependency-lean & Windows-native:** Use `windows-sys`, Windows SChannel TLS (no OpenSSL/Perl/C toolchains), and zero PII/personal paths/unreleased model names in tests or docs.

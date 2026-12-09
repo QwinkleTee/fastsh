@@ -51,6 +51,12 @@ pub struct MetricEvent {
     pub slowest_ms: u64,
     #[serde(default)]
     pub slowest_op: Option<String>,
+    /// Jobs where a built-in was delegated to the real tool or to Git Bash.
+    #[serde(default)]
+    pub fallback: u32,
+    /// Jobs where a built-in hit an unimplemented flag/construct with no real tool available.
+    #[serde(default)]
+    pub unsupported: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -111,6 +117,10 @@ pub struct MeasuredTotals {
     pub total_exec_ms: u64,
     pub spills: u64,
     pub host_spill_risks: u64,
+    /// Jobs delegated to a real tool / Git Bash (compatibility fallback).
+    pub fallback_jobs: u64,
+    /// Jobs that hit an unimplemented flag with no real tool available.
+    pub unsupported_jobs: u64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -982,6 +992,95 @@ fn clean_verb(raw: &str) -> Option<String> {
     }
 }
 
+/// Parses the delimiters of every `<<WORD` / `<<-'WORD'` / `<<"WORD"` heredoc opened on `line`
+/// (here-strings `<<<` are skipped).
+fn heredoc_delimiters(line: &str) -> Vec<String> {
+    let b = line.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 1 < b.len() {
+        if b[i] == b'<' && b[i + 1] == b'<' {
+            if b.get(i + 2) == Some(&b'<') {
+                i += 3;
+                continue;
+            }
+            let mut j = i + 2;
+            if b.get(j) == Some(&b'-') {
+                j += 1;
+            }
+            while b.get(j).is_some_and(|c| *c == b' ' || *c == b'\t') {
+                j += 1;
+            }
+            let quote = b.get(j).copied().filter(|c| *c == b'\'' || *c == b'"');
+            if quote.is_some() {
+                j += 1;
+            }
+            let start = j;
+            while b.get(j).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') {
+                j += 1;
+            }
+            if j > start && (quote.is_none() || b.get(j).copied() == quote) {
+                out.push(line[start..j].to_string());
+            }
+            i = j.max(i + 2);
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Drops heredoc bodies (commit messages, inline files) so their lines are not read as commands.
+/// A heredoc whose terminator never appears is left untouched: `<<` was probably quoted text.
+fn strip_heredoc_bodies(cmd: &str) -> std::borrow::Cow<'_, str> {
+    if !cmd.contains("<<") {
+        return std::borrow::Cow::Borrowed(cmd);
+    }
+    let lines: Vec<&str> = cmd.lines().collect();
+    let mut kept: Vec<&str> = Vec::with_capacity(lines.len());
+    let mut i = 0;
+    let mut changed = false;
+    while i < lines.len() {
+        let line = lines[i];
+        kept.push(line);
+        i += 1;
+        for delim in heredoc_delimiters(line) {
+            let end = lines[i..].iter().position(|l| l.trim() == delim);
+            if let Some(rel) = end {
+                i += rel + 1;
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        std::borrow::Cow::Owned(kept.join("\n"))
+    } else {
+        std::borrow::Cow::Borrowed(cmd)
+    }
+}
+
+/// Search/compare tools exit 1 for "no match" / "differs", which is an answer, not a failure.
+const NO_MATCH_EXIT1_VERBS: &[&str] = &["rg", "grep", "egrep", "fgrep", "findstr", "diff", "cmp", "test", "["];
+
+/// Whether a finished command should count as failed in the ledger and retry-loop alerts.
+pub fn counts_as_failure(cmd: &str, exit_code: i32, timed_out: bool) -> bool {
+    if timed_out {
+        return true;
+    }
+    if exit_code == 0 {
+        return false;
+    }
+    if exit_code == 1 {
+        let stripped = strip_heredoc_bodies(cmd);
+        if let Some(last) = split_unquoted_commands(&stripped).last() {
+            if segment_verb(last).is_some_and(|v| NO_MATCH_EXIT1_VERBS.contains(&v.as_str())) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn split_unquoted_commands(cmd: &str) -> Vec<String> {
     let chars: Vec<char> = cmd.chars().collect();
     let mut segs = Vec::new();
@@ -1118,7 +1217,7 @@ pub fn extract_primary_ops(cmd: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
 
-    for seg in split_unquoted_commands(cmd) {
+    for seg in split_unquoted_commands(&strip_heredoc_bodies(cmd)) {
         for tok in split_unquoted_tokens(&seg) {
             if tok == "!"
                 || tok == "("
@@ -1169,6 +1268,27 @@ pub fn extract_primary_ops(cmd: &str) -> Vec<String> {
     out
 }
 
+/// The command verb of one pipeline/list segment, skipping env assignments and shell keywords.
+fn segment_verb(seg: &str) -> Option<String> {
+    for tok in split_unquoted_tokens(seg) {
+        if tok == "!" || tok == "(" || tok == "{" || tok == "&" || is_env_assignment_tok(&tok) {
+            continue;
+        }
+        if matches!(
+            tok.as_str(),
+            "if" | "then" | "else" | "elif" | "do" | "time" | "command"
+        ) {
+            continue;
+        }
+        // Block terminators and bare numbers (`2>&1` leftovers, loop values) are not commands.
+        if matches!(tok.as_str(), "done" | "fi" | "esac" | "}" | ")") {
+            return None;
+        }
+        return clean_verb(&tok).filter(|v| !v.chars().all(|c| c.is_ascii_digit() || c == '.'));
+    }
+    None
+}
+
 pub fn hash_op_sig(project: &str, cmd: &str) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in project
@@ -1210,7 +1330,7 @@ pub fn build_run_event(
         jobs: 1,
         builtin: u32::from(!out.used_external),
         external: u32::from(out.used_external),
-        failed: u32::from(out.exit_code != 0 || out.timed_out),
+        failed: u32::from(counts_as_failure(cmd, out.exit_code, out.timed_out)),
         timed_out: u32::from(out.timed_out),
         reaped: out.reaped_helpers as u32,
         dag: false,
@@ -1224,6 +1344,8 @@ pub fn build_run_event(
         ms: out.elapsed_ms as u64,
         slowest_ms: out.elapsed_ms as u64,
         slowest_op,
+        fallback: u32::from(!out.fallbacks.is_empty()),
+        unsupported: u32::from(out.unsupported),
     }
 }
 
@@ -1253,6 +1375,8 @@ pub fn build_batch_event(
     let mut per_job_raw_sum = 0u64;
     let mut slowest_ms = 0u64;
     let mut slowest_op: Option<String> = None;
+    let mut fallback = 0u32;
+    let mut unsupported = 0u32;
     let mut first_fail_sig_src: Option<(String, &str)> = None;
 
     for (job, res) in jobs.iter().zip(batch.results.iter()) {
@@ -1269,7 +1393,9 @@ pub fn build_batch_event(
                 } else {
                     builtin += 1;
                 }
-                let is_fail = o.exit_code != 0 || o.timed_out;
+                fallback += u32::from(!o.fallbacks.is_empty());
+                unsupported += u32::from(o.unsupported);
+                let is_fail = counts_as_failure(&job.cmd, o.exit_code, o.timed_out);
                 if is_fail {
                     failed += 1;
                     if first_fail_sig_src.is_none() {
@@ -1342,6 +1468,8 @@ pub fn build_batch_event(
         ms: batch.total_elapsed_ms as u64,
         slowest_ms,
         slowest_op,
+        fallback,
+        unsupported,
     }
 }
 
@@ -1388,6 +1516,8 @@ pub fn build_session_event(
         ms: elapsed_ms,
         slowest_ms: elapsed_ms,
         slowest_op: Some(op),
+        fallback: 0,
+        unsupported: 0,
     }
 }
 
@@ -1463,6 +1593,8 @@ pub fn aggregate(
         totals.builtin_jobs += e.builtin as u64;
         totals.external_jobs += e.external as u64;
         totals.failed_jobs += e.failed as u64;
+        totals.fallback_jobs += e.fallback as u64;
+        totals.unsupported_jobs += e.unsupported as u64;
         totals.timed_out_jobs += e.timed_out as u64;
         totals.reaped_helpers += e.reaped as u64;
         totals.web_hits += e.web_hits as u64;
@@ -1950,6 +2082,15 @@ pub fn format_stats_cli(snap: &DashboardSnapshot) -> String {
                 t.failed_jobs, t.reaped_helpers, t.spills, t.host_spill_risks
             ));
         }
+        if t.fallback_jobs > 0 || t.unsupported_jobs > 0 {
+            let jobs = (t.builtin_jobs + t.external_jobs).max(1) as f64;
+            out.push_str(&format!(
+                "Compatibility [MEASURED]:    {} delegated to real tools/Git Bash ({:.1}%) · {} unsupported without a real tool\n",
+                t.fallback_jobs,
+                t.fallback_jobs as f64 * 100.0 / jobs,
+                t.unsupported_jobs
+            ));
+        }
 
         // Honest ESTIMATE line using shared SavingsConfig (matches `fastsh ui`)
         let cfg = &snap.savings_config;
@@ -2029,6 +2170,8 @@ mod tests {
             web_raw_bytes: web_raw,
             web_hits: usize::from(web_raw > 0),
             web_cached_hits: cached,
+            fallbacks: Vec::new(),
+            unsupported: false,
         }
     }
 
@@ -2383,6 +2526,45 @@ mod tests {
     }
 
     #[test]
+    fn extract_primary_ops_skips_heredoc_bodies_keywords_and_numbers() {
+        assert_eq!(
+            extract_primary_ops("git commit -F - <<'EOF'\nfeat: both agents\nmcp_config.json updated\nEOF\ngit log -1"),
+            vec!["git"]
+        );
+        assert_eq!(
+            extract_primary_ops("cat <<EOF > out.txt\nhello\nEOF\nwc -l out.txt"),
+            vec!["cat", "wc"]
+        );
+        assert_eq!(
+            extract_primary_ops("cat <<-\"END\"\n\thello\n\tEND"),
+            vec!["cat"]
+        );
+        // unterminated `<<` (e.g. inside a regex) leaves the command untouched
+        assert_eq!(extract_primary_ops("rg -n '<<EOF'\nls"), vec!["rg", "ls"]);
+        assert_eq!(extract_primary_ops("echo a <<< b; ls"), vec!["echo", "ls"]);
+        assert_eq!(
+            extract_primary_ops("ls <<EOF\nfor f in a b; do\nEOF\nwc -l x | sort"),
+            vec!["ls", "wc", "sort"]
+        );
+        assert_eq!(extract_primary_ops("if test -f x; then echo y; fi"), vec!["test", "echo"]);
+    }
+
+    #[test]
+    fn no_match_exit_codes_are_not_failures() {
+        assert!(!counts_as_failure("rg -n missing src", 1, false));
+        assert!(!counts_as_failure("cd src && grep -q x file", 1, false));
+        assert!(!counts_as_failure("diff a b", 1, false));
+        assert!(!counts_as_failure("ls | rg nothing", 1, false));
+        // real errors still count
+        assert!(counts_as_failure("rg -n x missing_dir", 2, false));
+        assert!(counts_as_failure("rg x | head", 1, false));
+        assert!(counts_as_failure("cargo build", 1, false));
+        assert!(counts_as_failure("rg x src", 1, true));
+        assert!(counts_as_failure("rg x src; false", 1, false));
+        assert!(!counts_as_failure("cargo build", 0, false));
+    }
+
+    #[test]
     fn extract_primary_ops_respects_quotes_in_paths_regex_and_inline_scripts() {
         assert_eq!(
             extract_primary_ops(
@@ -2406,11 +2588,12 @@ mod tests {
 
     #[test]
     fn metrics_scrubs_unknown_verbs_urls_heredocs_and_userprofile_pii() {
-        // Unknown binary, URL, heredoc body secrets, and $VAR all map to `"cmd"` (never leak)
+        // Heredoc bodies (secrets included) are dropped before op extraction; unknown
+        // binaries, URLs and $VAR map to `"cmd"` (never leak)
         let ops = extract_primary_ops(
             "cat <<'EOF'\nghp_SuperSecretToken12345\nhttps://user:pass@secret.example/cargo?tok=xyz\nEOF",
         );
-        assert_eq!(ops, vec!["cat", "cmd"]);
+        assert_eq!(ops, vec!["cat"]);
 
         let custom_ops = extract_primary_ops(
             "C:\\tools\\internal-secret-tool.exe --flag | https://api.secret.local/v1/rg | $SECRET_CMD",

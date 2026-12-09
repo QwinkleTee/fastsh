@@ -1,0 +1,123 @@
+# Vendored copy of deno_task_shell 0.33.3 (crates.io), MIT licensed (see
+# LICENSE.md). fastsh wires it in through `[patch.crates-io]`.
+#
+# Local change (src/shell/execute.rs): quoted expansions keep their text
+# exactly, as in bash. `"$VAR"` is literal, `"$(…)"` strips only trailing
+# newlines, and assignments (`X=$(…)`) are not word-split. Unquoted
+# expansions are still split on whitespace.
+#
+# The registry's test targets and dev-dependencies are omitted, so the
+# crate's own unit tests do not build here; fastsh covers the behavior in
+# tests/compat_corpus.txt.
+
+[package]
+edition = "2024"
+name = "deno_task_shell"
+version = "0.33.3"
+authors = ["the Deno authors"]
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "Cross platform scripting for deno task"
+homepage = "https://deno.land/"
+documentation = "https://docs.rs/deno_task_shell"
+readme = "README.md"
+license = "MIT"
+repository = "https://github.com/denoland/deno_task_shell"
+
+[features]
+default = ["shell"]
+serialization = ["serde"]
+shell = [
+    "deno_path_util",
+    "futures",
+    "glob",
+    "nix",
+    "path-dedot",
+    "tokio",
+    "windows-sys",
+    "sys_traits",
+    "which",
+]
+
+[lib]
+name = "deno_task_shell"
+path = "src/lib.rs"
+
+[dependencies.bitflags]
+version = "2.6"
+
+[dependencies.deno_path_util]
+version = "0.6.0"
+optional = true
+
+[dependencies.futures]
+version = "0.3.29"
+optional = true
+
+[dependencies.glob]
+version = "0.3.1"
+optional = true
+
+[dependencies.monch]
+version = "0.6.0"
+
+[dependencies.path-dedot]
+version = "3.1.1"
+optional = true
+
+[dependencies.serde]
+version = "1"
+features = ["derive"]
+optional = true
+
+[dependencies.sys_traits]
+version = "0.1.14"
+features = [
+    "real",
+    "winapi",
+    "libc",
+]
+optional = true
+
+[dependencies.thiserror]
+version = "2.0.9"
+
+[dependencies.tokio]
+version = "1"
+features = [
+    "fs",
+    "io-std",
+    "io-util",
+    "macros",
+    "process",
+    "rt-multi-thread",
+    "sync",
+    "time",
+]
+optional = true
+
+[dependencies.which]
+version = "8.0.0"
+optional = true
+default-features = false
+
+[target."cfg(unix)".dependencies.nix]
+version = "0.29.0"
+features = [
+    "fs",
+    "signal",
+]
+optional = true
+
+[target."cfg(windows)".dependencies.windows-sys]
+version = "0.59.0"
+features = [
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
+]
+optional = true

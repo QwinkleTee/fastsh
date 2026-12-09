@@ -1,0 +1,363 @@
+# Differential compatibility corpus for tests/compat_diff.rs.
+# Each command runs in a fixture directory (see make_fixture) through `fastsh run --raw`
+# and through Git Bash; stdout and exit code must match. Format: `[tags] command`.
+# Tags: sorted | slashes | needs:TOOL | xfail:REASON. `slashes`: the reference (real rg)
+# prints Windows `\` separators where fastsh documents `/`. `<NL>` stands for a newline.
+
+# ---------------------------------------------------------------- grep (BRE/ERE)
+grep foo a.txt
+grep -n foo a.txt
+grep -c foo a.txt
+grep -v foo a.txt
+grep -i foo a.txt
+grep -w foo a.txt
+grep -x foo a.txt
+grep -o 'fo*' a.txt
+grep -n -A1 'bar baz' a.txt
+grep -B1 -n literal a.txt
+grep -C1 call a.txt
+grep 'foo\|baz' a.txt
+grep 'a|b' a.txt
+grep -E 'a|b' a.txt
+grep -E '^(foo|end)' a.txt
+grep 'x(y)' a.txt
+grep -E 'x\(y\)' a.txt
+grep '^foo$' a.txt
+grep 'fo\{2\}' a.txt
+grep -E 'fo{2}b' a.txt
+grep '\<foo\>' a.txt
+grep '[[:digit:]]' nums.txt
+grep -F 'a|b' a.txt
+grep -e foo -e baz a.txt
+grep -l foo a.txt b.txt nums.txt
+grep -L foo a.txt b.txt nums.txt
+grep -h foo a.txt b.txt
+grep -H foo a.txt
+grep foo a.txt b.txt
+grep -c foo a.txt b.txt
+grep -m 2 foo a.txt
+grep -q foo a.txt
+grep -q nomatch a.txt
+grep nomatch a.txt
+grep foo missing.txt
+grep -s foo missing.txt
+grep foo src
+grep -r TODO src
+grep -rn TODO .
+grep -rl TODO src
+grep -rn --include='*.rs' TODO .
+grep -rn --exclude-dir=docs TODO .
+grep -rc TODO src
+grep -P 'foo(?=bar)' a.txt
+grep '\(foo\)\1' a.txt
+grep two crlf.txt
+grep 'two$' crlf.txt
+grep 'ü' unicode.txt
+[xfail:Git Bash grep folds ASCII case only] grep -i 'ÜBER' unicode.txt
+grep . empty.txt
+printf 'x\nfoo\ny\n' | grep foo
+printf 'x\nfoo\ny\n' | grep -n foo
+printf 'x\nfoo\ny\n' | grep -c o
+echo hello | grep -o l
+grep -E '[0-9]+' nums.txt
+grep -vE '^[0-9]+$' nums.txt
+grep -n '' empty.txt
+
+# ---------------------------------------------------------------- rg (needs ripgrep as reference)
+[needs:rg] rg foo a.txt
+[needs:rg] rg -n foo a.txt
+[needs:rg] rg -C 1 literal a.txt
+[needs:rg] rg -c foo a.txt
+[needs:rg] rg -i FOO a.txt
+[needs:rg] rg -w foo a.txt
+[needs:rg] rg -x foo a.txt
+[needs:rg] rg -v foo a.txt
+[needs:rg] rg -o 'fo+' a.txt
+[needs:rg] rg -F 'a|b' a.txt
+[needs:rg] rg 'a\|b' a.txt
+[needs:rg] rg -e foo -e baz a.txt
+[needs:rg] rg -m 1 foo a.txt
+[needs:rg] rg -q foo a.txt
+[needs:rg] rg nomatch a.txt
+[needs:rg] rg foo missing.txt
+[needs:rg,sorted,slashes] rg TODO
+[needs:rg,sorted,slashes] rg -n TODO src
+[needs:rg,sorted,slashes] rg -l TODO
+[needs:rg,sorted,slashes] rg -l foo
+[needs:rg,sorted,slashes] rg -l --hidden foo
+[needs:rg,sorted,slashes] rg -l -uu foo
+[needs:rg,sorted,slashes] rg -l --no-ignore foo
+[needs:rg,sorted,slashes] rg -c TODO src
+[needs:rg,sorted,slashes] rg -g '*.rs' -l TODO
+[needs:rg,sorted,slashes] rg -t rust -l TODO
+[needs:rg,sorted,slashes] rg -t md TODO
+[needs:rg,sorted,slashes] rg --files src
+[needs:rg,sorted,slashes] rg --files -g '*.md'
+[needs:rg] rg -N foo a.txt
+[needs:rg,sorted] rg -I foo a.txt b.txt
+[needs:rg] rg --json foo a.txt | grep -c '"type":"match"'
+[needs:rg] rg -r X foo a.txt
+[needs:rg] rg --column foo a.txt
+[needs:rg] rg -P 'foo(?=bar)' a.txt
+[needs:rg] rg -U 'foo\nFoo' a.txt
+[needs:rg] rg --vimgrep foo a.txt
+[needs:rg] rg --sort path -l TODO
+[needs:rg] printf 'x\nfoo\n' | rg --sort path -n foo
+[needs:rg] printf 'x\nfoo\n' | rg foo
+[needs:rg] printf 'x\nfoo\n' | rg -n foo
+[needs:rg] rg 'two$' crlf.txt
+[needs:rg] rg ü unicode.txt
+
+# ---------------------------------------------------------------- find / ls
+[sorted] find src -name '*.rs'
+[sorted] find src -type f
+[sorted] find src -type d
+[sorted] find . -maxdepth 1 -name '*.txt'
+[sorted] find . -name '*.md' -not -path './.git/*'
+[sorted] find src -iname 'MAIN.RS'
+[sorted] find src -path '*util*'
+[sorted] find src -name '*.rs' -o -name '*.md'
+[sorted] find src -type f -size -1k
+[sorted] find src -name '*.rs' -exec wc -l {} +
+[sorted] find src -name '*.rs' -exec grep -l TODO {} \;
+find missing -name x
+ls
+ls src
+ls -a src
+ls -1 src
+ls -A
+ls src docs
+ls a.txt b.txt
+ls missing
+ls -F src
+ls -r src
+ls -R src
+ls -d src
+[xfail:ls -l columns (owner/group/permissions) are fastsh-formatted] ls -l a.txt
+
+# ---------------------------------------------------------------- cat / head / tail / wc
+cat a.txt
+cat a.txt b.txt
+cat -n b.txt
+cat -b b.txt
+cat -s a.txt
+cat missing.txt
+cat empty.txt
+cat -A crlf.txt
+head -n 3 a.txt
+head -3 a.txt
+head -n3 a.txt
+head -c 10 a.txt
+head -n -2 a.txt
+head a.txt b.txt
+tail -n 2 a.txt
+tail -2 a.txt
+tail -n +9 a.txt
+tail -c 8 a.txt
+tail a.txt b.txt
+printf '1\n2\n3\n' | head -n 1
+printf '1\n2\n3\n' | tail -n 1
+wc -l a.txt
+wc -l a.txt b.txt
+wc -w a.txt
+wc -c a.txt
+[xfail:Git Bash wc -m counts bytes without a UTF-8 LANG] wc -m unicode.txt
+wc a.txt
+wc -L a.txt
+printf 'a b\nc\n' | wc -l
+cat a.txt | wc -l
+wc -l < a.txt
+
+# ---------------------------------------------------------------- sort / uniq / cut / tr
+sort words.txt
+sort -r words.txt
+sort -f words.txt
+sort -u words.txt
+sort -n nums.txt
+sort -rn nums.txt
+sort -nu nums.txt
+sort -h nums.txt
+sort -t, -k2 -n data.csv
+sort -t, -k3 data.csv
+sort -t, -k2,2 -n data.csv
+sort -k2 kv.txt
+sort -k2,2 kv.txt
+sort -k2n kv.txt
+sort -k1,1 -k2n kv.txt
+sort -V nums.txt
+sort /dev/null
+sort words.txt | uniq
+sort words.txt | uniq -c
+sort words.txt | uniq -d
+sort words.txt | uniq -u
+sort -f words.txt | uniq -i
+uniq -f 1 kv.txt
+cut -d, -f1 data.csv
+cut -d, -f1,3 data.csv
+cut -d, -f2- data.csv
+cut -c1-3 a.txt
+cut -f2 a.txt
+cut -s -f2 a.txt
+cut --complement -d, -f2 data.csv
+cut -d, --fields=1 data.csv
+echo hello | tr a-z A-Z
+echo hello | tr -d l
+echo 'aaa  bbb' | tr -s ' a'
+echo hello | tr -c 'a-z' _
+echo 'a,b,c' | tr , '\n'
+tr '[:lower:]' '[:upper:]' < b.txt
+
+# ---------------------------------------------------------------- sed
+sed -n '2,4p' a.txt
+sed 's/foo/FOO/' a.txt
+sed 's/foo/FOO/g' a.txt
+sed -n 's/foo/FOO/p' a.txt
+sed -E 's/(fo+)bar/[\1]/' a.txt
+sed 's/\(fo*\)bar/[\1]/' a.txt
+sed '/^$/d' a.txt
+sed '3q' a.txt
+sed -n '$p' a.txt
+sed 's/a|b/AB/' a.txt
+sed 's/x(y)/Z/' a.txt
+sed -e 's/foo/1/' -e 's/bar/2/' a.txt
+sed -ne '/baz/p' a.txt
+sed 'y/abc/ABC/' b.txt
+sed '1i\header' b.txt
+sed = b.txt
+printf 'a\nb\n' | sed 's/a/x/'
+
+# ---------------------------------------------------------------- awk
+awk '{print $1}' a.txt
+awk -F, '{print $2}' data.csv
+awk -F, 'NR>1 {s+=$2} END {print s}' data.csv
+awk 'NF > 2' a.txt
+awk '/foo/ {n++} END {print n}' a.txt
+awk -v x=5 'BEGIN {print x*2}'
+awk '{print NR": "$0}' b.txt
+awk -F, '$3=="NY" {print $1}' data.csv
+awk '{ printf "%-5s|\n", $1 }' b.txt
+awk 'length($0) > 10' a.txt
+awk -F, '{a[$3]++} END {for (k in a) print k, a[k]}' data.csv | sort
+
+# ---------------------------------------------------------------- jq
+[needs:jq] jq .name data.json
+[needs:jq] jq -r .name data.json
+[needs:jq] jq -c .items data.json
+[needs:jq] jq '.items[] | .id' data.json
+[needs:jq] jq -r '.tags[]' data.json
+[needs:jq] jq '.items | length' data.json
+[needs:jq] jq -S . data.json
+[needs:jq] jq -n '1+1'
+[needs:jq] jq '.items[] | select(.ok) | .id' data.json
+
+# ---------------------------------------------------------------- diff
+diff a.txt a.txt
+diff a.txt b.txt
+diff -q a.txt b.txt
+[xfail:unified headers omit file timestamps] diff -u a.txt b.txt
+diff -w a.txt b.txt
+diff missing.txt a.txt
+
+# ---------------------------------------------------------------- xargs / misc tools
+printf 'a.txt\nb.txt\n' | xargs wc -l
+printf 'a.txt b.txt' | xargs -n 1 echo
+printf 'a.txt\0b.txt\0' | xargs -0 cat | wc -l
+printf 'x\ny\n' | xargs -I{} echo item-{}
+printf 'a.txt\n' | xargs -t wc -l
+echo src/main.rs | xargs basename
+basename src/main.rs
+basename src/main.rs .rs
+basename -s .rs src/main.rs
+dirname src/util/mod.rs
+printf '%s-%d\n' a 1 b 2
+printf 'no newline'
+printf '%5.2f|\n' 3.14159
+printf '\303\251|\x41\n'
+echo "a\(b|c\.d \$x \\ \" e ~ \~ \' \)"
+echo "x\\" "~"
+echo "y\\\\z" 'q\\r'
+sed 's/f\(o\)o/X\1/;y/x/Z/' a.txt
+printf '%s\n' 'a\\b' '*.txt' | cat -A
+[xfail:sed -i keeps CRLF files CRLF] printf 'a\r\nb\r\n' > crlf_t.txt && sed -i 's/a/x/' crlf_t.txt && od -c crlf_t.txt && rm crlf_t.txt
+[xfail:sed -i keeps CRLF files CRLF] printf 'a\r\nb\r\n' > crlf_u.txt && sed -i -e 's/a/x/' crlf_u.txt && od -c crlf_u.txt && rm crlf_u.txt
+grep -c "foo\(bar\)" a.txt
+grep -o "fo\{2\}" a.txt
+echo -n hi
+echo -e 'a\tb'
+echo a b   c
+env -u NOPE echo ok
+true && echo yes
+false || echo no
+nl b.txt
+nl -ba b.txt
+fold -w 5 b.txt
+fold -s -w 8 a.txt
+touch new.txt && ls new.txt && rm new.txt
+mkdir -p d1/d2 && ls d1 && rm -r d1
+cp a.txt c1.txt && cat c1.txt | wc -l && rm c1.txt
+cp -p a.txt c2.txt && rm c2.txt && echo copied
+mv missing.txt x.txt
+rm missing.txt
+rm -f missing.txt; echo $?
+
+# ---------------------------------------------------------------- shell syntax (deno_task_shell vs bash)
+[xfail:fastsh exposes Windows-style env paths] echo $HOME | grep -c /
+X=1; echo $X
+x=1; echo $x
+echo "${HOME:-none}" | grep -c /
+V=abc.rs; echo ${V%.rs} ${#V}
+echo $((3 * 7))
+A=(1 2 3); echo ${A[1]}
+if [ -f a.txt ]; then echo yes; else echo no; fi
+for f in a.txt b.txt; do wc -l < $f; done
+i=0; while [ $i -lt 3 ]; do echo $i; i=$((i+1)); done
+case b.txt in *.txt) echo text;; *) echo other;; esac
+[[ -n "x" ]] && echo nonempty
+{ echo a; echo b; } | wc -l
+f() { echo "arg:$1"; }; f hi
+cat <<EOF<NL>line one<NL>line two<NL>EOF
+cat <<< 'here string'
+diff <(echo a) <(echo a) && echo same
+read -r first < a.txt; echo "$first"
+printf 'a\nb\n' | while read -r l; do echo "[$l]"; done
+set -euo pipefail; echo strict
+set -o pipefail; false | true; echo $?
+false | true; echo $?
+echo $(echo nested) "$(printf 'q')"
+echo `echo backtick`
+ls a.txt missing.txt 2>/dev/null; echo $?
+ls missing.txt 2>&1 | wc -l
+echo out > out.txt && cat out.txt && rm out.txt
+echo one >> out2.txt; echo two >> out2.txt; cat out2.txt; rm out2.txt
+cd src && pwd | grep -c src
+echo *.csv
+[xfail:deno_task_shell globs print Windows separators] echo s*/*.rs
+command -v ls >/dev/null && echo has-ls
+type cd | head -c 2
+echo "quoted   spaces"
+echo 'single $HOME'
+echo "tab\there"
+exit 3
+(exit 4); echo $?
+sleep 0.1 && echo slept
+for f in a.txt b.txt; do wc -l $f; done
+printf 'x y\n  p   q  \n' | while read a b; do echo "[$a|$b]"; done
+for w in 'a  b' c; do echo "<$w>"; done
+grep -l foo *.txt | while IFS= read -r f; do echo "$f: $(grep -c foo $f)"; done
+for n in foo bar zzz; do c=$(grep -c $n a.txt); [ "$c" -gt 0 ] && echo "$n $c"; done; echo end
+for x in 1 2; do false; done || echo failed-last
+for f in *.txt; do echo $f; done | sort -r | head -n 2
+rg_absent=1; for x in a; do echo $x; done
+printf 'l1\nl2\n' | while read -r l; do echo "<$l>"; done > loop_out.txt; cat loop_out.txt; rm loop_out.txt
+for x in a b; do echo $x; done; echo $x
+
+# ---------------------------------------------------------------- quoted / unquoted expansions
+X='a   b'; echo "$X"
+printf '%s|' "$(printf 'l1\nl2')"
+echo "[$(printf 'a ')]"
+Y=$(printf 'p  q\n\n'); echo "[$Y]"
+X=' a  b '; printf '[%s]' $X; echo
+printf '[%s]' $(printf ' a\tb\nc '); echo
+X=' b'; printf '[%s]' a$X; echo
+printf 'a  b\n' | while IFS= read -r l; do echo "[$l]"; done
+for w in "x  y"; do printf '%s|' "$w"; done; echo

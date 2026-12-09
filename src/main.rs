@@ -3,10 +3,12 @@ mod args;
 mod atomic_fs;
 mod builtins_code;
 mod builtins_text;
+mod compat;
 mod diff;
 mod digest;
 mod encoding;
 mod install;
+mod loops;
 mod metrics;
 mod output;
 mod runner_win;
@@ -50,6 +52,10 @@ enum Commands {
         /// Timeout in milliseconds
         #[arg(long)]
         timeout_ms: Option<u64>,
+        /// Write stdout and stderr unmodified to their own streams and exit with the
+        /// command's code; the timing footer goes to stderr (for scripts and compat tests)
+        #[arg(long)]
+        raw: bool,
     },
     /// Run multiple independent commands in parallel across CPU threads
     Batch {
@@ -324,6 +330,8 @@ impl FastshMcp {
                     web_raw_bytes: 0,
                     web_hits: 0,
                     web_cached_hits: 0,
+                    fallbacks: Vec::new(),
+                    unsupported: false,
                 };
                 let measured = output::FormattedOutput {
                     text: msg.clone(),
@@ -617,9 +625,21 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             cmd,
             cwd,
             timeout_ms,
+            raw,
         } => {
             let resolved_root = resolve_cli_root(None)?;
             let out = shell::run_command_with_root(&cmd, cwd.as_deref(), timeout_ms, resolved_root.as_deref()).await?;
+            if raw {
+                use std::io::Write;
+                let mut so = std::io::stdout().lock();
+                let _ = so.write_all(out.stdout.as_bytes());
+                let _ = so.flush();
+                let mut se = std::io::stderr().lock();
+                let _ = se.write_all(out.stderr.as_bytes());
+                let _ = writeln!(se, "{}", out.timing_footer());
+                let _ = se.flush();
+                std::process::exit(out.exit_code);
+            }
             let formatted_text = out.format_output();
             let measured = output::FormattedOutput {
                 text: formatted_text.clone(),

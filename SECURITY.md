@@ -27,7 +27,8 @@
    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue "$env:LOCALAPPDATA\fastsh\cache\web", "$env:LOCALAPPDATA\fastsh\ui-profile"
    Remove-Item -Force -ErrorAction SilentlyContinue "$env:LOCALAPPDATA\fastsh\metrics.jsonl", "$env:TEMP\fastsh-out-*.txt"
    ```
-4. **Search credentials:** `BRAVE_API_KEY`, `TAVILY_API_KEY`, `EXA_API_KEY`, and `SEARXNG_URL` are sent only to the matching provider and never echoed.
+4. **Compatibility fallback runs real tools:** When a built-in meets a flag or shell syntax it cannot run faithfully, `fastsh` runs the same-named tool from `PATH` / Git for Windows `usr\bin`, or `bash -c` from Git Bash, under your user token. It is disabled under `--root` / `FASTSH_ROOT` (so the fence is never bypassed) and by `FASTSH_NO_FALLBACK=1`; Windows' own `find.exe`/`sort.exe` and WSL `bash.exe` are never used.
+5. **Search credentials:** `BRAVE_API_KEY`, `TAVILY_API_KEY`, `EXA_API_KEY`, and `SEARXNG_URL` are sent only to the matching provider and never echoed.
 
 ---
 
