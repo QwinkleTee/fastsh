@@ -3497,9 +3497,20 @@ mod tests {
                 };
                 let html = big_html_arc.clone();
                 tokio::spawn(async move {
-                    let mut buf = [0u8; 1024];
-                    let n = sock.read(&mut buf).await.unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let mut req_buf = Vec::with_capacity(1024);
+                    let mut tmp = [0u8; 1024];
+                    while req_buf.len() < 8192 {
+                        match sock.read(&mut tmp).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                req_buf.extend_from_slice(&tmp[..n]);
+                                if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    let req = String::from_utf8_lossy(&req_buf);
                     let path = req
                         .lines()
                         .next()
@@ -3511,7 +3522,12 @@ mod tests {
                             html.len()
                         );
                         let _ = sock.write_all(hdr.as_bytes()).await;
-                        let _ = sock.write_all(html.as_bytes()).await;
+                        for chunk in html.as_bytes().chunks(65_536) {
+                            if sock.write_all(chunk).await.is_err() {
+                                break;
+                            }
+                        }
+                        let _ = sock.shutdown().await;
                     } else if path == "/too-large" {
                         let total = MAX_BINARY_SAVE_BYTES + 65_536;
                         let hdr = format!(
@@ -3527,6 +3543,7 @@ mod tests {
                             }
                             sent += n;
                         }
+                        let _ = sock.shutdown().await;
                     }
                 });
             }

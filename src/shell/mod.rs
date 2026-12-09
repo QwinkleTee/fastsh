@@ -2846,4 +2846,136 @@ mod tests {
         workspace_cache::global().unwatch_root(&base);
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn is_readonly_external_classifies_readonly_and_mutating_commands() {
+        use std::ffi::OsString;
+        let os = |xs: &[&str]| -> Vec<OsString> { xs.iter().map(OsString::from).collect() };
+
+        // Read-only commands
+        assert!(exec::is_readonly_external("rg", &os(&["needle", "."])));
+        assert!(exec::is_readonly_external(r"C:\tools\RG.EXE", &os(&["-n", "foo"])));
+        assert!(exec::is_readonly_external("git", &os(&["status"])));
+        assert!(exec::is_readonly_external(
+            "git.exe",
+            &os(&["-C", "sub", "--no-pager", "log", "-n", "5"])
+        ));
+        assert!(exec::is_readonly_external(
+            "git",
+            &os(&["-c", "color.ui=false", "diff", "HEAD~1"])
+        ));
+        assert!(exec::is_readonly_external(
+            "git",
+            &os(&["--git-dir=.git", "--work-tree=.", "show", "HEAD"])
+        ));
+        assert!(exec::is_readonly_external("git", &os(&["branch", "--show-current"])));
+        assert!(exec::is_readonly_external("git", &os(&["branch"])));
+        assert!(exec::is_readonly_external("git", &os(&["tag", "-l"])));
+        assert!(exec::is_readonly_external("git", &os(&["remote", "-v"])));
+        assert!(exec::is_readonly_external("git", &os(&["config", "--get", "user.name"])));
+        assert!(exec::is_readonly_external(
+            "git",
+            &os(&["config", "--get-all", "user.name"])
+        ));
+        assert!(exec::is_readonly_external("git", &os(&["config", "--list"])));
+        assert!(exec::is_readonly_external("foo", &os(&["--version"])));
+        assert!(exec::is_readonly_external("foo.exe", &os(&["-V"])));
+        assert!(exec::is_readonly_external("foo", &os(&["--help"])));
+        assert!(exec::is_readonly_external("foo", &os(&["-h"])));
+        assert!(exec::is_readonly_external("where", &os(&["git"])));
+
+        // Non-readonly (fail-closed) commands
+        assert!(!exec::is_readonly_external("python", &os(&["script.py"])));
+        assert!(!exec::is_readonly_external("git", &os(&["checkout", "main"])));
+        assert!(!exec::is_readonly_external("git", &os(&["commit", "-m", "msg"])));
+        assert!(!exec::is_readonly_external("git", &os(&["branch", "new-branch"])));
+        assert!(!exec::is_readonly_external("git", &os(&["branch", "-D", "old"])));
+        assert!(!exec::is_readonly_external("git", &os(&["tag", "v1.0"])));
+        assert!(!exec::is_readonly_external(
+            "git",
+            &os(&["remote", "add", "origin", "url"])
+        ));
+        assert!(!exec::is_readonly_external("git", &os(&["config", "user.name", "Bob"])));
+        assert!(!exec::is_readonly_external(
+            "git",
+            &os(&["diff", "--output=out.patch"])
+        ));
+        assert!(!exec::is_readonly_external("cmd", &os(&["/c", "echo hi > a.txt"])));
+        assert!(!exec::is_readonly_external("cmd.exe", &os(&["/c", "dir"])));
+    }
+
+    #[tokio::test]
+    async fn unrooted_cd_redirect_invalidates_cached_file_immediately() {
+        let base = std::env::temp_dir().join(format!("fastsh_m8_cd_redir_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let sub = base.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        let data = sub.join("data.txt");
+        fs::write(&data, "initial_old\n").unwrap();
+        let base_clean = canonicalize_clean(&base).unwrap();
+        let data_clean = canonicalize_clean(&data).unwrap();
+        let cwd_s = base_clean.to_string_lossy().into_owned();
+
+        // Prime cache and arm watcher via rg
+        let prime = run_command("rg initial_old .", Some(&cwd_s), None).await.unwrap();
+        assert_eq!(prime.exit_code, 0, "stderr: {}", prime.stderr);
+        assert!(
+            workspace_cache::global().get_cached_bytes(&data_clean).is_some(),
+            "expected sub/data.txt to be cached after initial rg"
+        );
+
+        // Unrooted `cd sub && echo updated > data.txt` must track sim_cwd and evict sub/data.txt immediately
+        let mut_res = run_command("cd sub && echo updated > data.txt", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(mut_res.exit_code, 0, "stderr: {}", mut_res.stderr);
+        assert!(
+            workspace_cache::global().get_cached_bytes(&data_clean).is_none(),
+            "cached sub/data.txt should be invalidated immediately after unrooted cd + redirect"
+        );
+
+        let after = run_command("rg updated .", Some(&cwd_s), None).await.unwrap();
+        assert_eq!(after.exit_code, 0, "stderr: {}", after.stderr);
+        assert!(after.stdout.contains("updated"), "stdout: {}", after.stdout);
+
+        workspace_cache::global().unwatch_root(&base_clean);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn external_mutating_command_invalidates_cached_file_for_subsequent_rg() {
+        let base = std::env::temp_dir().join(format!("fastsh_m8_ext_inv_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let data = base.join("data.txt");
+        fs::write(&data, "ext_old\n").unwrap();
+        let base_clean = canonicalize_clean(&base).unwrap();
+        let data_clean = canonicalize_clean(&data).unwrap();
+        let cwd_s = base_clean.to_string_lossy().into_owned();
+
+        // Prime cache and arm watcher via rg
+        let prime = run_command("rg ext_old .", Some(&cwd_s), None).await.unwrap();
+        assert_eq!(prime.exit_code, 0, "stderr: {}", prime.stderr);
+        assert!(
+            workspace_cache::global().get_cached_bytes(&data_clean).is_some(),
+            "expected data.txt to be cached after initial rg"
+        );
+
+        // External non-readonly command modifies data.txt -> must invalidate cache immediately
+        let ext = run_command(r#"cmd /c "echo ext_new > data.txt""#, Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(ext.exit_code, 0, "stderr: {}", ext.stderr);
+        assert!(
+            workspace_cache::global().get_cached_bytes(&data_clean).is_none(),
+            "cached data.txt should be invalidated immediately after external mutating command"
+        );
+
+        let after = run_command("rg ext_new .", Some(&cwd_s), None).await.unwrap();
+        assert_eq!(after.exit_code, 0, "stderr: {}", after.stderr);
+        assert!(after.stdout.contains("ext_new"), "stdout: {}", after.stdout);
+
+        workspace_cache::global().unwatch_root(&base_clean);
+        let _ = fs::remove_dir_all(&base);
+    }
 }

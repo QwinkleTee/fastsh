@@ -1471,6 +1471,140 @@ struct ExternalWinCommand {
     deadline: Option<Instant>,
 }
 
+/// Fail-closed classifier for external commands that are guaranteed not to mutate the workspace.
+/// Returning `false` triggers synchronous workspace cache invalidation after execution.
+pub(super) fn is_readonly_external(cmd_name: &str, args: &[OsString]) -> bool {
+    if args.len() == 1
+        && matches!(
+            args[0].to_str(),
+            Some("--version" | "-V" | "--help" | "-h")
+        )
+    {
+        return true;
+    }
+
+    let base = cmd_name
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(cmd_name)
+        .to_ascii_lowercase();
+    let stem = base
+        .strip_suffix(".exe")
+        .or_else(|| base.strip_suffix(".cmd"))
+        .or_else(|| base.strip_suffix(".bat"))
+        .unwrap_or(&base);
+
+    if matches!(
+        stem,
+        "rg" | "where" | "whoami" | "hostname" | "ver" | "systeminfo" | "tasklist"
+    ) {
+        return true;
+    }
+
+    if stem != "git" {
+        return false;
+    }
+
+    let mut str_args = Vec::with_capacity(args.len());
+    for a in args {
+        let Some(s) = a.to_str() else {
+            return false;
+        };
+        str_args.push(s);
+    }
+
+    let mut i = 0;
+    while i < str_args.len() {
+        let a = str_args[i];
+        if matches!(a, "-C" | "-c" | "--git-dir" | "--work-tree") {
+            i += 2;
+            continue;
+        }
+        if a == "--no-pager"
+            || a.starts_with("--git-dir=")
+            || a.starts_with("--work-tree=")
+            || a.starts_with("-C")
+            || a.starts_with("-c")
+        {
+            i += 1;
+            continue;
+        }
+        if a.starts_with('-') {
+            return false;
+        }
+        break;
+    }
+
+    let Some(&sub) = str_args.get(i) else {
+        return false;
+    };
+    let rest = &str_args[i + 1..];
+
+    match sub {
+        "status" | "log" | "diff" | "show" | "rev-parse" | "ls-files" | "ls-tree" | "blame"
+        | "describe" | "shortlog" | "cat-file" => {
+            !rest
+                .iter()
+                .any(|a| *a == "--output" || a.starts_with("--output="))
+        }
+        "branch" => {
+            rest.is_empty()
+                || rest.iter().all(|a| {
+                    matches!(
+                        *a,
+                        "-l" | "--list"
+                            | "-a"
+                            | "--all"
+                            | "-r"
+                            | "--remotes"
+                            | "--show-current"
+                            | "-v"
+                            | "-vv"
+                            | "--verbose"
+                    )
+                })
+        }
+        "tag" => {
+            rest.is_empty()
+                || (rest.iter().any(|a| matches!(*a, "-l" | "--list"))
+                    && !rest.iter().any(|a| {
+                        a.starts_with('-')
+                            && !matches!(
+                                *a,
+                                "-l" | "--list"
+                                    | "-n"
+                                    | "--sort"
+                                    | "--contains"
+                                    | "--merged"
+                                    | "--no-merged"
+                            )
+                            && !a.starts_with("--sort=")
+                    }))
+        }
+        "remote" => rest.is_empty() || rest.iter().all(|a| matches!(*a, "-v" | "--verbose")),
+        "config" => {
+            let has_read_op = rest
+                .iter()
+                .any(|a| matches!(*a, "--get" | "--get-all" | "--list" | "-l"));
+            let has_write_flag = rest.iter().any(|a| {
+                matches!(
+                    *a,
+                    "--add"
+                        | "--replace-all"
+                        | "--unset"
+                        | "--unset-all"
+                        | "--rename-section"
+                        | "--remove-section"
+                        | "-e"
+                        | "--edit"
+                )
+            });
+            has_read_op && !has_write_flag
+        }
+        _ => false,
+    }
+}
+
 impl ShellCommand for ExternalWinCommand {
     fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
         self.ctx.stats.used_external.store(true, Ordering::Relaxed);
@@ -1504,7 +1638,7 @@ impl ShellCommand for ExternalWinCommand {
                         return if msg.contains("command not found") { 127 } else { 1 };
                     }
                 };
-                match runner_win::run_external(
+                let res = runner_win::run_external(
                     &exe,
                     &args,
                     &cwd,
@@ -1513,7 +1647,11 @@ impl ShellCommand for ExternalWinCommand {
                     deadline,
                     &stats_for_ext.abort_flag,
                     abort_ev.as_deref(),
-                ) {
+                );
+                if !is_readonly_external(&command_name, &args) {
+                    workspace_cache::global().invalidate_tree(ctx.root.as_deref().unwrap_or(&cwd));
+                }
+                match res {
                     Ok(ext) => {
                         if ext.reaped_helpers > 0 {
                             stats_for_ext
@@ -1798,6 +1936,18 @@ pub(super) async fn run_command_with_root_env_and_files_cancel(
     let handle = tokio::runtime::Handle::current();
     let stats_for_thread = stats.clone();
     let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
+    let output_redirects = ast_info.output_redirects.clone();
+    let has_dynamic_output_redirect = ast_info.has_dynamic_output_redirect;
+    let cache_tree_root = root_owned.clone().unwrap_or_else(|| resolved_cwd.clone());
+    // Pre-evict output redirect targets so chained reads in the same command
+    // (e.g. `echo new > f && rg new .`) cannot read stale cached bytes.
+    for p in &output_redirects {
+        workspace_cache::global().invalidate_file_mutation(p, true);
+    }
+    if has_dynamic_output_redirect {
+        workspace_cache::global().invalidate_tree(&cache_tree_root);
+    }
+
     let ctx = ExecCtx {
         stats: stats_for_thread.clone(),
         root: root_owned,
@@ -1957,6 +2107,14 @@ pub(super) async fn run_command_with_root_env_and_files_cancel(
         })
         .await??;
 
+    // Post-execution cache invalidation for shell output redirects (`>` / `>>`).
+    for p in &output_redirects {
+        workspace_cache::global().invalidate_file_mutation(p, true);
+    }
+    if has_dynamic_output_redirect {
+        workspace_cache::global().invalidate_tree(&cache_tree_root);
+    }
+
     let exit_code = if exit_code == 0 && stats.arith_failed.load(Ordering::Relaxed) {
         1
     } else {
@@ -2073,7 +2231,7 @@ pub(crate) fn dispatch_subcommand(
     };
     let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
     let ext_stdin = stdin_opt.map(PipeReadAdapter);
-    match runner_win::run_external(
+    let res = runner_win::run_external(
         &exe,
         &os_args,
         cwd,
@@ -2082,7 +2240,11 @@ pub(crate) fn dispatch_subcommand(
         None,
         &ctx.stats.abort_flag,
         ctx.abort_event.as_deref(),
-    ) {
+    );
+    if !is_readonly_external(cmd_name, &os_args) {
+        workspace_cache::global().invalidate_tree(ctx.root.as_deref().unwrap_or(cwd));
+    }
+    match res {
         Ok(ext) => (
             ext.exit_code,
             String::from_utf8_lossy(&ext.stdout).into_owned(),

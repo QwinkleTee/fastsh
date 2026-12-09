@@ -1635,6 +1635,14 @@ pub(super) fn run_mkdir_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32
                     fs::create_dir(&clean)
                 };
                 if let Err(e) = res {
+                    if parents {
+                        workspace_cache::global().invalidate_file_mutation(&clean, true);
+                        if let Some(parent) = clean.parent() {
+                            if parent.exists() {
+                                workspace_cache::global().invalidate_file_mutation(parent, true);
+                            }
+                        }
+                    }
                     err.push_str(&format!("mkdir: {raw}: {e}\n"));
                     code = 1;
                 } else {
@@ -1749,6 +1757,9 @@ pub(super) fn run_rm_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
             fs::remove_file(&clean)
         };
         if let Err(e) = res {
+            if recursive {
+                workspace_cache::global().invalidate_file_mutation(&canon_clean, true);
+            }
             err.push_str(&format!("rm: {raw}: {e}\n"));
             code = 1;
         } else {
@@ -1864,6 +1875,9 @@ pub(super) fn run_cp_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
             fs::copy(&src, &target).map(|_| ())
         };
         if let Err(e) = res {
+            if recursive || !src.is_dir() {
+                workspace_cache::global().invalidate_file_mutation(&target, true);
+            }
             err.push_str(&format!("cp: {src_raw}: {e}\n"));
             code = 1;
         } else {
@@ -2045,6 +2059,8 @@ pub(super) fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
         }
         workspace_cache::global().invalidate_file_mutation(&canon_src, true);
         if let Err(e) = fs::rename(&src, &target) {
+            workspace_cache::global().invalidate_file_mutation(&canon_src, true);
+            workspace_cache::global().invalidate_file_mutation(&canon_target, true);
             err.push_str(&format!("mv: {src_raw}: {e}\n"));
             code = 1;
         } else {

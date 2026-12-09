@@ -1,13 +1,25 @@
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(windows)]
+use std::time::Instant;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
+#[cfg(windows)]
+use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, HANDLE};
+#[cfg(windows)]
+use windows_sys::Win32::Storage::FileSystem::{
+    LockFileEx, UnlockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
+};
+#[cfg(windows)]
+use windows_sys::Win32::System::IO::OVERLAPPED;
 
 use crate::install::AgentStatus;
 use crate::output::FormattedOutput;
@@ -495,10 +507,109 @@ fn crosses_rotate_boundary(prev: u64, count: u64) -> bool {
     prev.is_multiple_of(64) || (prev / 64) != (prev.saturating_add(count).saturating_sub(1) / 64)
 }
 
+const LEDGER_LOCK_TIMEOUT: Duration = Duration::from_millis(200);
+
+struct LedgerLockGuard {
+    #[cfg_attr(not(windows), allow(dead_code))]
+    file: File,
+}
+
+#[cfg(windows)]
+impl Drop for LedgerLockGuard {
+    fn drop(&mut self) {
+        let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+        unsafe {
+            UnlockFileEx(
+                self.file.as_raw_handle() as HANDLE,
+                0,
+                u32::MAX,
+                u32::MAX,
+                &mut ov,
+            );
+        }
+    }
+}
+
+fn ledger_lock_path(path: &Path) -> PathBuf {
+    path.with_file_name(format!(
+        "{}.lock",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("metrics.jsonl")
+    ))
+}
+
+fn acquire_ledger_lock(path: &Path, exclusive: bool) -> Option<LedgerLockGuard> {
+    acquire_ledger_lock_with_timeout(path, exclusive, LEDGER_LOCK_TIMEOUT)
+}
+
+fn acquire_ledger_lock_with_timeout(
+    path: &Path,
+    exclusive: bool,
+    timeout: Duration,
+) -> Option<LedgerLockGuard> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
+    }
+    let lock_path = ledger_lock_path(path);
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .ok()?;
+    #[cfg(windows)]
+    {
+        let flags =
+            LOCKFILE_FAIL_IMMEDIATELY | if exclusive { LOCKFILE_EXCLUSIVE_LOCK } else { 0 };
+        let deadline = Instant::now() + timeout;
+        let mut backoff_ms = 2u64;
+        loop {
+            let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+            let ok = unsafe {
+                LockFileEx(
+                    file.as_raw_handle() as HANDLE,
+                    flags,
+                    0,
+                    u32::MAX,
+                    u32::MAX,
+                    &mut ov,
+                )
+            };
+            if ok != 0 {
+                return Some(LedgerLockGuard { file });
+            }
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() != Some(ERROR_LOCK_VIOLATION as i32) {
+                return None;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let sleep_dur =
+                Duration::from_millis(backoff_ms).min(deadline.saturating_duration_since(now));
+            thread::sleep(sleep_dur);
+            backoff_ms = (backoff_ms * 2).min(10);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (exclusive, timeout);
+        Some(LedgerLockGuard { file })
+    }
+}
+
 fn append_bytes_and_maybe_rotate(path: &Path, bytes: &[u8], count: u64) {
     if bytes.is_empty() || count == 0 {
         return;
     }
+    let Some(_lock) = acquire_ledger_lock(path, true) else {
+        return;
+    };
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
             let _ = fs::create_dir_all(parent);
@@ -634,6 +745,10 @@ fn maybe_rotate_ledger(path: &Path) {
 }
 
 pub fn read_events_from_path(path: &Path) -> Vec<MetricEvent> {
+    if !path.exists() && !ledger_lock_path(path).exists() {
+        return Vec::new();
+    }
+    let _lock = acquire_ledger_lock(path, false);
     let Ok(raw) = fs::read_to_string(path) else {
         return Vec::new();
     };
@@ -650,6 +765,9 @@ pub fn read_events_from_path(path: &Path) -> Vec<MetricEvent> {
 }
 
 pub fn reset_metrics_at_path(path: &Path) -> Result<(), String> {
+    let Some(_lock) = acquire_ledger_lock(path, true) else {
+        return Err("metrics ledger is busy (lock timed out)".to_string());
+    };
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
@@ -2758,5 +2876,80 @@ mod tests {
         assert!(!crosses_rotate_boundary(1, 63));
         assert!(crosses_rotate_boundary(1, 64));
         assert!(crosses_rotate_boundary(64, 64));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn ledger_lock_times_out_promptly_when_contended_and_recovers_after_release() {
+        let path = std::env::temp_dir().join(format!(
+            "fastsh-metrics-lock-timeout-{}.jsonl",
+            std::process::id()
+        ));
+        let lock_path = ledger_lock_path(&path);
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&lock_path);
+
+        let guard = acquire_ledger_lock_with_timeout(&path, true, Duration::from_millis(50))
+            .expect("initial exclusive lock should succeed");
+
+        let t0 = Instant::now();
+        assert!(
+            acquire_ledger_lock_with_timeout(&path, true, Duration::from_millis(30)).is_none(),
+            "contended exclusive lock must time out"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_millis(500),
+            "exclusive lock timeout took too long: {:?}",
+            t0.elapsed()
+        );
+
+        let t1 = Instant::now();
+        assert!(
+            acquire_ledger_lock_with_timeout(&path, false, Duration::from_millis(30)).is_none(),
+            "contended shared lock must time out"
+        );
+        assert!(
+            t1.elapsed() < Duration::from_millis(500),
+            "shared lock timeout took too long: {:?}",
+            t1.elapsed()
+        );
+
+        let t2 = Instant::now();
+        let reset_err = reset_metrics_at_path(&path)
+            .expect_err("reset_metrics_at_path must return Err while exclusive lock is held");
+        assert!(
+            reset_err.contains("lock timed out"),
+            "unexpected reset error: {reset_err}"
+        );
+        assert!(
+            t2.elapsed() < Duration::from_secs(2),
+            "reset_metrics_at_path hung while contended: {:?}",
+            t2.elapsed()
+        );
+
+        drop(guard);
+
+        let reacquired = acquire_ledger_lock_with_timeout(&path, true, Duration::from_millis(50));
+        assert!(
+            reacquired.is_some(),
+            "exclusive lock should succeed immediately after guard is dropped"
+        );
+        drop(reacquired);
+
+        let ok_out = mk_run_out("ok", false, 0, 0, 0);
+        let fmt = FormattedOutput {
+            text: "ok".into(),
+            raw_bytes: 2,
+            sent_bytes: 2,
+            spilled: false,
+        };
+        let ev = build_run_event("cli", "run", "echo ok", Some("F:\\w\\projA"), &ok_out, &fmt);
+        record_event_to_path(&path, &ev);
+        assert_eq!(read_events_from_path(&path).len(), 1);
+        assert!(reset_metrics_at_path(&path).is_ok());
+        assert!(read_events_from_path(&path).is_empty());
+
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&lock_path);
     }
 }

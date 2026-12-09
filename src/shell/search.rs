@@ -597,7 +597,15 @@ impl WorkspaceWalk {
                             let (sz, mt) = workspace_cache::metadata_sig(&m);
                             if sz <= workspace_cache::MAX_SINGLE_CACHED_FILE_BYTES as u64 {
                                 let mut bytes = Vec::with_capacity(sz as usize);
-                                f.read_to_end(&mut bytes).ok()?;
+                                std::io::Read::take(
+                                    &mut f,
+                                    (workspace_cache::MAX_SINGLE_CACHED_FILE_BYTES + 1) as u64,
+                                )
+                                .read_to_end(&mut bytes)
+                                .ok()?;
+                                if bytes.len() > workspace_cache::MAX_SINGLE_CACHED_FILE_BYTES {
+                                    return None;
+                                }
                                 let arc_bytes = Arc::new(bytes);
                                 let sample = &arc_bytes[..arc_bytes.len().min(8192)];
                                 if workspace_cache::is_binary_sample(sample) {
@@ -911,7 +919,12 @@ impl Sink for SearchSink<'_> {
     }
 
     fn context_break(&mut self, _searcher: &grep_searcher::Searcher) -> Result<bool, Self::Error> {
-        if !self.quiet && !self.count_only && !self.files_with_matches && !self.only_matching {
+        if !self.quiet
+            && !self.count_only
+            && !self.files_with_matches
+            && !self.only_matching
+            && !self.out.is_empty()
+        {
             self.out.push_str("--\n");
         }
         Ok(true)

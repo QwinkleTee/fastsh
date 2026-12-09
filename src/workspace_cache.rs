@@ -1,6 +1,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::fs;
+use std::io::Read;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
@@ -13,7 +14,8 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 use crate::runner_win::{create_manual_reset_event, signal_event, OwnedHandle};
 use parking_lot::{Condvar, Mutex, RwLock};
 use windows_sys::Win32::Foundation::{
-    GetLastError, ERROR_IO_PENDING, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+    GetLastError, ERROR_IO_PENDING, ERROR_NOTIFY_ENUM_DIR, HANDLE, INVALID_HANDLE_VALUE,
+    WAIT_OBJECT_0,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, ReadDirectoryChangesW, FILE_ACTION_MODIFIED, FILE_FLAG_BACKUP_SEMANTICS,
@@ -603,9 +605,32 @@ thread_local! { static LRU_KEY_SCRATCH: std::cell::RefCell<String> = const { std
 fn lru_key_into(p: &Path, buf: &mut String) {
     buf.clear();
     let s = p.to_string_lossy();
-    let (prefix, raw) = if let Some(unc) = s.strip_prefix(r"\\?\UNC\") { ("\\\\", unc) } else { ("", s.strip_prefix(r"\\?\").unwrap_or(&s)) };
+    let (prefix, raw) = if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+        ("\\\\", unc)
+    } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
+        ("", stripped)
+    } else if let Some(unc) = s.strip_prefix(r"\\").or_else(|| s.strip_prefix("//")) {
+        ("\\\\", unc)
+    } else if let Some(rooted) = s.strip_prefix('\\').or_else(|| s.strip_prefix('/')) {
+        ("\\", rooted)
+    } else {
+        ("", s.as_ref())
+    };
     buf.push_str(prefix);
-    buf.extend(raw.chars().map(|c| if c == '/' { '\\' } else { c.to_ascii_lowercase() }));
+    let mut first = true;
+    for seg in raw.split(['\\', '/']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if !first {
+            buf.push('\\');
+        }
+        first = false;
+        buf.extend(seg.chars().map(|c| c.to_ascii_lowercase()));
+    }
+    if prefix.is_empty() && buf.len() == 2 && buf.as_bytes()[1] == b':' {
+        buf.push('\\');
+    }
 }
 fn lru_key(p: &Path) -> String { let mut buf = String::new(); lru_key_into(p, &mut buf); buf }
 fn with_lru_key<T>(p: &Path, f: impl FnOnce(&str) -> T) -> T {
@@ -1302,7 +1327,7 @@ impl WorkspaceCache {
         }
         let meta = fs::metadata(&canon)?;
         let (size, mtime_ns) = metadata_sig(&meta);
-        if size as usize > MAX_SINGLE_CACHED_FILE_BYTES {
+        if size > MAX_SINGLE_CACHED_FILE_BYTES as u64 {
             with_lru_key(&canon, |k| self.remove_content_key_if_present(k));
             return fs::read(&canon).map(Arc::new);
         }
@@ -1317,14 +1342,29 @@ impl WorkspaceCache {
         let key = lru_key(&canon);
         let shard = self.content_shard(&key);
         shard.misses.fetch_add(1, Ordering::Relaxed);
-        let bytes = Arc::new(fs::read(&canon)?);
-        if bytes.len() <= MAX_SINGLE_CACHED_FILE_BYTES
-            && !is_binary_sample(&bytes[..bytes.len().min(8192)])
-        {
+        let mut file = fs::File::open(&canon)?;
+        let h_meta = file.metadata()?;
+        let (h_size, h_mtime_ns) = metadata_sig(&h_meta);
+        if h_size > MAX_SINGLE_CACHED_FILE_BYTES as u64 {
+            let mut raw = Vec::new();
+            std::io::Read::read_to_end(&mut file, &mut raw)?;
+            self.remove_content_key_if_present(&key);
+            return Ok(Arc::new(raw));
+        }
+        let mut raw = Vec::with_capacity(h_size as usize);
+        std::io::Read::take(&mut file, (MAX_SINGLE_CACHED_FILE_BYTES + 1) as u64)
+            .read_to_end(&mut raw)?;
+        if raw.len() > MAX_SINGLE_CACHED_FILE_BYTES {
+            std::io::Read::read_to_end(&mut file, &mut raw)?;
+            self.remove_content_key_if_present(&key);
+            return Ok(Arc::new(raw));
+        }
+        let bytes = Arc::new(raw);
+        if bytes.len() as u64 == h_size && !is_binary_sample(&bytes[..bytes.len().min(8192)]) {
             shard
                 .lru
                 .write()
-                .insert(key, size, mtime_ns, 0, 0, bytes.clone());
+                .insert(key, h_size, h_mtime_ns, 0, 0, bytes.clone());
         } else {
             self.remove_content_key_if_present(&key);
         }
@@ -1358,13 +1398,26 @@ impl WorkspaceCache {
         let key = lru_key(&canon);
         let shard = self.content_shard(&key);
         shard.misses.fetch_add(1, Ordering::Relaxed);
-        let file = fs::File::open(&canon)?;
+        let mut file = fs::File::open(&canon)?;
         let meta = file.metadata()?;
         let (size, mtime_ns) = metadata_sig(&meta);
-        let mut raw = Vec::with_capacity(size.min(MAX_SINGLE_CACHED_FILE_BYTES as u64) as usize);
-        std::io::Read::read_to_end(&mut std::io::BufReader::new(file), &mut raw)?;
+        if size > MAX_SINGLE_CACHED_FILE_BYTES as u64 {
+            let mut raw = Vec::new();
+            std::io::Read::read_to_end(&mut file, &mut raw)?;
+            self.remove_content_key_if_present(&key);
+            return Ok(Arc::new(raw));
+        }
+        let mut raw = Vec::with_capacity(size as usize);
+        std::io::Read::take(&mut file, (MAX_SINGLE_CACHED_FILE_BYTES + 1) as u64)
+            .read_to_end(&mut raw)?;
+        if raw.len() > MAX_SINGLE_CACHED_FILE_BYTES {
+            std::io::Read::read_to_end(&mut file, &mut raw)?;
+            self.remove_content_key_if_present(&key);
+            return Ok(Arc::new(raw));
+        }
         let bytes = Arc::new(raw);
         if bytes.len() <= MAX_SINGLE_CACHED_FILE_BYTES
+            && bytes.len() as u64 == size
             && !is_binary_sample(&bytes[..bytes.len().min(8192)])
         {
             if let (Some(dw), Some((wid, ep))) = (dw_opt, pre_tag) {
@@ -1471,20 +1524,32 @@ impl WorkspaceCache {
         }
 
         let mut raw = Vec::with_capacity(size as usize);
-        std::io::Read::read_to_end(&mut file, &mut raw)?;
+        std::io::Read::take(&mut file, (MAX_SINGLE_CACHED_FILE_BYTES + 1) as u64)
+            .read_to_end(&mut raw)?;
+        if raw.len() > MAX_SINGLE_CACHED_FILE_BYTES {
+            self.remove_content_key_if_present(&key);
+            if !text_mode && is_binary_sample(&raw[..raw.len().min(8192)]) {
+                return Ok(SearchReadResult::SkipBinary);
+            }
+            return Ok(SearchReadResult::StreamFromDisk);
+        }
         let is_bin = is_binary_sample(&raw[..raw.len().min(8192)]);
         if is_bin {
-            if let (Some(dw), Some((wid, ep))) = (&dw_opt, pre_tag) {
-                if dw.active.load(Ordering::Acquire)
-                    && dw.content_epoch.load(Ordering::Acquire) == ep
-                {
-                    shard
-                        .lru
-                        .write()
-                        .insert_binary(key, size, mtime_ns, wid, ep);
+            if raw.len() as u64 == size {
+                if let (Some(dw), Some((wid, ep))) = (&dw_opt, pre_tag) {
+                    if dw.active.load(Ordering::Acquire)
+                        && dw.content_epoch.load(Ordering::Acquire) == ep
+                    {
+                        shard
+                            .lru
+                            .write()
+                            .insert_binary(key, size, mtime_ns, wid, ep);
+                    }
+                } else {
+                    shard.lru.write().insert_binary(key, size, mtime_ns, 0, 0);
                 }
             } else {
-                shard.lru.write().insert_binary(key, size, mtime_ns, 0, 0);
+                self.remove_content_key_if_present(&key);
             }
             if !text_mode {
                 return Ok(SearchReadResult::SkipBinary);
@@ -1493,18 +1558,22 @@ impl WorkspaceCache {
         }
 
         let bytes = Arc::new(raw);
-        if let (Some(dw), Some((wid, ep))) = (dw_opt, pre_tag) {
-            if dw.active.load(Ordering::Acquire) && dw.content_epoch.load(Ordering::Acquire) == ep {
+        if bytes.len() as u64 == size {
+            if let (Some(dw), Some((wid, ep))) = (dw_opt, pre_tag) {
+                if dw.active.load(Ordering::Acquire) && dw.content_epoch.load(Ordering::Acquire) == ep {
+                    shard
+                        .lru
+                        .write()
+                        .insert(key, size, mtime_ns, wid, ep, bytes.clone());
+                }
+            } else {
                 shard
                     .lru
                     .write()
-                    .insert(key, size, mtime_ns, wid, ep, bytes.clone());
+                    .insert(key, size, mtime_ns, 0, 0, bytes.clone());
             }
         } else {
-            shard
-                .lru
-                .write()
-                .insert(key, size, mtime_ns, 0, 0, bytes.clone());
+            self.remove_content_key_if_present(&key);
         }
         Ok(SearchReadResult::Bytes(bytes))
     }
@@ -1737,6 +1806,62 @@ impl WorkspaceCache {
     }
 }
 
+struct WatcherExitGuard {
+    active: Arc<AtomicBool>,
+    content_ep: Arc<AtomicU64>,
+    tree_ep: Arc<AtomicU64>,
+    root: PathBuf,
+}
+
+impl Drop for WatcherExitGuard {
+    fn drop(&mut self) {
+        self.active.store(false, Ordering::Release);
+        self.content_ep.fetch_add(1, Ordering::AcqRel);
+        self.tree_ep.fetch_add(1, Ordering::AcqRel);
+        global().remove_content_under(&lru_key(&self.root));
+    }
+}
+
+struct OverlappedIoGuard<'a> {
+    dir: HANDLE,
+    ov: Box<OVERLAPPED>,
+    buf: &'a mut [u32],
+    pending: bool,
+}
+
+impl<'a> OverlappedIoGuard<'a> {
+    fn new(dir: HANDLE, event: HANDLE, buf: &'a mut [u32]) -> Self {
+        let mut ov: Box<OVERLAPPED> = Box::new(unsafe { std::mem::zeroed() });
+        ov.hEvent = event;
+        Self {
+            dir,
+            ov,
+            buf,
+            pending: false,
+        }
+    }
+
+    fn complete(mut self) -> (i32, u32) {
+        let mut returned: u32 = 0;
+        let got = unsafe { GetOverlappedResult(self.dir, self.ov.as_ref(), &mut returned, 1) };
+        self.pending = false;
+        (got, returned)
+    }
+}
+
+impl Drop for OverlappedIoGuard<'_> {
+    fn drop(&mut self) {
+        if self.pending {
+            unsafe {
+                CancelIoEx(self.dir, self.ov.as_ref());
+                let mut dummy: u32 = 0;
+                GetOverlappedResult(self.dir, self.ov.as_ref(), &mut dummy, 1);
+            }
+            self.pending = false;
+        }
+    }
+}
+
 fn spawn_dir_watcher(root: PathBuf) -> Arc<DirWatcher> {
     let id = NEXT_WATCHER_ID.fetch_add(1, Ordering::Relaxed);
     let active = Arc::new(AtomicBool::new(false));
@@ -1799,6 +1924,12 @@ fn spawn_dir_watcher(root: PathBuf) -> Arc<DirWatcher> {
     let root_t = root.clone();
 
     let join_handle = thread::spawn(move || {
+        let _exit_guard = WatcherExitGuard {
+            active: active_t.clone(),
+            content_ep: content_ep_t.clone(),
+            tree_ep: tree_ep_t.clone(),
+            root: root_t.clone(),
+        };
         let mut buf = vec![0u32; 16 * 1024]; // 64 KB, 4-byte aligned
         let filter = FILE_NOTIFY_CHANGE_FILE_NAME
             | FILE_NOTIFY_CHANGE_DIR_NAME
@@ -1810,24 +1941,34 @@ fn spawn_dir_watcher(root: PathBuf) -> Arc<DirWatcher> {
             unsafe {
                 ResetEvent(io_t.raw());
             }
-            let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
-            ov.hEvent = io_t.raw();
+            let mut io_guard = OverlappedIoGuard::new(dir_t.raw(), io_t.raw(), &mut buf);
+            let buf_len = std::mem::size_of_val(io_guard.buf) as u32;
 
             let ok = unsafe {
                 ReadDirectoryChangesW(
-                    dir_t.raw(),
-                    buf.as_mut_ptr() as *mut core::ffi::c_void,
-                    (buf.len() * std::mem::size_of::<u32>()) as u32,
+                    io_guard.dir,
+                    io_guard.buf.as_mut_ptr() as *mut core::ffi::c_void,
+                    buf_len,
                     1,
                     filter,
                     null_mut(),
-                    &mut ov,
+                    io_guard.ov.as_mut(),
                     None,
                 )
             };
-            if ok == 0 {
+            if ok != 0 {
+                io_guard.pending = true;
+            } else {
                 let err = unsafe { GetLastError() };
-                if err != ERROR_IO_PENDING {
+                if err == ERROR_IO_PENDING {
+                    io_guard.pending = true;
+                } else if err == ERROR_NOTIFY_ENUM_DIR {
+                    drop(io_guard);
+                    tree_ep_t.fetch_add(1, Ordering::AcqRel);
+                    content_ep_t.fetch_add(1, Ordering::AcqRel);
+                    global().remove_content_under(&lru_key(&root_t));
+                    continue;
+                } else {
                     if !armed_sent {
                         let _ = ready_tx.send(false);
                     }
@@ -1843,17 +1984,20 @@ fn spawn_dir_watcher(root: PathBuf) -> Arc<DirWatcher> {
             let handles = [io_t.raw(), stop_ev_t.raw()];
             let wait_res = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, INFINITE) };
             if wait_res != WAIT_OBJECT_0 || stop_t.load(Ordering::Acquire) {
-                unsafe {
-                    CancelIoEx(dir_t.raw(), &ov);
-                    let mut dummy: u32 = 0;
-                    GetOverlappedResult(dir_t.raw(), &ov, &mut dummy, 1);
-                }
                 break;
             }
 
-            let mut returned: u32 = 0;
-            let got = unsafe { GetOverlappedResult(dir_t.raw(), &ov, &mut returned, 1) };
-            if got == 0 || stop_t.load(Ordering::Acquire) {
+            let (got, returned) = io_guard.complete();
+            if stop_t.load(Ordering::Acquire) {
+                break;
+            }
+            if got == 0 {
+                if unsafe { GetLastError() } == ERROR_NOTIFY_ENUM_DIR {
+                    tree_ep_t.fetch_add(1, Ordering::AcqRel);
+                    content_ep_t.fetch_add(1, Ordering::AcqRel);
+                    global().remove_content_under(&lru_key(&root_t));
+                    continue;
+                }
                 break;
             }
             if returned == 0 {
@@ -1863,7 +2007,7 @@ fn spawn_dir_watcher(root: PathBuf) -> Arc<DirWatcher> {
                 continue;
             }
 
-            let ret_len = (returned as usize).min(buf.len() * std::mem::size_of::<u32>());
+            let ret_len = (returned as usize).min(std::mem::size_of_val(buf.as_slice()));
             let buf_bytes =
                 unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, ret_len) };
 
@@ -1938,11 +2082,6 @@ fn spawn_dir_watcher(root: PathBuf) -> Arc<DirWatcher> {
                 global().apply_invalidation_batch(&modified_keys, &prefix_keys);
             }
         }
-
-        global().remove_content_under(&lru_key(&root_t));
-        content_ep_t.fetch_add(1, Ordering::AcqRel);
-        tree_ep_t.fetch_add(1, Ordering::AcqRel);
-        active_t.store(false, Ordering::Release);
     });
 
     let _ = ready_rx.recv_timeout(Duration::from_millis(500));
@@ -1993,6 +2132,11 @@ mod tests {
             lru_key(Path::new(r"\\?\F:\Repos\Fastsh\SRC\Main.rs")),
             r"f:\repos\fastsh\src\main.rs"
         );
+        assert_eq!(
+            lru_key(Path::new(r"F:\Repos\Fastsh\.\SRC\Main.rs")),
+            r"f:\repos\fastsh\src\main.rs"
+        );
+        assert_eq!(lru_key(Path::new(r"C:\")), r"c:\");
 
         let mut lru = ContentLru::new(10);
         lru.insert("a".into(), 1, 0, 1, 1, Arc::new(vec![1; 6]));
@@ -2560,6 +2704,43 @@ mod tests {
         drop(guard);
 
         assert!(waiter.join().unwrap());
+        cache.unwatch_root(&base);
+        cache.clear_all();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn oversized_file_reads_full_content_without_caching() {
+        let base = std::env::temp_dir().join(format!(
+            "fastsh_wcache_oversized_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let file = base.join("oversized.txt");
+        let payload: Vec<u8> = (0..(MAX_SINGLE_CACHED_FILE_BYTES + 4096))
+            .map(|i| b'a' + (i % 26) as u8)
+            .collect();
+        fs::write(&file, &payload).unwrap();
+
+        let cache = WorkspaceCache::with_capacity(true, MAX_CACHE_CONTENT_BYTES);
+        let canon = canonical_key(&file);
+        let d_verified = cache.read_file_verified(&file).unwrap();
+        assert_eq!(&*d_verified, payload.as_slice());
+        assert!(
+            !cache.contains_cached_path(&canon) && cache.get_cached_bytes(&file).is_none(),
+            "oversized file must not enter LRU cache via read_file_verified"
+        );
+
+        let _ = cache.begin_watched_walk(&base).unwrap();
+        let d_walk = cache.read_file_for_watched_walk(&file).unwrap();
+        assert_eq!(&*d_walk, payload.as_slice());
+        assert!(
+            !cache.contains_cached_path(&canon) && cache.get_cached_bytes(&file).is_none(),
+            "oversized file must not enter LRU cache via read_file_for_watched_walk"
+        );
+
         cache.unwatch_root(&base);
         cache.clear_all();
         let _ = fs::remove_dir_all(&base);

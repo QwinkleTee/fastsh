@@ -9,8 +9,8 @@ use crate::args::{FlagSpec, ParseOptions, PosixArgParser};
 
 use super::exec::{is_builtin_name, is_control_flow_builtin};
 use super::fence::{
-    canonicalize_clean, check_path_within_root_access, normalize_windows_path, resolve_arg_path,
-    PathAccess,
+    canonicalize_clean, check_path_within_root_access, normalize_lexical_components,
+    normalize_windows_path, resolve_arg_path, PathAccess,
 };
 use super::fs_ops::{parse_slice_line_count, SliceCount};
 
@@ -1572,6 +1572,37 @@ pub(super) struct AstWalkInfo {
     pub sim_cwd: Option<PathBuf>,
     pub subst_depth: usize,
     pub extra_env_upper: HashSet<String>,
+    pub output_redirects: Vec<PathBuf>,
+    pub has_dynamic_output_redirect: bool,
+}
+
+fn record_output_redirect(redirect: &Option<parser::Redirect>, info: &mut AstWalkInfo) {
+    let Some(redir) = redirect.as_ref() else {
+        return;
+    };
+    if !matches!(redir.op, parser::RedirectOp::Output(_)) {
+        return;
+    }
+    if let IoFile::Word(w) = &redir.io_file {
+        if let Some(raw) = literal_argv_word(w) {
+            if raw.is_empty() || raw.eq_ignore_ascii_case("NUL") || raw == "/dev/null" {
+                return;
+            }
+            let p = normalize_windows_path(&raw);
+            let has_prefix = matches!(p.components().next(), Some(std::path::Component::Prefix(_)));
+            if has_prefix && !p.has_root() {
+                info.has_dynamic_output_redirect = true;
+            } else if p.is_absolute() || has_prefix {
+                info.output_redirects.push(p);
+            } else if let Some(ref cur) = info.sim_cwd {
+                info.output_redirects.push(resolve_arg_path(cur, &raw));
+            } else {
+                info.has_dynamic_output_redirect = true;
+            }
+        } else {
+            info.has_dynamic_output_redirect = true;
+        }
+    }
 }
 
 fn check_redirect_within_root(
@@ -1929,6 +1960,7 @@ fn collect_pipeline_inner(
     match inner {
         PipelineInner::Command(c) => {
             check_redirect_within_root(&c.redirect, info.sim_cwd.as_deref(), root)?;
+            record_output_redirect(&c.redirect, info);
             if let CommandInner::Simple(s) = &c.inner {
                 let first_lower = s
                     .args
@@ -1944,6 +1976,7 @@ fn collect_pipeline_inner(
         PipelineInner::PipeSequence(ps) => {
             let saved_cwd = info.sim_cwd.clone();
             check_redirect_within_root(&ps.current.redirect, saved_cwd.as_deref(), root)?;
+            record_output_redirect(&ps.current.redirect, info);
             if let CommandInner::Simple(s) = &ps.current.inner {
                 let first_lower = s
                     .args
@@ -2006,33 +2039,40 @@ fn collect_command(
                         if name != lower {
                             info.builtin_aliases.insert(name.clone());
                         }
-                        if let Some(r) = root {
-                            if lower == "export" {
-                                for arg_w in simple.args.iter().skip(1) {
-                                    if let Some(raw) = literal_word_text(arg_w) {
-                                        let var_name = raw.split('=').next().unwrap_or("");
-                                        if var_name.eq_ignore_ascii_case("PWD") {
-                                            return Err(
-                                                "[blocked by --root: cannot export PWD under --root]"
-                                                    .to_string(),
-                                            );
-                                        }
-                                    } else {
-                                        info.sim_cwd = None;
+                        if root.is_some() && lower == "export" {
+                            for arg_w in simple.args.iter().skip(1) {
+                                if let Some(raw) = literal_word_text(arg_w) {
+                                    let var_name = raw.split('=').next().unwrap_or("");
+                                    if var_name.eq_ignore_ascii_case("PWD") {
+                                        return Err(
+                                            "[blocked by --root: cannot export PWD under --root]"
+                                                .to_string(),
+                                        );
                                     }
+                                } else {
+                                    info.sim_cwd = None;
                                 }
-                            } else if lower == "cd" {
-                                if simple.args.len() == 1 {
-                                    info.sim_cwd = Some(r.to_path_buf());
-                                } else if simple.args.len() == 2 {
-                                    if let Some(raw) = literal_word_text(&simple.args[1]) {
-                                        if raw == "-" {
-                                            info.sim_cwd = None;
-                                        } else if let Some(ref cur) = info.sim_cwd {
-                                            let cand = resolve_arg_path(cur, &raw);
-                                            if let Ok(ok_dir) =
-                                                check_path_within_root_access(r, &cand, PathAccess::Read)
-                                            {
+                            }
+                        } else if lower == "cd" {
+                            if simple.args.len() == 1 {
+                                info.sim_cwd = root.map(|r| r.to_path_buf());
+                            } else if simple.args.len() == 2 {
+                                if let Some(raw) = literal_argv_word(&simple.args[1]) {
+                                    let p = normalize_windows_path(&raw);
+                                    let is_drive_relative = matches!(
+                                        p.components().next(),
+                                        Some(std::path::Component::Prefix(_))
+                                    ) && !p.has_root();
+                                    if raw == "-" || is_drive_relative {
+                                        info.sim_cwd = None;
+                                    } else if let Some(ref cur) = info.sim_cwd {
+                                        let cand = resolve_arg_path(cur, &raw);
+                                        if let Some(r) = root {
+                                            if let Ok(ok_dir) = check_path_within_root_access(
+                                                r,
+                                                &cand,
+                                                PathAccess::Read,
+                                            ) {
                                                 if ok_dir.is_dir() {
                                                     info.sim_cwd = canonicalize_clean(&ok_dir).ok();
                                                 } else {
@@ -2041,13 +2081,32 @@ fn collect_command(
                                             } else {
                                                 info.sim_cwd = None;
                                             }
+                                        } else {
+                                            let next = if cand.is_dir() {
+                                                canonicalize_clean(&cand).unwrap_or_else(|_| {
+                                                    std::path::absolute(&cand)
+                                                        .map(|abs| {
+                                                            normalize_lexical_components(&abs)
+                                                        })
+                                                        .unwrap_or_else(|_| {
+                                                            normalize_lexical_components(&cand)
+                                                        })
+                                                })
+                                            } else {
+                                                std::path::absolute(&cand)
+                                                    .map(|abs| normalize_lexical_components(&abs))
+                                                    .unwrap_or_else(|_| {
+                                                        normalize_lexical_components(&cand)
+                                                    })
+                                            };
+                                            info.sim_cwd = Some(next);
                                         }
-                                    } else {
-                                        info.sim_cwd = None;
                                     }
                                 } else {
                                     info.sim_cwd = None;
                                 }
+                            } else {
+                                info.sim_cwd = None;
                             }
                         }
                     } else if !info.externals.contains(&name) {
