@@ -676,16 +676,26 @@ pub fn inspect_agent_status() -> Vec<AgentStatus> {
 
 enum RuleTarget {
     Standalone {
+        agent: &'static str,
         path: PathBuf,
         content: String,
         marker: Option<&'static str>,
         detected: bool,
     },
     MarkedBlock {
+        agent: &'static str,
         path: PathBuf,
         content: String,
         detected: bool,
     },
+}
+
+impl RuleTarget {
+    fn agent(&self) -> &'static str {
+        match self {
+            RuleTarget::Standalone { agent, .. } | RuleTarget::MarkedBlock { agent, .. } => agent,
+        }
+    }
 }
 
 fn is_mcp_ready(targets: &[AgentTarget], id: &str, dry_run: bool) -> bool {
@@ -724,6 +734,7 @@ fn detect_rule_targets(
                         include_allow_shell,
                     );
                     rules.push(RuleTarget::Standalone {
+                        agent: spec.id,
                         path,
                         content,
                         marker: None,
@@ -734,6 +745,7 @@ fn detect_rule_targets(
                     let content =
                         render_rule_content(false, mcp_prefixed, include_allow_shell);
                     rules.push(RuleTarget::MarkedBlock {
+                        agent: spec.id,
                         path,
                         content,
                         detected,
@@ -747,17 +759,27 @@ fn detect_rule_targets(
 
 enum HookTarget {
     Json {
+        agent: &'static str,
         path: PathBuf,
         kind: JsonHookKind,
         detected: bool,
     },
     Standalone {
+        agent: &'static str,
         path: PathBuf,
         marker: Option<&'static str>,
         content: &'static str,
         cordis_patch: Option<PathBuf>,
         detected: bool,
     },
+}
+
+impl HookTarget {
+    fn agent(&self) -> &'static str {
+        match self {
+            HookTarget::Json { agent, .. } | HookTarget::Standalone { agent, .. } => agent,
+        }
+    }
 }
 
 fn detect_hook_targets(homes: &HomePaths, targets: &[AgentTarget], dry_run: bool) -> Vec<HookTarget> {
@@ -777,6 +799,7 @@ fn detect_hook_targets(homes: &HomePaths, targets: &[AgentTarget], dry_run: bool
                     _ => unreachable!(),
                 };
                 hooks.push(HookTarget::Json {
+                    agent: spec.id,
                     path: homes.join_rel(hook.base, hook.rel_path),
                     kind,
                     detected: is_mcp_ready(targets, spec.id, dry_run),
@@ -792,6 +815,7 @@ fn detect_hook_targets(homes: &HomePaths, targets: &[AgentTarget], dry_run: bool
                             && (dry_run || is_target_configured(t))
                     });
                     hooks.push(HookTarget::Standalone {
+                        agent: spec.id,
                         path: dsh_guard_path(&cordis_path),
                         marker: Some(MANAGED_JS_MARKER),
                         content: DSH_GUARD_JS,
@@ -802,6 +826,7 @@ fn detect_hook_targets(homes: &HomePaths, targets: &[AgentTarget], dry_run: bool
             }
             AgentHookKind::PiGuardTs => {
                 hooks.push(HookTarget::Standalone {
+                    agent: spec.id,
                     path: homes.join_rel(hook.base, hook.rel_path),
                     marker: Some(MANAGED_JS_MARKER),
                     content: PI_GUARD_TS,
@@ -816,7 +841,7 @@ fn detect_hook_targets(homes: &HomePaths, targets: &[AgentTarget], dry_run: bool
 
 #[allow(dead_code)]
 pub fn run_install(dry_run: bool, root: Option<&str>) -> Result<String, String> {
-    run_install_opts(dry_run, root, false, false)
+    run_install_opts(dry_run, root, false, false, None)
 }
 
 pub fn run_install_opts(
@@ -824,6 +849,7 @@ pub fn run_install_opts(
     root: Option<&str>,
     with_rules: bool,
     no_hooks: bool,
+    only: Option<&[String]>,
 ) -> Result<String, String> {
     let homes = HomePaths::from_env()?;
     let current_exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
@@ -836,13 +862,14 @@ pub fn run_install_opts(
         ),
         None => None,
     };
-    run_install_with_opts(
+    run_install_filtered(
         &homes,
         &current_exe,
         dry_run,
         resolved_root.as_deref(),
         with_rules,
         no_hooks,
+        only,
     )
 }
 
@@ -869,6 +896,34 @@ pub fn run_install_with_opts(
     with_rules: bool,
     no_hooks: bool,
 ) -> Result<String, String> {
+    run_install_filtered(homes, source_exe, dry_run, root, with_rules, no_hooks, None)
+}
+
+/// Agent ids accepted by `fastsh install --only` (the [`AGENTS`] registry ids).
+pub fn agent_ids() -> Vec<&'static str> {
+    AGENTS.iter().map(|a| a.id).collect()
+}
+
+/// [`run_install_with_opts`] limited to the agent ids in `only` (all agents when `None`):
+/// MCP configs, usage rules and enforcement hooks of other agents are left untouched.
+pub fn run_install_filtered(
+    homes: &HomePaths,
+    source_exe: &Path,
+    dry_run: bool,
+    root: Option<&str>,
+    with_rules: bool,
+    no_hooks: bool,
+    only: Option<&[String]>,
+) -> Result<String, String> {
+    if let Some(ids) = only {
+        if let Some(bad) = ids.iter().find(|id| crate::agents::find_agent(id).is_none()) {
+            return Err(format!(
+                "unknown agent '{bad}' in --only (valid: {})",
+                agent_ids().join(", ")
+            ));
+        }
+    }
+    let allowed = |id: &str| only.is_none_or(|ids| ids.iter().any(|x| x == id));
     let start = Instant::now();
     let target_exe = homes.local_appdata.join("fastsh").join("fastsh.exe");
 
@@ -933,6 +988,10 @@ pub fn run_install_with_opts(
     out.push_str("Agents:\n");
 
     for t in &targets {
+        if !allowed(t.id) {
+            out.push_str(&format!("  - {:<15} skipped (not in --only)\n", t.name));
+            continue;
+        }
         if !t.detected {
             out.push_str(&format!("  - {:<15} not detected ({})\n", t.name, t.config_path.display()));
             continue;
@@ -995,7 +1054,8 @@ pub fn run_install_with_opts(
         out.push_str("\nRestart your AI agent (or reload MCP servers) to activate `fastsh`.\n");
     }
     if with_rules {
-        let rules = detect_rule_targets(homes, &targets, dry_run, no_hooks);
+        let mut rules = detect_rule_targets(homes, &targets, dry_run, no_hooks);
+        rules.retain(|r| allowed(r.agent()));
         if rules.iter().any(|r| match r {
             RuleTarget::Standalone { detected, .. } | RuleTarget::MarkedBlock { detected, .. } => {
                 *detected
@@ -1009,6 +1069,7 @@ pub fn run_install_with_opts(
                         content,
                         marker,
                         detected: true,
+                        ..
                     } => {
                         if dry_run {
                             if path.is_file() && !is_standalone_file_managed(path, *marker) {
@@ -1039,7 +1100,7 @@ pub fn run_install_with_opts(
                             }
                         }
                     }
-                    RuleTarget::MarkedBlock { path, content, detected: true } => {
+                    RuleTarget::MarkedBlock { path, content, detected: true, .. } => {
                         if dry_run {
                             out.push_str(&format!("  ✔ would update {}\n", path.display()));
                         } else {
@@ -1063,7 +1124,8 @@ pub fn run_install_with_opts(
             }
         }
 
-        let hook_targets = detect_hook_targets(homes, &targets, dry_run);
+        let mut hook_targets = detect_hook_targets(homes, &targets, dry_run);
+        hook_targets.retain(|h| allowed(h.agent()));
         if !no_hooks
             && hook_targets.iter().any(|h| match h {
                 HookTarget::Json { detected, .. } | HookTarget::Standalone { detected, .. } => {
@@ -1074,7 +1136,7 @@ pub fn run_install_with_opts(
             out.push_str("\nEnforcement Hooks:\n");
             for h in &hook_targets {
                 match h {
-                    HookTarget::Json { path, kind, detected: true } => {
+                    HookTarget::Json { path, kind, detected: true, .. } => {
                         if dry_run {
                             out.push_str(&format!("  ✔ would update {}\n", path.display()));
                         } else {
@@ -1093,6 +1155,7 @@ pub fn run_install_with_opts(
                         content,
                         cordis_patch,
                         detected: true,
+                        ..
                     } => {
                         if dry_run {
                             if path.is_file() && !is_standalone_file_managed(path, *marker) {
@@ -3381,6 +3444,34 @@ mod tests {
         assert!(!codex_after.contains("[mcp_servers.fastsh]"));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn install_only_limits_configs_rules_and_hooks_to_named_agents() {
+        let (base, homes) = temp_homes("install_only");
+        let claude_dir = homes.user_profile.join(".claude");
+        let zcode_cli = homes.user_profile.join(".zcode").join("cli");
+        fs::create_dir_all(&claude_dir).unwrap();
+        fs::create_dir_all(&zcode_cli).unwrap();
+        fs::write(homes.user_profile.join(".claude.json"), "{}").unwrap();
+        fs::write(zcode_cli.join("config.json"), "{}").unwrap();
+        let src_exe = std::env::current_exe().unwrap();
+
+        let bad = run_install_filtered(&homes, &src_exe, true, None, true, false, Some(&["claude".to_string()]));
+        let err = bad.unwrap_err();
+        assert!(err.contains("unknown agent 'claude'") && err.contains("claude-code"), "{err}");
+
+        let only = ["zcode".to_string()];
+        let out = run_install_filtered(&homes, &src_exe, false, None, true, false, Some(&only)).unwrap();
+        assert!(out.contains("skipped (not in --only)"), "{out}");
+        let zcode: Value =
+            serde_json::from_str(&fs::read_to_string(zcode_cli.join("config.json")).unwrap()).unwrap();
+        assert!(zcode.to_string().contains("fastsh"), "{zcode}");
+        assert!(homes.user_profile.join(".zcode").join("AGENTS.md").is_file());
+        assert_eq!(fs::read_to_string(homes.user_profile.join(".claude.json")).unwrap(), "{}");
+        assert!(!claude_dir.join("rules").join("fastsh.md").exists());
+        assert!(!claude_dir.join("settings.json").exists());
+        let _ = fs::remove_dir_all(base);
     }
 
     #[test]
