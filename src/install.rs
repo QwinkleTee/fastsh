@@ -1,5 +1,4 @@
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -617,11 +616,44 @@ pub fn evaluate_pre_tool_use_hook(host: HookHost, stdin_json: &str) -> String {
     evaluate_pre_tool_use_hook_with_homes(host, stdin_json, homes.as_ref())
 }
 
-pub fn run_hook(host_raw: &str) -> Result<String, String> {
+pub fn hook_fallback_json(host_raw: &str) -> String {
+    match HookHost::parse(host_raw) {
+        Ok(HookHost::Antigravity) => allow_json(HookHost::Antigravity),
+        _ => "{}".to_string(),
+    }
+}
+
+fn run_hook_from_reader(
+    host_raw: &str,
+    reader: &mut dyn std::io::Read,
+) -> Result<String, String> {
     let host = HookHost::parse(host_raw)?;
     let mut input = String::new();
-    let _ = std::io::stdin().read_to_string(&mut input);
+    let _ = reader.read_to_string(&mut input);
     Ok(evaluate_pre_tool_use_hook(host, &input))
+}
+
+pub fn run_hook(host_raw: &str) -> Result<String, String> {
+    let mut stdin = std::io::stdin();
+    if std::io::IsTerminal::is_terminal(&stdin) {
+        run_hook_from_reader(host_raw, &mut std::io::empty())
+    } else {
+        run_hook_from_reader(host_raw, &mut stdin)
+    }
+}
+
+fn run_hook_infallible_with<F>(host_raw: &str, f: F) -> String
+where
+    F: FnOnce() -> Result<String, String>,
+{
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(Ok(out)) => out,
+        Ok(Err(_)) | Err(_) => hook_fallback_json(host_raw),
+    }
+}
+
+pub fn run_hook_infallible(host_raw: &str) -> String {
+    run_hook_infallible_with(host_raw, || run_hook(host_raw))
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -1155,6 +1187,7 @@ pub fn run_install_with_opts(
 pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<String, String> {
     let start = Instant::now();
     let mut out = String::new();
+    let mut warnings: Vec<String> = Vec::new();
     if dry_run {
         out.push_str("fastsh uninstall (dry-run — no files modified)\n");
     } else {
@@ -1169,19 +1202,39 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
             continue;
         }
         if dry_run {
-            let has_entry = is_target_configured(t);
-            if has_entry {
-                out.push_str(&format!(
-                    "  ✔ {:<15} would remove fastsh from {}\n",
-                    t.name,
-                    t.config_path.display()
-                ));
+            if matches!(t.kind, ConfigKindSpec::DshCordisYaml) {
+                match check_marked_block(&t.config_path, DSH_MCP_START, DSH_MCP_END) {
+                    Ok(true) => out.push_str(&format!(
+                        "  ✔ {:<15} would remove fastsh from {}\n",
+                        t.name,
+                        t.config_path.display()
+                    )),
+                    Ok(false) => out.push_str(&format!(
+                        "  - {:<15} fastsh not present ({})\n",
+                        t.name,
+                        t.config_path.display()
+                    )),
+                    Err(e) => {
+                        let warn = format!("{}: {e}", t.config_path.display());
+                        out.push_str(&format!("  ⚠ {:<15} {warn}\n", t.name));
+                        warnings.push(warn);
+                    }
+                }
             } else {
-                out.push_str(&format!(
-                    "  - {:<15} fastsh not present ({})\n",
-                    t.name,
-                    t.config_path.display()
-                ));
+                let has_entry = is_target_configured(t);
+                if has_entry {
+                    out.push_str(&format!(
+                        "  ✔ {:<15} would remove fastsh from {}\n",
+                        t.name,
+                        t.config_path.display()
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "  - {:<15} fastsh not present ({})\n",
+                        t.name,
+                        t.config_path.display()
+                    ));
+                }
             }
             continue;
         }
@@ -1205,12 +1258,11 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
                 t.name,
                 t.config_path.display()
             )),
-            Err(e) => out.push_str(&format!(
-                "  ✗ {:<15} failed {}: {}\n",
-                t.name,
-                t.config_path.display(),
-                e
-            )),
+            Err(e) => {
+                let warn = format!("{}: {e}", t.config_path.display());
+                out.push_str(&format!("  ⚠ {:<15} {warn}\n", t.name));
+                warnings.push(warn);
+            }
         }
     }
 
@@ -1234,13 +1286,28 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
                         match remove_standalone_file(&path, marker) {
                             Ok(true) => out.push_str(&format!("  ✔ removed {}\n", path.display())),
                             Ok(false) => {}
-                            Err(e) => out.push_str(&format!("  ✗ failed {}: {e}\n", path.display())),
+                            Err(e) => {
+                                let warn = format!("{}: {e}", path.display());
+                                out.push_str(&format!("  ⚠ {warn}\n"));
+                                warnings.push(warn);
+                            }
                         }
                     }
                 }
                 RuleTarget::MarkedBlock { path, .. } => {
                     if dry_run {
-                        out.push_str(&format!("  ✔ would remove fastsh rules from {}\n", path.display()));
+                        match check_marked_block(&path, RULE_BLOCK_START, RULE_BLOCK_END) {
+                            Ok(true) => out.push_str(&format!(
+                                "  ✔ would remove fastsh rules from {}\n",
+                                path.display()
+                            )),
+                            Ok(false) => {}
+                            Err(e) => {
+                                let warn = format!("{}: {e}", path.display());
+                                out.push_str(&format!("  ⚠ {warn}\n"));
+                                warnings.push(warn);
+                            }
+                        }
                     } else {
                         match remove_marked_block(
                             &path,
@@ -1253,7 +1320,11 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
                                 path.display()
                             )),
                             Ok(false) => {}
-                            Err(e) => out.push_str(&format!("  ✗ failed {}: {e}\n", path.display())),
+                            Err(e) => {
+                                let warn = format!("{}: {e}", path.display());
+                                out.push_str(&format!("  ⚠ {warn}\n"));
+                                warnings.push(warn);
+                            }
                         }
                     }
                 }
@@ -1292,7 +1363,11 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
                                 path.display()
                             )),
                             Ok(false) => {}
-                            Err(e) => out.push_str(&format!("  ✗ failed {}: {e}\n", path.display())),
+                            Err(e) => {
+                                let warn = format!("{}: {e}", path.display());
+                                out.push_str(&format!("  ⚠ {warn}\n"));
+                                warnings.push(warn);
+                            }
                         }
                     }
                 }
@@ -1304,11 +1379,19 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
                 } => {
                     if dry_run {
                         if let Some(cordis) = cordis_patch {
-                            out.push_str(&format!(
-                                "  ✔ would remove fastsh guard from {} and {}\n",
-                                cordis.display(),
-                                path.display()
-                            ));
+                            match check_marked_block(&cordis, DSH_HOOK_START, DSH_HOOK_END) {
+                                Ok(_) => out.push_str(&format!(
+                                    "  ✔ would remove fastsh guard from {} and {}\n",
+                                    cordis.display(),
+                                    path.display()
+                                )),
+                                Err(e) => {
+                                    let enriched = format_cordis_hook_error(&cordis, &path, e);
+                                    let warn = format!("{}: {enriched}", cordis.display());
+                                    out.push_str(&format!("  ⚠ {warn}\n"));
+                                    warnings.push(warn);
+                                }
+                            }
                         } else {
                             out.push_str(&format!("  ✔ would remove {}\n", path.display()));
                         }
@@ -1328,7 +1411,9 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
                             Ok(false) => {}
                             Err(e) => {
                                 let target = cordis_patch.as_deref().unwrap_or(&path);
-                                out.push_str(&format!("  ✗ failed {}: {e}\n", target.display()));
+                                let warn = format!("{}: {e}", target.display());
+                                out.push_str(&format!("  ⚠ {warn}\n"));
+                                warnings.push(warn);
                             }
                         }
                     }
@@ -1346,8 +1431,19 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
             match remove_start_menu_shortcut(&shortcut_path) {
                 Ok(true) => out.push_str(&format!("  ✔ removed {}\n", shortcut_path.display())),
                 Ok(false) => {}
-                Err(e) => out.push_str(&format!("  ✗ failed {}: {e}\n", shortcut_path.display())),
+                Err(e) => {
+                    let warn = format!("{}: {e}", shortcut_path.display());
+                    out.push_str(&format!("  ⚠ {warn}\n"));
+                    warnings.push(warn);
+                }
             }
+        }
+    }
+
+    if !warnings.is_empty() {
+        out.push_str("\nWarnings:\n");
+        for w in &warnings {
+            out.push_str(&format!("  ⚠ {w}\n"));
         }
     }
 
@@ -1920,7 +2016,7 @@ fn write_json_pretty(path: &Path, val: &Value) -> Result<bool, String> {
 
 fn antigravity_hook_command(target_exe: &Path) -> String {
     let exe = target_exe.to_string_lossy();
-    format!("if exist \"{exe}\" (\"{exe}\" hook antigravity) else (echo {{\"decision\":\"ask\"}})")
+    format!("\"{exe}\" hook antigravity")
 }
 
 fn claude_code_hook_command(target_exe: &Path) -> String {
@@ -2128,24 +2224,31 @@ fn strip_marked_lines(
     let mut out: Vec<&str> = Vec::new();
     let mut inside = false;
     let mut removed = false;
-    for line in strip_bom(content).lines() {
+    let mut start_line: Option<usize> = None;
+    let mut total_lines: usize = 0;
+    for (idx, line) in strip_bom(content).lines().enumerate() {
+        let line_no = idx + 1;
+        total_lines = line_no;
         let trimmed = line.trim();
         if !inside && trimmed == start_marker {
             inside = true;
             removed = true;
+            start_line = Some(line_no);
             continue;
         }
         if inside {
             if trimmed == end_marker {
                 inside = false;
+                start_line = None;
             }
             continue;
         }
         out.push(line);
     }
     if inside {
+        let start_line = start_line.unwrap_or(1);
         return Err(format!(
-            "unclosed marker block `{start_marker}` without matching `{end_marker}`"
+            "unclosed marker block `{start_marker}` at line {start_line} without matching `{end_marker}` (lines {start_line}..={total_lines}) — file left untouched; remove fastsh lines starting at line {start_line} manually"
         ));
     }
     while out.last().is_some_and(|l| l.trim().is_empty()) {
@@ -2156,6 +2259,19 @@ fn strip_marked_lines(
         joined.push('\n');
     }
     Ok((joined, removed))
+}
+
+fn check_marked_block(
+    path: &Path,
+    start_marker: &str,
+    end_marker: &str,
+) -> Result<bool, String> {
+    if !path.is_file() {
+        return Ok(false);
+    }
+    let existing = fs::read_to_string(path).map_err(|e| format!("read error: {e}"))?;
+    let (_, removed) = strip_marked_lines(&existing, start_marker, end_marker)?;
+    Ok(removed)
 }
 
 fn has_marked_block(path: &Path, start_marker: &str) -> bool {
@@ -2370,6 +2486,24 @@ fn upsert_standalone_hook(
     Ok(StandaloneWriteOutcome::Written { backed_up: false })
 }
 
+fn format_cordis_hook_error(cordis_path: &Path, guard_path: &Path, err: String) -> String {
+    if err.contains("unclosed marker block") {
+        let cordis_name = cordis_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("cordis.patch.yml");
+        let guard_name = guard_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("fastsh-guard.mjs");
+        format!(
+            "{err}; {guard_name} was preserved to avoid breaking DSH's YAML import in {cordis_name} until those lines are removed manually"
+        )
+    } else {
+        err
+    }
+}
+
 fn remove_standalone_hook(
     path: &Path,
     marker: Option<&'static str>,
@@ -2381,7 +2515,8 @@ fn remove_standalone_hook(
             DSH_HOOK_START,
             DSH_HOOK_END,
             EmptyFilePolicy::YamlEmptyArray,
-        )?
+        )
+        .map_err(|e| format_cordis_hook_error(cordis_path, path, e))?
     } else {
         false
     };
@@ -3622,6 +3757,7 @@ mod tests {
             .as_str()
             .unwrap();
         assert!(agy_cmd.contains("hook antigravity"));
+        assert!(!agy_cmd.to_ascii_lowercase().contains("if exist"), "{agy_cmd}");
 
         let cc_settings: Value =
             serde_json::from_str(&fs::read_to_string(&cc_settings_path).unwrap()).unwrap();
@@ -4573,6 +4709,210 @@ model:
             assert!(!has_marked_block(&dir.join("AGENTS.md"), RULE_BLOCK_START));
             assert!(!dir.join("extensions").join("fastsh-guard.ts").exists());
         }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn run_hook_infallible_emits_single_line_json_and_antigravity_cmd_has_no_if_exist_hazard() {
+        for (host, expected) in [
+            ("antigravity", r#"{"decision":"ask"}"#),
+            ("agy", r#"{"decision":"ask"}"#),
+            ("claude-code", "{}"),
+            ("zcode", "{}"),
+        ] {
+            let out = run_hook_infallible_with(host, || {
+                run_hook_from_reader(host, &mut std::io::empty())
+            });
+            assert_eq!(out, expected, "host={host}");
+            assert!(!out.contains('\n') && !out.contains('\r'), "host={host}: {out}");
+            assert!(serde_json::from_str::<Value>(&out).is_ok(), "host={host}: {out}");
+        }
+
+        // Unknown/empty host fails HookHost::parse before reading stdin -> safe to call directly.
+        for bad_host in ["unknown-host", ""] {
+            let out = run_hook_infallible(bad_host);
+            assert_eq!(out, "{}", "bad_host={bad_host}");
+            assert!(!out.contains('\n') && !out.contains('\r'));
+            assert!(serde_json::from_str::<Value>(&out).is_ok());
+        }
+
+        // Fallback helper + Err/panic recovery
+        assert_eq!(hook_fallback_json("antigravity"), r#"{"decision":"ask"}"#);
+        assert_eq!(hook_fallback_json("claude-code"), "{}");
+        assert_eq!(hook_fallback_json("unknown-host"), "{}");
+
+        assert_eq!(
+            run_hook_infallible_with("antigravity", || Err("simulated hook error".into())),
+            r#"{"decision":"ask"}"#
+        );
+        assert_eq!(
+            run_hook_infallible_with("claude-code", || Err("simulated hook error".into())),
+            "{}"
+        );
+        assert_eq!(
+            run_hook_infallible_with("antigravity", || -> Result<String, String> {
+                panic!("simulated hook panic")
+            }),
+            r#"{"decision":"ask"}"#
+        );
+        assert_eq!(
+            run_hook_infallible_with("zcode", || -> Result<String, String> {
+                panic!("simulated hook panic")
+            }),
+            "{}"
+        );
+
+        // Simplified Antigravity hook command avoids cmd.exe `if exist (...)` parenthesis hazard.
+        let paren_exe = Path::new(r"C:\Users\Alice (Work)\AppData\Local\fastsh\fastsh.exe");
+        let cmd = antigravity_hook_command(paren_exe);
+        assert_eq!(
+            cmd,
+            r#""C:\Users\Alice (Work)\AppData\Local\fastsh\fastsh.exe" hook antigravity"#
+        );
+        assert!(!cmd.to_ascii_lowercase().contains("if exist"), "{cmd}");
+        assert!(!cmd.contains("else ("), "{cmd}");
+    }
+
+    #[test]
+    fn uninstall_warns_with_line_range_on_unclosed_markers_and_cleans_other_targets() {
+        let (base, homes) = temp_homes("uninstall_unclosed_resilient");
+
+        // 1. Valid Claude Code MCP target (must be cleaned cleanly despite warnings elsewhere)
+        let claude_cfg = homes.user_profile.join(".claude.json");
+        fs::write(
+            &claude_cfg,
+            r#"{"mcpServers":{"fastsh":{"command":"fastsh.exe","args":["mcp"]},"other":{"command":"other.exe"}}}"#,
+        )
+        .unwrap();
+
+        // 2. Valid Antigravity MCP + legacy `if exist` hook (must still be cleanly removed!)
+        let agy_dir = homes.user_profile.join(".gemini").join("config");
+        fs::create_dir_all(&agy_dir).unwrap();
+        let agy_mcp = agy_dir.join("mcp_config.json");
+        fs::write(
+            &agy_mcp,
+            r#"{"mcpServers":{"fastsh":{"command":"fastsh.exe","args":["mcp"]}}}"#,
+        )
+        .unwrap();
+        let agy_hooks = agy_dir.join("hooks.json");
+        let legacy_agy_hooks = serde_json::to_string_pretty(&json!({
+            "user-lint": { "PreToolUse": [] },
+            "fastsh-enforce": {
+                "PreToolUse": [{
+                    "matcher": "run_command",
+                    "hooks": [{
+                        "type": "command",
+                        "command": "if exist \"C:\\Users\\Alice (Work)\\fastsh.exe\" (\"C:\\Users\\Alice (Work)\\fastsh.exe\" hook antigravity) else (echo {\"decision\":\"ask\"})",
+                        "timeout": 5
+                    }]
+                }]
+            }
+        }))
+        .unwrap();
+        fs::write(&agy_hooks, &legacy_agy_hooks).unwrap();
+
+        // 3. Unclosed marked-block rule in Grok AGENTS.md (lines 2..=4)
+        let grok_dir = homes.user_profile.join(".grok");
+        fs::create_dir_all(&grok_dir).unwrap();
+        let agents_md = grok_dir.join("AGENTS.md");
+        let agents_orig = format!(
+            "# Header\n{RULE_BLOCK_START}\n# fastsh rule\nImportant user notes below\n"
+        );
+        fs::write(&agents_md, &agents_orig).unwrap();
+
+        // 4. Unclosed DSH MCP marker in web/cordis.patch.yml (lines 2..=4)
+        let dsh_web = homes.user_profile.join(".dsh").join("profiles").join("web");
+        fs::create_dir_all(&dsh_web).unwrap();
+        let web_cordis = dsh_web.join("cordis.patch.yml");
+        let web_cordis_orig = format!(
+            "# User DSH web config\n{DSH_MCP_START}\n- insert:\n    - id: mcp-fastsh\n"
+        );
+        fs::write(&web_cordis, &web_cordis_orig).unwrap();
+
+        // 5. Unclosed DSH guard hook marker in tui/cordis.patch.yml (lines 3..=6) + managed guard file
+        let dsh_tui = homes.user_profile.join(".dsh").join("profiles").join("tui");
+        fs::create_dir_all(&dsh_tui).unwrap();
+        let tui_cordis = dsh_tui.join("cordis.patch.yml");
+        let tui_cordis_orig = format!(
+            "# User DSH tui config\n- id: user-plugin\n{DSH_HOOK_START}\n- insert:\n    - id: fastsh-guard\n      name: './fastsh-guard.mjs'\n"
+        );
+        fs::write(&tui_cordis, &tui_cordis_orig).unwrap();
+        let tui_guard = dsh_tui.join("fastsh-guard.mjs");
+        fs::write(&tui_guard, DSH_GUARD_JS).unwrap();
+
+        // Dry-run must surface identical warnings with 1-based line ranges instead of `✔ would remove`
+        let dry_out = run_uninstall_with_paths(&homes, true).unwrap();
+        assert!(dry_out.contains("Warnings:"), "{dry_out}");
+        assert!(dry_out.contains("⚠"), "{dry_out}");
+        assert!(dry_out.contains("at line 2"), "{dry_out}");
+        assert!(dry_out.contains("lines 2..=4"), "{dry_out}");
+        assert!(dry_out.contains("at line 3"), "{dry_out}");
+        assert!(dry_out.contains("lines 3..=6"), "{dry_out}");
+        assert!(dry_out.contains("cordis.patch.yml"), "{dry_out}");
+        assert!(
+            dry_out.contains("fastsh-guard.mjs was preserved to avoid breaking DSH's YAML import"),
+            "{dry_out}"
+        );
+        assert!(
+            !dry_out.contains(&format!(
+                "would remove fastsh rules from {}",
+                agents_md.display()
+            )),
+            "dry-run must not falsely claim it would remove unclosed rule block:\n{dry_out}"
+        );
+        assert!(
+            !dry_out.contains(&format!(
+                "would remove fastsh from {}",
+                web_cordis.display()
+            )),
+            "dry-run must not falsely claim it would remove unclosed DSH MCP block:\n{dry_out}"
+        );
+        assert!(
+            !dry_out.contains(&format!(
+                "would remove fastsh guard from {}",
+                tui_cordis.display()
+            )),
+            "dry-run must not falsely claim it would remove unclosed DSH hook block:\n{dry_out}"
+        );
+        // Dry-run modifies zero files
+        assert_eq!(fs::read_to_string(&agents_md).unwrap(), agents_orig);
+        assert_eq!(fs::read_to_string(&web_cordis).unwrap(), web_cordis_orig);
+        assert_eq!(fs::read_to_string(&tui_cordis).unwrap(), tui_cordis_orig);
+        assert!(tui_guard.is_file());
+
+        // Live uninstall warns on all 3 unclosed files, preserves them + fastsh-guard.mjs,
+        // and still cleans Claude Code MCP, Antigravity MCP, and legacy `if exist` Antigravity hook!
+        let live_out = run_uninstall_with_paths(&homes, false).unwrap();
+        assert!(live_out.contains("Warnings:"), "{live_out}");
+        assert!(live_out.contains("⚠"), "{live_out}");
+        assert!(live_out.contains("lines 2..=4"), "{live_out}");
+        assert!(live_out.contains("lines 3..=6"), "{live_out}");
+        assert!(
+            live_out.contains("fastsh-guard.mjs was preserved to avoid breaking DSH's YAML import"),
+            "{live_out}"
+        );
+
+        // Unclosed files + DSH guard file remain untouched
+        assert_eq!(fs::read_to_string(&agents_md).unwrap(), agents_orig);
+        assert_eq!(fs::read_to_string(&web_cordis).unwrap(), web_cordis_orig);
+        assert_eq!(fs::read_to_string(&tui_cordis).unwrap(), tui_cordis_orig);
+        assert_eq!(fs::read_to_string(&tui_guard).unwrap(), DSH_GUARD_JS);
+
+        // Valid sibling targets & legacy Antigravity `if exist` hook were cleanly removed
+        let claude_after: Value =
+            serde_json::from_str(&fs::read_to_string(&claude_cfg).unwrap()).unwrap();
+        assert!(claude_after["mcpServers"].get("fastsh").is_none());
+        assert!(claude_after["mcpServers"].get("other").is_some());
+
+        let agy_mcp_after: Value =
+            serde_json::from_str(&fs::read_to_string(&agy_mcp).unwrap()).unwrap();
+        assert!(agy_mcp_after["mcpServers"].get("fastsh").is_none());
+
+        let agy_hooks_after: Value =
+            serde_json::from_str(&fs::read_to_string(&agy_hooks).unwrap()).unwrap();
+        assert!(agy_hooks_after.get("user-lint").is_some());
+        assert!(agy_hooks_after.get("fastsh-enforce").is_none());
 
         let _ = fs::remove_dir_all(&base);
     }

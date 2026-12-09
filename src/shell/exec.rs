@@ -122,6 +122,140 @@ impl BuiltinSpec {
     }
 }
 
+pub(super) fn format_echo_output_bytes(args: &[String]) -> Vec<u8> {
+    let mut no_newline = false;
+    let mut interpret_escapes = false;
+    let mut idx = 0;
+    while idx < args.len() {
+        let a = &args[idx];
+        if a.starts_with('-')
+            && a.len() > 1
+            && a[1..].chars().all(|c| matches!(c, 'n' | 'e' | 'E'))
+        {
+            for c in a[1..].chars() {
+                match c {
+                    'n' => no_newline = true,
+                    'e' => interpret_escapes = true,
+                    'E' => interpret_escapes = false,
+                    _ => {}
+                }
+            }
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    let joined = args[idx..].join(" ");
+    let mut out = if interpret_escapes {
+        let bytes = joined.as_bytes();
+        let mut buf = Vec::with_capacity(bytes.len() + 1);
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'\\' {
+                i += 1;
+                if i >= bytes.len() {
+                    buf.push(b'\\');
+                    break;
+                }
+                match bytes[i] {
+                    b'n' => {
+                        buf.push(b'\n');
+                        i += 1;
+                    }
+                    b'r' => {
+                        buf.push(b'\r');
+                        i += 1;
+                    }
+                    b't' => {
+                        buf.push(b'\t');
+                        i += 1;
+                    }
+                    b'\\' => {
+                        buf.push(b'\\');
+                        i += 1;
+                    }
+                    b'a' => {
+                        buf.push(0x07);
+                        i += 1;
+                    }
+                    b'b' => {
+                        buf.push(0x08);
+                        i += 1;
+                    }
+                    b'f' => {
+                        buf.push(0x0c);
+                        i += 1;
+                    }
+                    b'v' => {
+                        buf.push(0x0b);
+                        i += 1;
+                    }
+                    b'e' | b'E' => {
+                        buf.push(0x1b);
+                        i += 1;
+                    }
+                    b'c' => return buf,
+                    b'0' => {
+                        i += 1;
+                        let mut val: u32 = 0;
+                        let mut count = 0;
+                        while count < 3 && i < bytes.len() && matches!(bytes[i], b'0'..=b'7') {
+                            val = (val * 8 + (bytes[i] - b'0') as u32) & 0xff;
+                            i += 1;
+                            count += 1;
+                        }
+                        buf.push(val as u8);
+                    }
+                    b'x' => {
+                        i += 1;
+                        let mut val: u8 = 0;
+                        let mut count = 0;
+                        while count < 2 && i < bytes.len() {
+                            let d = match bytes[i] {
+                                b'0'..=b'9' => Some(bytes[i] - b'0'),
+                                b'a'..=b'f' => Some(bytes[i] - b'a' + 10),
+                                b'A'..=b'F' => Some(bytes[i] - b'A' + 10),
+                                _ => None,
+                            };
+                            if let Some(digit) = d {
+                                val = val * 16 + digit;
+                                i += 1;
+                                count += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        if count == 0 {
+                            buf.extend_from_slice(b"\\x");
+                        } else {
+                            buf.push(val);
+                        }
+                    }
+                    other => {
+                        buf.push(b'\\');
+                        buf.push(other);
+                        i += 1;
+                    }
+                }
+            } else {
+                buf.push(bytes[i]);
+                i += 1;
+            }
+        }
+        buf
+    } else {
+        joined.into_bytes()
+    };
+    if !no_newline {
+        out.push(b'\n');
+    }
+    out
+}
+
+fn format_echo_output(args: &[String]) -> String {
+    String::from_utf8_lossy(&format_echo_output_bytes(args)).into_owned()
+}
+
 fn d_echo(
     _n: &str,
     args: &[String],
@@ -130,9 +264,7 @@ fn d_echo(
     _ctx: &ExecCtx,
     _stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    let mut s = args.join(" ");
-    s.push('\n');
-    (0, s, String::new())
+    (0, format_echo_output(args), String::new())
 }
 
 fn d_true(
@@ -753,7 +885,14 @@ static BUILTIN_REGISTRY: &[BuiltinSpec] = &[
         false,
         true,
     ),
-    BuiltinSpec::full("echo", None, d_echo, DirectTier::Instant, true, true),
+    BuiltinSpec::full(
+        "echo",
+        Some(|c, _, _| Some(Rc::new(EchoCommand { ctx: c.clone() }))),
+        d_echo,
+        DirectTier::Instant,
+        false,
+        true,
+    ),
     BuiltinSpec::full("true", None, d_true, DirectTier::Instant, true, true),
     BuiltinSpec::full("false", None, d_false, DirectTier::Instant, true, true),
     BuiltinSpec::full(":", None, d_true, DirectTier::Instant, true, true),
@@ -941,6 +1080,20 @@ fn build_custom_commands(
 // ============================================================================
 // Shell Control & Guarded Built-ins (`export`, `test`, `[`, `unset`, `fetch`, `websearch`)
 // ============================================================================
+
+struct EchoCommand {
+    ctx: ExecCtx,
+}
+
+impl ShellCommand for EchoCommand {
+    fn execute(&self, mut context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+        let args = arg_strings(&context.args);
+        let out = format_echo_output_bytes(&args);
+        let _ = context.stdout.write_all(&out);
+        Box::pin(futures::future::ready(ExecuteResult::from_exit_code(0)))
+    }
+}
 
 struct GuardedExportCommand {
     stats: Arc<ExecStats>,

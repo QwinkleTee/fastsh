@@ -14,6 +14,8 @@ const MAX_CMD_HEADER_CHARS: usize = 72;
 const COMPACT_CMD_HEADER_CHARS: usize = 28;
 const OVERFLOW_RETENTION_SECS: u64 = 6 * 3600;
 const OVERFLOW_MAX_FILES: usize = 256;
+const MAX_ANSI_STRING_SEQ_BYTES: usize = 4096;
+const MAX_CSI_SEQ_BYTES: usize = 256;
 
 static OVERFLOW_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -22,6 +24,24 @@ pub fn configured_max_output_bytes(default_bytes: usize) -> usize {
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
         .unwrap_or(default_bytes)
+}
+
+fn is_fastsh_overflow_filename(name: &str) -> bool {
+    let Some(stem) = name
+        .strip_prefix("fastsh-out-")
+        .and_then(|rest| rest.strip_suffix(".txt"))
+    else {
+        return false;
+    };
+    let mut parts = stem.split('-');
+    let (Some(pid), Some(ms), Some(seq), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    [pid, ms, seq]
+        .into_iter()
+        .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn gc_overflow_files_in_dir(dir: &std::path::Path, max_age_secs: u64, max_files: usize) {
@@ -37,7 +57,7 @@ fn gc_overflow_files_in_dir(dir: &std::path::Path, max_age_secs: u64, max_files:
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if !name_str.starts_with("fastsh-out-") || !name_str.ends_with(".txt") {
+        if !is_fastsh_overflow_filename(name_str) {
             continue;
         }
         let path = entry.path();
@@ -105,7 +125,7 @@ pub fn save_overflow_file(text: &str) -> Result<PathBuf, std::io::Error> {
     }))
 }
 
-/// Strips ANSI/VT CSI and OSC escape sequences while preserving plain UTF-8 text.
+/// Strips ANSI/VT CSI, OSC, DCS, APC, PM, SOS, and ISO-2022 escape sequences while preserving plain UTF-8 text.
 pub fn strip_ansi(input: &str) -> String {
     if !input.as_bytes().contains(&0x1b) {
         return input.to_string();
@@ -121,21 +141,28 @@ pub fn strip_ansi(input: &str) -> String {
             match bytes[i + 1] {
                 b'[' => {
                     // CSI: ESC [ (params 0x30..=0x3f)* (inter 0x20..=0x2f)* (final 0x40..=0x7e)
+                    let scan_end = i.saturating_add(2 + MAX_CSI_SEQ_BYTES).min(bytes.len());
                     let mut j = i + 2;
-                    while j < bytes.len() && (0x20..=0x3f).contains(&bytes[j]) {
+                    while j < scan_end && (0x20..=0x3f).contains(&bytes[j]) {
                         j += 1;
                     }
-                    if j < bytes.len() && (0x40..=0x7e).contains(&bytes[j]) {
+                    if j < scan_end && (0x40..=0x7e).contains(&bytes[j]) {
                         i = j + 1;
+                    } else if j >= bytes.len() {
+                        i = bytes.len();
                     } else {
-                        i = j;
+                        i += 2;
                     }
                 }
-                b']' => {
-                    // OSC: ESC ] ... BEL (0x07) or ST (ESC \)
+                b']' | b'P' | b'_' | b'^' | b'X' => {
+                    // String-terminated control sequences: OSC (]), DCS (P), APC (_), PM (^), SOS (X).
+                    // Bounded scan stops on BEL (0x07), ST (ESC \), or `\n` (preserving `\n`).
+                    let scan_end = i
+                        .saturating_add(2 + MAX_ANSI_STRING_SEQ_BYTES)
+                        .min(bytes.len());
                     let mut j = i + 2;
                     let mut closed = false;
-                    while j < bytes.len() {
+                    while j < scan_end {
                         if bytes[j] == 0x07 {
                             j += 1;
                             closed = true;
@@ -147,24 +174,35 @@ pub fn strip_ansi(input: &str) -> String {
                             break;
                         }
                         if bytes[j] == b'\n' {
+                            closed = true;
                             break;
                         }
                         j += 1;
                     }
-                    i = if closed { j } else { i + 2 };
+                    if closed {
+                        i = j;
+                    } else if j >= bytes.len() {
+                        i = bytes.len();
+                    } else {
+                        i += 2;
+                    }
                 }
                 _ => {
                     let b1 = bytes[i + 1];
                     if (0x20..=0x2f).contains(&b1) {
                         // ECMA-48 intermediate bytes (e.g. `ESC ( B` ISO-2022 charset switch) + final byte
+                        let scan_end = i.saturating_add(2 + MAX_CSI_SEQ_BYTES).min(bytes.len());
                         let mut j = i + 2;
-                        while j < bytes.len() && (0x20..=0x2f).contains(&bytes[j]) {
+                        while j < scan_end && (0x20..=0x2f).contains(&bytes[j]) {
                             j += 1;
                         }
-                        if j < bytes.len() && (0x30..=0x7e).contains(&bytes[j]) {
-                            j += 1;
+                        if j < scan_end && (0x30..=0x7e).contains(&bytes[j]) {
+                            i = j + 1;
+                        } else if j >= bytes.len() {
+                            i = bytes.len();
+                        } else {
+                            i += 2;
                         }
-                        i = j;
                     } else if (0x30..=0x7e).contains(&b1) {
                         i += 2;
                     } else {
@@ -2329,5 +2367,106 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&cache_file);
+    }
+
+    #[test]
+    fn strip_ansi_bounds_unterminated_string_and_csi_sequences_without_corrupting_utf8() {
+        // 1. Unterminated OSC/DCS/APC/PM/SOS (>4 KiB single line with multibyte UTF-8):
+        //    drops only the 2-byte introducer so the UTF-8 payload survives intact.
+        let utf8_body = "🦀αβγ-payload-".repeat(320);
+        assert!(utf8_body.len() > MAX_ANSI_STRING_SEQ_BYTES);
+        for intro in ["\x1b]", "\x1bP", "\x1b_", "\x1b^", "\x1bX"] {
+            let raw = format!("pre{intro}{utf8_body}");
+            let cleaned = strip_ansi(&raw);
+            assert_eq!(cleaned, format!("pre{utf8_body}"), "intro={intro:?}");
+            // Truncated short sequence at EOF within 4 KiB is stripped cleanly.
+            assert_eq!(strip_ansi(&format!("pre{intro}short-eof")), "pre");
+        }
+
+        // 2. Runaway CSI (>256 B) and runaway intermediate escape (>256 B):
+        //    drops only the 2-byte introducer; short truncated CSI at EOF is dropped.
+        let runaway_csi_body = format!("{}🦀tail", "1;".repeat(160));
+        assert!(runaway_csi_body.len() > MAX_CSI_SEQ_BYTES);
+        assert_eq!(
+            strip_ansi(&format!("A\x1b[{runaway_csi_body}")),
+            format!("A{runaway_csi_body}")
+        );
+        assert_eq!(strip_ansi("A\x1b[31;1"), "A");
+
+        let runaway_inter_body = format!("{}🦀end", " ".repeat(MAX_CSI_SEQ_BYTES + 24));
+        assert_eq!(
+            strip_ansi(&format!("B\x1b({runaway_inter_body}")),
+            format!("B{runaway_inter_body}")
+        );
+        assert_eq!(strip_ansi("B\x1b((("), "B");
+
+        // 3. Valid BEL-, ST-, and newline-terminated OSC/DCS/APC/PM/SOS sequences.
+        assert_eq!(strip_ansi("a\x1b]0;title\x07b"), "ab");
+        assert_eq!(
+            strip_ansi("a\x1b]8;;https://example.test\x1b\\link\x1b]8;;\x1b\\b"),
+            "alinkb"
+        );
+        assert_eq!(strip_ansi("a\x1bP1$r0 m\x1b\\b"), "ab");
+        assert_eq!(strip_ansi("a\x1b_Gi=1;AAAA\x1b\\b"), "ab");
+        assert_eq!(strip_ansi("a\x1b^priv\x1b\\b\x1bXsos\x1b\\c"), "abc");
+        assert_eq!(strip_ansi("a\x1b]0;unclosed\nb"), "a\nb");
+        assert_eq!(strip_ansi("a\x1bPunclosed\nb"), "a\nb");
+        assert_eq!(strip_ansi("a\x1b_unclosed\nb"), "a\nb");
+
+        // ST starting at `scan_end - 1` still closes cleanly across the cap boundary.
+        let boundary_dcs = format!("x\x1bP{}\x1b\\y", "a".repeat(MAX_ANSI_STRING_SEQ_BYTES - 1));
+        assert_eq!(strip_ansi(&boundary_dcs), "xy");
+    }
+
+    #[test]
+    fn overflow_filename_matcher_and_gc_leaves_unrelated_files_untouched() {
+        // Matcher unit checks
+        assert!(is_fastsh_overflow_filename("fastsh-out-1234-1700000000000-1.txt"));
+        assert!(is_fastsh_overflow_filename("fastsh-out-0-0-0.txt"));
+        assert!(!is_fastsh_overflow_filename("fastsh-out-1234-1.txt"));
+        assert!(!is_fastsh_overflow_filename("fastsh-out-1234-1700000000000-1-2.txt"));
+        assert!(!is_fastsh_overflow_filename("fastsh-out-notes.txt"));
+        assert!(!is_fastsh_overflow_filename("fastsh-out-1234-abc-1.txt"));
+        assert!(!is_fastsh_overflow_filename("fastsh-out-1234-1700000000000-1a.txt"));
+        assert!(!is_fastsh_overflow_filename("fastsh-out--1700000000000-1.txt"));
+        assert!(!is_fastsh_overflow_filename("fastsh-out-1234--1.txt"));
+        assert!(!is_fastsh_overflow_filename("fastsh-out-1234-1700000000000-.txt"));
+        assert!(!is_fastsh_overflow_filename("fastsh-out-.txt"));
+        assert!(!is_fastsh_overflow_filename("other-1234-1700000000000-1.txt"));
+        assert!(!is_fastsh_overflow_filename("fastsh-out-1234-1700000000000-1.log"));
+
+        // Isolated GC directory test
+        let gc_dir =
+            std::env::temp_dir().join(format!("fastsh_gc_strict_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&gc_dir);
+        std::fs::create_dir_all(&gc_dir).unwrap();
+
+        let unrelated = gc_dir.join("fastsh-out-notes.txt");
+        let expired_spill = gc_dir.join("fastsh-out-1234-1700000000000-1.txt");
+        let fresh_spill = gc_dir.join("fastsh-out-1234-1700000000000-2.txt");
+
+        let old_time = SystemTime::now()
+            .checked_sub(Duration::from_secs(3600))
+            .unwrap_or(UNIX_EPOCH);
+        for p in [&unrelated, &expired_spill] {
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(p)
+                .unwrap();
+            f.write_all(b"old").unwrap();
+            f.flush().unwrap();
+            f.set_modified(old_time).unwrap();
+        }
+        std::fs::write(&fresh_spill, b"fresh").unwrap();
+
+        gc_overflow_files_in_dir(&gc_dir, 60, 10);
+
+        assert!(unrelated.exists(), "unrelated fastsh-out-notes.txt should remain untouched");
+        assert!(!expired_spill.exists(), "expired overflow file should be deleted");
+        assert!(fresh_spill.exists(), "fresh overflow file should be kept");
+
+        let _ = std::fs::remove_dir_all(&gc_dir);
     }
 }

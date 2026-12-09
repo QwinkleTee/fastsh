@@ -415,7 +415,7 @@ fn parse_tr_atom(bytes: &[u8], i: &mut usize) -> u8 {
     }
 }
 
-fn expand_tr_set(spec: &str) -> Vec<u8> {
+fn expand_tr_set(spec: &str) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     let bytes = spec.as_bytes();
     let mut i = 0;
@@ -469,18 +469,20 @@ fn expand_tr_set(spec: &str) -> Vec<u8> {
 
         let actual = parse_tr_atom(bytes, &mut i);
         if i < bytes.len() && bytes[i] == b'-' && i + 1 < bytes.len() && !bytes[i + 1..].starts_with(b"[:") {
-            let saved = i;
             i += 1;
             let end_b = parse_tr_atom(bytes, &mut i);
-            if actual <= end_b {
-                out.extend(actual..=end_b);
-                continue;
+            if actual > end_b {
+                return Err(format!(
+                    "tr: range-endpoints of '{}-{}' are in reverse collating sequence order",
+                    actual as char, end_b as char
+                ));
             }
-            i = saved;
+            out.extend(actual..=end_b);
+            continue;
         }
         out.push(actual);
     }
-    out
+    Ok(out)
 }
 
 const TR_SPECS: &[FlagSpec] = &[
@@ -523,13 +525,29 @@ pub(crate) fn run_tr_sync(
         return 1;
     }
 
+    let set1_raw = match expand_tr_set(&sets[0]) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = stderr.write_line(&e);
+            return 1;
+        }
+    };
+    let set2 = match sets.get(1) {
+        Some(s) => match expand_tr_set(s) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = stderr.write_line(&e);
+                return 1;
+            }
+        },
+        None => Vec::new(),
+    };
+
     let mut raw = Vec::new();
     if let Err(e) = stdin.pipe_to(&mut raw) {
         let _ = stderr.write_line(&format!("tr: {e}"));
         return 1;
     }
-    let set1_raw = expand_tr_set(&sets[0]);
-    let set2 = sets.get(1).map(|s| expand_tr_set(s)).unwrap_or_default();
 
     let mut set1_mask = [false; 256];
     for &b in &set1_raw {

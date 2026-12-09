@@ -2846,4 +2846,69 @@ mod tests {
         workspace_cache::global().unwatch_root(&base);
         let _ = fs::remove_dir_all(&base);
     }
+
+    #[tokio::test]
+    async fn tr_rejects_inverted_ranges_and_echo_supports_flags_and_raw_escapes() {
+        // 1. `tr` rejects inverted ranges in set1 and set2, while ascending and escaped ranges succeed
+        let tr_inv = run_command("printf 'abc' | tr z-a A-Z", None, None).await.unwrap();
+        assert_eq!(tr_inv.exit_code, 1, "stdout={} stderr={}", tr_inv.stdout, tr_inv.stderr);
+        assert!(
+            tr_inv.stderr.contains("reverse collating sequence order"),
+            "stderr={}",
+            tr_inv.stderr
+        );
+
+        let tr_inv2 = run_command("printf 'abc' | tr a-c z-a", None, None).await.unwrap();
+        assert_eq!(tr_inv2.exit_code, 1, "stdout={} stderr={}", tr_inv2.stdout, tr_inv2.stderr);
+        assert!(
+            tr_inv2.stderr.contains("reverse collating sequence order"),
+            "stderr={}",
+            tr_inv2.stderr
+        );
+
+        let tr_asc = run_command("printf 'abc' | tr a-z A-Z", None, None).await.unwrap();
+        assert_eq!(tr_asc.exit_code, 0, "stderr={}", tr_asc.stderr);
+        assert_eq!(tr_asc.stdout, "ABC");
+
+        let tr_esc = run_command(r#"printf 'z-a' | tr 'z\-a' '123'"#, None, None)
+            .await
+            .unwrap();
+        assert_eq!(tr_esc.exit_code, 0, "stderr={}", tr_esc.stderr);
+        assert_eq!(tr_esc.stdout, "123");
+
+        // 2. `echo` flags (`-n`, `-e`, `-E`, literal non-flag `-z`) and escape decoding
+        let e_n = run_command("echo -n hi", None, None).await.unwrap();
+        assert_eq!(e_n.exit_code, 0, "stderr={}", e_n.stderr);
+        assert_eq!(e_n.stdout, "hi");
+
+        let e_oct_hex_esc = run_command(r#"echo -e '\0101\x42\e[0m'"#, None, None)
+            .await
+            .unwrap();
+        assert_eq!(e_oct_hex_esc.exit_code, 0, "stderr={}", e_oct_hex_esc.stderr);
+        assert_eq!(e_oct_hex_esc.stdout, "AB\x1b[0m\n");
+
+        let e_bad_hex = run_command(r#"echo -e '\xZZ'"#, None, None).await.unwrap();
+        assert_eq!(e_bad_hex.exit_code, 0, "stderr={}", e_bad_hex.stderr);
+        assert_eq!(e_bad_hex.stdout, "\\xZZ\n");
+
+        let e_c = run_command(r#"echo -e 'hi\cignored'"#, None, None).await.unwrap();
+        assert_eq!(e_c.exit_code, 0, "stderr={}", e_c.stderr);
+        assert_eq!(e_c.stdout, "hi");
+
+        let e_nul = run_command(r#"echo -ne '\0' | wc -c"#, None, None).await.unwrap();
+        assert_eq!(e_nul.exit_code, 0, "stderr={}", e_nul.stderr);
+        assert_eq!(e_nul.stdout.trim(), "1");
+
+        let e_raw = run_command(r#"echo -ne '\x80' | wc -c"#, None, None).await.unwrap();
+        assert_eq!(e_raw.exit_code, 0, "stderr={}", e_raw.stderr);
+        assert_eq!(e_raw.stdout.trim(), "1");
+
+        let e_cap_e = run_command(r#"echo -E 'a\nb'"#, None, None).await.unwrap();
+        assert_eq!(e_cap_e.exit_code, 0, "stderr={}", e_cap_e.stderr);
+        assert_eq!(e_cap_e.stdout, "a\\nb\n");
+
+        let e_lit_flag = run_command("echo -z foo", None, None).await.unwrap();
+        assert_eq!(e_lit_flag.exit_code, 0, "stderr={}", e_lit_flag.stderr);
+        assert_eq!(e_lit_flag.stdout, "-z foo\n");
+    }
 }

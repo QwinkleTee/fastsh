@@ -584,16 +584,12 @@ fn main() -> anyhow::Result<()> {
 
     let cli = Cli::parse();
     if let Some(Commands::Hook { host }) = cli.command {
-        match install::run_hook(&host) {
-            Ok(out) => {
-                println!("{out}");
-                return Ok(());
-            }
-            Err(e) => {
-                eprintln!("hook error: {e}");
-                std::process::exit(1);
-            }
-        }
+        let out = install::run_hook_infallible(&host);
+        let mut stdout = std::io::stdout().lock();
+        let _ = std::io::Write::write_all(&mut stdout, out.as_bytes());
+        let _ = std::io::Write::write_all(&mut stdout, b"\n");
+        let _ = std::io::Write::flush(&mut stdout);
+        return Ok(());
     }
 
     let rt = tokio::runtime::Builder::new_multi_thread()
