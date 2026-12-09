@@ -1779,6 +1779,70 @@ fn decode_printf_hex(
     (count > 0).then_some(val)
 }
 
+fn decode_printf_octal(
+    first: char,
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    is_b_spec: bool,
+) -> u32 {
+    let extra = if is_b_spec && first == '0' { 3 } else { 2 };
+    let mut val = (first as u8 - b'0') as u32;
+    for _ in 0..extra {
+        if let Some(&nd @ '0'..='7') = chars.peek() {
+            chars.next();
+            val = val * 8 + (nd as u8 - b'0') as u32;
+        } else {
+            break;
+        }
+    }
+    val
+}
+
+/// Pushes the byte written by a `\xHH` / `\ddd` escape. A run of such escapes that spells
+/// one valid UTF-8 sequence (e.g. `\xc3\xa9`) becomes that character, as the bytes would in
+/// a POSIX/bash `printf`; anything else keeps the one-char-per-byte fallback.
+fn push_printf_byte(
+    out: &mut String,
+    first: u32,
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    is_b_spec: bool,
+) {
+    let seq_len = match first {
+        0xC2..=0xDF => 2,
+        0xE0..=0xEF => 3,
+        0xF0..=0xF4 => 4,
+        _ => 1,
+    };
+    if seq_len > 1 {
+        let mut ahead = chars.clone();
+        let mut buf = [first as u8, 0, 0, 0];
+        let mut len = 1;
+        while len < seq_len && ahead.next() == Some('\\') {
+            let byte = match ahead.next() {
+                Some('x') => decode_printf_hex(&mut ahead, 2),
+                Some(d @ '0'..='7') => Some(decode_printf_octal(d, &mut ahead, is_b_spec)),
+                _ => None,
+            };
+            match byte {
+                Some(b @ 0x80..=0xBF) => {
+                    buf[len] = b as u8;
+                    len += 1;
+                }
+                _ => break,
+            }
+        }
+        if len == seq_len {
+            if let Ok(s) = std::str::from_utf8(&buf[..len]) {
+                out.push_str(s);
+                *chars = ahead;
+                return;
+            }
+        }
+    }
+    if let Some(c) = char::from_u32(first) {
+        out.push(c);
+    }
+}
+
 fn push_printf_escape(
     out: &mut String,
     chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
@@ -1799,9 +1863,7 @@ fn push_printf_escape(
         Some('c') if is_b_spec => return true,
         Some('x') => {
             if let Some(v) = decode_printf_hex(chars, 2) {
-                if let Some(c) = char::from_u32(v) {
-                    out.push(c);
-                }
+                push_printf_byte(out, v, chars, is_b_spec);
             } else {
                 out.push_str("\\x");
             }
@@ -1825,19 +1887,8 @@ fn push_printf_escape(
             }
         }
         Some(d @ '0'..='7') => {
-            let extra = if is_b_spec && d == '0' { 3 } else { 2 };
-            let mut val = (d as u8 - b'0') as u32;
-            for _ in 0..extra {
-                if let Some(&nd @ '0'..='7') = chars.peek() {
-                    chars.next();
-                    val = val * 8 + (nd as u8 - b'0') as u32;
-                } else {
-                    break;
-                }
-            }
-            if let Some(c) = char::from_u32(val) {
-                out.push(c);
-            }
+            let val = decode_printf_octal(d, chars, is_b_spec);
+            push_printf_byte(out, val, chars, is_b_spec);
         }
         Some(o) => {
             if is_b_spec {
@@ -5323,6 +5374,21 @@ mod tests {
         let awk_no_repeat =
             format_printf_inner("%s,", &["a".into(), "b".into(), "c".into()], false, false);
         assert_eq!(awk_no_repeat, "a,");
+    }
+
+    #[test]
+    fn printf_byte_escapes_forming_utf8_emit_the_character() {
+        // POSIX `\ddd` and bash `\xHH` write bytes, so a run of escapes that spells a UTF-8
+        // sequence must print that character, not one Latin-1 char per byte.
+        let out = format_printf(r"\303\251|\xc3\xa9|\xe2\x9c\x93|\xf0\x9f\x98\x80\n", &[]);
+        assert_eq!(out, "é|é|✓|😀\n");
+
+        let b_arg = format_printf("%b|%b", &[r"\0303\0251".into(), r"\xe2\x82\xac".into()]);
+        assert_eq!(b_arg, "é|€");
+
+        // Bytes that do not form a valid sequence keep the previous one-char-per-byte output.
+        let lone = format_printf(r"\xc3A|\xe9|\x41\n", &[]);
+        assert_eq!(lone, "\u{c3}A|\u{e9}|A\n");
     }
 
     #[test]
