@@ -1708,7 +1708,15 @@ fn trailing_dot_component(raw: &str) -> Option<&'static str> {
     match last {
         "." => Some("."),
         ".." => Some(".."),
-        _ => None,
+        _ => {
+            // Non-verbatim Win32 APIs strip trailing dots and spaces from path components,
+            // so "...", ". ", ".. ", "   ", etc. resolve to "." or ".." and could wipe cwd/parent.
+            if !last.is_empty() && last.bytes().all(|b| b == b'.' || b == b' ') {
+                Some(".")
+            } else {
+                None
+            }
+        }
     }
 }
 

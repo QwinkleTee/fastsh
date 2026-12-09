@@ -4228,4 +4228,65 @@ mod tests {
         assert_eq!(arith_ops.exit_code, 0, "stderr={}", arith_ops.stderr);
         assert_eq!(arith_ops.stdout.trim(), "1");
     }
+
+    #[tokio::test]
+    async fn leading_space_filenames_and_win32_dot_space_rm_mv_guards() {
+        let base = std::env::temp_dir().join(format!("fastsh-leading-space-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let work = base.join("work");
+        let sub = work.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(work.join("target.txt"), "keep-me\n").unwrap();
+        fs::write(work.join(" target.txt"), "leading-space\n").unwrap();
+        fs::write(sub.join("inside.txt"), "sub-keep\n").unwrap();
+        let cwd = work.to_string_lossy().to_string();
+
+        // 1. normalize_windows_path must preserve leading spaces in valid NTFS/ReFS filenames
+        let r_cat = run_command("cat ' target.txt'", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_cat.exit_code, 0, "stderr={}", r_cat.stderr);
+        assert_eq!(r_cat.stdout.trim(), "leading-space");
+
+        let r_test = run_command("test -f ' target.txt'", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_test.exit_code, 0, "stderr={}", r_test.stderr);
+
+        // `rm ' target.txt'` must delete `' target.txt'`, NEVER `target.txt`
+        let r_rm = run_command("rm ' target.txt'", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_rm.exit_code, 0, "stderr={}", r_rm.stderr);
+        assert!(work.join("target.txt").is_file(), "target.txt must not be deleted by rm ' target.txt'");
+        assert!(!work.join(" target.txt").exists(), "' target.txt' should have been deleted");
+
+        // 2. Win32 dot/space-only trailing components must never bypass the '.'/'..' guard and wipe cwd
+        for cmd in [
+            "rm -rf '   '",
+            "rm -rf '...'",
+            "rm -rf '. '",
+            "rm -rf ' .'",
+            "rm -rf '.. '",
+            "rm -rf 'sub/...'",
+            "rm -rf 'sub/   '",
+        ] {
+            let r = run_command(cmd, Some(&cwd), None).await.unwrap();
+            assert_eq!(r.exit_code, 1, "{cmd}: stdout={} stderr={}", r.stdout, r.stderr);
+            assert!(
+                r.stderr.contains("refusing to remove '.' or '..' directory"),
+                "{cmd}: stderr={}",
+                r.stderr
+            );
+        }
+        assert!(work.join("target.txt").is_file(), "cwd files must survive dot/space rm -rf");
+        assert!(sub.join("inside.txt").is_file(), "sub files must survive sub/... rm -rf");
+
+        // Sibling `mv` must also refuse dot/space-only trailing components
+        for cmd in ["mv '...' sub", "mv '   ' sub", "mv '. ' sub"] {
+            let r = run_command(cmd, Some(&cwd), None).await.unwrap();
+            assert_eq!(r.exit_code, 1, "{cmd}: stdout={} stderr={}", r.stdout, r.stderr);
+            assert!(
+                r.stderr.contains("refusing to move '.' or '..' directory"),
+                "{cmd}: stderr={}",
+                r.stderr
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

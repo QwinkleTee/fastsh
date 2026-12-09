@@ -83,9 +83,9 @@ impl ExecCtx {
 }
 
 /// Normalizes `/f/...`, `F:/...`, and `F:\...` into a native Windows `PathBuf`.
+/// Preserves leading and trailing spaces in filenames (leading spaces are valid on NTFS/ReFS).
 pub fn normalize_windows_path(raw: &str) -> PathBuf {
-    let trimmed = raw.trim();
-    let bytes = trimmed.as_bytes();
+    let bytes = raw.as_bytes();
     if bytes.len() >= 2 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() {
         if bytes.len() == 2 {
             let drive = (bytes[1] as char).to_ascii_uppercase();
@@ -93,20 +93,20 @@ pub fn normalize_windows_path(raw: &str) -> PathBuf {
         }
         if bytes[2] == b'/' || bytes[2] == b'\\' {
             let drive = (bytes[1] as char).to_ascii_uppercase();
-            let rest = trimmed[3..].replace('/', "\\");
+            let rest = raw[3..].replace('/', "\\");
             return PathBuf::from(format!("{drive}:\\{rest}"));
         }
     }
     if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
         let drive = (bytes[0] as char).to_ascii_uppercase();
-        let rest = &trimmed[2..];
+        let rest = &raw[2..];
         let normalized_rest = rest.replace('/', "\\");
         if normalized_rest.is_empty() {
             return PathBuf::from(format!("{drive}:\\"));
         }
         return PathBuf::from(format!("{drive}:{normalized_rest}"));
     }
-    PathBuf::from(trimmed.replace('/', "\\"))
+    PathBuf::from(raw.replace('/', "\\"))
 }
 
 /// Canonicalizes an existing path and strips the Windows `\\?\` verbatim prefix.
