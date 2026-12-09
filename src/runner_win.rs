@@ -58,7 +58,7 @@ const IOCP_KEY_STDOUT: usize = 2;
 const IOCP_KEY_STDERR: usize = 3;
 const IOCP_KEY_ABORT: usize = 4;
 
-const MAX_PIPE_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_PIPE_CAPTURE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_WIN32_CMDLINE_UTF16: usize = 32_767;
 const MAX_CMD_EXE_CHARS: usize = 8_191;
 

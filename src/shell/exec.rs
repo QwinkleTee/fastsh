@@ -3945,16 +3945,10 @@ async fn run_command_with_root_env_and_files_cancel_opts(
                 let (stdout_r, stdout_w) = pipe();
                 let (stderr_r, stderr_w) = pipe();
 
-                let stdout_handle = tokio::task::spawn_blocking(move || {
-                    let mut buf = Vec::new();
-                    let _ = stdout_r.pipe_to(&mut buf);
-                    buf
-                });
-                let stderr_handle = tokio::task::spawn_blocking(move || {
-                    let mut buf = Vec::new();
-                    let _ = stderr_r.pipe_to(&mut buf);
-                    buf
-                });
+                let stdout_handle =
+                    pipe_to_capped_vec_handle(stdout_r, runner_win::MAX_PIPE_CAPTURE_BYTES);
+                let stderr_handle =
+                    pipe_to_capped_vec_handle(stderr_r, runner_win::MAX_PIPE_CAPTURE_BYTES);
 
                 let exec_fut = execute_with_pipes(list, state, stdin, stdout_w, stderr_w);
                 let cancel_task = cancel.as_ref().map(|c| {
@@ -4144,6 +4138,78 @@ fn sync_live_env_var(env_vars: &mut HashMap<OsString, OsString>, name: &str) {
     }
 }
 
+/// Bounded capture writer mirroring `runner_win::PipeSink::capped`: retains the
+/// first `cap` bytes and silently discards the rest, always reporting full
+/// consumption so `pipe_to` keeps draining the OS pipe to EOF (no writer
+/// deadlock, no spurious `BrokenPipe`). Truncation is silent — matching
+/// `runner_win` (its `truncated` flag is test-only) and keeping pure CLI
+/// stdout uncorrupted; display budgets (`BudgetFrame`) own any user notices.
+/// Captured bytes flow through `encoding::decode_vec_smart` unchanged, exactly
+/// like the external-process path. When the cap cuts mid-codepoint, `into_vec`
+/// drops the incomplete trailing UTF-8 sequence so smart decoding stays in
+/// UTF-8 mode instead of whole-buffer legacy-fallback mojibake.
+struct CappedWriter {
+    buf: Vec<u8>,
+    cap: usize,
+    truncated: bool,
+}
+
+impl CappedWriter {
+    fn new(cap: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            cap,
+            truncated: false,
+        }
+    }
+
+    fn into_vec(mut self) -> Vec<u8> {
+        if self.truncated {
+            if let Err(err) = std::str::from_utf8(&self.buf) {
+                if err.error_len().is_none() {
+                    self.buf.truncate(err.valid_up_to());
+                }
+            }
+        }
+        self.buf
+    }
+}
+
+impl std::io::Write for CappedWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let take = if self.buf.len() < self.cap {
+            data.len().min(self.cap - self.buf.len())
+        } else {
+            0
+        };
+        if take < data.len() {
+            self.truncated = true;
+        }
+        self.buf.extend_from_slice(&data[..take]);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Capped capture handle for final top-level stdout/stderr: same
+/// `JoinHandle<Vec<u8>>` contract as the inline `spawn_blocking` readers it
+/// replaces (await/abort at the call sites), but peak capture memory is
+/// bounded by `cap` and `pipe_to` errors (EOF/broken pipe on abort) are
+/// ignored. Intermediate pipeline stage pipes never pass through here.
+fn pipe_to_capped_vec_handle(
+    reader: ShellPipeReader,
+    cap: usize,
+) -> tokio::task::JoinHandle<Vec<u8>> {
+    tokio::task::spawn_blocking(move || {
+        let mut writer = CappedWriter::new(cap);
+        let _ = reader.pipe_to(&mut writer);
+        writer.into_vec()
+    })
+}
+
 fn run_with_captured_pipes<F>(
     ctx: &ExecCtx,
     stdin_opt: Option<ShellPipeReader>,
@@ -4168,14 +4234,14 @@ where
 
     std::thread::scope(|s| {
         let t_out = s.spawn(move || {
-            let mut v = Vec::new();
-            let _ = out_r.pipe_to(&mut v);
-            v
+            let mut writer = CappedWriter::new(runner_win::MAX_PIPE_CAPTURE_BYTES);
+            let _ = out_r.pipe_to(&mut writer);
+            writer.into_vec()
         });
         let t_err = s.spawn(move || {
-            let mut v = Vec::new();
-            let _ = err_r.pipe_to(&mut v);
-            v
+            let mut writer = CappedWriter::new(runner_win::MAX_PIPE_CAPTURE_BYTES);
+            let _ = err_r.pipe_to(&mut writer);
+            writer.into_vec()
         });
         let code = f(stdin, &mut out_w, &mut err_w);
         drop(out_w);
@@ -4256,5 +4322,71 @@ pub(crate) fn dispatch_subcommand(
             (ext.exit_code, dec_out.text, dec_err.text, true)
         }
         Err(msg) => (1, String::new(), format!("{msg}\n"), true),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+
+    fn capped_bytes(cap: usize, chunks: &[&[u8]]) -> (Vec<u8>, Vec<usize>) {
+        let mut writer = CappedWriter::new(cap);
+        let mut written = Vec::new();
+        for chunk in chunks {
+            written.push(writer.write(chunk).unwrap());
+        }
+        (writer.into_vec(), written)
+    }
+
+    #[test]
+    fn capped_writer_exact_cap_and_bytes_intact() {
+        let (bytes, written) = capped_bytes(8, &[b"1234", b"5678"]);
+        assert_eq!(bytes.as_slice(), b"12345678");
+        assert_eq!(written, [4, 4]);
+
+        let (bytes, _) = capped_bytes(16, &["héllo".as_bytes()]);
+        assert_eq!(bytes.as_slice(), "héllo".as_bytes());
+    }
+
+    #[test]
+    fn capped_writer_discards_excess_but_always_reports_full_consumption() {
+        // Single oversized write and follow-up writes: all report `Ok(len)`
+        // so `pipe_to` keeps draining instead of deadlocking on a full pipe.
+        let (bytes, written) = capped_bytes(8, &[b"1234567890ab", b"cd", b"ef"]);
+        assert_eq!(bytes.as_slice(), b"12345678");
+        assert_eq!(written, [12, 2, 2]);
+
+        let (bytes, written) = capped_bytes(0, &[b"abc"]);
+        assert!(bytes.is_empty());
+        assert_eq!(written, [3]);
+    }
+
+    #[test]
+    fn capped_writer_trims_incomplete_utf8_tail_only_when_truncated() {
+        // Cap splits "a日" after [0xE6, 0x97] (valid CP932 kanji alone):
+        // the incomplete UTF-8 tail is trimmed so `decode_vec_smart` keeps
+        // the valid prefix in UTF-8 mode instead of whole-buffer legacy
+        // fallback mojibake — even with an explicit fallback encoding.
+        let (bytes, _) = capped_bytes(3, &["a日".as_bytes()]);
+        assert_eq!(bytes.as_slice(), b"a");
+        let decoded = crate::encoding::decode_vec_smart(
+            bytes,
+            crate::encoding::FallbackPreference::Explicit(encoding_rs::SHIFT_JIS),
+            true,
+        );
+        assert_eq!(decoded.text, "a");
+        assert_eq!(decoded.invalid_sequences, 0);
+
+        // Untruncated stream ending in an incomplete sequence: untouched.
+        let (bytes, _) = capped_bytes(16, &[&[b'a', 0xE6, 0x97]]);
+        assert_eq!(bytes.as_slice(), [b'a', 0xE6, 0x97].as_slice());
+
+        // Truncated genuine non-UTF-8 (error_len is Some): untouched.
+        let (bytes, _) = capped_bytes(2, &[&[0x8A, 0x6D, 0xFF]]);
+        assert_eq!(bytes.as_slice(), [0x8A, 0x6D].as_slice());
+
+        let (bytes, _) = capped_bytes(16, &[&[0xFF, b'a']]);
+        assert_eq!(bytes.as_slice(), [0xFF, b'a'].as_slice());
     }
 }
