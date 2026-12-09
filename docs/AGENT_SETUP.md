@@ -50,6 +50,8 @@ Paste into rules/instructions for Cursor, Windsurf, Codex CLI, Claude Desktop, o
 
 Print `<FASTSH_EXE>` first (`$env:LOCALAPPDATA\fastsh\fastsh.exe` — clients do not expand `%LOCALAPPDATA%` inside JSON/TOML):
 
+> **Installed from the Claude desktop app?** It is an MSIX app, so files its sessions write under `%LOCALAPPDATA%` really land in `%LOCALAPPDATA%\Packages\Claude_<id>\LocalCache\Local\` and other agents cannot see them at the usual path (OpenCode then reports `fastsh.exe is not recognized`). `fastsh install` detects this and writes the physical path (`Packaged app: ... agents will use ...`); for manual setup, use that `Packages\...\fastsh.exe` path as `<FASTSH_EXE>`.
+
 | Client | MCP Config | Rule Placement |
 | --- | --- | --- |
 | **Antigravity** | `%USERPROFILE%\.gemini\config\mcp_config.json` / `.gemini\antigravity\mcp_config.json` | `%USERPROFILE%\.gemini\config\rules\fastsh.md` *(plus `antigravity\global_workflows\fastsh.md` when IDE dir exists)* |

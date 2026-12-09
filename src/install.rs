@@ -956,6 +956,17 @@ pub fn run_install_filtered(
         out.push_str(&format!("Binary: installed -> {}\n", target_exe.display()));
     }
 
+    // Path written into agent configs, hooks and the shortcut: the physical file when an MSIX
+    // package (e.g. Claude desktop) virtualized the install, so agents outside it can start it.
+    let config_exe = msix_physical_path(homes, &target_exe).unwrap_or_else(|| target_exe.clone());
+    if config_exe != target_exe {
+        out.push_str(&format!(
+            "Packaged app: {} is virtualized; agents will use {}\n",
+            target_exe.display(),
+            config_exe.display()
+        ));
+    }
+
     let shortcut_path = start_menu_shortcut_path(homes);
     if dry_run {
         out.push_str(&format!(
@@ -963,7 +974,7 @@ pub fn run_install_filtered(
             shortcut_path.display()
         ));
     } else {
-        match create_start_menu_shortcut(&shortcut_path, &target_exe) {
+        match create_start_menu_shortcut(&shortcut_path, &config_exe) {
             Ok(()) => out.push_str(&format!(
                 "Start Menu: created -> {} (searchable in Windows Start)\n\n",
                 shortcut_path.display()
@@ -1016,13 +1027,13 @@ pub fn run_install_filtered(
                 path,
                 shape,
                 ensure_schema_version,
-                &target_exe,
+                &config_exe,
                 &args,
             ),
-            ConfigKindSpec::TomlServers => upsert_codex_toml_config(&t.config_path, &target_exe, &args),
-            ConfigKindSpec::DshCordisYaml => upsert_dsh_cordis_yaml(&t.config_path, &target_exe, &args),
+            ConfigKindSpec::TomlServers => upsert_codex_toml_config(&t.config_path, &config_exe, &args),
+            ConfigKindSpec::DshCordisYaml => upsert_dsh_cordis_yaml(&t.config_path, &config_exe, &args),
             ConfigKindSpec::YamlMapServers { section } => {
-                upsert_yaml_map_entry(&t.config_path, section, "fastsh", &target_exe, &args)
+                upsert_yaml_map_entry(&t.config_path, section, "fastsh", &config_exe, &args)
             }
         };
         match res {
@@ -1140,7 +1151,7 @@ pub fn run_install_filtered(
                         if dry_run {
                             out.push_str(&format!("  ✔ would update {}\n", path.display()));
                         } else {
-                            match upsert_json_hook(path, *kind, &target_exe) {
+                            match upsert_json_hook(path, *kind, &config_exe) {
                                 Ok(bak) => {
                                     let note = if bak { " (backup saved)" } else { "" };
                                     out.push_str(&format!("  ✔ updated {}{}\n", path.display(), note));
@@ -1417,6 +1428,62 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
     let ms = start.elapsed().as_millis();
     out.push_str(&format!("\n[{ms}ms · uninstall]"));
     Ok(out)
+}
+
+/// Identity of the file `path` opens to: (volume serial, file index) on Windows, (dev, ino) elsewhere.
+#[cfg(windows)]
+fn file_identity(path: &Path) -> Option<(u32, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+
+    let file = fs::File::open(path).ok()?;
+    // SAFETY: BY_HANDLE_FILE_INFORMATION is plain data; all-zero is a valid value to overwrite.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `file` keeps the handle open for the call and `info` is a valid out-pointer.
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, &mut info) };
+    (ok != 0).then(|| {
+        (
+            info.dwVolumeSerialNumber,
+            (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        )
+    })
+}
+
+#[cfg(not(windows))]
+fn file_identity(path: &Path) -> Option<(u32, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let md = fs::metadata(path).ok()?;
+    Some((md.dev() as u32, md.ino()))
+}
+
+/// Physical location of `path` when this process runs inside an MSIX app's file-system
+/// virtualization (the Claude desktop app is one).
+///
+/// Such processes have their writes under `%LOCALAPPDATA%` / `%APPDATA%` redirected to
+/// `%LOCALAPPDATA%\Packages\<family>\LocalCache\{Local,Roaming}`, even child processes that carry
+/// no package identity (so `GetCurrentPackageFamilyName` cannot tell). They still see the file at
+/// the virtual path, but every other app (OpenCode, Devin, Cursor, a terminal `claude`, ...) sees
+/// only the real folder, where it is missing. Returns the package copy that `path` opens to, so
+/// agent configs can name a file every process can start; `None` when `path` is already physical
+/// (an unrelated or stale package copy is a different file and is never chosen).
+fn msix_physical_path(homes: &HomePaths, path: &Path) -> Option<PathBuf> {
+    let packages = homes.local_appdata.join("Packages");
+    if path.starts_with(&packages) {
+        return None;
+    }
+    let (area, rest) = if let Ok(rest) = path.strip_prefix(&homes.local_appdata) {
+        ("Local", rest)
+    } else if let Ok(rest) = path.strip_prefix(&homes.appdata) {
+        ("Roaming", rest)
+    } else {
+        return None;
+    };
+    let id = file_identity(path)?;
+    fs::read_dir(&packages)
+        .ok()?
+        .flatten()
+        .map(|pkg| pkg.path().join("LocalCache").join(area).join(rest))
+        .find(|candidate| candidate.is_file() && file_identity(candidate) == Some(id))
 }
 
 fn install_binary(source_exe: &Path, target_exe: &Path) -> Result<(), String> {
@@ -3472,6 +3539,82 @@ mod tests {
         assert!(!claude_dir.join("rules").join("fastsh.md").exists());
         assert!(!claude_dir.join("settings.json").exists());
         let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn msix_physical_path_maps_virtualized_appdata_files() {
+        // MSIX virtualization makes the AppData path open the package copy; a hard link gives
+        // the two paths the same file identity in the same way.
+        let (base, homes) = temp_homes("msix_map");
+        let packages = homes.local_appdata.join("Packages");
+        let cache = packages.join("Claude_pzs8sxrjxfjjc").join("LocalCache");
+        let virt_exe = homes.local_appdata.join("fastsh").join("fastsh.exe");
+        let phys_exe = cache.join("Local").join("fastsh").join("fastsh.exe");
+        fs::create_dir_all(packages.join("Other_abc").join("LocalCache")).unwrap();
+
+        // No package copy at all, or no install yet: keep the path as is.
+        assert_eq!(msix_physical_path(&homes, &virt_exe), None);
+        fs::create_dir_all(phys_exe.parent().unwrap()).unwrap();
+        fs::write(&phys_exe, b"MZ old").unwrap();
+        assert_eq!(msix_physical_path(&homes, &virt_exe), None);
+
+        // A real (unvirtualized) install next to a stale package copy: different files, no mapping.
+        fs::create_dir_all(virt_exe.parent().unwrap()).unwrap();
+        fs::write(&virt_exe, b"MZ new").unwrap();
+        assert_eq!(msix_physical_path(&homes, &virt_exe), None);
+
+        // Virtualized install: the AppData path opens the package copy, so configs name it.
+        fs::remove_file(&virt_exe).unwrap();
+        fs::hard_link(&phys_exe, &virt_exe).unwrap();
+        assert_eq!(msix_physical_path(&homes, &virt_exe), Some(phys_exe.clone()));
+        // Already physical, or outside AppData: nothing to map.
+        assert_eq!(msix_physical_path(&homes, &phys_exe), None);
+        let outside = homes.user_profile.join("fastsh.exe");
+        fs::hard_link(&phys_exe, &outside).unwrap();
+        assert_eq!(msix_physical_path(&homes, &outside), None);
+
+        // %APPDATA% maps to LocalCache\Roaming.
+        let virt_roaming = homes.appdata.join("tool").join("x.json");
+        let phys_roaming = cache.join("Roaming").join("tool").join("x.json");
+        fs::create_dir_all(phys_roaming.parent().unwrap()).unwrap();
+        fs::create_dir_all(virt_roaming.parent().unwrap()).unwrap();
+        fs::write(&phys_roaming, b"{}").unwrap();
+        fs::hard_link(&phys_roaming, &virt_roaming).unwrap();
+        assert_eq!(msix_physical_path(&homes, &virt_roaming), Some(phys_roaming));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn install_writes_physical_exe_path_when_appdata_is_virtualized() {
+        let (base, homes) = temp_homes("msix_install");
+        let oc_dir = homes.xdg_config.join("opencode");
+        fs::create_dir_all(&oc_dir).unwrap();
+        // Simulate an earlier virtualized install: the AppData exe opens the package copy.
+        let virt_exe = homes.local_appdata.join("fastsh").join("fastsh.exe");
+        let phys_exe = homes
+            .local_appdata
+            .join("Packages")
+            .join("Claude_pzs8sxrjxfjjc")
+            .join("LocalCache")
+            .join("Local")
+            .join("fastsh")
+            .join("fastsh.exe");
+        fs::create_dir_all(phys_exe.parent().unwrap()).unwrap();
+        fs::create_dir_all(virt_exe.parent().unwrap()).unwrap();
+        fs::write(&phys_exe, b"MZ").unwrap();
+        fs::hard_link(&phys_exe, &virt_exe).unwrap();
+
+        let only = vec!["opencode".to_string()];
+        let out = run_install_filtered(&homes, &virt_exe, false, None, false, true, Some(&only)).unwrap();
+        assert!(out.contains("is virtualized; agents will use"), "out: {out}");
+
+        let cfg: Value = parse_json_str(&fs::read_to_string(oc_dir.join("opencode.json")).unwrap()).unwrap();
+        assert_eq!(
+            cfg["mcp"]["servers"]["fastsh"]["command"][0],
+            phys_exe.to_string_lossy().as_ref()
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
