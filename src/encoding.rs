@@ -144,7 +144,11 @@ pub(crate) fn to_grep_encoding(enc: &'static Encoding) -> Option<GrepEncoding> {
     }
 }
 
-/// Reads optional opt-in fallback encoding from a shell env map or process env fallback.
+/// Reads the search fallback encoding from a shell env map or process env fallback.
+///
+/// An explicit `FASTSH_FALLBACK_ENCODING` wins, an explicitly disabled value stays disabled,
+/// and an unset value uses the active Windows console/OEM/CJK-ACP code page, matching
+/// [`decode_bytes_smart`].
 ///
 /// When `env` is `Some(map)`, only the shell env map is consulted so `unset` / `env -i`
 /// cannot resurrect a host `FASTSH_FALLBACK_ENCODING`. When `env` is `None`, the process
@@ -152,9 +156,24 @@ pub(crate) fn to_grep_encoding(enc: &'static Encoding) -> Option<GrepEncoding> {
 pub(crate) fn fallback_encoding_from_env_map(
     env: Option<&HashMap<OsString, OsString>>,
 ) -> Option<&'static Encoding> {
-    match fallback_preference_from_env_map(env) {
+    let pref = fallback_preference_from_env_map(env);
+    let sys = if matches!(pref, FallbackPreference::Unset) {
+        system_console_encoding()
+    } else {
+        None
+    };
+    fallback_encoding_with_system(pref, sys)
+}
+
+/// Maps `pref` to a fallback encoding, using `sys_fallback` only when the preference is unset.
+fn fallback_encoding_with_system(
+    pref: FallbackPreference,
+    sys_fallback: Option<&'static Encoding>,
+) -> Option<&'static Encoding> {
+    match pref {
         FallbackPreference::Explicit(enc) => Some(enc),
-        FallbackPreference::Disabled | FallbackPreference::Unset => None,
+        FallbackPreference::Unset => sys_fallback,
+        FallbackPreference::Disabled => None,
     }
 }
 
@@ -1629,6 +1648,19 @@ mod tests {
     }
 
     #[test]
+    fn search_fallback_uses_system_codepage_only_when_unset() {
+        // Issue #37: rg/grep must use the system code page like display paths when the env is unset.
+        let sjis = Some(encoding_rs::SHIFT_JIS);
+        assert_eq!(fallback_encoding_with_system(FallbackPreference::Unset, sjis), sjis);
+        assert_eq!(fallback_encoding_with_system(FallbackPreference::Unset, None), None);
+        assert_eq!(
+            fallback_encoding_with_system(FallbackPreference::Explicit(encoding_rs::GBK), sjis),
+            Some(encoding_rs::GBK)
+        );
+        assert_eq!(fallback_encoding_with_system(FallbackPreference::Disabled, sjis), None);
+    }
+
+    #[test]
     fn decoded_lines_preserve_empty_lines_symmetrically_for_lf_and_crlf() {
         // [P1] Empty lines must be emitted identically for LF and CRLF across both slice and reader paths.
         let lf = b"alpha\n\nbeta\n";
@@ -1833,7 +1865,8 @@ mod tests {
         assert_eq!(r_nobom.exit_code, 0, "stderr: {}", r_nobom.stderr);
         assert!(r_nobom.stdout.contains("bomless_u16_hit"), "stdout: {}", r_nobom.stdout);
 
-        // 5. [P1] `unset FASTSH_FALLBACK_ENCODING` is respected by `rg`
+        // 5. [P1] `unset FASTSH_FALLBACK_ENCODING` is respected by `rg`: the inline cp932 is
+        //    dropped and only the host's system code page fallback applies.
         let r_unset = crate::shell::run_command_with_root(
             "FASTSH_FALLBACK_ENCODING=cp932; unset FASTSH_FALLBACK_ENCODING; rg '漢' kanji.txt",
             Some(&cwd_str),
@@ -1842,7 +1875,26 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(r_unset.exit_code, 1, "unset must disable fallback encoding");
+        let expected_unset = if system_console_encoding() == Some(encoding_rs::SHIFT_JIS) {
+            0
+        } else {
+            1
+        };
+        assert_eq!(
+            r_unset.exit_code, expected_unset,
+            "unset must fall back to the system code page only"
+        );
+
+        // `FASTSH_FALLBACK_ENCODING=none` still disables the system code page fallback.
+        let r_none = crate::shell::run_command_with_root(
+            "FASTSH_FALLBACK_ENCODING=none rg '漢' kanji.txt",
+            Some(&cwd_str),
+            Some(5000),
+            Some(&base),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_none.exit_code, 1, "none must disable fallback encoding");
 
         // 6. [P1] `rg --counts -e '^$'` on LF vs CRLF stdin
         std::fs::write(base.join("lf.txt"), b"a\n\nb\n").unwrap();
