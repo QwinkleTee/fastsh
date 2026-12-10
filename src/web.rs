@@ -12,6 +12,7 @@ use futures::future::join_all;
 use htmd::element_handler::{ElementHandler, HandlerResult, Handlers};
 use htmd::node::{Node, NodeType};
 use htmd::{Element, HtmlToMarkdown};
+use hyper_util::client::proxy::matcher::{Intercept, Matcher};
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, ETAG, IF_NONE_MATCH, LOCATION};
 use reqwest::{Client, Method, StatusCode, Url};
 use serde::{Deserialize, Serialize};
@@ -260,6 +261,7 @@ impl reqwest::dns::Resolve for SsrfSafeResolver {
 }
 
 struct WebRuntime {
+    proxy_matcher: Matcher,
     strict_client: Client,
     loopback_client: Client,
     provider_client: Client,
@@ -269,7 +271,10 @@ struct WebRuntime {
 
 static WEB_RUNTIME: OnceLock<Result<WebRuntime, String>> = OnceLock::new();
 
-fn build_http_client(resolver: Option<SsrfSafeResolver>) -> Result<Client, String> {
+fn build_http_client(
+    resolver: Option<SsrfSafeResolver>,
+    forced_proxy: Option<Intercept>,
+) -> Result<Client, String> {
     let mut headers = HeaderMap::new();
     headers.insert(
         ACCEPT,
@@ -292,6 +297,14 @@ fn build_http_client(resolver: Option<SsrfSafeResolver>) -> Result<Client, Strin
     if let Some(res) = resolver {
         builder = builder.dns_resolver(res);
     }
+    if let Some(endpoint) = forced_proxy {
+        let mut proxy = reqwest::Proxy::all(endpoint.uri().to_string())
+            .map_err(|_| "invalid HTTP proxy endpoint".to_string())?;
+        if let Some(auth) = endpoint.basic_auth() {
+            proxy = proxy.custom_http_auth(auth.clone());
+        }
+        builder = builder.no_proxy().proxy(proxy);
+    }
     builder
         .build()
         .map_err(|e| format!("failed to build HTTP client: {e}"))
@@ -304,15 +317,16 @@ fn web_runtime() -> Result<&'static WebRuntime, String> {
             let strict_client = build_http_client(Some(SsrfSafeResolver {
                 policy: SsrfPolicy::Strict,
                 allow: Arc::clone(&allow),
-            }))?;
+            }), None)?;
             let loopback_client = build_http_client(Some(SsrfSafeResolver {
                 policy: SsrfPolicy::LoopbackOnly,
                 allow,
-            }))?;
-            let provider_client = build_http_client(None)?;
+            }), None)?;
+            let provider_client = build_http_client(None, None)?;
 
             let cache_dir = default_cache_dir();
             Ok(WebRuntime {
+                proxy_matcher: Matcher::from_system(),
                 strict_client,
                 loopback_client,
                 provider_client,
@@ -780,6 +794,7 @@ fn is_ip_allowed(ip: IpAddr, policy: SsrfPolicy) -> bool {
                 || (seg[0] == 0x0064 && seg[1] == 0xff9b) // NAT64 64:ff9b::/96 & 64:ff9b:1::/48
                 || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0) // 100::/64 discard
                 || (seg[0] == 0x2001 && seg[1] == 0) // Teredo 2001::/32
+                || seg[..3] == [0x2001, 2, 0] // Benchmarking 2001:2::/48
                 || (seg[0] == 0x2001 && seg[1] == 0x0db8) // Documentation 2001:db8::/32
                 || seg[0] == 0x2002 // 6to4 2002::/16
                 || (seg[0] & 0xfe00) == 0xfc00 // ULA fc00::/7
@@ -825,7 +840,8 @@ async fn validate_url_ssrf_with_policy(
     url_str: &str,
     policy: SsrfPolicy,
     allow: &SsrfAllowList,
-) -> Result<Url, String> {
+    proxies: &Matcher,
+) -> Result<(Url, Option<Intercept>), String> {
     let parsed = Url::parse(url_str)
         .map_err(|_| format!("fetch: invalid URL '{url_str}' (expected http:// or https://)"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
@@ -850,7 +866,7 @@ async fn validate_url_ssrf_with_policy(
                 fake_ip_hint(ip, allow)
             ));
         }
-        return Ok(parsed);
+        return Ok((parsed, None));
     }
     let port = parsed.port_or_known_default().unwrap_or(80);
     let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host_str, port))
@@ -864,16 +880,37 @@ async fn validate_url_ssrf_with_policy(
             "[blocked by SSRF guard: DNS returned no addresses for '{host_str}']"
         ));
     }
-    for addr in addrs {
-        if !is_ip_allowed_or_allowlisted(addr.ip(), policy, allow) {
-            return Err(format!(
-                "[blocked by SSRF guard: host '{host_str}' resolves to disallowed IP '{}']{}",
-                addr.ip(),
-                fake_ip_hint(addr.ip(), allow)
-            ));
+    let route = validated_dns_route(&parsed, addrs.iter().map(|a| a.ip()), policy, allow, proxies)?;
+    Ok((parsed, route))
+}
+
+// Return the endpoint to enforce on this hop whenever a DNS answer needs the exception.
+fn validated_dns_route(
+    url: &Url,
+    addresses: impl Iterator<Item = IpAddr>,
+    policy: SsrfPolicy,
+    allow: &SsrfAllowList,
+    proxies: &Matcher,
+) -> Result<Option<Intercept>, String> {
+    let mut route = None;
+    for ip in addresses {
+        if is_ip_allowed_or_allowlisted(ip, policy, allow) {
+            continue;
         }
+        if in_benchmark_range(ip) {
+            route = url.origin().ascii_serialization().parse().ok()
+                .and_then(|uri| proxies.intercept(&uri))
+                .filter(|proxy| matches!(proxy.uri().scheme_str(), Some("http" | "https")));
+            if route.is_some() {
+                continue;
+            }
+        }
+        return Err(format!(
+            "[blocked by SSRF guard: host '{}' resolves to disallowed IP '{ip}']{}",
+            url.host_str().unwrap_or_default(), fake_ip_hint(ip, allow)
+        ));
     }
-    Ok(parsed)
+    Ok(route)
 }
 
 #[cfg(test)]
@@ -883,12 +920,45 @@ pub(crate) async fn validate_url_ssrf(url_str: &str, allow_local: bool) -> Resul
     } else {
         SsrfPolicy::Strict
     };
-    validate_url_ssrf_with_policy(url_str, policy, &SsrfAllowList::default()).await
+    validate_url_ssrf_with_policy(url_str, policy, &SsrfAllowList::default(), &Matcher::builder().build())
+        .await.map(|(url, _)| url)
 }
 
 #[cfg(test)]
 mod ssrf_allow_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn benchmark_exception_requires_a_matching_http_proxy_on_each_hop() {
+        let matcher = Matcher::builder()
+            .https("http://proxy.example:8080")
+            .http("socks5://proxy.example:1080")
+            .no("direct.example")
+            .build();
+        let allow = SsrfAllowList::default();
+        let route = |url: &str, ips: &[&str]| {
+            validated_dns_route(
+                &Url::parse(url).unwrap(),
+                ips.iter().map(|ip| ip.parse().unwrap()),
+                SsrfPolicy::Strict,
+                &allow,
+                &matcher,
+            )
+        };
+        let url = "https://target.example/";
+        let endpoint = route(url, &["198.19.255.255"]).unwrap().unwrap();
+        assert_eq!(endpoint.uri().authority().unwrap().as_str(), "proxy.example:8080");
+        assert!(route(url, &["1.1.1.1"]).unwrap().is_none());
+        assert!(route("https://direct.example/", &["198.18.0.1"]).is_err());
+        assert!(route("http://target.example/", &["198.18.0.1"]).is_err());
+        for blocked in ["10.1.1.1", "169.254.169.254", "2001:2::1", "127.0.0.1"] {
+            assert!(route(url, &["198.18.0.1", blocked]).is_err());
+            assert!(route(url, &[blocked, "198.18.0.1"]).is_err());
+        }
+        assert!(validate_url_ssrf_with_policy(
+            "https://198.18.0.1/", SsrfPolicy::Strict, &allow, &matcher,
+        ).await.is_err());
+    }
 
     #[test]
     fn parses_cidrs_bare_ips_and_reports_invalid_entries() {
@@ -1076,8 +1146,8 @@ async fn fetch_url_internal(
         SsrfPolicy::Strict
     };
     let allow_cidrs = ssrf_allow_list();
-    let initial_url =
-        match validate_url_ssrf_with_policy(&opts.url, initial_policy, &allow_cidrs).await {
+    let (initial_url, mut proxy_route) =
+        match validate_url_ssrf_with_policy(&opts.url, initial_policy, &allow_cidrs, &rt.proxy_matcher).await {
             Ok(u) => u,
             Err(msg) => return fail_fetch(start, msg, 2, "web · blocked"),
         };
@@ -1138,9 +1208,19 @@ async fn fetch_url_internal(
                 "web · timed out",
             );
         }
-        let client = match cur_policy {
-            SsrfPolicy::LoopbackOnly => &rt.loopback_client,
-            SsrfPolicy::Strict => &rt.strict_client,
+        let forced_client;
+        let client = if let Some(endpoint) = proxy_route.take() {
+            let resolver = SsrfSafeResolver { policy: cur_policy, allow: Arc::clone(&allow_cidrs) };
+            forced_client = match build_http_client(Some(resolver), Some(endpoint)) {
+                Ok(client) => client,
+                Err(msg) => return fail_fetch(start, msg, 1, "web · error"),
+            };
+            &forced_client
+        } else {
+            match cur_policy {
+                SsrfPolicy::LoopbackOnly => &rt.loopback_client,
+                SsrfPolicy::Strict => &rt.strict_client,
+            }
         };
         let mut req = client.request(Method::GET, cur_url.clone()).timeout(rem);
         if opts.raw {
@@ -1201,12 +1281,12 @@ async fn fetch_url_internal(
             } else {
                 SsrfPolicy::Strict
             };
-            if let Err(msg) =
-                validate_url_ssrf_with_policy(next_url.as_str(), next_policy, &allow_cidrs).await
-            {
-                return fail_fetch(start, msg, 2, "web · blocked");
-            }
-            cur_url = next_url;
+            (cur_url, proxy_route) = match validate_url_ssrf_with_policy(
+                next_url.as_str(), next_policy, &allow_cidrs, &rt.proxy_matcher,
+            ).await {
+                Ok(hop) => hop,
+                Err(msg) => return fail_fetch(start, msg, 2, "web · blocked"),
+            };
             cur_policy = next_policy;
             continue;
         }
@@ -3472,6 +3552,7 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
         let rt = WebRuntime {
+            proxy_matcher: Matcher::builder().build(),
             strict_client: Client::new(),
             loopback_client: Client::new(),
             provider_client: Client::new(),
