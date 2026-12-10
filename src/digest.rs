@@ -3278,6 +3278,21 @@ mod tests {
     }
 
     #[test]
+    fn issue_71_csharp_records_do_not_turn_prose_into_symbols() {
+        let prose = "record the reading for each sample when the timer rings.\nrecord notes\ndelegate the task\n".repeat(70);
+        assert_eq!(classify_doc(&prose, None), DocKind::Flat);
+        let digest = smart_digest(&prose, 500, None, 0, &JumpHint::None);
+        assert!(!digest.contains("Symbols:"), "{digest}");
+
+        let source = "[Serializable] public record Reading(int Value);\nrecord the reading for each sample\nrecord notes\nrecord struct Pair(int X, int Y);\n";
+        assert_eq!(classify_doc(source, None), DocKind::Code);
+        let chunks = parse_chunks(source, DocKind::Code);
+        let starts: Vec<_> = chunks.iter().map(|chunk| chunk.start_line).collect();
+        assert_eq!(starts, [1, 4]);
+        assert!(chunks[0].heading.contains("record Reading"));
+    }
+
+    #[test]
     fn classify_doc_handles_comments_code_and_diffs_cleanly() {
         let py_src = "# Initialize worker pool\n# Configure timeout bounds\ndef start_pool():\n    pass\n\ndef stop_pool():\n    pass\n\nclass Worker:\n    pass\n";
         assert_eq!(classify_doc(py_src, None), DocKind::Code);

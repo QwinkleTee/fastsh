@@ -1915,7 +1915,206 @@ fn strip_rust_visibility(s: &str) -> &str {
     s
 }
 
+fn has_outline_rules(ext: &str) -> bool {
+    matches!(
+        ext,
+        "rs" | "py"
+            | "pyi"
+            | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | "mjs"
+            | "cjs"
+            | "luau"
+            | "lua"
+            | "go"
+            | "c"
+            | "cpp"
+            | "cc"
+            | "h"
+            | "hpp"
+            | "cs"
+    )
+}
+
+fn strip_cs_modifiers(mut s: &str) -> &str {
+    const MODS: &[&str] = &[
+        "public",
+        "internal",
+        "protected",
+        "private",
+        "static",
+        "sealed",
+        "abstract",
+        "partial",
+        "readonly",
+        "unsafe",
+        "file",
+        "new",
+        "ref",
+    ];
+    loop {
+        let mut stripped = false;
+        for kw in MODS {
+            if let Some(after) = s.strip_prefix(kw) {
+                if after.starts_with(char::is_whitespace) {
+                    s = after.trim_start();
+                    stripped = true;
+                    break;
+                }
+            }
+        }
+        if !stripped {
+            return s;
+        }
+    }
+}
+
+// Consume one balanced group. Brackets inside attribute strings and comments
+// are data, including doubled quotes in verbatim strings.
+fn cs_group_tail(s: &str, open: u8, close: u8) -> Option<&str> {
+    let bytes = s.as_bytes();
+    let mut depth = 1;
+    let mut i = 1;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        i += 1;
+        match byte {
+            b if b == open => depth += 1,
+            b if b == close => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&s[i..]);
+                }
+            }
+            b'/' if bytes.get(i) == Some(&b'/') => return None,
+            b'/' if bytes.get(i) == Some(&b'*') => {
+                i += 1;
+                i += s[i..].find("*/")? + 2;
+            }
+            b'"' | b'\'' => {
+                // `@"`, `@$"` and `$@"` are all verbatim string prefixes.
+                let verbatim = byte == b'"'
+                    && bytes[..i - 1]
+                        .iter()
+                        .rev()
+                        .take_while(|&&b| b == b'$' || b == b'@')
+                        .any(|&b| b == b'@');
+                if !verbatim && byte == b'"' && bytes[i..].starts_with(b"\"\"") {
+                    let start = i - 1;
+                    i += bytes[i..].iter().take_while(|&&b| b == b'"').count();
+                    let delimiter = &s[start..i];
+                    i += s[i..].find(delimiter)? + delimiter.len();
+                    continue;
+                }
+                while let Some(&next) = bytes.get(i) {
+                    i += 1;
+                    if next == byte {
+                        if !verbatim || bytes.get(i) != Some(&byte) {
+                            break;
+                        }
+                        i += 1;
+                    } else if !verbatim && next == b'\\' {
+                        i += 1;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn cs_identifier_tail(s: &str) -> Option<&str> {
+    static IDENT: std::sync::OnceLock<grep_regex::RegexMatcher> = std::sync::OnceLock::new();
+    let ident = IDENT.get_or_init(|| {
+        RegexMatcherBuilder::new().build(r"^@?[_\p{L}\p{Nl}][\w\p{Cf}]*").unwrap()
+    });
+    let end = ident.find(s.as_bytes()).ok()??.end();
+    Some(&s[end..])
+}
+
+fn cs_delegate_parameter_list(s: &str) -> Option<&str> {
+    // A declaration has a return type and a name before its parameter list.
+    // An anonymous delegate starts directly with its parameters or body.
+    let mut rest = s;
+    for modifier in ["ref", "readonly"] {
+        if let Some(after) = rest.strip_prefix(modifier).filter(|s| s.starts_with(char::is_whitespace)) {
+            rest = after.trim_start();
+        }
+    }
+    rest = if rest.starts_with('(') {
+        cs_group_tail(rest, b'(', b')')
+    } else {
+        cs_identifier_tail(rest)
+    }?;
+    loop {
+        rest = rest.trim_start();
+        rest = match rest.as_bytes().first() {
+            Some(b'<') => cs_group_tail(rest, b'<', b'>'),
+            Some(b'[') => cs_group_tail(rest, b'[', b']'),
+            Some(b'?' | b'*') => Some(&rest[1..]),
+            Some(b'.') => cs_identifier_tail(rest[1..].trim_start()),
+            Some(b':') => cs_identifier_tail(rest.strip_prefix("::")?.trim_start()),
+            _ => break,
+        }?;
+    }
+    let after_name = cs_identifier_tail(rest)?.trim_start();
+    if after_name.starts_with('<') {
+        cs_group_tail(after_name, b'<', b'>').map(str::trim_start)
+    } else {
+        Some(after_name)
+    }
+}
+
+fn is_cs_declaration(line: &str, known_csharp: bool) -> bool {
+    let trimmed = line.trim_start();
+    if line.len() - trimmed.len() > 8 {
+        return false;
+    }
+    let mut declaration = trimmed;
+    while declaration.starts_with('[') {
+        let Some(tail) = cs_group_tail(declaration, b'[', b']') else { return false };
+        declaration = tail.trim_start();
+    }
+    let body = strip_cs_modifiers(declaration);
+    let Some((keyword, rest)) = body.split_once(char::is_whitespace) else { return false };
+    let rest = rest.trim_start();
+    let mut name = rest;
+    match keyword {
+        "namespace" if body == declaration => {}
+        "class" | "struct" | "enum" | "interface" => {}
+        "delegate" => {
+            return cs_delegate_parameter_list(rest).is_some_and(|params| {
+                params.starts_with('(') || (params.is_empty() && (known_csharp || trimmed != body))
+            });
+        }
+        "record" => {
+            let (kind, tail) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+            if matches!(kind, "class" | "struct") {
+                name = tail.trim_start();
+            }
+        }
+        _ => return false,
+    }
+    let Some(tail) = cs_identifier_tail(name) else { return false };
+    let tail = tail.trim_start();
+    if tail.is_empty() {
+        // Without language context, a bare "record notes" is also ordinary prose.
+        return known_csharp || keyword != "record" || trimmed != body || name != rest;
+    }
+    tail.starts_with(['{', ';', '(', '<', ':'])
+        || tail.starts_with("//")
+        || tail.starts_with("/*")
+        || (keyword == "namespace" && tail.starts_with('.'))
+        || tail.strip_prefix("where").is_some_and(|s| s.starts_with(char::is_whitespace))
+}
+
 pub(crate) fn is_outline_line(ext: &str, line: &str) -> bool {
+    if ext == "cs" {
+        return is_cs_declaration(line, true);
+    }
     let trimmed = line.trim_start();
     if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with("--") {
         return false;
@@ -2001,6 +2200,7 @@ pub(crate) fn looks_like_code_symbol(line: &str) -> bool {
         || is_outline_line("ts", line)
         || is_outline_line("go", line)
         || is_outline_line("luau", line)
+        || is_cs_declaration(line, false)
 }
 
 const OUTLINE_SPECS: &[FlagSpec] = &[
@@ -2060,7 +2260,7 @@ pub(crate) fn run_outline_sync(
             Err(msg) => return (1, String::new(), format!("{msg}\n")),
         };
         if full.is_file() {
-            files.push((full, false));
+            files.push((full, false, true));
         } else if full.is_dir() {
             let walk_root = canonicalize_clean(&full).unwrap_or_else(|_| full.clone());
             let roots = [walk_root];
@@ -2083,7 +2283,7 @@ pub(crate) fn run_outline_sync(
             }
             skipped_ignored += outcome.skipped_ignored;
             for f in outcome.files {
-                files.push((f.abs_path, f.watched));
+                files.push((f.abs_path, f.watched, false));
             }
         } else {
             return (1, String::new(), format!("outline: {t}: not found\n"));
@@ -2097,16 +2297,27 @@ pub(crate) fn run_outline_sync(
     files.sort();
 
     let mut out = String::new();
+    let mut err = String::new();
     let mut emitted = 0usize;
     let mut truncated = false;
+    let mut walk_outline_hit = false;
+    let mut explicit_unsupported: Vec<String> = Vec::new();
+    let mut walk_unsupported_exts: std::collections::BTreeSet<String> =
+        std::collections::BTreeSet::new();
     let cache = workspace_cache::global();
-    'files: for (file, watched) in files {
+    for (file, watched, explicit) in files {
         if ctx.stats.abort_flag.load(Ordering::Relaxed) {
             return (124, out, String::new());
         }
-        if max_lines > 0 && emitted >= max_lines {
-            truncated = true;
-            break;
+        let ext = file
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        let supported = has_outline_rules(&ext);
+        // Once stdout is full, only read files that can still change a hint.
+        if truncated && ((explicit && supported) || (!explicit && walk_outline_hit)) {
+            continue;
         }
         let bytes = if let Some(b) = watched.then(|| cache.get_cached_bytes(&file)).flatten() {
             if b.len() as u64 > MAX_OUTLINE_FILE_BYTES {
@@ -2126,11 +2337,6 @@ pub(crate) fn run_outline_sync(
             };
             b
         };
-        let ext = file
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.to_ascii_lowercase())
-            .unwrap_or_default();
         if memchr::memchr(0, &bytes[..bytes.len().min(8192)]).is_some() {
             continue;
         }
@@ -2138,11 +2344,19 @@ pub(crate) fn run_outline_sync(
         ctx.record_lossy_replacements(decoded.invalid_sequences);
         let text = decoded.text.strip_prefix('\u{feff}').unwrap_or(&decoded.text);
         let disp = format_path_display(cwd, &file);
+        let mut file_matched_outline = false;
         for (idx, line) in text.lines().enumerate() {
             if ctx.stats.abort_flag.load(Ordering::Relaxed) {
                 return (124, out, String::new());
             }
             if is_outline_line(&ext, line) {
+                file_matched_outline = true;
+                if !explicit {
+                    walk_outline_hit = true;
+                }
+                if truncated {
+                    break;
+                }
                 let sig = line.trim_end().trim_end_matches('{').trim_end();
                 if matcher
                     .as_ref()
@@ -2154,15 +2368,45 @@ pub(crate) fn run_outline_sync(
                 emitted += 1;
                 if max_lines > 0 && emitted >= max_lines {
                     truncated = true;
-                    break 'files;
+                    break;
                 }
+            }
+        }
+        if !file_matched_outline && !supported {
+            if explicit {
+                let label = if ext.is_empty() {
+                    format!("'{disp}'")
+                } else {
+                    format!(".{ext}")
+                };
+                if !explicit_unsupported.contains(&label) {
+                    explicit_unsupported.push(label);
+                }
+            } else if !ext.is_empty() {
+                walk_unsupported_exts.insert(format!(".{ext}"));
             }
         }
     }
     if truncated {
         let _ = writeln!(out, "... [truncated at {max_lines} outline lines — pass --max-lines 0 for all]");
     }
-    (0, out, String::new())
+    for label in &explicit_unsupported {
+        let _ = writeln!(err, "outline: no outline rules for {label}");
+        walk_unsupported_exts.remove(label);
+    }
+    if !walk_outline_hit && !walk_unsupported_exts.is_empty() {
+        let total = walk_unsupported_exts.len();
+        let mut shown: Vec<&str> = walk_unsupported_exts
+            .iter()
+            .take(8)
+            .map(String::as_str)
+            .collect();
+        if total > 8 {
+            shown.push("...");
+        }
+        let _ = writeln!(err, "outline: no outline rules for {}", shown.join(", "));
+    }
+    (0, out, err)
 }
 
 // ============================================================================
@@ -2804,5 +3048,253 @@ mod tests {
             );
         }
         drop(deep);
+    }
+
+    #[test]
+    fn issue_71_inline_csharp_attributes() {
+        for line in [
+            "[Serializable] public class Inline {}",
+            r#"    [Example("]")][Flags] internal enum Kind {"#,
+            r#"[Label(@"a""[b]")] [Items(new int[] { 1 })] public record Item;"#,
+            r####"[Text("""a "]" b""")] public class Raw {}"####,
+            r#"[Label(/* ] */ ']')] public interface ILabel {}"#,
+            r#"[Path(@$"C:\")] public class AtDollar {}"#,
+            r#"[Path($@"C:\")] public class DollarAt {}"#,
+        ] {
+            assert!(is_outline_line("cs", line), "{line}");
+        }
+        for line in ["[Serializable]", "[One][Two]", "[Missing", "[One] public void Run() {}"] {
+            assert!(!is_outline_line("cs", line), "{line}");
+        }
+    }
+
+    #[test]
+    fn issue_71_csharp_named_records_and_delegates() {
+        for line in [
+            "        record += 1;",
+            "        record = new Item();",
+            "        record is Item;",
+            "        delegate { };",
+            "        delegate (int argument) { return argument; };",
+            "        delegate () => 1;",
+            "delegate *<int, void> pointer;",
+            "public record struct",
+        ] {
+            assert!(!is_outline_line("cs", line), "{line}");
+        }
+        for line in [
+            "record Item", "public record struct Pair(int A, int B);", "record class Box<T>",
+            "delegate void Callback(int value);", "public delegate TResult Map<T, TResult>(",
+            "delegate ref readonly int Lookup(int key);",
+            "delegate (int X, int Y) Position();",
+            "delegate global::System.Collections.Generic.List<(int X, int Y)>[] Points();",
+        ] {
+            assert!(is_outline_line("cs", line), "{line}");
+        }
+    }
+
+    fn outline_fixture(name: &str, files: &[(&str, &str)], args: &[&str]) -> (i32, String, String) {
+        let base = std::env::temp_dir().join(format!("fastsh_{name}_{}", std::process::id()));
+        for &(path, contents) in files {
+            let path = base.join(path);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        }
+        let ctx = ExecCtx {
+            stats: Arc::new(crate::shell::ExecStats::default()),
+            root: None,
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        };
+        let args = args.iter().map(|&arg| arg.to_owned()).collect::<Vec<_>>();
+        let result = run_outline_sync(&args, &base, &ctx);
+        fs::remove_dir_all(base).unwrap();
+        result
+    }
+
+    #[test]
+    fn issue_71_explicit_hints_survive_the_output_limit() {
+        let files = [
+            ("a.cs", "class A\nclass B\n"),
+            ("0.md", "# Before"), ("z.md", "# After"),
+            ("z.stub", "class Fallback"), ("z.bin", "\0binary"),
+        ];
+        for doc in ["0.md", "z.md"] {
+            let (code, out, err) = outline_fixture("hint_limit", &files,
+                &["--match", "class A", "--max-lines", "1", doc, "a.cs", "z.stub", "z.bin"]);
+            assert_eq!(code, 0);
+            assert_eq!(out.lines().count(), 2, "{out}");
+            assert!(out.starts_with("a.cs:1: class A\n... [truncated"), "{out}");
+            assert_eq!(err, "outline: no outline rules for .md\n");
+        }
+    }
+
+    #[test]
+    fn issue_71_mixed_targets_preserve_distinct_walk_hints() {
+        let files = [
+            ("a.cs", "class A"), ("docs/App.java", "public class App {}"),
+            ("docs/readme.md", "# Info"), ("z.MD", "# More"),
+            ("source/b.cs", "class Filtered"),
+        ];
+        let run = |args: &[&str]| outline_fixture("mixed_hints", &files, args);
+        let (_, _, err) = run(&["docs", "z.MD"]);
+        assert_eq!(err, "outline: no outline rules for .md\noutline: no outline rules for .java\n");
+        let (_, _, err) = run(&["--max-lines", "1", "a.cs", "docs"]);
+        assert_eq!(err, "outline: no outline rules for .java, .md\n");
+        let (_, _, err) = run(&["--max-lines", "1", "--match", "class A", "a.cs", "docs", "source", "z.MD"]);
+        assert_eq!(err, "outline: no outline rules for .md\n");
+    }
+
+    #[test]
+    fn outline_supports_csharp_and_warns_on_unsupported_extensions() {
+        let base = std::env::temp_dir().join(format!(
+            "fastsh_outline_cs_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let repro = base.join("repro");
+        let java_only = base.join("java_only");
+        fs::create_dir_all(&repro).unwrap();
+        fs::create_dir_all(&java_only).unwrap();
+
+        fs::write(repro.join("bare.cs"), "class Bare\n{\n}\n").unwrap();
+        fs::write(
+            repro.join("public.cs"),
+            "[System.Serializable]\npublic class Attr\n{\n    public void M() {}\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            repro.join("block_ns.cs"),
+            "namespace A\n{\n    public class InNs\n    {\n        public void M() {}\n    }\n}\n",
+        )
+        .unwrap();
+        fs::write(
+            repro.join("file_ns.cs"),
+            "namespace B;\n\npublic class FileScoped\n{\n    public void M() {}\n}\n",
+        )
+        .unwrap();
+        fs::write(repro.join("doc.md"), "# Title\n\n## Section\n").unwrap();
+
+        let ctx = ExecCtx {
+            stats: Arc::new(crate::shell::ExecStats::default()),
+            root: None,
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        };
+
+        // 1. Exact issue #71 repro across explicit C# files and an unsupported `.md` file
+        let (code, out, err) = run_outline_sync(
+            &[
+                "bare.cs".into(),
+                "public.cs".into(),
+                "block_ns.cs".into(),
+                "file_ns.cs".into(),
+                "doc.md".into(),
+            ],
+            &repro,
+            &ctx,
+        );
+        assert_eq!(code, 0, "err: {err}");
+        let norm_out = out.replace("\r\n", "\n");
+        for expected in [
+            "bare.cs:1: class Bare",
+            "public.cs:2: public class Attr",
+            "block_ns.cs:1: namespace A",
+            "block_ns.cs:3:     public class InNs",
+            "file_ns.cs:1: namespace B;",
+            "file_ns.cs:3: public class FileScoped",
+        ] {
+            assert!(norm_out.contains(expected), "missing `{expected}` in:\n{norm_out}");
+        }
+        assert!(!norm_out.contains("Serializable"), "out:\n{norm_out}");
+        assert!(err.contains("outline: no outline rules for .md"), "err: {err}");
+
+        // 2. Directory walk `outline .` prints the C# declarations without stderr noise for doc.md
+        let (d_code, d_out, d_err) = run_outline_sync(&[".".into()], &repro, &ctx);
+        assert_eq!(d_code, 0, "err: {d_err}");
+        assert_eq!(d_err, "");
+        let d_norm = d_out.replace("\r\n", "\n");
+        for expected in [
+            "bare.cs:1: class Bare",
+            "public.cs:2: public class Attr",
+            "block_ns.cs:1: namespace A",
+            "block_ns.cs:3:     public class InNs",
+            "file_ns.cs:1: namespace B;",
+            "file_ns.cs:3: public class FileScoped",
+        ] {
+            assert!(d_norm.contains(expected), "missing `{expected}` in:\n{d_norm}");
+        }
+
+        // 3. C# edge cases: accepted declarations vs rejected attributes, methods, comments, deep indent
+        for positive in [
+            "public interface IFoo",
+            "    internal struct Point",
+            "public readonly ref struct SpanReader",
+            "\tpublic enum Mode",
+            "public record Person(string Name);",
+            "public sealed record class Node",
+            "public readonly record struct Vec2",
+            "public delegate void Callback(int x);",
+            "file static class LocalHelper",
+            "public partial class Window",
+            "protected internal partial interface IWidget",
+            "private new struct Hidden",
+            "namespace Foo.Bar;",
+            "        public class NestedTwice",
+        ] {
+            assert!(is_outline_line("cs", positive), "expected true for `{positive}`");
+            assert!(looks_like_code_symbol(positive));
+        }
+        for negative in [
+            "[System.Serializable]",
+            "    [SerializeField]",
+            "// public class Commented",
+            "/// <summary>",
+            "#region Methods",
+            "using System;",
+            "    public void M() {}",
+            "public namespace NotValid",
+            "public class",
+            "public class   ",
+            "public className = 1;",
+            "         public class IndentNine",
+        ] {
+            assert!(!is_outline_line("cs", negative), "expected false for `{negative}`");
+        }
+
+        // 4. Directory walk with only unsupported files warns on stderr
+        fs::write(java_only.join("App.java"), "public class App {}\n").unwrap();
+        let (j_code, j_out, j_err) = run_outline_sync(&[".".into()], &java_only, &ctx);
+        assert_eq!(j_code, 0);
+        assert!(j_out.is_empty(), "out: {j_out}");
+        assert_eq!(j_err.replace("\r\n", "\n"), "outline: no outline rules for .java\n");
+
+        // 5. Deduplicated explicit unsupported hints, extensionless target, and fallback match staying silent
+        fs::write(base.join("a.md"), "# Heading A\n").unwrap();
+        fs::write(base.join("b.md"), "# Heading B\n").unwrap();
+        fs::write(base.join("Makefile"), "all:\n\techo hi\n").unwrap();
+        fs::write(base.join("fallback.xyz"), "fn ok() {}\n").unwrap();
+        let (u_code, u_out, u_err) = run_outline_sync(
+            &[
+                "a.md".into(),
+                "b.md".into(),
+                "Makefile".into(),
+                "fallback.xyz".into(),
+            ],
+            &base,
+            &ctx,
+        );
+        assert_eq!(u_code, 0);
+        assert_eq!(u_out.replace("\r\n", "\n"), "fallback.xyz:1: fn ok() {}\n");
+        assert_eq!(
+            u_err.replace("\r\n", "\n"),
+            "outline: no outline rules for 'Makefile'\noutline: no outline rules for .md\n"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
