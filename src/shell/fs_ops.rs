@@ -1857,6 +1857,13 @@ pub(super) fn run_cp_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
         return (1, String::new(), "cp: missing file operand\n".to_string());
     }
     let dst_raw = paths.pop().unwrap();
+    if dst_raw.is_empty() {
+        return (
+            1,
+            String::new(),
+            "cp: cannot stat '': No such file or directory\n".to_string(),
+        );
+    }
     let dst = match ctx.resolve_path(cwd, &dst_raw, PathAccess::Write) {
         Ok(p) => p,
         Err(msg) => return (1, String::new(), format!("{msg}\n")),
@@ -1867,6 +1874,11 @@ pub(super) fn run_cp_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
     let mut code = 0;
     let mut err = String::new();
     for src_raw in &paths {
+        if src_raw.is_empty() {
+            err.push_str("cp: cannot stat '': No such file or directory\n");
+            code = 1;
+            continue;
+        }
         let src = match ctx.resolve_path(cwd, src_raw, PathAccess::Read) {
             Ok(p) => p,
             Err(msg) => {
@@ -2001,7 +2013,18 @@ fn copy_dir_recursive(src: &Path, dst: &Path, root: Option<&Path>) -> io::Result
         } else {
             if let Ok(out_meta) = fs::symlink_metadata(&out_path) {
                 if is_reparse_or_symlink(&out_meta) {
-                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, blocked_root_err()));
+                    if let Some(r) = root {
+                        if check_path_within_root_access(r, &out_path, PathAccess::Write).is_err() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::PermissionDenied,
+                                blocked_root_err(),
+                            ));
+                        }
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "refusing to write through destination symlink/junction",
+                    ));
                 }
             }
             fs::copy(&entry_path, &out_path)?;
@@ -2063,6 +2086,11 @@ pub(super) fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
                 continue;
             }
         };
+        if src.parent().is_none() {
+            err.push_str(&format!("mv: refusing to move root directory '{src_raw}'\n"));
+            code = 1;
+            continue;
+        }
         if let Some(ref root_dir) = ctx.root {
             if path_starts_with_ci(root_dir, &src) && path_starts_with_ci(&src, root_dir) {
                 err.push_str(&format!(

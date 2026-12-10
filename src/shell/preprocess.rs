@@ -873,6 +873,8 @@ fn validate_shell_complexity_inner(
 
     let bytes = cmd.as_bytes();
     let mut stack = vec![ShellScanFrame::new(ShellScanScope::Top)];
+    let mut pending_heredocs: std::collections::VecDeque<(Vec<u8>, bool)> =
+        std::collections::VecDeque::new();
     let mut nest_depth = base_nest;
     let mut total_bool = base_bool;
     let mut total_pipe = base_pipe;
@@ -1039,6 +1041,13 @@ fn validate_shell_complexity_inner(
             | ShellScanScope::Brace => {
                 match b {
                     b' ' | b'\t' | b'\r' => {
+                        while stack.last().is_some_and(|f| f.kind == ShellScanScope::Brace) {
+                            if let Some(popped) = stack.pop() {
+                                nest_depth = nest_depth.saturating_sub(1);
+                                total_bool = total_bool.saturating_sub(popped.bool_chain);
+                                total_pipe = total_pipe.saturating_sub(popped.pipe_chain);
+                            }
+                        }
                         if let Some(f) = stack.last_mut() {
                             f.in_word = false;
                         }
@@ -1058,6 +1067,31 @@ fn validate_shell_complexity_inner(
                             f.in_word = false;
                         }
                         i += 1;
+                        if b == b'\n' && !pending_heredocs.is_empty() {
+                            while let Some((delim, strip_tabs)) = pending_heredocs.pop_front() {
+                                while i < bytes.len() {
+                                    let line_start = i;
+                                    while i < bytes.len() && bytes[i] != b'\n' {
+                                        i += 1;
+                                    }
+                                    let mut line = &bytes[line_start..i];
+                                    if line.ends_with(b"\r") {
+                                        line = &line[..line.len() - 1];
+                                    }
+                                    if strip_tabs {
+                                        while line.starts_with(b"\t") {
+                                            line = &line[1..];
+                                        }
+                                    }
+                                    if i < bytes.len() && bytes[i] == b'\n' {
+                                        i += 1;
+                                    }
+                                    if line == delim.as_slice() {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                     }
                     b'&' => {
                         if bytes.get(i + 1) == Some(&b'&') {
@@ -1113,7 +1147,64 @@ fn validate_shell_complexity_inner(
                             f.in_word = false;
                         }
                         let two = bytes.get(i..i + 2);
-                        if matches!(
+                        if two == Some(b"<<") && bytes.get(i + 2) != Some(&b'<') {
+                            let mut j = i + 2;
+                            let strip_tabs = if bytes.get(j) == Some(&b'-') {
+                                j += 1;
+                                true
+                            } else {
+                                false
+                            };
+                            while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+                                j += 1;
+                            }
+                            let mut delim = Vec::new();
+                            while j < bytes.len()
+                                && !matches!(
+                                    bytes[j],
+                                    b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>'
+                                )
+                            {
+                                match bytes[j] {
+                                    b'\'' => {
+                                        j += 1;
+                                        while j < bytes.len() && bytes[j] != b'\'' {
+                                            delim.push(bytes[j]);
+                                            j += 1;
+                                        }
+                                        if j < bytes.len() {
+                                            j += 1;
+                                        }
+                                    }
+                                    b'"' => {
+                                        j += 1;
+                                        while j < bytes.len() && bytes[j] != b'"' {
+                                            if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                                                j += 1;
+                                            }
+                                            delim.push(bytes[j]);
+                                            j += 1;
+                                        }
+                                        if j < bytes.len() {
+                                            j += 1;
+                                        }
+                                    }
+                                    b'\\' if j + 1 < bytes.len() => {
+                                        j += 1;
+                                        delim.push(bytes[j]);
+                                        j += 1;
+                                    }
+                                    ch => {
+                                        delim.push(ch);
+                                        j += 1;
+                                    }
+                                }
+                            }
+                            if !delim.is_empty() {
+                                pending_heredocs.push_back((delim, strip_tabs));
+                            }
+                            i = j;
+                        } else if matches!(
                             two,
                             Some(b">>" | b">|" | b">&" | b"<<" | b"<&")
                         ) {

@@ -4228,4 +4228,60 @@ mod tests {
         assert_eq!(arith_ops.exit_code, 0, "stderr={}", arith_ops.stderr);
         assert_eq!(arith_ops.stdout.trim(), "1");
     }
+
+    #[tokio::test]
+    async fn mv_refuses_root_cp_rejects_empty_and_complexity_scanner_skips_heredocs_and_word_braces() {
+        let base = std::env::temp_dir().join(format!("fastsh_mv_cp_scan_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("a.txt"), "hello\n").unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+
+        // 1. `mv` refuses root directory targets just like `rm`
+        let r_mv_root = run_command("mv / dst_dir", Some(&cwd), None).await.unwrap();
+        assert_ne!(r_mv_root.exit_code, 0);
+        assert!(
+            r_mv_root.stderr.contains("refusing to move root directory"),
+            "stderr={}",
+            r_mv_root.stderr
+        );
+
+        // 2. `cp` rejects empty source or destination instead of silently resolving "" to cwd
+        let r_cp_empty_dst = run_command("cp a.txt ''", Some(&cwd), None).await.unwrap();
+        assert_ne!(r_cp_empty_dst.exit_code, 0);
+        assert!(
+            r_cp_empty_dst.stderr.contains("cannot stat ''"),
+            "stderr={}",
+            r_cp_empty_dst.stderr
+        );
+        let r_cp_empty_src = run_command("cp '' b.txt", Some(&cwd), None).await.unwrap();
+        assert_ne!(r_cp_empty_src.exit_code, 0);
+        assert!(
+            r_cp_empty_src.stderr.contains("cannot stat ''"),
+            "stderr={}",
+            r_cp_empty_src.stderr
+        );
+
+        // 3. `validate_shell_complexity` ignores heredoc bodies with many `|` / `&&` / `{`
+        let md_table = "| col1 | col2 | col3 |\n".repeat(40);
+        let heredoc_cmd = format!("cat <<'EOF'\n{md_table}EOF\n");
+        preprocess::validate_shell_complexity(&heredoc_cmd)
+            .expect("heredoc body with many pipes must not trigger pipe limit");
+
+        let strip_tab_heredoc = format!("cat <<-EOF\n{}\tEOF\n", "a && b\n".repeat(80));
+        preprocess::validate_shell_complexity(&strip_tab_heredoc)
+            .expect("<<-EOF heredoc body with many && must not trigger bool limit");
+
+        // 4. Unquoted `{` in ordinary words (e.g. `rg a{1,3}` / `echo {}`) does not inflate nest_depth
+        let many_word_braces = format!("echo {}", vec!["a{1,2}"; 40].join(" "));
+        preprocess::validate_shell_complexity(&many_word_braces)
+            .expect("mid-word braces must not trigger nesting limit");
+        let many_empty_braces = format!("echo {}", vec!["{}"; 40].join(" "));
+        preprocess::validate_shell_complexity(&many_empty_braces)
+            .expect("standalone {} arguments must not trigger nesting limit");
+        let r_braces = run_command(&many_empty_braces, Some(&cwd), None).await.unwrap();
+        assert_eq!(r_braces.exit_code, 0, "stderr={}", r_braces.stderr);
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }
