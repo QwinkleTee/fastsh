@@ -661,6 +661,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rg_heading_max_columns_and_glob_warms_tree_cache() {
+        let base = std::env::temp_dir().join(format!("fastsh_rg_heading_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("a.txt"), "needle αβγδ rest\n").unwrap();
+        fs::write(base.join("b.txt"), "needle x\n").unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+
+        let headed = run_command(
+            "rg --heading --max-columns 8 -g '*.txt' needle .",
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(headed.exit_code, 0, "stderr: {}", headed.stderr);
+        assert_eq!(headed.stdout, "a.txt\n1:needle …\nb.txt\n1:needle x\n");
+        assert!(workspace_cache::global()
+            .get_tree(&base, false, false, None)
+            .is_some());
+
+        let default = run_command("rg needle a.txt b.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(default.exit_code, 0, "stderr: {}", default.stderr);
+        assert_eq!(
+            default.stdout,
+            "a.txt:1:needle αβγδ rest\nb.txt:1:needle x\n"
+        );
+
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
     async fn rg_and_fd_case_mode_flags_last_flag_wins() {
         for flag in ["--case-sensitive", "-s"] {
             let cmd = format!("echo Needle | rg -i {flag} '^needle$'");
@@ -2097,6 +2132,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cat_cache_max_lines_and_compact_numbers() {
+        let base = std::env::temp_dir().join(format!("fastsh_cat_cache_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let file = base.join("sample.txt");
+        fs::write(&file, "alpha\n\nbeta\ngamma\n").unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+
+        let plain = run_command("cat sample.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(plain.exit_code, 0, "stderr: {}", plain.stderr);
+        assert_eq!(plain.stdout, "alpha\n\nbeta\ngamma\n");
+        assert!(!plain.used_external);
+        assert!(workspace_cache::global().get_cached_bytes(&file).is_some());
+
+        let limited = run_command("cat --max-lines 2 sample.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(limited.exit_code, 0, "stderr: {}", limited.stderr);
+        assert_eq!(limited.stdout, "alpha\n\n");
+
+        let numbered = run_command("cat -n sample.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(numbered.exit_code, 0, "stderr: {}", numbered.stderr);
+        assert_eq!(
+            numbered.stdout,
+            "     1\talpha\n     2\t\n     3\tbeta\n     4\tgamma\n"
+        );
+
+        let compact = run_command(
+            "cat -n --compact-nums --max-lines 2 sample.txt",
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(compact.exit_code, 0, "stderr: {}", compact.stderr);
+        assert_eq!(compact.stdout, "1\talpha\n2\t\n");
+
+        let zero = run_command("cat --max-lines 0 sample.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(zero.exit_code, 0, "stderr: {}", zero.stderr);
+        assert!(zero.stdout.is_empty());
+
+        let missing = run_command("cat --max-lines 0 missing.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(missing.exit_code, 1);
+        assert!(missing.stderr.contains("missing.txt"));
+
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
     async fn env_preserves_piped_stdin_and_dispatches_all_builtins_in_process() {
         let base = std::env::temp_dir().join(format!("fastsh_env_pipe_dispatch_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
@@ -2324,6 +2417,61 @@ mod tests {
                 assert!(warm_l.stdout.contains("link_app.ts"), "warm: {}", warm_l.stdout);
             }
         }
+
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn tail_cached_slices_and_max_columns_are_utf8_safe() {
+        let base = std::env::temp_dir().join(format!("fastsh_tail_cache_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let cached_file = base.join("cached.log");
+        let cold_file = base.join("cold.log");
+        let content = "1234567éx\nsecondline\nfinal";
+        fs::write(&cached_file, content).unwrap();
+        fs::write(&cold_file, content).unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+
+        let warm = run_command("cat cached.log", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(warm.exit_code, 0, "stderr: {}", warm.stderr);
+        assert_eq!(warm.stdout, content);
+        assert!(workspace_cache::global()
+            .get_cached_bytes(&cached_file)
+            .is_some());
+
+        let last_lines = run_command("tail -n 2 cached.log", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(last_lines.exit_code, 0, "stderr: {}", last_lines.stderr);
+        assert_eq!(last_lines.stdout, "secondline\nfinal");
+
+        let from_line = run_command("tail -n +2 cached.log", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(from_line.exit_code, 0, "stderr: {}", from_line.stderr);
+        assert_eq!(from_line.stdout, "secondline\nfinal");
+
+        let last_bytes = run_command("tail -c 3 cached.log", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(last_bytes.exit_code, 0, "stderr: {}", last_bytes.stderr);
+        assert_eq!(last_bytes.stdout, "nal");
+
+        let cached_columns = run_command("tail -n 3 --max-cols 8 cached.log", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(cached_columns.exit_code, 0, "stderr: {}", cached_columns.stderr);
+        assert_eq!(cached_columns.stdout, "1234567…\nsecondl…\nfinal");
+
+        let disk_columns = run_command("tail --max-cols 8 cold.log", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(disk_columns.exit_code, 0, "stderr: {}", disk_columns.stderr);
+        assert_eq!(disk_columns.stdout, "1234567…\nsecondl…\nfinal");
 
         workspace_cache::global().unwatch_root(&base);
         let _ = fs::remove_dir_all(&base);
@@ -2976,6 +3124,69 @@ mod tests {
             r_wc_single.stdout.trim().starts_with("12 "),
             "{}",
             r_wc_single.stdout
+        );
+
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn fd_limit_grouped_filters_preserve_default_output() {
+        let base = std::env::temp_dir().join(format!("fastsh_fd_grouped_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("src/sub")).unwrap();
+        fs::create_dir_all(base.join("tests")).unwrap();
+        fs::write(base.join("src/a.rs"), "").unwrap();
+        fs::write(base.join("src/b.rs"), "").unwrap();
+        fs::write(base.join("src/sub/m.rs"), "").unwrap();
+        fs::write(base.join("src/z.rs"), "").unwrap();
+        fs::write(base.join("tests/c.rs"), "").unwrap();
+        fs::write(base.join("xyz.rs"), "").unwrap();
+        fs::write(base.join("src/not_rs.txt"), "").unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+
+        let grouped = run_command(
+            "fd -t f -e rs --limit 1 --grouped '^(a|b|c)'",
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(grouped.exit_code, 0, "stderr: {}", grouped.stderr);
+        assert_eq!(grouped.stdout, "src/: a.rs\n... (+2 more)\n");
+
+        let grouped_interleaved = run_command("fd -t f -e rs --grouped", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(grouped_interleaved.exit_code, 0, "stderr: {}", grouped_interleaved.stderr);
+        assert_eq!(
+            grouped_interleaved.stdout,
+            "./: xyz.rs\nsrc/: a.rs, b.rs, z.rs\nsrc/sub/: m.rs\ntests/: c.rs\n"
+        );
+
+        let compact = run_command(
+            "fd -t f -e rs --limit 1 --compact '^(a|b|c)'",
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(compact.exit_code, 0, "stderr: {}", compact.stderr);
+        assert_eq!(compact.stdout, grouped.stdout);
+
+        let default = run_command("fd -t f -e rs '^(a|b|c)'", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(default.exit_code, 0, "stderr: {}", default.stderr);
+        assert_eq!(default.stdout, "src/a.rs\nsrc/b.rs\ntests/c.rs\n");
+
+        let globbed = run_command("fd --glob '*.rs'", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(globbed.exit_code, 0, "stderr: {}", globbed.stderr);
+        assert_eq!(
+            globbed.stdout,
+            "src/a.rs\nsrc/b.rs\nsrc/sub/m.rs\nsrc/z.rs\ntests/c.rs\nxyz.rs\n"
         );
 
         workspace_cache::global().unwatch_root(&base);
