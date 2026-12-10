@@ -54,3 +54,4 @@ cargo build --release --locked
 3. **Invalidate `workspace_cache::global()`** on every file-mutating built-in.
 4. **Never exceed UTF-8 `max_output_bytes`** or split mid-character / leave unclosed code fences.
 5. **Stay dependency-lean & Windows-native:** Use `windows-sys`, Windows SChannel TLS (no OpenSSL/Perl/C toolchains), and zero PII/personal paths/unreleased model names in tests or docs.
+6. **Never block the `LocalSet` thread in built-ins:** Built-in commands must never perform synchronous pipe I/O (`stdout`/`stderr`/`stdin`) or filesystem/PATH I/O directly on the single-threaded `LocalSet` executor; route pipe writes through `write_pipes_async` or offload execution + I/O into `tokio::task::spawn_blocking`.

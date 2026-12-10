@@ -13,7 +13,7 @@ use std::sync::Arc;
 pub use batch::{run_batch, run_batch_with_opts_cancel, run_batch_with_root};
 #[allow(unused_imports)]
 pub use batch::run_batch_with_opts;
-pub(crate) use exec::{dispatch_subcommand, lookup_env_ci};
+pub(crate) use exec::{dispatch_subcommand, lookup_env_ci, write_pipes_async};
 #[allow(unused_imports)]
 pub use exec::run_command_with_root;
 pub use exec::{is_builtin_name, run_cli_command_with_root, run_command, run_command_with_root_cancel};
@@ -4693,5 +4693,196 @@ mod tests {
             .unwrap();
         assert_eq!(r_dbl_bs.exit_code, 0, "stderr={}", r_dbl_bs.stderr);
         assert!(r_dbl_bs.stdout.ends_with("hi"), "stdout={:?}", r_dbl_bs.stdout);
+    }
+
+    #[tokio::test]
+    async fn echo_and_printf_large_pipe_do_not_deadlock_issue86() {
+        let payload = "a".repeat(65_536);
+        let chunk = "a".repeat(3_000);
+        let cases = [
+            (format!("echo {payload} | wc -c"), "65537"),
+            (format!("printf '%s' {payload} | wc -c"), "65536"),
+            (format!("(echo {chunk}; echo {chunk}) | wc -c"), "6002"),
+        ];
+        for (cmd, expected) in cases {
+            let t0 = Instant::now();
+            let res = run_command(&cmd, None, Some(3_000)).await.unwrap();
+            let elapsed = t0.elapsed();
+            assert_eq!(res.exit_code, 0, "stderr={}", res.stderr);
+            assert_eq!(res.stdout.trim(), expected);
+            assert!(
+                elapsed < Duration::from_millis(2_500),
+                "expected fast completion for {expected}, took {elapsed:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn printenv_param_rm_export_and_cd_pipe_do_not_deadlock_and_preserve_state() {
+        let mut extra_env = std::collections::HashMap::new();
+        extra_env.insert(
+            std::ffi::OsString::from("FASTSH_BIG_86"),
+            std::ffi::OsString::from("x".repeat(65_536)),
+        );
+        extra_env.insert(
+            std::ffi::OsString::from("FASTSH_EXTRA_86"),
+            std::ffi::OsString::from("y".repeat(8_192)),
+        );
+
+        let t0 = Instant::now();
+        let r_printenv = exec::run_command_with_root_env_and_files_cancel(
+            "printenv | wc -c",
+            None,
+            Some(3_000),
+            None,
+            Some(&extra_env),
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_printenv.exit_code, 0, "stderr={}", r_printenv.stderr);
+        let count: usize = r_printenv.stdout.trim().parse().unwrap();
+        assert!(count >= 65_536 + 8_192, "unexpected printenv count={count}");
+        assert!(t0.elapsed() < Duration::from_millis(2_500));
+
+        let t1 = Instant::now();
+        let r_param = exec::run_command_with_root_env_and_files_cancel(
+            "printf '%s' \"${FASTSH_BIG_86:-fallback}\" | wc -c",
+            None,
+            Some(3_000),
+            None,
+            Some(&extra_env),
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_param.exit_code, 0, "stderr={}", r_param.stderr);
+        assert_eq!(r_param.stdout.trim(), "65536");
+        assert!(t1.elapsed() < Duration::from_millis(2_500));
+
+        let dir = std::env::temp_dir().join(format!("fastsh_issue86_pipe_{}", std::process::id()));
+        let sub = dir.join("sub");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&sub).unwrap();
+        let dir_s = dir.to_string_lossy().to_string();
+
+        let missing: String = (1..=2000)
+            .map(|i| format!("missing_{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let rm_cmd = format!("rm {missing} 2>&1 | wc -l");
+        let t2 = Instant::now();
+        let r_rm = run_command(&rm_cmd, Some(&dir_s), Some(3_000)).await.unwrap();
+        assert_eq!(r_rm.exit_code, 0, "stderr={}", r_rm.stderr);
+        assert_eq!(r_rm.stdout.trim(), "2000");
+        assert!(t2.elapsed() < Duration::from_millis(2_500));
+
+        let exports: String = (1..=50)
+            .map(|i| format!("export V{i}=x"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        let export_cmd = format!("{exports}; printf '%s' \"$V50\"");
+        let r_exp = run_command(&export_cmd, Some(&dir_s), Some(3_000))
+            .await
+            .unwrap();
+        assert_eq!(r_exp.exit_code, 0, "stderr={}", r_exp.stderr);
+        assert_eq!(r_exp.stdout, "x");
+
+        let r_cd = run_command("cd sub && pwd", Some(&dir_s), Some(3_000))
+            .await
+            .unwrap();
+        assert_eq!(r_cd.exit_code, 0, "stderr={}", r_cd.stderr);
+        assert!(r_cd.stdout.trim().to_ascii_lowercase().ends_with("sub"), "stdout={}", r_cd.stdout);
+
+        let r_cd_dash = run_command("cd sub && cd - | wc -c", Some(&dir_s), Some(3_000))
+            .await
+            .unwrap();
+        assert_eq!(r_cd_dash.exit_code, 0, "stderr={}", r_cd_dash.stderr);
+        let cd_bytes: usize = r_cd_dash.stdout.trim().parse().unwrap();
+        let expected_cd_len = canonicalize_clean(&dir)
+            .unwrap_or_else(|_| dir.clone())
+            .to_string_lossy()
+            .len()
+            + 1;
+        assert_eq!(cd_bytes, expected_cd_len, "unexpected cd - byte count");
+
+        let pwd_seq = format!("({}) | wc -l", vec!["pwd"; 200].join("; "));
+        let t_pwd = Instant::now();
+        let r_pwd_seq = run_command(&pwd_seq, Some(&dir_s), Some(3_000))
+            .await
+            .unwrap();
+        assert_eq!(r_pwd_seq.exit_code, 0, "stderr={}", r_pwd_seq.stderr);
+        assert_eq!(r_pwd_seq.stdout.trim(), "200");
+        assert!(t_pwd.elapsed() < Duration::from_millis(2_500));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn outer_watchdog_breaks_wedged_localset_on_timeout_and_cancel() {
+        let gate_to = exec::install_test_localset_block_gate();
+        let t0 = Instant::now();
+        let r_to = run_command("__fastsh_block_localset; echo after", None, Some(500))
+            .await
+            .unwrap();
+        let elapsed_to = t0.elapsed();
+        exec::release_test_localset_block_gate(&gate_to);
+        assert_eq!(r_to.exit_code, 124, "stderr={}", r_to.stderr);
+        assert!(r_to.timed_out);
+        assert!(r_to.stderr.contains("watchdog fired"), "stderr={}", r_to.stderr);
+        assert!(
+            r_to.hint
+                .as_deref()
+                .is_some_and(|h| h.contains("stalled an internal worker thread")),
+            "hint={:?}",
+            r_to.hint
+        );
+        assert!(
+            elapsed_to < Duration::from_millis(2_300),
+            "timeout watchdog took {elapsed_to:?}"
+        );
+
+        let gate_cancel = exec::install_test_localset_block_gate();
+        let cancel = CancelHandle::new();
+        let cancel_trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            cancel_trigger.cancel();
+        });
+        let t1 = Instant::now();
+        let r_cancel = run_command_with_root_cancel(
+            "__fastsh_block_localset; echo after",
+            None,
+            None,
+            None,
+            Some(cancel),
+        )
+        .await
+        .unwrap();
+        let elapsed_cancel = t1.elapsed();
+        exec::release_test_localset_block_gate(&gate_cancel);
+        // Allow the released `LocalSet` task to unwind before test runtime shutdown.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(r_cancel.exit_code, 124, "stderr={}", r_cancel.stderr);
+        assert!(!r_cancel.timed_out);
+        assert!(
+            r_cancel.stderr.contains("watchdog fired"),
+            "stderr={}",
+            r_cancel.stderr
+        );
+        assert!(
+            r_cancel
+                .hint
+                .as_deref()
+                .is_some_and(|h| h.contains("stalled an internal worker thread")),
+            "hint={:?}",
+            r_cancel.hint
+        );
+        assert!(
+            elapsed_cancel < Duration::from_millis(2_000),
+            "cancel watchdog took {elapsed_cancel:?}"
+        );
     }
 }
