@@ -1546,6 +1546,24 @@ fn expand_unquoted_glob(
     }
 }
 
+tokio::task_local! {
+    // Exit status of the last command substitution evaluated inside a
+    // with_sub_status scope. Bash gives an assignment-only command
+    // (`x=$(false)`) the status of its last substitution.
+    static LAST_SUB_STATUS: std::cell::Cell<Option<i32>>;
+}
+
+/// Runs `fut` and returns its output with the exit status of the last
+/// command substitution it evaluated, if any.
+async fn with_sub_status<F: std::future::Future>(fut: F) -> (F::Output, Option<i32>) {
+    LAST_SUB_STATUS
+        .scope(std::cell::Cell::new(None), async move {
+            let out = fut.await;
+            (out, LAST_SUB_STATUS.with(|s| s.get()))
+        })
+        .await
+}
+
 fn execute_sub_raw<'a>(
     sub: SequentialList,
     state: &'a ShellState,
@@ -1564,7 +1582,10 @@ fn execute_sub_raw<'a>(
             let _ = stdout_r.pipe_to(&mut buf);
             buf
         });
-        let _ = execute_with_pipes(list, state.with_child_signal(), stdin, stdout_w, stderr).await;
+        let code = execute_with_pipes(list, state.with_child_signal(), stdin, stdout_w, stderr).await;
+        // Outside a with_sub_status scope (any command that isn't a bare
+        // assignment) there is nothing to record.
+        let _ = LAST_SUB_STATUS.try_with(|s| s.set(Some(code)));
         let data = trim_trailing_cmd_newlines(out_handle.await.unwrap_or_default());
         Ok(bytes_to_os_string(data))
     })
@@ -2289,7 +2310,7 @@ impl ShellCommand for SetVarCommand {
         Box::pin(async move {
             let mut eval_state = context.state.clone();
             let mut changes = Vec::new();
-            let vals = match eval_word_parts_bash(
+            let (evaluated, sub_status) = with_sub_status(eval_word_parts_bash(
                 env_var.value.into_parts(),
                 true,
                 true,
@@ -2299,9 +2320,9 @@ impl ShellCommand for SetVarCommand {
                 context.stderr.clone(),
                 &table,
                 0,
-            )
-            .await
-            {
+            ))
+            .await;
+            let vals = match evaluated {
                 Ok(v) => v,
                 Err(msg) => {
                     let _ = context.stderr.write_line(&msg);
@@ -2310,7 +2331,7 @@ impl ShellCommand for SetVarCommand {
             };
             let val = vals.into_iter().next().unwrap_or_default();
             changes.push(EnvChange::SetShellVar(canon_var_name(&env_var.name), val));
-            ExecuteResult::Continue(0, changes, Vec::new())
+            ExecuteResult::Continue(sub_status.unwrap_or(0), changes, Vec::new())
         })
     }
 }

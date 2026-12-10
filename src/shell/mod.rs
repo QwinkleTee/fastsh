@@ -3833,6 +3833,37 @@ mod tests {
         assert_eq!(r_arith7.exit_code, 0, "stderr={}", r_arith7.stderr);
         assert_eq!(r_arith7.stdout.trim(), "8");
 
+        // A bare assignment takes the status of its last command substitution (#83).
+        let r_sub_false = run_command("x=$(false) && echo yes || echo no", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_sub_false.stdout.trim(), "no", "stderr={}", r_sub_false.stderr);
+
+        let r_sub_exit3 = run_command("x=$(exit 3); echo $?", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_sub_exit3.stdout.trim(), "3", "stderr={}", r_sub_exit3.stderr);
+
+        let r_sub_true = run_command("x=$(true) && echo yes", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_sub_true.stdout.trim(), "yes", "stderr={}", r_sub_true.stderr);
+
+        let r_sub_value = run_command("x=$(echo hi; exit 2); echo \"$x $?\"", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_sub_value.stdout.trim(), "hi 2", "stderr={}", r_sub_value.stderr);
+
+        let r_plain_assign = run_command("false; x=1; echo $?", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_plain_assign.stdout.trim(), "0", "stderr={}", r_plain_assign.stderr);
+
+        let r_echo_sub = run_command("echo $(false); echo $?", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_echo_sub.stdout.trim(), "0", "stderr={}", r_echo_sub.stderr);
+
         // Lowercase var inside $(...) including nested $(...) while still rejecting PATH collision
         let r_sub = run_command("x=$(val=42; echo $val); echo $x", Some(&cwd), None)
             .await
