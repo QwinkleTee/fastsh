@@ -4694,4 +4694,99 @@ mod tests {
         assert_eq!(r_dbl_bs.exit_code, 0, "stderr={}", r_dbl_bs.stderr);
         assert!(r_dbl_bs.stdout.ends_with("hi"), "stdout={:?}", r_dbl_bs.stdout);
     }
+
+    #[tokio::test]
+    async fn fd_supports_max_results_and_dash_one() {
+        let dir = std::env::temp_dir().join(format!("fastsh_fd_max_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+            std::fs::write(dir.join(name), name).unwrap();
+        }
+        let cwd = dir.to_string_lossy().to_string();
+
+        let r2 = run_command("fd -e txt --max-results 2 .", Some(&cwd), Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(r2.exit_code, 0, "stderr={}", r2.stderr);
+        let lines2: Vec<&str> = r2.stdout.lines().collect();
+        assert_eq!(lines2, vec!["a.txt", "b.txt"]);
+
+        let r1 = run_command("fd -e txt -1 .", Some(&cwd), Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(r1.exit_code, 0, "stderr={}", r1.stderr);
+        assert_eq!(r1.stdout.lines().collect::<Vec<_>>(), vec!["a.txt"]);
+
+        // Last flag wins between `--max-results` and `-1`.
+        let r_override_1 =
+            run_command("fd -e txt --max-results 3 -1 .", Some(&cwd), Some(5_000))
+                .await
+                .unwrap();
+        assert_eq!(r_override_1.exit_code, 0, "stderr={}", r_override_1.stderr);
+        assert_eq!(r_override_1.stdout.lines().collect::<Vec<_>>(), vec!["a.txt"]);
+
+        let r_override_3 =
+            run_command("fd -e txt -1 --max-results 3 .", Some(&cwd), Some(5_000))
+                .await
+                .unwrap();
+        assert_eq!(r_override_3.exit_code, 0, "stderr={}", r_override_3.stderr);
+        assert_eq!(
+            r_override_3.stdout.lines().collect::<Vec<_>>(),
+            vec!["a.txt", "b.txt", "c.txt"]
+        );
+
+        let r_zero = run_command("fd --max-results 0 .", Some(&cwd), Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(r_zero.exit_code, 2, "zero must be rejected");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn actionable_hints_for_shell_loops_positional_params_and_powershell_cmdlets() {
+        let loop_err = run_command("for d in a b; do echo $d; done", None, Some(5_000))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(loop_err.contains("shell parse error:"), "{loop_err}");
+        assert!(loop_err.contains("run_batch"), "{loop_err}");
+
+        let while_err = run_command("while true; do echo x; done", None, Some(5_000))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(while_err.contains("shell parse error:"), "{while_err}");
+        assert!(while_err.contains("run_batch"), "{while_err}");
+
+        let pos_err = run_command("echo ${2:-15}", None, Some(5_000))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(pos_err.contains("shell parse error:"), "{pos_err}");
+        assert!(pos_err.contains("positional parameters"), "{pos_err}");
+
+        let ps = run_command("Get-ChildItem .", None, Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(ps.exit_code, 127);
+        assert!(ps.stderr.contains("command not found"), "{}", ps.stderr);
+        assert!(ps.stderr.contains("PowerShell cmdlet"), "{}", ps.stderr);
+
+        let plain_missing = run_command("fastsh-nonexistent-tool-xyz", None, Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(plain_missing.exit_code, 127);
+        assert!(
+            plain_missing.stderr.contains("command not found"),
+            "{}",
+            plain_missing.stderr
+        );
+        assert!(
+            !plain_missing.stderr.contains("PowerShell cmdlet"),
+            "ordinary missing command must not emit PowerShell hint: {}",
+            plain_missing.stderr
+        );
+    }
 }

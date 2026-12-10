@@ -2373,6 +2373,11 @@ pub(super) fn parse_param_spec(body: &str) -> Result<ParamSpec<'_>, String> {
     } else {
         let bytes = body.as_bytes();
         if !bytes[0].is_ascii_alphabetic() && bytes[0] != b'_' {
+            if bytes[0].is_ascii_digit() {
+                return Err(format!(
+                    "shell parse error: unsupported parameter expansion `${{{body}}}` (positional parameters and shell functions are not supported; use named variables, `run_batch`, or fall back to the native shell)"
+                ));
+            }
             return Err(format!(
                 "shell parse error: unsupported parameter expansion `${{{body}}}`"
             ));

@@ -3817,6 +3817,17 @@ impl ShellCommand for ExternalWinCommand {
 // ============================================================================
 
 /// Runs a single command string in `deno_task_shell` with embedded multi-threaded built-ins.
+fn format_shell_parse_error(err: impl std::fmt::Display) -> String {
+    let raw = err.to_string();
+    if raw.contains("Unsupported reserved word") {
+        format!(
+            "shell parse error: {raw}\nHint: fastsh uses a subset POSIX parser (no `for`/`while`/`until`/`case` loops or shell functions); fan out multi-target checks with `run_batch` (`cmds`) or fall back to the native shell."
+        )
+    } else {
+        format!("shell parse error: {raw}")
+    }
+}
+
 pub async fn run_command(
     cmd: &str,
     cwd: Option<&str>,
@@ -4510,7 +4521,7 @@ async fn run_command_with_root_env_and_files_cancel_opts(
     let arith_cmd =
         preprocess_arithmetic(&param_cmd).map_err(anyhow::Error::msg)?;
     let mut list =
-        parser::parse(&arith_cmd).map_err(|e| anyhow::anyhow!("shell parse error: {e}"))?;
+        parser::parse(&arith_cmd).map_err(|e| anyhow::Error::msg(format_shell_parse_error(e)))?;
 
     let mut ast_info = AstWalkInfo::default();
     if let Some(extra) = extra_env {

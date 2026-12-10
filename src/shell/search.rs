@@ -2221,6 +2221,8 @@ pub(super) const FD_FLAGS: &[FlagSpec] = &[
     FlagSpec::str("extension", Some('e'), Some("extension")),
     FlagSpec::str("type", Some('t'), Some("type")),
     FlagSpec::usize_range("max_depth", Some('d'), Some("max-depth"), 0, usize::MAX),
+    FlagSpec::usize_range("max_results", None, Some("max-results"), 1, usize::MAX),
+    FlagSpec::flag("max_one", Some('1'), None),
     FlagSpec::str("exclude", Some('E'), Some("exclude")),
 ];
 
@@ -2278,6 +2280,11 @@ pub(super) fn run_fd_sync(
     let absolute_path = parsed.has("absolute_path");
     let null_sep = parsed.has("print0");
     let max_depth = parsed.last_usize("max_depth");
+    let max_results = match parsed.last_of(&["max_results", "max_one"]) {
+        Some("max_results") => parsed.last_usize("max_results"),
+        Some("max_one") => Some(1),
+        _ => None,
+    };
     let exts: Vec<String> = parsed
         .strs("extension")
         .into_iter()
@@ -2422,6 +2429,9 @@ pub(super) fn run_fd_sync(
 
     emit_skipped_hint(&ctx.stats, outcome.skipped_ignored, "-HI");
     list.sort();
+    if let Some(limit) = max_results {
+        list.truncate(limit);
+    }
     let mut out = if null_sep {
         list.join("\0")
     } else {

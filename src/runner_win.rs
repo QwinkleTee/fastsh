@@ -370,6 +370,78 @@ fn resolve_candidate_in_dir(candidate: &Path, exts: &[String]) -> Option<PathBuf
     }
 }
 
+/// Curated list of common Windows PowerShell cmdlets that agents occasionally emit into POSIX
+/// `fastsh` commands, used strictly to append an actionable hint on `command not found`.
+const COMMON_POWERSHELL_CMDLETS: &[&str] = &[
+    "get-childitem",
+    "get-content",
+    "get-item",
+    "get-itemproperty",
+    "get-location",
+    "get-process",
+    "get-service",
+    "get-ciminstance",
+    "get-wmiobject",
+    "get-filehash",
+    "get-command",
+    "get-help",
+    "get-date",
+    "get-member",
+    "select-object",
+    "select-string",
+    "where-object",
+    "foreach-object",
+    "measure-object",
+    "sort-object",
+    "group-object",
+    "compare-object",
+    "format-table",
+    "format-list",
+    "out-string",
+    "out-file",
+    "out-null",
+    "write-host",
+    "write-output",
+    "set-location",
+    "set-content",
+    "add-content",
+    "clear-content",
+    "new-item",
+    "remove-item",
+    "copy-item",
+    "move-item",
+    "rename-item",
+    "test-path",
+    "resolve-path",
+    "join-path",
+    "split-path",
+    "invoke-webrequest",
+    "invoke-restmethod",
+    "invoke-expression",
+    "start-process",
+    "stop-process",
+    "convertto-json",
+    "convertfrom-json",
+    "export-csv",
+    "import-csv",
+];
+
+fn is_common_powershell_cmdlet(raw: &str) -> bool {
+    COMMON_POWERSHELL_CMDLETS
+        .iter()
+        .any(|cmdlet| raw.eq_ignore_ascii_case(cmdlet))
+}
+
+fn format_command_not_found(raw: &str) -> String {
+    if is_common_powershell_cmdlet(raw) {
+        format!(
+            "{raw}: command not found (PowerShell cmdlet — fastsh executes POSIX commands like ls, fd, rg, cat, jq; use POSIX built-ins or fall back to pwsh)"
+        )
+    } else {
+        format!("{raw}: command not found")
+    }
+}
+
 /// Resolves an external executable name (respecting `PATH`, `PATHEXT`, and `cwd`) with caching.
 pub fn resolve_executable(
     cmd_name: &OsStr,
@@ -477,7 +549,7 @@ pub fn resolve_executable(
         }
     }
 
-    let resolved = found.ok_or_else(|| format!("{}: command not found", raw))?;
+    let resolved = found.ok_or_else(|| format_command_not_found(&raw))?;
 
     {
         let mut guard = cache.write();
