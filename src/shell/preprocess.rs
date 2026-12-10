@@ -55,6 +55,7 @@ enum CmdRole {
     Sed { need_script: bool, next_arg: SedNextArg, end_of_opts: bool, after_bare_i: bool },
     Awk { need_prog: bool, next_arg: AwkNextArg, end_of_opts: bool },
     Grep { need_pat: bool, next_arg: GrepNextArg, end_of_opts: bool },
+    LiteralArgs,
     Other,
 }
 
@@ -175,6 +176,7 @@ fn should_suppress_msys_path(state: &LexState, word_preview: Option<&str>) -> bo
                 need_pat && (end_of_opts || !is_opt)
             }
         }
+        CmdRole::LiteralArgs => true,
         _ => false,
     }
 }
@@ -225,6 +227,7 @@ fn advance_lex_state(state: &mut LexState, raw_word: &str) {
                     next_arg: GrepNextArg::None,
                     end_of_opts: false,
                 },
+                "echo" | "printf" => CmdRole::LiteralArgs,
                 _ => CmdRole::Other,
             };
         }
@@ -410,7 +413,7 @@ fn advance_lex_state(state: &mut LexState, raw_word: &str) {
             }
             *need_pat = false;
         }
-        CmdRole::Other => {}
+        CmdRole::LiteralArgs | CmdRole::Other => {}
     }
 }
 
@@ -681,6 +684,7 @@ pub fn preprocess_command(cmd: &str) -> String {
                         && i + 2 < bytes.len()
                         && bytes[i + 1].is_ascii_alphabetic()
                         && bytes[i + 2] == b'/'
+                        && (!is_option_value_equals(bytes, i) || msys_drive_exists(bytes[i + 1]))
                     {
                         let drive = (bytes[i + 1] as char).to_ascii_uppercase();
                         out.push(drive);
@@ -970,7 +974,7 @@ fn validate_shell_complexity_inner(
                     closed = Some(j);
                     break;
                 }
-                was_escape = c == b'\\';
+                was_escape = !was_escape && c == b'\\';
                 j += 1;
             }
             if let Some(end) = closed {
@@ -1180,12 +1184,20 @@ fn validate_shell_complexity_inner(
 }
 
 fn is_option_value_equals(bytes: &[u8], i: usize) -> bool {
-    if i == 0 || bytes[i - 1] != b'=' {
+    // Accept both `--opt=/v/...` and `--opt="/v/..."` (quote opening right after `=`).
+    let mut eq_end = i;
+    if eq_end > 0 && matches!(bytes[eq_end - 1], b'"' | b'\'') {
+        eq_end -= 1;
+    }
+    if eq_end == 0 || bytes[eq_end - 1] != b'=' {
         return false;
     }
-    let mut j = i - 1;
+    let mut j = eq_end - 1;
     while j > 0 && !is_shell_op_byte(bytes[j - 1]) {
         j -= 1;
+    }
+    if matches!(bytes.get(j), Some(b'"' | b'\'')) {
+        j += 1;
     }
     bytes.get(j) == Some(&b'-')
 }
@@ -1207,7 +1219,7 @@ fn msys_drive_exists(letter: u8) -> bool {
     }
 }
 
-fn find_cmd_subst_close(cmd: &str, start_paren: usize) -> Option<usize> {
+pub(super) fn find_cmd_subst_close(cmd: &str, start_paren: usize) -> Option<usize> {
     find_cmd_subst_close_depth(cmd, start_paren, 0)
 }
 
@@ -1269,7 +1281,7 @@ fn find_cmd_subst_close_depth(cmd: &str, start_paren: usize, rec_depth: usize) -
     None
 }
 
-fn find_arith_close(cmd: &str, start: usize) -> Option<usize> {
+pub(super) fn find_arith_close(cmd: &str, start: usize) -> Option<usize> {
     find_arith_close_depth(cmd, start, 0)
 }
 
@@ -2106,7 +2118,7 @@ pub(super) fn parse_param_spec(body: &str) -> Result<ParamSpec<'_>, String> {
     Ok(ParamSpec { var, op })
 }
 
-fn find_param_close(cmd: &str, dollar_pos: usize) -> Option<usize> {
+pub(super) fn find_param_close(cmd: &str, dollar_pos: usize, outer_dq: bool) -> Option<usize> {
     let bytes = cmd.as_bytes();
     let mut i = dollar_pos + 2;
     let mut brace_depth = 1usize;
@@ -2127,7 +2139,7 @@ fn find_param_close(cmd: &str, dollar_pos: usize) -> Option<usize> {
             i += 1 + next_ch.len_utf8();
             continue;
         }
-        if b == b'\'' && !in_dq {
+        if b == b'\'' && !outer_dq && !in_dq {
             in_sq = true;
             i += 1;
             continue;
@@ -2146,7 +2158,7 @@ fn find_param_close(cmd: &str, dollar_pos: usize) -> Option<usize> {
             i += 2;
             continue;
         }
-        if b == b'}' {
+        if b == b'}' && !in_dq {
             brace_depth -= 1;
             if brace_depth == 0 {
                 return Some(i + 1);
@@ -2190,6 +2202,14 @@ pub(super) fn decode_hex(s: &str) -> Result<String, String> {
         raw.push((hi << 4) | lo);
     }
     String::from_utf8(raw).map_err(|_| "non-utf8 parameter spec".to_string())
+}
+
+pub(super) fn decode_param_payload(raw: &str) -> Result<(bool, String), String> {
+    if let Some(hex) = raw.strip_prefix('q') {
+        Ok((true, decode_hex(hex)?))
+    } else {
+        Ok((false, decode_hex(raw)?))
+    }
 }
 
 /// Validates and rewrites POSIX `${...}` parameter expansions before `$(( ))` and `parser::parse`.
@@ -2260,11 +2280,12 @@ fn preprocess_param_expansions_depth(cmd: &str, depth: usize) -> Result<String, 
             }
         }
         if bytes[i..].starts_with(b"${") {
-            let close = find_param_close(cmd, i)
+            let close = find_param_close(cmd, i, in_dq)
                 .ok_or_else(|| "shell parse error: unclosed parameter expansion `${`".to_string())?;
             let body = &cmd[i + 2..close - 1];
             let _spec = parse_param_spec(body)?;
-            out.push_str(&format!("$({PARAM_EXEC_INTERNAL} {})", encode_hex(body)));
+            let prefix = if in_dq { "q" } else { "" };
+            out.push_str(&format!("$({PARAM_EXEC_INTERNAL} {prefix}{})", encode_hex(body)));
             i = close;
             continue;
         }
@@ -3515,4 +3536,43 @@ pub(super) fn literal_simple_command(list: &SequentialList) -> Option<(String, V
         args.push(literal_argv_word(w)?);
     }
     Some((args.remove(0), args))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn option_value_equals_accepts_quoted_value() {
+        let unquoted = b"tool --opt=/v/1";
+        assert!(is_option_value_equals(unquoted, unquoted.len() - 4));
+
+        let dq = b"tool --opt=\"/v/1\"";
+        assert!(is_option_value_equals(dq, dq.len() - 5));
+
+        let sq = b"tool --opt='/v/1'";
+        assert!(is_option_value_equals(sq, sq.len() - 5));
+
+        let outer_dq = b"tool \"--opt=/v/1\"";
+        assert!(is_option_value_equals(outer_dq, outer_dq.len() - 5));
+
+        // A bare quoted path is not an option value.
+        let bare = b"tool \"/v/1\"";
+        assert!(!is_option_value_equals(bare, bare.len() - 5));
+        // `=` that is not part of an option word.
+        let assign = b"tool x=\"/v/1\"";
+        assert!(!is_option_value_equals(assign, assign.len() - 5));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn quoted_option_value_skips_missing_msys_drive() {
+        let Some(letter) = (b'a'..=b'z').rev().find(|&l| !msys_drive_exists(l)) else {
+            return;
+        };
+        let letter = letter as char;
+        let cmd = format!("tool --opt=\"/{letter}/1\"");
+        let out = preprocess_command(&cmd);
+        assert!(out.contains(&format!("\"/{letter}/1\"")), "out={out}");
+    }
 }

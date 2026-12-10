@@ -199,6 +199,7 @@ struct LsOpts {
     sort_size: bool,
     sort_time: bool,
     dir_only: bool,
+    classify: bool,
 }
 
 pub(super) fn run_ls_sync(
@@ -218,6 +219,7 @@ pub(super) fn run_ls_sync(
         sort_size: parsed.has("sort_size"),
         sort_time: parsed.has("sort_time"),
         dir_only: parsed.has("dir_only"),
+        classify: parsed.has("classify"),
     };
     let mut targets = parsed.into_positionals();
     if targets.is_empty() {
@@ -257,8 +259,8 @@ pub(super) fn run_ls_sync(
 
     if !files.is_empty() {
         sort_ls_entries(&mut files, opts);
-        for (name, _, meta) in &files {
-            format_ls_entry(&mut out, name, meta, opts);
+        for (name, path, meta) in &files {
+            format_ls_entry(&mut out, name, path, meta, opts);
         }
     }
 
@@ -339,7 +341,7 @@ fn list_dir_recursive(
     sort_ls_entries(&mut entries, opts);
     let mut subdirs = Vec::new();
     for (name, path, meta) in &entries {
-        format_ls_entry(out, name, meta, opts);
+        format_ls_entry(out, name, path, meta, opts);
         if opts.recursive && meta.is_dir() && name != "." && name != ".." {
             let sub_disp = if display == "." {
                 name.clone()
@@ -371,19 +373,57 @@ fn sort_ls_entries(entries: &mut [(String, PathBuf, fs::Metadata)], opts: LsOpts
     });
 }
 
-fn format_ls_entry(out: &mut String, name: &str, meta: &fs::Metadata, opts: LsOpts) {
-    if !opts.long {
-        if meta.is_dir() {
-            out.push_str(&format!("{name}/\n"));
-        } else {
-            out.push_str(&format!("{name}\n"));
+fn ls_is_executable(name: &str, meta: &fs::Metadata) -> bool {
+    if cfg!(windows) {
+        let Some(ext) = Path::new(name).extension().and_then(|e| e.to_str()) else {
+            return false;
+        };
+        matches!(
+            ext.to_ascii_lowercase().as_str(),
+            "exe" | "cmd" | "bat" | "com" | "ps1"
+        )
+    } else {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            (meta.permissions().mode() & 0o111) != 0
         }
+        #[cfg(not(unix))]
+        {
+            let _ = (name, meta);
+            false
+        }
+    }
+}
+
+fn format_ls_entry(out: &mut String, name: &str, path: &Path, meta: &fs::Metadata, opts: LsOpts) {
+    let is_sym = (opts.long || opts.classify)
+        && fs::symlink_metadata(path)
+            .map(|sm| is_reparse_or_symlink(&sm))
+            .unwrap_or(false);
+    let suffix = if opts.classify {
+        if is_sym {
+            "@"
+        } else if meta.is_dir() {
+            "/"
+        } else if ls_is_executable(name, meta) {
+            "*"
+        } else {
+            ""
+        }
+    } else if meta.is_dir() {
+        "/"
+    } else {
+        ""
+    };
+    if !opts.long {
+        out.push_str(&format!("{name}{suffix}\n"));
         return;
     }
 
     let kind = if meta.is_dir() {
         'd'
-    } else if meta.is_symlink() {
+    } else if is_sym || meta.is_symlink() {
         'l'
     } else {
         '-'
@@ -403,7 +443,6 @@ fn format_ls_entry(out: &mut String, name: &str, meta: &fs::Metadata, opts: LsOp
         .ok()
         .map(format_system_time)
         .unwrap_or_else(|| "---- -- -- --:--".to_string());
-    let suffix = if meta.is_dir() { "/" } else { "" };
     out.push_str(&format!("{kind}{ro}{ro}{ro} {size_str:>8} {mtime} {name}{suffix}\n"));
 }
 
@@ -1842,6 +1881,21 @@ const CP_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("preserve", Some('p'), None),
 ];
 
+fn clear_readonly(path: &Path, mut perms: fs::Permissions) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        perms.set_mode(perms.mode() | 0o200);
+        let _ = fs::set_permissions(path, perms);
+    }
+    #[cfg(not(unix))]
+    {
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        let _ = fs::set_permissions(path, perms);
+    }
+}
+
 pub(super) struct GuardedCpCommand {
     pub ctx: ExecCtx,
 }
@@ -1852,6 +1906,8 @@ pub(super) fn run_cp_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
         Err(msg) => return (1, String::new(), format!("{msg}\n")),
     };
     let recursive = parsed.has("recursive");
+    let force = parsed.has("force");
+    let preserve = parsed.has("preserve");
     let mut paths = parsed.into_positionals();
     if paths.len() < 2 {
         return (1, String::new(), "cp: missing file operand\n".to_string());
@@ -1925,7 +1981,46 @@ pub(super) fn run_cp_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
                 ))
             }
         } else {
-            fs::copy(&src, &target).map(|_| ())
+            let copy_res = match fs::copy(&src, &target) {
+                Ok(_) => Ok(()),
+                Err(e) if force && e.kind() == io::ErrorKind::PermissionDenied => {
+                    if let Ok(tmeta) = fs::symlink_metadata(&target) {
+                        if !tmeta.is_dir() && !is_reparse_or_symlink(&tmeta) {
+                            let perms = tmeta.permissions();
+                            if perms.readonly() {
+                                clear_readonly(&target, perms);
+                            }
+                            let _ = fs::remove_file(&target);
+                            fs::copy(&src, &target).map(|_| ())
+                        } else {
+                            Err(e)
+                        }
+                    } else {
+                        Err(e)
+                    }
+                }
+                Err(e) => Err(e),
+            };
+            if copy_res.is_ok() && preserve {
+                if let Ok(src_meta) = fs::metadata(&src) {
+                    if let Ok(mtime) = src_meta.modified() {
+                        // `fs::copy` already copied the source mode/read-only attribute;
+                        // make the target writable so the mtime can be set, then restore
+                        // the source permissions below.
+                        if let Ok(tmeta) = fs::metadata(&target) {
+                            let tperms = tmeta.permissions();
+                            if tperms.readonly() {
+                                clear_readonly(&target, tperms);
+                            }
+                        }
+                        if let Ok(f) = fs::File::options().write(true).open(&target) {
+                            let _ = f.set_modified(mtime);
+                        }
+                    }
+                    let _ = fs::set_permissions(&target, src_meta.permissions());
+                }
+            }
+            copy_res
         };
         if let Err(e) = res {
             if recursive || !src.is_dir() {

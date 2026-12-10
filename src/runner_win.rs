@@ -452,6 +452,67 @@ pub fn resolve_executable(
     Ok(resolved)
 }
 
+/// Resolves all matching executables for `cmd_name` across `cwd` and `PATH` in search order.
+pub fn resolve_all_executables(
+    cmd_name: &OsStr,
+    cwd: &Path,
+    env: &HashMap<OsString, OsString>,
+) -> Vec<PathBuf> {
+    let raw = cmd_name.to_string_lossy();
+    if raw.is_empty() || raw.contains('\0') {
+        return Vec::new();
+    }
+    let exts = pathext_candidates(env);
+    if raw.contains('/') || raw.contains('\\') || raw.contains(':') {
+        let p = PathBuf::from(raw.replace('/', "\\"));
+        let candidate = if p.is_absolute() { p } else { cwd.join(p) };
+        return resolve_candidate_in_dir(&candidate, &exts).into_iter().collect();
+    }
+
+    let path_var = env
+        .iter()
+        .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case("PATH"))
+        .map(|(_, v)| v.as_os_str());
+    let mut search_dirs: Vec<PathBuf> = Vec::new();
+    search_dirs.push(cwd.to_path_buf());
+    if let Some(pv) = path_var {
+        for seg in std::env::split_paths(pv) {
+            if seg.as_os_str().is_empty() {
+                continue;
+            }
+            let dir = if seg.is_absolute() { seg } else { cwd.join(seg) };
+            let dup = if cfg!(windows) {
+                let dl = dir.to_string_lossy().to_ascii_lowercase();
+                search_dirs
+                    .iter()
+                    .any(|d| d.to_string_lossy().to_ascii_lowercase() == dl)
+            } else {
+                search_dirs.iter().any(|d| d == &dir)
+            };
+            if !dup {
+                search_dirs.push(dir);
+            }
+        }
+    }
+
+    let mut hits = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for dir in &search_dirs {
+        let candidate = dir.join(cmd_name);
+        if let Some(hit) = resolve_candidate_in_dir(&candidate, &exts) {
+            let key = if cfg!(windows) {
+                hit.to_string_lossy().to_ascii_lowercase()
+            } else {
+                hit.to_string_lossy().into_owned()
+            };
+            if seen.insert(key) {
+                hits.push(hit);
+            }
+        }
+    }
+    hits
+}
+
 fn to_wide_null(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(std::iter::once(0)).collect()
 }

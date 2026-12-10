@@ -28,6 +28,7 @@ pub(crate) use fs_ops::{
     arg_strings, format_path_display, read_text_inputs, stdin_is_connected, utc_ymdhms_from_secs,
 };
 pub use preprocess::preprocess_command;
+pub(crate) use text_ops::RegexClassState;
 
 /// Cancellation handle wired to MCP `RequestContext.ct` or batch cancellation.
 #[derive(Clone, Default)]
@@ -4227,5 +4228,228 @@ mod tests {
             .unwrap();
         assert_eq!(arith_ops.exit_code, 0, "stderr={}", arith_ops.stderr);
         assert_eq!(arith_ops.stdout.trim(), "1");
+    }
+
+    #[tokio::test]
+    async fn issue58_shell_preprocess_param_sed_awk_flags_and_dispatch_fixes() {
+        let dir = std::env::temp_dir().join(format!(
+            "fastsh_issue58_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+
+        // 1. Non-path string literals stay unrewritten while redirections to `/dev/null` still rewrite
+        assert_eq!(preprocess_command(r#"echo "/c/api/v1""#), r#"echo "/c/api/v1""#);
+        assert_eq!(preprocess_command(r#"echo "/dev/null""#), r#"echo "/dev/null""#);
+        assert_eq!(
+            preprocess_command(r#"printf "%s\n" "--route=/v/1/items""#),
+            r#"printf "%s\n" "--route=/v/1/items""#
+        );
+        if let Some(unused) = ('m'..='z').find(|c| {
+            !std::path::Path::new(&format!("{}:\\", c.to_ascii_uppercase())).exists()
+        }) {
+            let cmd = format!(r#"curl "--route=/{unused}/1/items""#);
+            assert_eq!(preprocess_command(&cmd), cmd);
+        }
+        let r_echo = run_command(r#"echo "/c/api/v1" && echo "/dev/null" && echo hidden > /dev/null"#, Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_echo.exit_code, 0, "stderr={}", r_echo.stderr);
+        assert_eq!(r_echo.stdout.replace("\r\n", "\n"), "/c/api/v1\n/dev/null\n");
+
+        // 2. `${VAR:-word}` apostrophes in "...", preserved whitespace, `|`, `;`, and nested quotes
+        let r_p1 = run_command(r#"echo "${UNSET:-it's ok}""#, Some(&cwd), None).await.unwrap();
+        assert_eq!(r_p1.exit_code, 0, "stderr={}", r_p1.stderr);
+        assert_eq!(r_p1.stdout.trim(), "it's ok");
+
+        let r_p2 = run_command(r#"echo "${UNSET:-don't   panic,   it's   fine}""#, Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_p2.exit_code, 0, "stderr={}", r_p2.stderr);
+        assert_eq!(r_p2.stdout.trim(), "don't   panic,   it's   fine");
+
+        let r_p3 = run_command(r#"echo "${UNSET:-'a' | 'b'}""#, Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_p3.exit_code, 0, "stderr={}", r_p3.stderr);
+        assert_eq!(r_p3.stdout.trim(), "'a' | 'b'");
+
+        let r_p4 = run_command(r#"echo "${UNSET:-'first'; 'second'}""#, Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_p4.exit_code, 0, "stderr={}", r_p4.stderr);
+        assert_eq!(r_p4.stdout.trim(), "'first'; 'second'");
+
+        let r_p5 = run_command(r#"echo "${A:-${B:-it's ok}}:${UNSET:-"a}b"}""#, Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_p5.exit_code, 0, "stderr={}", r_p5.stderr);
+        assert_eq!(r_p5.stdout.trim(), "it's ok:a}b");
+
+        // Quoted text inside a `#`/`%` pattern matches literally; unquoted stays a glob
+        let r_pat = run_command(
+            r#"X='a*b.c'; P='a*'; echo "${X#'a*'}|${X#"a*"}|${X#"$P"}|${X#a*}|${X%'.c'}|${X%.*}""#,
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_pat.exit_code, 0, "stderr={}", r_pat.stderr);
+        assert_eq!(r_pat.stdout.trim(), "b.c|b.c|b.c|*b.c|a*b|a*b");
+
+        // 3. `sed -i` smart encoding fallback (GBK) and byte-exact backup
+        let gbk_bytes: &[u8] = &[0xC4, 0xE3, 0xBA, 0xC3, 0x20, 0x66, 0x6F, 0x6F, 0x0A];
+        let gbk_path = dir.join("gbk.txt");
+        fs::write(&gbk_path, gbk_bytes).unwrap();
+        let r_sed_i = run_command(
+            r#"FASTSH_FALLBACK_ENCODING=gbk sed -i.bak "s/foo/bar/" gbk.txt"#,
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_sed_i.exit_code, 0, "stderr={}", r_sed_i.stderr);
+        assert_eq!(fs::read_to_string(&gbk_path).unwrap(), "你好 bar\n");
+        assert_eq!(fs::read(dir.join("gbk.txt.bak")).unwrap(), gbk_bytes);
+
+        // 5. `cp -f`, `cp -p`, `ls -F`, `which -a`, and `xargs -t`
+        let src_ro = dir.join("src_ro.txt");
+        let dst_ro = dir.join("dst_ro.txt");
+        fs::write(&src_ro, "updated").unwrap();
+        let old_mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        fs::File::options()
+            .write(true)
+            .open(&src_ro)
+            .unwrap()
+            .set_modified(old_mtime)
+            .unwrap();
+        fs::write(&dst_ro, "old").unwrap();
+        let mut ro_perm = fs::metadata(&dst_ro).unwrap().permissions();
+        ro_perm.set_readonly(true);
+        fs::set_permissions(&dst_ro, ro_perm).unwrap();
+        let r_cpf = run_command("cp -fp src_ro.txt dst_ro.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_cpf.exit_code, 0, "stderr={}", r_cpf.stderr);
+        assert_eq!(fs::read_to_string(&dst_ro).unwrap(), "updated");
+        assert_eq!(
+            fs::metadata(&src_ro).unwrap().modified().unwrap(),
+            fs::metadata(&dst_ro).unwrap().modified().unwrap()
+        );
+        #[cfg(not(unix))]
+        {
+            let mut clear_perm = fs::metadata(&dst_ro).unwrap().permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            clear_perm.set_readonly(false);
+            let _ = fs::set_permissions(&dst_ro, clear_perm);
+        }
+
+        // `cp -p` from a read-only source still preserves mtime and keeps the source mode
+        let src_lock = dir.join("src_lock.txt");
+        fs::write(&src_lock, "locked").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&src_lock)
+            .unwrap()
+            .set_modified(old_mtime)
+            .unwrap();
+        let mut lock_perm = fs::metadata(&src_lock).unwrap().permissions();
+        lock_perm.set_readonly(true);
+        fs::set_permissions(&src_lock, lock_perm).unwrap();
+        let r_cpp = run_command("cp -p src_lock.txt dst_lock.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_cpp.exit_code, 0, "stderr={}", r_cpp.stderr);
+        let dst_lock = dir.join("dst_lock.txt");
+        assert_eq!(fs::read_to_string(&dst_lock).unwrap(), "locked");
+        assert_eq!(fs::metadata(&dst_lock).unwrap().modified().unwrap(), old_mtime);
+        assert!(fs::metadata(&dst_lock).unwrap().permissions().readonly());
+        for p in [&src_lock, &dst_lock] {
+            let mut perm = fs::metadata(p).unwrap().permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            perm.set_readonly(false);
+            let _ = fs::set_permissions(p, perm);
+        }
+
+        // `ls -F` classifies directories (`/`) and executables (`*`)
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        let ls_dir = dir.join("ls_test");
+        fs::create_dir_all(ls_dir.join("folder")).unwrap();
+        fs::write(ls_dir.join("prog.cmd"), "@echo off\n").unwrap();
+        fs::write(ls_dir.join("note.txt"), "hi").unwrap();
+        let r_lsf = run_command("ls -F ls_test", Some(&cwd), None).await.unwrap();
+        assert_eq!(r_lsf.exit_code, 0, "stderr={}", r_lsf.stderr);
+        assert_eq!(r_lsf.stdout.replace("\r\n", "\n"), "folder/\nnote.txt\nprog.cmd*\n");
+
+        // `which -a` lists built-in plus all PATH matches
+        let p1 = dir.join("p1");
+        let p2 = dir.join("p2");
+        fs::create_dir_all(&p1).unwrap();
+        fs::create_dir_all(&p2).unwrap();
+        fs::write(p1.join("echo.cmd"), "@echo off\n").unwrap();
+        fs::write(p2.join("echo.cmd"), "@echo off\n").unwrap();
+        let which_cmd = format!(
+            "PATH=\"{};{}\" which -a echo",
+            p1.to_string_lossy().replace('\\', "/"),
+            p2.to_string_lossy().replace('\\', "/")
+        );
+        let r_which = run_command(&which_cmd, Some(&cwd), None).await.unwrap();
+        assert_eq!(r_which.exit_code, 0, "stderr={}", r_which.stderr);
+        let lines: Vec<&str> = r_which.stdout.lines().collect();
+        assert_eq!(lines.len(), 3, "stdout={}", r_which.stdout);
+        assert_eq!(lines[0], "echo: fastsh built-in");
+        assert!(lines[1].ends_with("/p1/echo.cmd"));
+        assert!(lines[2].ends_with("/p2/echo.cmd"));
+
+        // `xargs -t` traces each invocation to stderr
+        let r_xt = run_command(r#"printf "one\ntwo\n" | xargs -t -n 1 echo"#, Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_xt.exit_code, 0, "stderr={}", r_xt.stderr);
+        assert_eq!(r_xt.stdout.replace("\r\n", "\n"), "one\ntwo\n");
+        assert_eq!(r_xt.stderr.replace("\r\n", "\n"), "echo one\necho two\n");
+
+        // `xargs -t -P 2` traces every invocation, emitted in input order
+        let r_xtp = run_command(r#"printf "a\nb\nc\n" | xargs -t -P 2 -n 1 echo"#, Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_xtp.exit_code, 0, "stderr={}", r_xtp.stderr);
+        assert_eq!(r_xtp.stdout.replace("\r\n", "\n"), "a\nb\nc\n");
+        assert_eq!(r_xtp.stderr.replace("\r\n", "\n"), "echo a\necho b\necho c\n");
+
+        // 6. `sed` and `awk` tolerate `/` inside character classes `[...]` (and `[` in replacement)
+        let r_sed_awk = run_command(
+            r#"echo "a/b" | sed "s/a[/]b/OK/" && echo "a/b" | sed -n "/a[/]b/p" && echo "foo" | sed "s/foo/[bar/" && echo "a/b" | awk '/a[/]b/ { print "ok" }'"#,
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_sed_awk.exit_code, 0, "stderr={}", r_sed_awk.stderr);
+        assert_eq!(r_sed_awk.stdout.replace("\r\n", "\n"), "OK\na/b\n[bar\nok\n");
+
+        // 7. `time`/`env` dispatch built-in `sleep`, and `xargs -I` default `echo {}` + command replacement
+        let r_disp = run_command(
+            r#"time sleep 0.01 && env sleep 0.01 && printf "hello\nworld\n" | xargs -I {} && printf "echo\n" | xargs -I {} {} hi"#,
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_disp.exit_code, 0, "stderr={}", r_disp.stderr);
+        assert_eq!(r_disp.stdout.replace("\r\n", "\n"), "hello\nworld\nhi\n");
+
+        // 8a. Escaped backslash in backticks closes backtick cleanly in `validate_shell_complexity`
+        let over_bool = "true && ".repeat(super::preprocess::MAX_SHELL_BOOL_CHAIN + 5);
+        let cmd_after_bt = format!("echo `echo \\\\` && {over_bool}true");
+        assert!(super::preprocess::validate_shell_complexity(&cmd_after_bt).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -47,7 +47,8 @@ use super::fs_ops::{
     LsCommand, PipeReadAdapter, TailCommand, WcCommand,
 };
 use super::preprocess::{
-    collect_ast_commands, decode_hex, eval_arith_expr, is_param_subst_list, literal_simple_command,
+    collect_ast_commands, decode_param_payload, eval_arith_expr, find_arith_close,
+    find_cmd_subst_close, find_param_close, is_param_subst_list, literal_simple_command,
     literal_word_text, param_glob_strip, parse_param_spec, preprocess_arithmetic,
     preprocess_command, preprocess_param_expansions, rewrite_dynamic_commands, rewrite_shell_words,
     rewrite_shell_words_into, uppercase_var_names, validate_shell_complexity, AstWalkInfo,
@@ -331,6 +332,60 @@ fn d_test(
     _stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
     run_test_sync(args, cwd, ctx, name == "[")
+}
+
+fn parse_sleep_duration(raw: &str) -> Result<Duration, String> {
+    if raw.is_empty() {
+        return Err("sleep: invalid time interval ''".to_string());
+    }
+    let (num_str, mult) = match raw.as_bytes().last().copied() {
+        Some(b's') => (&raw[..raw.len() - 1], 1.0_f64),
+        Some(b'm') => (&raw[..raw.len() - 1], 60.0_f64),
+        Some(b'h') => (&raw[..raw.len() - 1], 3600.0_f64),
+        Some(b'd') => (&raw[..raw.len() - 1], 86400.0_f64),
+        _ => (raw, 1.0_f64),
+    };
+    let val: f64 = num_str
+        .parse()
+        .map_err(|_| format!("sleep: invalid time interval '{raw}'"))?;
+    if !val.is_finite() || val < 0.0 {
+        return Err(format!("sleep: invalid time interval '{raw}'"));
+    }
+    let secs = val * mult;
+    if !secs.is_finite() {
+        return Err(format!("sleep: invalid time interval '{raw}'"));
+    }
+    Ok(Duration::try_from_secs_f64(secs)
+        .unwrap_or_else(|_| Duration::from_secs(u64::MAX / 2)))
+}
+
+fn d_sleep(
+    _n: &str,
+    args: &[String],
+    _cwd: &Path,
+    _env: &HashMap<OsString, OsString>,
+    ctx: &ExecCtx,
+    _stdin: Option<ShellPipeReader>,
+) -> (i32, String, String) {
+    if args.is_empty() {
+        return (1, String::new(), "sleep: missing operand\n".to_string());
+    }
+    let mut total = Duration::ZERO;
+    for arg in args {
+        match parse_sleep_duration(arg) {
+            Ok(d) => total = total.saturating_add(d),
+            Err(msg) => return (1, String::new(), format!("{msg}\n")),
+        }
+    }
+    let start = Instant::now();
+    while start.elapsed() < total {
+        if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+            return (124, String::new(), String::new());
+        }
+        let rem = total.saturating_sub(start.elapsed());
+        std::thread::sleep(rem.min(Duration::from_millis(25)));
+    }
+    (0, String::new(), String::new())
 }
 
 fn d_wc(
@@ -971,7 +1026,7 @@ static BUILTIN_REGISTRY: &[BuiltinSpec] = &[
     BuiltinSpec::deno_only("exit", None, false, true),
     BuiltinSpec::deno_only("set", None, false, true),
     BuiltinSpec::deno_only("shopt", None, false, true),
-    BuiltinSpec::deno_only("sleep", None, false, true),
+    BuiltinSpec::full("sleep", None, d_sleep, DirectTier::None, false, true),
 ];
 
 fn lookup_builtin(name: &str) -> Option<&'static BuiltinSpec> {
@@ -1490,8 +1545,81 @@ fn execute_sub_raw<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn eval_param_sub_snippet<'a>(
+    snippet: String,
+    state: &'a mut ShellState,
+    changes: &'a mut Vec<EnvChange>,
+    stdin: ShellPipeReader,
+    stderr: ShellPipeWriter,
+    table: &'a RewriteTable,
+    depth: usize,
+) -> LocalBoxFuture<'a, Result<String, String>> {
+    Box::pin(async move {
+        validate_shell_complexity(&snippet)?;
+        let p1 = preprocess_command(&snippet);
+        let p2 = preprocess_param_expansions(&p1)?;
+        let p3 = preprocess_arithmetic(&p2)?;
+        let dummy = format!("__w \"{p3}\"");
+        validate_shell_complexity(&dummy)?;
+        let mut parsed =
+            parser::parse(&dummy).map_err(|e| format!("shell parse error: {e}"))?;
+        uppercase_var_names(&mut parsed);
+        let Some(first_item) = parsed.items.pop() else {
+            return Ok(String::new());
+        };
+        let deno_task_shell::parser::Sequence::Pipeline(p) = first_item.sequence else {
+            return Ok(String::new());
+        };
+        let deno_task_shell::parser::PipelineInner::Command(c) = p.inner else {
+            return Ok(String::new());
+        };
+        let deno_task_shell::parser::CommandInner::Simple(mut s) = c.inner else {
+            return Ok(String::new());
+        };
+        if s.args.len() < 2 {
+            return Ok(String::new());
+        }
+        let w = s.args.swap_remove(1);
+        let evaluated = eval_word_parts_bash(
+            w.into_parts(),
+            true,
+            true,
+            state,
+            changes,
+            stdin,
+            stderr,
+            table,
+            depth + 1,
+        )
+        .await?;
+        let mut out = String::new();
+        for item in evaluated {
+            out.push_str(&item.to_string_lossy());
+        }
+        Ok(out)
+    })
+}
+
+/// Appends `text` to a parameter-expansion word. When `glob_literal` is set (quoted
+/// text inside a `#`/`%` pattern), glob metacharacters are backslash-escaped so
+/// `param_glob_strip` matches them literally.
+fn push_param_text(out: &mut String, text: &str, glob_literal: bool) {
+    if !glob_literal {
+        out.push_str(text);
+        return;
+    }
+    for ch in text.chars() {
+        if matches!(ch, '*' | '?' | '[' | ']' | '\\') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn eval_param_word_str<'a>(
     word: &'a str,
+    outer_dq: bool,
     preserve_glob_escapes: bool,
     state: &'a mut ShellState,
     changes: &'a mut Vec<EnvChange>,
@@ -1509,66 +1637,220 @@ fn eval_param_word_str<'a>(
         if word.is_empty() {
             return Ok(String::new());
         }
-        let has_magic = word.contains('$')
-            || word.contains('`')
-            || word.contains('"')
-            || word.contains('\'')
-            || word.starts_with('~');
-        if !has_magic && (preserve_glob_escapes || !word.contains('\\')) {
-            return Ok(word.to_string());
-        }
-        validate_shell_complexity(word)?;
-        let p1 = preprocess_command(word);
-        let p2 = preprocess_param_expansions(&p1)?;
-        let p3 = preprocess_arithmetic(&p2)?;
-        let dummy = if !p3.contains('"') && !p3.contains('\'') {
-            format!("__w \"{p3}\"")
-        } else {
-            format!("__w {p3}")
-        };
-        validate_shell_complexity(&dummy)?;
-        let mut parsed =
-            parser::parse(&dummy).map_err(|e| format!("shell parse error: {e}"))?;
-        uppercase_var_names(&mut parsed);
-        let Some(first_item) = parsed.items.pop() else {
-            return Ok(String::new());
-        };
-        let deno_task_shell::parser::Sequence::Pipeline(p) = first_item.sequence else {
-            return Ok(String::new());
-        };
-        let deno_task_shell::parser::PipelineInner::Command(c) = p.inner else {
-            return Ok(String::new());
-        };
-        let deno_task_shell::parser::CommandInner::Simple(mut s) = c.inner else {
-            return Ok(String::new());
-        };
-        if !s.args.is_empty() {
-            s.args.remove(0);
-        }
-        let mut out_parts = Vec::new();
-        for w in s.args {
-            let evaluated = eval_word_parts_bash(
-                w.into_parts(),
-                true,
-                true,
-                state,
-                changes,
-                stdin.clone(),
-                stderr.clone(),
-                table,
-                depth + 1,
-            )
-            .await?;
-            for item in evaluated {
-                out_parts.push(item.to_string_lossy().into_owned());
+        let bytes = word.as_bytes();
+        let mut out = String::with_capacity(word.len());
+        let mut i = 0usize;
+        let mut in_sq = false;
+        let mut in_dq = false;
+
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_sq {
+                let ch = word[i..].chars().next().unwrap();
+                i += ch.len_utf8();
+                if ch == '\'' {
+                    in_sq = false;
+                } else {
+                    let mut buf = [0u8; 4];
+                    push_param_text(&mut out, ch.encode_utf8(&mut buf), preserve_glob_escapes);
+                }
+                continue;
             }
+            if b == b'\\' && i + 1 < bytes.len() {
+                let next_b = bytes[i + 1];
+                let next_ch = word[i + 1..].chars().next().unwrap();
+                if outer_dq || in_dq {
+                    // Inner quotes inside a pattern make the text literal; a bare
+                    // outer `"${X#...}"` keeps backslash-escaping semantics.
+                    let quoted_lit = preserve_glob_escapes && in_dq;
+                    let mut buf = [0u8; 4];
+                    let next_str: &str = next_ch.encode_utf8(&mut buf);
+                    if matches!(next_b, b'$' | b'`' | b'"' | b'\\' | b'}') {
+                        if preserve_glob_escapes {
+                            push_param_text(&mut out, next_str, true);
+                        } else {
+                            out.push(next_ch);
+                        }
+                    } else if next_b != b'\n' {
+                        if quoted_lit {
+                            push_param_text(&mut out, "\\", true);
+                            push_param_text(&mut out, next_str, true);
+                        } else {
+                            out.push('\\');
+                            out.push(next_ch);
+                        }
+                    }
+                } else {
+                    if preserve_glob_escapes {
+                        out.push('\\');
+                    }
+                    out.push(next_ch);
+                }
+                i += 1 + next_ch.len_utf8();
+                continue;
+            }
+            if b == b'\'' && !outer_dq && !in_dq {
+                in_sq = true;
+                i += 1;
+                continue;
+            }
+            if b == b'"' {
+                in_dq = !in_dq;
+                i += 1;
+                continue;
+            }
+            if i == 0 && !outer_dq && !in_dq && b == b'~' && matches!(bytes.get(1).copied(), None | Some(b'/')) {
+                if let Some(home) = dirs_home_for_state(state) {
+                    push_param_text(&mut out, &home.to_string_lossy(), preserve_glob_escapes);
+                } else {
+                    out.push('~');
+                }
+                i += 1;
+                continue;
+            }
+            if bytes[i..].starts_with(b"$((") {
+                let end = find_arith_close(word, i).ok_or_else(|| {
+                    "shell parse error: unclosed arithmetic expansion `$(()`".to_string()
+                })?;
+                let val = eval_param_sub_snippet(
+                    word[i..end].to_string(),
+                    state,
+                    changes,
+                    stdin.clone(),
+                    stderr.clone(),
+                    table,
+                    depth + 1,
+                )
+                .await?;
+                push_param_text(&mut out, &val, preserve_glob_escapes && in_dq);
+                i = end;
+                continue;
+            }
+            if bytes[i..].starts_with(b"$(") {
+                let end = find_cmd_subst_close(word, i + 1).ok_or_else(|| {
+                    "shell parse error: unclosed command substitution `$()`".to_string()
+                })?;
+                let val = eval_param_sub_snippet(
+                    word[i..end].to_string(),
+                    state,
+                    changes,
+                    stdin.clone(),
+                    stderr.clone(),
+                    table,
+                    depth + 1,
+                )
+                .await?;
+                push_param_text(&mut out, &val, preserve_glob_escapes && in_dq);
+                i = end;
+                continue;
+            }
+            if bytes[i..].starts_with(b"${") {
+                let eff_dq = outer_dq || in_dq;
+                let end = find_param_close(word, i, eff_dq).ok_or_else(|| {
+                    "shell parse error: unclosed parameter expansion `${`".to_string()
+                })?;
+                let val = eval_param_body(
+                    &word[i + 2..end - 1],
+                    eff_dq,
+                    state,
+                    changes,
+                    stdin.clone(),
+                    stderr.clone(),
+                    table,
+                    depth + 1,
+                )
+                .await?;
+                push_param_text(&mut out, &val.to_string_lossy(), preserve_glob_escapes && in_dq);
+                i = end;
+                continue;
+            }
+            if b == b'`' {
+                let mut j = i + 1;
+                let mut was_escape = false;
+                let mut closed = None;
+                while j < bytes.len() {
+                    let c = bytes[j];
+                    if c == b'`' && !was_escape {
+                        closed = Some(j);
+                        break;
+                    }
+                    was_escape = !was_escape && c == b'\\';
+                    j += 1;
+                }
+                let Some(end) = closed else {
+                    return Err("shell parse error: unclosed backtick command substitution".to_string());
+                };
+                let inner = word[i + 1..end]
+                    .replace("\\`", "`")
+                    .replace("\\$", "$")
+                    .replace("\\\\", "\\");
+                let val = eval_param_sub_snippet(
+                    format!("$({inner})"),
+                    state,
+                    changes,
+                    stdin.clone(),
+                    stderr.clone(),
+                    table,
+                    depth + 1,
+                )
+                .await?;
+                push_param_text(&mut out, &val, preserve_glob_escapes && in_dq);
+                i = end + 1;
+                continue;
+            }
+            if b == b'$' {
+                if bytes.get(i + 1) == Some(&b'?') {
+                    if let Some(val) = state.get_var(OsStr::new("?")) {
+                        push_param_text(
+                            &mut out,
+                            &val.to_string_lossy(),
+                            preserve_glob_escapes && in_dq,
+                        );
+                    }
+                    i += 2;
+                    continue;
+                }
+                if let Some(&first) = bytes.get(i + 1) {
+                    if first.is_ascii_alphabetic() || first == b'_' {
+                        let start = i + 1;
+                        let mut end = start + 1;
+                        while end < bytes.len()
+                            && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_')
+                        {
+                            end += 1;
+                        }
+                        let name = &word[start..end];
+                        if let Some(val) = state
+                            .get_var(&canon_var_name(name))
+                            .or_else(|| state.get_var(OsStr::new(name)))
+                        {
+                            push_param_text(
+                                &mut out,
+                                &val.to_string_lossy(),
+                                preserve_glob_escapes && in_dq,
+                            );
+                        }
+                        i = end;
+                        continue;
+                    }
+                }
+                out.push('$');
+                i += 1;
+                continue;
+            }
+            let ch = word[i..].chars().next().unwrap();
+            let mut buf = [0u8; 4];
+            push_param_text(&mut out, ch.encode_utf8(&mut buf), preserve_glob_escapes && in_dq);
+            i += ch.len_utf8();
         }
-        Ok(out_parts.join(" "))
+        Ok(out)
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_param_body<'a>(
     body: &'a str,
+    outer_dq: bool,
     state: &'a mut ShellState,
     changes: &'a mut Vec<EnvChange>,
     stdin: ShellPipeReader,
@@ -1599,6 +1881,7 @@ fn eval_param_body<'a>(
                 } else {
                     eval_param_word_str(
                         word,
+                        outer_dq,
                         false,
                         state,
                         changes,
@@ -1616,6 +1899,7 @@ fn eval_param_body<'a>(
                 } else {
                     let val = eval_param_word_str(
                         word,
+                        outer_dq,
                         false,
                         state,
                         changes,
@@ -1638,6 +1922,7 @@ fn eval_param_body<'a>(
                 if is_set(colon) {
                     eval_param_word_str(
                         word,
+                        outer_dq,
                         false,
                         state,
                         changes,
@@ -1660,6 +1945,7 @@ fn eval_param_body<'a>(
                     } else {
                         eval_param_word_str(
                             word,
+                            outer_dq,
                             false,
                             state,
                             changes,
@@ -1675,8 +1961,11 @@ fn eval_param_body<'a>(
             }
             ParamOp::StripPrefix { longest, pat } => {
                 let val = raw_val.unwrap_or_default();
+                // POSIX: the `#`/`%` pattern is parsed as unquoted even inside "${...}",
+                // so its own quotes still mark literal text.
                 let pat_val = eval_param_word_str(
                     pat,
+                    false,
                     true,
                     state,
                     changes,
@@ -1690,8 +1979,11 @@ fn eval_param_body<'a>(
             }
             ParamOp::StripSuffix { longest, pat } => {
                 let val = raw_val.unwrap_or_default();
+                // POSIX: the `#`/`%` pattern is parsed as unquoted even inside "${...}",
+                // so its own quotes still mark literal text.
                 let pat_val = eval_param_word_str(
                     pat,
+                    false,
                     true,
                     state,
                     changes,
@@ -1752,9 +2044,10 @@ fn eval_word_parts_inner_bash<'a>(
                 }
                 WordPart::Command(sub) => {
                     let val = if let Some(hex) = is_param_subst_list(&sub) {
-                        let body = decode_hex(hex)?;
+                        let (outer_dq, body) = decode_param_payload(hex)?;
                         eval_param_body(
                             &body,
+                            outer_dq,
                             state,
                             changes,
                             stdin.clone(),
@@ -1916,7 +2209,7 @@ impl ShellCommand for ParamCommand {
         };
         let table = self.table.clone();
         Box::pin(async move {
-            let body = match decode_hex(&hex) {
+            let (outer_dq, body) = match decode_param_payload(&hex) {
                 Ok(b) => b,
                 Err(e) => {
                     let _ = context.stderr.write_line(&e);
@@ -1927,6 +2220,7 @@ impl ShellCommand for ParamCommand {
             let mut changes = Vec::new();
             match eval_param_body(
                 &body,
+                outer_dq,
                 &mut eval_state,
                 &mut changes,
                 context.stdin,

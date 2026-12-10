@@ -19,7 +19,7 @@ use crate::output;
 use crate::runner_win;
 use crate::shell::{
     arg_strings, dispatch_subcommand, format_path_display, lookup_env_ci, read_text_inputs,
-    stdin_is_connected, utc_ymdhms_from_secs, ExecCtx, ExecStats, PathAccess,
+    stdin_is_connected, utc_ymdhms_from_secs, ExecCtx, ExecStats, PathAccess, RegexClassState,
 };
 use crate::workspace_cache;
 
@@ -868,6 +868,7 @@ pub(crate) fn run_xargs_sync(
     }
     let null_sep = parsed.has("null");
     let no_run_empty = parsed.has("no_run_empty");
+    let trace = parsed.has("trace");
     let max_args = parsed.last_usize("max_args");
     let replace_str = parsed.last_str("replace").map(str::to_string);
     let max_procs: usize = match parsed.last_usize("max_procs") {
@@ -891,13 +892,27 @@ pub(crate) fn run_xargs_sync(
     let items = split_xargs_items(&data, null_sep, replace_str.is_some(), ctx);
     let (cmd_name, base_args): (String, Vec<String>) = if let Some(first) = pos.first() {
         (first.clone(), pos[1..].to_vec())
+    } else if let Some(ref repl) = replace_str {
+        ("echo".to_string(), vec![repl.clone()])
     } else {
         ("echo".to_string(), Vec::new())
+    };
+
+    let format_trace = |cmd: &str, cmd_args: &[String]| -> String {
+        if cmd_args.is_empty() {
+            format!("{cmd}\n")
+        } else {
+            format!("{cmd} {}\n", cmd_args.join(" "))
+        }
     };
 
     if items.is_empty() {
         if no_run_empty || replace_str.is_some() {
             return 0;
+        }
+        if trace {
+            let t = format_trace(&cmd_name, &base_args);
+            let _ = stderr.write_all(t.as_bytes());
         }
         let (code, o, e, used_ext) = dispatch_subcommand(&cmd_name, &base_args, cwd, env, ctx, None);
         if used_ext {
@@ -911,27 +926,37 @@ pub(crate) fn run_xargs_sync(
         };
     }
 
-    let invocations: Vec<Vec<String>> = if let Some(ref repl) = replace_str {
+    let invocations: Vec<(String, Vec<String>)> = if let Some(ref repl) = replace_str {
         items
             .into_iter()
             .map(|item| {
-                base_args
+                let inv_cmd = cmd_name.replace(repl, &item);
+                let inv_args = base_args
                     .iter()
                     .map(|a| a.replace(repl, &item))
-                    .collect::<Vec<_>>()
+                    .collect::<Vec<_>>();
+                (inv_cmd, inv_args)
             })
             .collect()
     } else {
         chunk_xargs_args(&base_args, &items, max_args)
+            .into_iter()
+            .map(|inv_args| (cmd_name.clone(), inv_args))
+            .collect()
     };
 
     let mut overall_code = 0;
     if max_procs <= 1 || invocations.len() <= 1 {
-        for inv in invocations {
+        for (inv_cmd, inv_args) in invocations {
             if ctx.stats.abort_flag.load(Ordering::Relaxed) {
                 return 124;
             }
-            let (code, o, e, used_ext) = dispatch_subcommand(&cmd_name, &inv, cwd, env, ctx, None);
+            if trace {
+                let t = format_trace(&inv_cmd, &inv_args);
+                let _ = stderr.write_all(t.as_bytes());
+            }
+            let (code, o, e, used_ext) =
+                dispatch_subcommand(&inv_cmd, &inv_args, cwd, env, ctx, None);
             if used_ext {
                 ctx.stats.used_external.store(true, Ordering::Relaxed);
             }
@@ -954,8 +979,13 @@ pub(crate) fn run_xargs_sync(
                         break;
                     }
                     let next = queue.lock().pop_front();
-                    let Some((idx, inv)) = next else { break };
-                    let (code, o, e, used_ext) = dispatch_subcommand(&cmd_name, &inv, cwd, env, ctx, None);
+                    let Some((idx, (inv_cmd, inv_args))) = next else { break };
+                    let (code, o, mut e, used_ext) =
+                        dispatch_subcommand(&inv_cmd, &inv_args, cwd, env, ctx, None);
+                    if trace {
+                        let t = format_trace(&inv_cmd, &inv_args);
+                        e = format!("{t}{e}");
+                    }
                     results.lock().push((idx, code, o, e, used_ext));
                 });
             }
@@ -2196,12 +2226,34 @@ pub(crate) fn run_which_sync(
         );
     }
     let silent = parsed.has("silent");
+    let all = parsed.has("all");
     let names = parsed.into_positionals();
     let mut code = 0;
     let mut out = String::new();
     let mut err = String::new();
     for name in &names {
-        if crate::shell::is_builtin_name(name) {
+        let is_builtin = crate::shell::is_builtin_name(name);
+        if all {
+            let mut found = false;
+            if is_builtin {
+                found = true;
+                if !silent {
+                    out.push_str(&format!("{name}: fastsh built-in\n"));
+                }
+            }
+            for p in runner_win::resolve_all_executables(std::ffi::OsStr::new(name), cwd, env) {
+                found = true;
+                if !silent {
+                    out.push_str(&format!("{}\n", p.to_string_lossy().replace('\\', "/")));
+                }
+            }
+            if !found {
+                if !silent {
+                    err.push_str(&format!("{name} not found\n"));
+                }
+                code = 1;
+            }
+        } else if is_builtin {
             if !silent {
                 out.push_str(&format!("{name}: fastsh built-in\n"));
             }
@@ -4261,10 +4313,11 @@ fn tokenize_awk(src: &str) -> Result<Vec<AwkTok>, String> {
             i += 1;
             let mut r = String::new();
             let mut closed = false;
+            let mut cls = RegexClassState::new();
             while i < bytes.len() {
                 let c = src[i..].chars().next().unwrap();
                 i += c.len_utf8();
-                if c == '/' {
+                if c == '/' && !cls.in_class() {
                     closed = true;
                     break;
                 } else if c == '\\' && i < bytes.len() {
@@ -4275,6 +4328,8 @@ fn tokenize_awk(src: &str) -> Result<Vec<AwkTok>, String> {
                     }
                     r.push(n);
                 } else {
+                    let peek = src[i..].chars().next();
+                    cls.step(c, peek);
                     r.push(c);
                 }
             }

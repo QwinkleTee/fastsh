@@ -1556,9 +1556,10 @@ fn eval_jq_depth(
             "flatten" => match input {
                 Value::Array(a) => {
                     let mut out = Vec::new();
-                    for item in a {
+                    let mut stack: Vec<&Value> = a.iter().rev().collect();
+                    while let Some(item) = stack.pop() {
                         if let Value::Array(sub) = item {
-                            out.extend(sub.clone());
+                            stack.extend(sub.iter().rev());
                         } else {
                             out.push(item.clone());
                         }
@@ -2804,5 +2805,14 @@ mod tests {
             );
         }
         drop(deep);
+    }
+
+    #[tokio::test]
+    async fn jq_flatten_is_recursive() {
+        let r = crate::shell::run_command("echo '[1,[2,[3,[4]]],[]]' | jq -c 'flatten'", None, None)
+            .await
+            .unwrap();
+        assert_eq!(r.exit_code, 0, "stderr={}", r.stderr);
+        assert_eq!(r.stdout.trim(), "[1,2,3,4]");
     }
 }

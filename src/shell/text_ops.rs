@@ -722,6 +722,87 @@ struct SedRule {
     action: SedAction,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClassPos {
+    Normal,
+    AfterOpen,
+    AfterNeg,
+}
+
+pub(crate) struct RegexClassState {
+    in_class: bool,
+    pos: ClassPos,
+    posix_kind: Option<char>,
+    posix_skip_open: bool,
+    posix_ready_close: bool,
+}
+
+impl RegexClassState {
+    pub(crate) fn new() -> Self {
+        Self {
+            in_class: false,
+            pos: ClassPos::Normal,
+            posix_kind: None,
+            posix_skip_open: false,
+            posix_ready_close: false,
+        }
+    }
+
+    pub(crate) fn in_class(&self) -> bool {
+        self.in_class
+    }
+
+    pub(crate) fn step(&mut self, ch: char, peek_next: Option<char>) {
+        if !self.in_class {
+            if ch == '[' {
+                self.in_class = true;
+                self.pos = ClassPos::AfterOpen;
+                self.posix_kind = None;
+                self.posix_skip_open = false;
+                self.posix_ready_close = false;
+            }
+            return;
+        }
+        if let Some(kind) = self.posix_kind {
+            if self.posix_skip_open {
+                self.posix_skip_open = false;
+                return;
+            }
+            if self.posix_ready_close && ch == ']' {
+                self.posix_kind = None;
+                self.posix_ready_close = false;
+                return;
+            }
+            self.posix_ready_close = ch == kind;
+            return;
+        }
+        if ch == '[' && matches!(peek_next, Some(':' | '.' | '=')) {
+            self.pos = ClassPos::Normal;
+            self.posix_kind = peek_next;
+            self.posix_skip_open = true;
+            self.posix_ready_close = false;
+            return;
+        }
+        match self.pos {
+            ClassPos::AfterOpen => {
+                if ch == '^' {
+                    self.pos = ClassPos::AfterNeg;
+                } else {
+                    self.pos = ClassPos::Normal;
+                }
+            }
+            ClassPos::AfterNeg => {
+                self.pos = ClassPos::Normal;
+            }
+            ClassPos::Normal => {
+                if ch == ']' {
+                    self.in_class = false;
+                }
+            }
+        }
+    }
+}
+
 fn parse_sed_regex_addr<'a>(
     s: &'a str,
     extended: bool,
@@ -731,8 +812,9 @@ fn parse_sed_regex_addr<'a>(
         .strip_prefix('/')
         .ok_or_else(|| "sed: expected '/' for regex address".to_string())?;
     let mut pat = String::new();
-    let mut chars = rest_after_slash.char_indices();
+    let mut chars = rest_after_slash.char_indices().peekable();
     let mut end_idx = None;
+    let mut cls = RegexClassState::new();
     while let Some((idx, ch)) = chars.next() {
         if ch == '\\' {
             if let Some((_, next_ch)) = chars.next() {
@@ -741,10 +823,12 @@ fn parse_sed_regex_addr<'a>(
                 }
                 pat.push(next_ch);
             }
-        } else if ch == '/' {
+        } else if ch == '/' && !cls.in_class() {
             end_idx = Some(idx + 1);
             break;
         } else {
+            let peek = chars.peek().map(|&(_, c)| c);
+            cls.step(ch, peek);
             pat.push(ch);
         }
     }
@@ -819,9 +903,10 @@ fn parse_sed_addr_prefix<'a>(
     Ok((SedAddr::Single(first_ep), rest))
 }
 
-fn parse_delimited_part(s: &str, delim: char) -> Result<(String, &str), String> {
+fn parse_delimited_part(s: &str, delim: char, is_regex: bool) -> Result<(String, &str), String> {
     let mut out = String::new();
-    let mut chars = s.char_indices();
+    let mut chars = s.char_indices().peekable();
+    let mut cls = RegexClassState::new();
     while let Some((idx, ch)) = chars.next() {
         if ch == '\\' {
             if let Some((_, next_ch)) = chars.next() {
@@ -834,9 +919,13 @@ fn parse_delimited_part(s: &str, delim: char) -> Result<(String, &str), String> 
             } else {
                 out.push('\\');
             }
-        } else if ch == delim {
+        } else if ch == delim && (!is_regex || !cls.in_class()) {
             return Ok((out, &s[idx + ch.len_utf8()..]));
         } else {
+            if is_regex {
+                let peek = chars.peek().map(|&(_, c)| c);
+                cls.step(ch, peek);
+            }
             out.push(ch);
         }
     }
@@ -920,8 +1009,8 @@ fn parse_sed_script(
                     .next()
                     .ok_or("sed: missing delimiter after 's'")?;
                 let after_d1 = &after_s[delim.len_utf8()..];
-                let (pat, after_pat) = parse_delimited_part(after_d1, delim)?;
-                let (repl, after_repl) = parse_delimited_part(after_pat, delim)?;
+                let (pat, after_pat) = parse_delimited_part(after_d1, delim, delim != '[')?;
+                let (repl, after_repl) = parse_delimited_part(after_pat, delim, false)?;
                 let flag_end = after_repl
                     .find(|c: char| !c.is_ascii_alphanumeric())
                     .unwrap_or(after_repl.len());
@@ -1198,8 +1287,8 @@ pub(super) fn run_sed_sync(
                     continue;
                 }
             };
-            match std::fs::read_to_string(&clean) {
-                Ok(raw) => {
+            match std::fs::read(&clean) {
+                Ok(raw_bytes) => {
                     if !backup_ext.is_empty() {
                         let mut bak_os = clean.as_os_str().to_os_string();
                         bak_os.push(&backup_ext);
@@ -1218,13 +1307,17 @@ pub(super) fn run_sed_sync(
                             None => bak_cand,
                         };
                         if let Err(e) =
-                            write_atomic_safe(&bak_path, raw.as_bytes(), ctx.root.as_deref(), true)
+                            write_atomic_safe(&bak_path, &raw_bytes, ctx.root.as_deref(), true)
                         {
                             let _ = stderr.write_line(&format!("sed: {f}{backup_ext}: {e}"));
                             code = 2;
                             continue;
                         }
                     }
+                    let decoded =
+                        crate::encoding::decode_bytes_smart(&raw_bytes, ctx.fallback_preference(), true);
+                    ctx.record_lossy_replacements(decoded.invalid_sequences);
+                    let raw = decoded.text;
                     let eol = if raw.contains("\r\n") { "\r\n" } else { "\n" };
                     let trailing_nl = raw.is_empty() || raw.ends_with('\n');
                     let lines: Vec<String> = raw.lines().map(|l| l.to_string()).collect();
