@@ -540,7 +540,6 @@ impl SavingsConfig {
         let trimmed_tokens = (shell_f + web_f).round() as u64;
         let turn_tokens = turn_f.round() as u64;
         let total_tokens = trimmed_tokens + turn_tokens;
-        // Price the unrounded token total so low <= money <= high holds exactly.
         let money_usd = (total_f / 1_000_000.0) * rate_per_m;
         SavingsEstimate {
             shell_tokens: shell_f.round() as u64,

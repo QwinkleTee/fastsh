@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>fastsh</title>
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <style>
   :root {
     --bg: #121316;
@@ -2147,7 +2148,6 @@
       };
     }
 
-    // Override path: explicit preset/custom = one rate; numeric-only = local per-client blend.
     const turnsSaved = Number(totals?.turns_avoided) || 0;
     const builtinJobs = Number(totals?.builtin_jobs) || 0;
     const shellF = (Number(totals?.shell_trimmed_b) || 0) / Math.max(1, st.shellBpt);
