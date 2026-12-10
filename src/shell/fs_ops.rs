@@ -64,6 +64,38 @@ pub(crate) fn format_path_display(base: &Path, path: &Path) -> String {
         let s = p_s[b_trim.len() + 1..].replace('\\', "/");
         return if s.is_empty() { ".".to_string() } else { s };
     }
+    // ponytail: component-wise gate. The canonicalize fallback below costs two
+    // filesystem syscalls and used to run per walked entry — dominating search
+    // time on trees outside cwd (measured: 2.0s vs 0.08s for 64k entries).
+    // It only pays off when `path` could still be under `base` despite the
+    // string checks above failing (case / 8.3-name mismatches). If components
+    // diverge, `path` is not under `base`, and the final fallback below returns
+    // the very same string. Trade-off: an exotic 8.3-mangled component mismatch
+    // now prints an absolute path instead of a relative one — cosmetic, rare.
+    let mut bc = base.components();
+    let mut pc = path.components();
+    let mut under_base = true;
+    loop {
+        match (bc.next(), pc.next()) {
+            (None, _) => break, // base exhausted, path deeper: keep the fallback
+            (Some(_), None) => {
+                under_base = false; // path shallower than base: can't be under it
+                break;
+            }
+            (Some(a), Some(b)) => {
+                let ea = a.as_os_str();
+                let eb = b.as_os_str();
+                if ea != eb && ea.to_string_lossy().to_ascii_lowercase() != eb.to_string_lossy().to_ascii_lowercase() {
+                    under_base = false;
+                    break;
+                }
+            }
+        }
+    }
+    if !under_base {
+        let s = path.to_string_lossy().replace('\\', "/");
+        return if s.is_empty() { ".".to_string() } else { s };
+    }
     if let (Ok(cb), Ok(cp)) = (canonicalize_clean(base), canonicalize_clean(path)) {
         if let Ok(rel) = cp.strip_prefix(&cb) {
             let s = rel.to_string_lossy().replace('\\', "/");
