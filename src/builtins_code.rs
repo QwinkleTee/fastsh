@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use deno_task_shell::{ExecuteResult, ShellCommand, ShellCommandContext, ShellPipeReader, ShellPipeWriter};
+use deno_task_shell::{ExecuteResult, ShellCommand, ShellCommandContext};
 use futures::future::LocalBoxFuture;
 use futures::FutureExt;
 use grep_matcher::Matcher;
@@ -16,7 +16,11 @@ use serde_json::Number;
 
 use crate::args::{FlagSpec, ParseOptions, PosixArgParser};
 use crate::shell::search::{WalkConfig, WorkspaceWalk};
-use crate::shell::{arg_strings, canonicalize_clean, format_path_display, ExecCtx, PathAccess};
+use crate::shell::{
+    arg_strings, canonicalize_clean, format_path_display, ExecCtx, PathAccess,
+    ShellPipeWriterAdapter, ShellWriteLine as _,
+};
+use crate::encoding::PipeReaderAdapter;
 use crate::workspace_cache;
 
 const MAX_JQ_DEPTH: usize = 64;
@@ -328,11 +332,11 @@ impl ShellCommand for JqCommand {
         async move {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
-            let stdin = context.stdin;
-            let mut stdout = context.stdout;
-            let mut stderr = context.stderr;
+            let mut stdin = PipeReaderAdapter(context.stdin);
+            let mut stdout = ShellPipeWriterAdapter(context.stdout);
+            let mut stderr = ShellPipeWriterAdapter(context.stderr);
             let code = tokio::task::spawn_blocking(move || {
-                run_jq_sync(&args, &cwd, &ctx, stdin, &mut stdout, &mut stderr)
+                run_jq_sync(&args, &cwd, &ctx, &mut stdin, &mut stdout, &mut stderr)
             })
             .await
             .unwrap_or(2);
@@ -354,13 +358,13 @@ pub(crate) const JQ_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
-pub(crate) fn run_jq_sync(
+pub(crate) fn run_jq_sync<R: std::io::Read + ?Sized, W: std::io::Write + ?Sized>(
     args: &[String],
     cwd: &Path,
     ctx: &ExecCtx,
-    stdin: ShellPipeReader,
-    stdout: &mut ShellPipeWriter,
-    stderr: &mut ShellPipeWriter,
+    stdin: &mut R,
+    stdout: &mut W,
+    stderr: &mut W,
 ) -> i32 {
     let parsed = match PosixArgParser::parse("jq", JQ_SPECS, args, ParseOptions::default()) {
         Ok(p) => p,
@@ -415,7 +419,7 @@ pub(crate) fn run_jq_sync(
             }
             let raw_bytes = if t == "-" {
                 let mut b = Vec::new();
-                if let Err(e) = stdin.clone().pipe_to(&mut b) {
+                if let Err(e) = stdin.read_to_end(&mut b) {
                     let _ = stderr.write_line(&format!("jq: {e}"));
                     return 2;
                 }

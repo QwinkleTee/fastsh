@@ -5,9 +5,7 @@ use std::io::{self, BufWriter, Read, Write};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
-use deno_task_shell::{
-    ExecuteResult, ShellCommand, ShellCommandContext, ShellPipeReader, ShellPipeWriter,
-};
+use deno_task_shell::{ExecuteResult, ShellCommand, ShellCommandContext, ShellPipeReader};
 use encoding_rs::{CoderResult, DecoderResult, Encoder, EncoderResult, Encoding, UTF_16BE, UTF_16LE, UTF_8};
 use futures::future::LocalBoxFuture;
 use futures::FutureExt;
@@ -15,7 +13,7 @@ use grep_searcher::Encoding as GrepEncoding;
 
 use crate::args::{FlagSpec, ParseOptions, PosixArgParser};
 use crate::atomic_fs::SafeAtomicFile;
-use crate::shell::{arg_strings, ExecCtx, PathAccess};
+use crate::shell::{arg_strings, ExecCtx, PathAccess, ShellPipeWriterAdapter, ShellWriteLine};
 
 /// Adapters bridging `deno_task_shell` pipe handles (which expose inherent `read`/`write_all`)
 /// to `std::io::Read` / `std::io::Write` for true streaming without buffering.
@@ -27,18 +25,6 @@ impl Read for PipeReaderAdapter {
     }
 }
 
-struct PipeWriterAdapter<'a>(&'a mut ShellPipeWriter);
-
-impl Write for PipeWriterAdapter<'_> {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.write_all(buf)?;
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
-}
 
 /// Bounded prefix size used to sniff UTF-8 vs fallback encodings without reading whole files.
 pub(crate) const FALLBACK_PROBE_BYTES: usize = 64 * 1024;
@@ -1481,8 +1467,8 @@ impl ShellCommand for IconvCommand {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
             let stdin = context.stdin;
-            let mut stdout = context.stdout;
-            let mut stderr = context.stderr;
+            let mut stdout = ShellPipeWriterAdapter(context.stdout);
+            let mut stderr = ShellPipeWriterAdapter(context.stderr);
             let code = tokio::task::spawn_blocking(move || {
                 run_iconv_sync(&args, &cwd, &ctx, stdin, &mut stdout, &mut stderr)
             })
@@ -1502,13 +1488,13 @@ pub(crate) const ICONV_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("list", Some('l'), Some("list")),
 ];
 
-pub(crate) fn run_iconv_sync(
+pub(crate) fn run_iconv_sync<W: Write + ?Sized>(
     args: &[String],
     cwd: &Path,
     ctx: &ExecCtx,
     stdin: ShellPipeReader,
-    stdout: &mut ShellPipeWriter,
-    stderr: &mut ShellPipeWriter,
+    stdout: &mut W,
+    stderr: &mut W,
 ) -> i32 {
     let parsed = match PosixArgParser::parse("iconv", ICONV_SPECS, args, ParseOptions::default()) {
         Ok(p) => p,
@@ -1626,7 +1612,7 @@ pub(crate) fn run_iconv_sync(
         }
         0
     } else {
-        let mut buffered = BufWriter::with_capacity(STREAM_CHUNK_BYTES, PipeWriterAdapter(stdout));
+        let mut buffered = BufWriter::with_capacity(STREAM_CHUNK_BYTES, stdout);
         if let Err(e) = run_inputs(&mut buffered) {
             let _ = buffered.flush();
             let _ = stderr.write_line(&e);

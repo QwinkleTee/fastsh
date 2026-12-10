@@ -33,6 +33,33 @@ pub(crate) use fs_ops::{
 pub use preprocess::preprocess_command;
 pub(crate) use text_ops::RegexClassState;
 
+/// Line-writing helper for generic `std::io::Write` sinks used by the
+/// direct builtins, mirroring `ShellPipeWriter::write_line`.
+pub(crate) trait ShellWriteLine: std::io::Write {
+    fn write_line(&mut self, line: &str) -> std::io::Result<()> {
+        self.write_all(line.as_bytes())?;
+        self.write_all(b"\n")
+    }
+}
+
+impl<T: std::io::Write + ?Sized> ShellWriteLine for T {}
+
+/// Owning `std::io::Write` adapter over a `deno_task_shell` pipe writer, so
+/// synchronous builtins can run against either a real pipe (deno path) or an
+/// in-memory capped sink (direct path) with no extra threads.
+pub(crate) struct ShellPipeWriterAdapter(pub(crate) deno_task_shell::ShellPipeWriter);
+
+impl std::io::Write for ShellPipeWriterAdapter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.write_all(buf)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// Cancellation handle wired to MCP `RequestContext.ct` or batch cancellation.
 #[derive(Clone, Default)]
 pub struct CancelHandle {
@@ -2153,6 +2180,73 @@ mod tests {
         assert!(r_ws.stderr.contains("missing query"), "{}", r_ws.stderr);
 
         workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn micro_gate_falls_through_for_preprocess_triggers() {
+        let cases = [
+            ("dirname /f/a/b", "F:/a"),
+            ("dirname c:/a/b", "C:/a"),
+            ("basename /dev/null", "NUL"),
+            ("echo c:/a/b", "C:/a/b"),
+        ];
+        for (cmd, expected) in cases {
+            let r = run_command(cmd, None, None).await.unwrap();
+            assert_eq!(r.exit_code, 0, "{cmd} stderr: {}", r.stderr);
+            assert_eq!(r.stdout.trim(), expected, "{cmd}");
+        }
+        let ff_err = run_command("echo a\u{c}b", None, None)
+            .await
+            .expect_err("form feed input must fall through to a parse error");
+        assert!(
+            ff_err.to_string().contains("shell parse error"),
+            "error: {ff_err}"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn resolve_cwd_cached_tracks_junction_repoint() {
+        let base =
+            std::env::temp_dir().join(format!("fastsh_cwd_junction_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let dir_a = base.join("dir_a");
+        let dir_b = base.join("dir_b");
+        fs::create_dir_all(&dir_a).unwrap();
+        fs::create_dir_all(&dir_b).unwrap();
+        let link = base.join("link");
+        let mklink = |target: &std::path::Path| {
+            let out = std::process::Command::new("cmd")
+                .args([
+                    "/c",
+                    "mklink",
+                    "/J",
+                    &link.to_string_lossy(),
+                    &target.to_string_lossy(),
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "mklink failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        mklink(&dir_a);
+        let first = crate::shell::fence::resolve_cwd_cached(Some(&link.to_string_lossy())).unwrap();
+        assert_eq!(first, canonicalize_clean(&dir_a).unwrap());
+
+        let plain = crate::shell::fence::resolve_cwd_cached(Some(&dir_a.to_string_lossy())).unwrap();
+        assert_eq!(plain, canonicalize_clean(&dir_a).unwrap());
+
+        fs::remove_dir(&link).unwrap();
+        mklink(&dir_b);
+        let second =
+            crate::shell::fence::resolve_cwd_cached(Some(&link.to_string_lossy())).unwrap();
+        assert_eq!(second, canonicalize_clean(&dir_b).unwrap());
+
+        let _ = fs::remove_dir(&link);
         let _ = fs::remove_dir_all(&base);
     }
 

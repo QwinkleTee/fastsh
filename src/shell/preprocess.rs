@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -124,7 +125,10 @@ fn is_valid_var_assign_prefix(raw: &str) -> bool {
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
-fn unquote_simple_word(token: &str) -> String {
+fn unquote_simple_word(token: &str) -> Cow<'_, str> {
+    if !token.bytes().any(|b| matches!(b, b'\'' | b'"' | b'\\')) {
+        return Cow::Borrowed(token);
+    }
     let mut out = String::with_capacity(token.len());
     let mut chars = token.chars();
     let mut in_sq = false;
@@ -142,7 +146,7 @@ fn unquote_simple_word(token: &str) -> String {
             out.push(c);
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 fn should_suppress_msys_path(state: &LexState, word_preview: Option<&str>) -> bool {
@@ -186,10 +190,11 @@ fn advance_lex_state(state: &mut LexState, raw_word: &str) {
         state.expect_redirect_target = false;
         return;
     }
-    let word = unquote_simple_word(raw_word);
+    let word_cow = unquote_simple_word(raw_word);
+    let word: &str = &word_cow;
     let was_unquoted_assign = !raw_word.starts_with('\'')
         && !raw_word.starts_with('"')
-        && is_valid_var_assign_prefix(&word);
+        && is_valid_var_assign_prefix(word);
 
     match &mut state.role {
         CmdRole::ExpectCmd { env_wrapper } => {
@@ -202,9 +207,9 @@ fn advance_lex_state(state: &mut LexState, raw_word: &str) {
             let base = word
                 .rsplit(['/', '\\'])
                 .next()
-                .unwrap_or(&word)
+                .unwrap_or(word)
                 .strip_suffix(".exe")
-                .unwrap_or(word.rsplit(['/', '\\']).next().unwrap_or(&word))
+                .unwrap_or(word.rsplit(['/', '\\']).next().unwrap_or(word))
                 .to_ascii_lowercase();
             if base == "env" {
                 *env_wrapper = true;
@@ -326,7 +331,7 @@ fn advance_lex_state(state: &mut LexState, raw_word: &str) {
                     *need_prog = false;
                 } else if word.starts_with("--file=") {
                     *need_prog = false;
-                } else if matches!(word.as_str(), "--field-separator" | "--assign") {
+                } else if matches!(word, "--field-separator" | "--assign") {
                     *next_arg = AwkNextArg::OtherArg;
                 }
                 return;
@@ -379,7 +384,7 @@ fn advance_lex_state(state: &mut LexState, raw_word: &str) {
                     *next_arg = GrepNextArg::OtherArg;
                     *need_pat = false;
                 } else if matches!(
-                    word.as_str(),
+                    word,
                     "--glob" | "--type" | "--type-not" | "--encoding" | "--enc" | "--after-context"
                         | "--before-context" | "--context" | "--max-count" | "--max-depth"
                 ) {
@@ -497,9 +502,29 @@ fn rewrite_windows_path_segment(cmd: &str, start: usize, in_dq: bool, out: &mut 
     i
 }
 
+/// Cheap trigger scan for [`preprocess_command`]: its rewrites only fire on
+/// backslash escapes, `/dev/null`, a colon-slash prefix, or an MSYS
+/// `/<letter>/...` path, so commands without those bytes are already
+/// preprocessed and can be borrowed instead of copied.
+fn preprocess_command_needs_rewrite(cmd: &str) -> bool {
+    let bytes = cmd.as_bytes();
+    if memchr::memchr(b'\\', bytes).is_some() || cmd.contains("/dev/null") {
+        return true;
+    }
+    if bytes.windows(2).any(|w| w == b":/") {
+        return true;
+    }
+    bytes
+        .windows(3)
+        .any(|w| w[0] == b'/' && w[1].is_ascii_alphabetic() && w[2] == b'/')
+}
+
 /// Normalizes `/f/...`, `/dev/null`, `F:\...`, and UNC `\\server\share` tokens inside a POSIX
 /// command string in an escape-aware manner before passing it to `deno_task_shell::parser::parse`.
-pub fn preprocess_command(cmd: &str) -> String {
+pub fn preprocess_command(cmd: &str) -> Cow<'_, str> {
+    if !preprocess_command_needs_rewrite(cmd) {
+        return Cow::Borrowed(cmd);
+    }
     let bytes = cmd.as_bytes();
     let mut out = String::with_capacity(cmd.len() + 8);
     let mut i = 0usize;
@@ -817,7 +842,7 @@ pub fn preprocess_command(cmd: &str) -> String {
         advance_lex_state(&mut state, &cmd[ws..]);
     }
 
-    out
+    Cow::Owned(out)
 }
 
 // ============================================================================
@@ -2223,8 +2248,11 @@ fn validate_arith_syntax(expr: &str) -> Result<bool, String> {
 }
 
 /// Validates and expands/rewrites POSIX `$(( ... ))` arithmetic expressions before `deno_task_shell::parser::parse`.
-pub(super) fn preprocess_arithmetic(cmd: &str) -> Result<String, String> {
-    preprocess_arithmetic_depth(cmd, 0)
+pub(super) fn preprocess_arithmetic(cmd: &str) -> Result<Cow<'_, str>, String> {
+    if !cmd.contains("$((") {
+        return Ok(Cow::Borrowed(cmd));
+    }
+    preprocess_arithmetic_depth(cmd, 0).map(Cow::Owned)
 }
 
 fn preprocess_arithmetic_depth(cmd: &str, depth: usize) -> Result<String, String> {
@@ -2555,8 +2583,11 @@ pub(super) fn decode_param_payload(raw: &str) -> Result<(bool, String), String> 
 }
 
 /// Validates and rewrites POSIX `${...}` parameter expansions before `$(( ))` and `parser::parse`.
-pub(super) fn preprocess_param_expansions(cmd: &str) -> Result<String, String> {
-    preprocess_param_expansions_depth(cmd, 0)
+pub(super) fn preprocess_param_expansions(cmd: &str) -> Result<Cow<'_, str>, String> {
+    if !cmd.contains("${") {
+        return Ok(Cow::Borrowed(cmd));
+    }
+    preprocess_param_expansions_depth(cmd, 0).map(Cow::Owned)
 }
 
 fn preprocess_param_expansions_depth(cmd: &str, depth: usize) -> Result<String, String> {
