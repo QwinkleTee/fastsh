@@ -532,6 +532,11 @@
     margin: 0 0 0.7rem;
   }
 
+  .est-sec-title { font-size: 0.72rem; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase; color: var(--ink-3); margin: 0 0 0.4rem; }
+  .est-measured { margin-bottom: 0.85rem; }
+  .est-meas-row { display: flex; justify-content: space-between; gap: 1rem; font-size: 0.8rem; color: var(--ink-2); font-variant-numeric: tabular-nums; padding: 0.12rem 0; }
+  .est-meas-row span:last-child { color: var(--ink); font-weight: 500; }
+
   .preset-grid {
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -1134,11 +1139,27 @@
             <button type="button" class="est-reset" id="estResetBtn" data-i18n="est.reset">Reset</button>
           </div>
           <p class="est-note" data-i18n="est.note">Estimated from local counts · adjust assumptions below</p>
+          <div class="est-measured">
+            <div class="est-sec-title" data-i18n="est.measured">Measured (from your local ledger)</div>
+            <div class="est-meas-row"><span>Shell trimmed</span><span id="estMeasShell">—</span></div>
+            <div class="est-meas-row"><span>Web trimmed</span><span id="estMeasWeb">—</span></div>
+            <div class="est-meas-row"><span>Turns avoided</span><span id="estMeasTurns">—</span></div>
+            <div class="est-meas-row"><span>Built-in jobs</span><span id="estMeasBuiltin">—</span></div>
+            <div class="est-meas-row"><span>Tokens priced at a preset rate</span><span id="estMeasMapped">—</span></div>
+          </div>
           <div class="preset-grid" id="presetGrid"></div>
           <div class="est-fields">
             <div class="est-field">
               <label for="inpCustomRate" data-i18n="est.rate">Rate ($/M tok)</label>
               <input id="inpCustomRate" type="number" step="0.1" min="0.01">
+            </div>
+            <div class="est-field">
+              <label for="inpShellBpt" data-i18n="est.shellBpt">Shell bytes / tok</label>
+              <input id="inpShellBpt" type="number" step="0.1" min="1">
+            </div>
+            <div class="est-field">
+              <label for="inpWebBpt" data-i18n="est.webBpt">Web bytes / tok</label>
+              <input id="inpWebBpt" type="number" step="0.1" min="1">
             </div>
             <div class="est-field">
               <label for="inpTurnKTok" data-i18n="est.turnKTok">K tok / turn</label>
@@ -1313,12 +1334,19 @@
       "hero.turnsTip": "{pct}% native · {med}ms median",
       "est.title": "Estimator assumptions",
       "est.reset": "Reset",
-      "est.note": "Estimated from local counts · adjust assumptions below",
+      "est.note": "Measured counts above · assumptions below are editable guesses, not measurements",
       "est.rate": "Rate ($/M tok)",
       "est.turnKTok": "K tok / turn",
       "est.spawnMs": "Spawn ms",
       "est.turnS": "Turn sec",
       "est.custom": "Custom",
+      "est.measured": "Measured (from your local ledger)",
+      "est.shellBpt": "Shell bytes / tok",
+      "est.webBpt": "Web bytes / tok",
+      "est.rateTip": "Assumed $ per million input tokens. Preset prices are placeholders, not your plan's billing rate.",
+      "est.shellBptTip": "Assumed bytes per token for shell output (code, logs and JSON fragment into more tokens). Fastsh stores bytes, not tokens, so this is a guess.",
+      "est.webBptTip": "Assumed bytes per token for web text (mostly prose, fewer tokens per byte). Fastsh stores bytes, not tokens, so this is a guess.",
+      "est.turnKTokTip": "Assumed context resent per avoided turn. The host's real context size is not visible to fastsh.",
       "tab.hosts": "Hosts",
       "tab.activity": "Activity",
       "tab.projects": "Projects",
@@ -1882,7 +1910,8 @@
     customRate: 1.25,
     spawnMs: 300,
     turnS: 2.5,
-    bpt: 3.8,
+    shellBpt: 3.3,
+    webBpt: 4.2,
     turnKTok: 10
   };
 
@@ -1895,7 +1924,12 @@
     if (Number.isFinite(Number(sc.rate_per_m))) DEFAULTS.customRate = Number(sc.rate_per_m);
     if (Number.isFinite(Number(sc.spawn_ms))) DEFAULTS.spawnMs = Number(sc.spawn_ms);
     if (Number.isFinite(Number(sc.turn_s))) DEFAULTS.turnS = Number(sc.turn_s);
-    if (Number.isFinite(Number(sc.bytes_per_token))) DEFAULTS.bpt = Number(sc.bytes_per_token);
+    if (Number.isFinite(Number(sc.bytes_per_token))) {
+      DEFAULTS.shellBpt = Number(sc.bytes_per_token);
+      DEFAULTS.webBpt = Number(sc.bytes_per_token);
+    }
+    if (Number.isFinite(Number(sc.shell_bytes_per_token))) DEFAULTS.shellBpt = Number(sc.shell_bytes_per_token);
+    if (Number.isFinite(Number(sc.web_bytes_per_token))) DEFAULTS.webBpt = Number(sc.web_bytes_per_token);
     if (Number.isFinite(Number(sc.turn_k_tokens))) DEFAULTS.turnKTok = Number(sc.turn_k_tokens);
   }
   applySavingsConfig(SERVER_SAVINGS);
@@ -1973,7 +2007,8 @@
     customRate: lsNum("fastsh_custom_rate", DEFAULTS.customRate, 0.01),
     spawnMs: lsNum("fastsh_spawn_ms", DEFAULTS.spawnMs, 0),
     turnS: lsNum("fastsh_turn_s", DEFAULTS.turnS, 0),
-    bpt: lsNum("fastsh_bpt", DEFAULTS.bpt, 1),
+    shellBpt: lsNum("fastsh_shell_bpt", lsNum("fastsh_bpt", DEFAULTS.shellBpt, 1), 1),
+    webBpt: lsNum("fastsh_web_bpt", lsNum("fastsh_bpt", DEFAULTS.webBpt, 1), 1),
     turnKTok: lsNum("fastsh_turn_ktok", DEFAULTS.turnKTok, 0),
     snap: null,
     lastFp: "",
@@ -2076,17 +2111,101 @@
     return p ? p.label : "Gemini";
   }
 
+  // [tokenOverrides, timeOverrides]: localStorage keys OR in-memory deviation (blocked-storage safe).
+  function overrideFlags() {
+    const lsHas = keys => keys.some(k => lsGet(k, "") !== "");
+    return [lsHas(["fastsh_turn_ktok", "fastsh_shell_bpt", "fastsh_web_bpt", "fastsh_bpt"]) || st.turnKTok !== DEFAULTS.turnKTok || st.shellBpt !== DEFAULTS.shellBpt || st.webBpt !== DEFAULTS.webBpt,
+      lsHas(["fastsh_spawn_ms", "fastsh_turn_s"]) || st.spawnMs !== DEFAULTS.spawnMs || st.turnS !== DEFAULTS.turnS];
+  }
+
+  function defaultPresetLabel() {
+    return (PRESETS.find(x => x.id === DEFAULTS.preset) || {}).label || "Gemini";
+  }
+
+  function clientPreset(row, snap) {
+    // Server-resolved preset_id first (mirrors Rust registry fallback); snap.agents for old snapshots.
+    let pid = normalizePresetId(row?.preset_id);
+    if (!pid) pid = normalizePresetId((Array.isArray(snap?.agents) ? snap.agents : []).find(x => x.id === row?.id)?.default_preset);
+    if (!pid || pid === "custom") return null;
+    return PRESETS.find(x => x.id === pid) || null;
+  }
+
   function calcEstimates(totals) {
-    const savedBytes = Number(totals?.bytes_saved) || 0;
+    const snap = st.snap;
+    const serverEst = snap?.savings_estimate;
+    const [tokOv, timeOv] = overrideFlags();
+    // Default: render the server estimate verbatim; time-only overrides recompute just the time.
+    if (serverEst && !st.presetExplicit && !tokOv) {
+      const timeSec = timeOv
+        ? (Number(totals?.turns_avoided) || 0) * st.turnS + (Number(totals?.builtin_jobs) || 0) * (st.spawnMs / 1000)
+        : (Number(serverEst.time_sec) || 0);
+      return {
+        shellTokens: Number(serverEst.shell_tokens) || 0, webTokens: Number(serverEst.web_tokens) || 0, trimmedTokens: Number(serverEst.trimmed_tokens) || 0,
+        turnTokens: Number(serverEst.turn_tokens) || 0, tokens: Number(serverEst.total_tokens) || 0, rate: Number(serverEst.rate_per_m) || 0,
+        moneyUsd: Number(serverEst.money_usd) || 0, timeSec, label: serverEst.preset_label || activePresetLabel(),
+        blended: !!serverEst.blended, mappedShare: Number(serverEst.mapped_share) || 0, lowUsd: Number(serverEst.low_usd) || 0, highUsd: Number(serverEst.high_usd) || 0
+      };
+    }
+
+    // Override path: explicit preset/custom = one rate; numeric-only = local per-client blend.
     const turnsSaved = Number(totals?.turns_avoided) || 0;
     const builtinJobs = Number(totals?.builtin_jobs) || 0;
-    const trimmedTokens = Math.round(savedBytes / Math.max(1, st.bpt));
-    const turnTokens = Math.round(turnsSaved * st.turnKTok * 1000);
+    const shellF = (Number(totals?.shell_trimmed_b) || 0) / Math.max(1, st.shellBpt);
+    const webF = (Number(totals?.web_trimmed_b) || 0) / Math.max(1, st.webBpt);
+    const trimmedTokens = Math.round(shellF + webF);
+    const turnF = turnsSaved * st.turnKTok * 1000;
+    const turnTokens = Math.round(turnF);
     const tokens = trimmedTokens + turnTokens;
-    const rate = activeRate();
-    const moneyUsd = (tokens / 1_000_000) * rate;
+    const totalF = shellF + webF + turnF;
+    let rate;
+    let label;
+    let blended = false;
+    let mappedShare = 0;
+    let lowUsd;
+    let highUsd;
+    if (st.presetExplicit) {
+      rate = activeRate();
+      label = activePresetLabel();
+      mappedShare = 1;
+    } else {
+      const fallbackRate = DEFAULTS.customRate;
+      const presetRates = PRESETS.map(p => p.rate);
+      const minRate = Math.min(fallbackRate, ...(presetRates.length ? presetRates : [fallbackRate]));
+      const maxRate = Math.max(fallbackRate, ...(presetRates.length ? presetRates : [fallbackRate]));
+      let denom = 0, weighted = 0, weightedLow = 0, weightedHigh = 0, mapped = 0;
+      const distinct = new Set();
+      for (const row of Array.isArray(snap?.by_client) ? snap.by_client : []) {
+        const shellB = row.shell_trimmed_b !== undefined ? (Number(row.shell_trimmed_b) || 0) : (Number(row.bytes_saved) || 0);
+        const tok = shellB / Math.max(1, st.shellBpt) + (Number(row.web_trimmed_b) || 0) / Math.max(1, st.webBpt) + (Number(row.turns_avoided) || 0) * st.turnKTok * 1000;
+        if (tok <= 0) continue;
+        denom += tok;
+        const p = clientPreset(row, snap);
+        weighted += tok * (p ? p.rate : fallbackRate);
+        weightedLow += tok * (p ? p.rate : minRate);
+        weightedHigh += tok * (p ? p.rate : maxRate);
+        if (p) { mapped += tok; distinct.add(p.id); }
+      }
+      if (denom > 0 && totalF > 0) {
+        rate = weighted / denom;
+        mappedShare = mapped / denom;
+        const single = mappedShare >= 1 - 1e-9 && distinct.size === 1;
+        blended = !single;
+        const only = PRESETS.find(x => x.id === [...distinct][0]);
+        label = single && only ? only.label : "Mixed";
+        lowUsd = (totalF / 1_000_000) * (weightedLow / denom);
+        highUsd = (totalF / 1_000_000) * (weightedHigh / denom);
+      } else {
+        rate = fallbackRate;
+        label = defaultPresetLabel();
+      }
+    }
+    const moneyUsd = (totalF / 1_000_000) * rate;
+    if (lowUsd === undefined) { lowUsd = moneyUsd; highUsd = moneyUsd; }
     const timeSec = turnsSaved * st.turnS + builtinJobs * (st.spawnMs / 1000);
-    return { trimmedTokens, turnTokens, tokens, rate, moneyUsd, timeSec };
+    return {
+      shellTokens: Math.round(shellF), webTokens: Math.round(webF), trimmedTokens, turnTokens, tokens,
+      rate, moneyUsd, timeSec, label, blended, mappedShare, lowUsd, highUsd
+    };
   }
 
   function applyTheme(theme) {
@@ -2303,8 +2422,8 @@
     // 2. MONEY SAVED
     $("heroMoney").textContent = fmtMoney(est.moneyUsd);
     $("heroMoneyPrefix").textContent = tr("hero.moneyPrefix", { tok: fmtTok(est.tokens) });
-    $("estTrigger").textContent = `${activePresetLabel()} ▾`;
-    $("heroMoney").title = est.turnTokens > 0
+    $("estTrigger").textContent = `${est.label || activePresetLabel()} ▾`;
+    let moneyTip = est.turnTokens > 0
       ? tr("hero.moneyTipTurns", {
           rate: est.rate.toFixed(2),
           trimmed: fmtTok(est.trimmedTokens),
@@ -2315,6 +2434,8 @@
           rate: est.rate.toFixed(2),
           trimmed: fmtTok(est.trimmedTokens)
         });
+    if (est.highUsd > est.lowUsd) moneyTip += ` · Range $${est.lowUsd.toFixed(2)}-$${est.highUsd.toFixed(2)} (unmapped hosts at preset min/max)`;
+    $("heroMoney").title = moneyTip;
 
     // 3. CONTEXT SAVED
     const rawB = Number(t.effective_raw_b) || 0;
@@ -2896,7 +3017,7 @@
   function renderPopoverInputs() {
     const grid = $("presetGrid");
     grid.innerHTML = PRESETS.map(p => {
-      return `<button type="button" class="preset-btn${st.preset === p.id ? " active" : ""}" data-preset="${p.id}"><span class="preset-name">${p.label}</span><span class="preset-rate">$${p.rate.toFixed(2)}</span></button>`;
+      return `<button type="button" class="preset-btn${st.presetExplicit && st.preset === p.id ? " active" : ""}" data-preset="${p.id}"><span class="preset-name">${p.label}</span><span class="preset-rate">$${p.rate.toFixed(2)}</span></button>`;
     }).join("");
 
     grid.querySelectorAll("[data-preset]").forEach(btn => {
@@ -2911,10 +3032,25 @@
     });
 
     $("inpCustomRate").value = activeRate();
+    $("inpShellBpt").value = st.shellBpt;
+    $("inpWebBpt").value = st.webBpt;
     $("inpTurnKTok").value = st.turnKTok;
     $("inpSpawnMs").value = st.spawnMs;
     $("inpTurnS").value = st.turnS;
+    for (const [id, key] of [["inpCustomRate", "est.rateTip"], ["inpShellBpt", "est.shellBptTip"], ["inpWebBpt", "est.webBptTip"], ["inpTurnKTok", "est.turnKTokTip"]]) $(id).title = tr(key);
+
+    updateMeasuredSection();
   }
+
+  function updateMeasuredSection() {
+    const t = st.snap?.totals || {};
+    const liveEst = st.snap ? calcEstimates(t) : null;
+    $("estMeasShell").textContent = fmtBytes(t.shell_trimmed_b); $("estMeasWeb").textContent = fmtBytes(t.web_trimmed_b);
+    $("estMeasTurns").textContent = fmtInt(t.turns_avoided); $("estMeasBuiltin").textContent = fmtInt(t.builtin_jobs);
+    $("estMeasMapped").textContent = liveEst ? `${Math.round((Number(liveEst.mappedShare) || 0) * 100)}%` : "—";
+  }
+
+  function refreshMeasuredIfOpen() { if ($("estPopover").classList.contains("open")) updateMeasuredSection(); }
 
   function fitText(ctx, text, maxWidth, startPx, weight = 600) {
     let px = startPx;
@@ -3002,7 +3138,7 @@
         label: tr("hero.moneySaved"),
         val: fmtMoney(est.moneyUsd),
         color: "#F2F2F0",
-        sub1: tr("share.moneySub1", { tok: fmtTok(est.tokens), preset: activePresetLabel() }),
+        sub1: tr("share.moneySub1", { tok: fmtTok(est.tokens), preset: est.label || activePresetLabel() }),
         sub2: st.turnKTok > 0
           ? tr("share.moneySub2Turns", { rate: est.rate.toFixed(2), turnKTok: st.turnKTok })
           : tr("share.moneySub2", { rate: est.rate.toFixed(2) })
@@ -3069,7 +3205,8 @@
       if (lsGet("fastsh_custom_rate", "") === "") st.customRate = DEFAULTS.customRate;
       if (lsGet("fastsh_spawn_ms", "") === "") st.spawnMs = DEFAULTS.spawnMs;
       if (lsGet("fastsh_turn_s", "") === "") st.turnS = DEFAULTS.turnS;
-      if (lsGet("fastsh_bpt", "") === "") st.bpt = DEFAULTS.bpt;
+      if (lsGet("fastsh_shell_bpt", "") === "" && lsGet("fastsh_bpt", "") === "") st.shellBpt = DEFAULTS.shellBpt;
+      if (lsGet("fastsh_web_bpt", "") === "" && lsGet("fastsh_bpt", "") === "") st.webBpt = DEFAULTS.webBpt;
       if (lsGet("fastsh_turn_ktok", "") === "") st.turnKTok = DEFAULTS.turnKTok;
     }
 
@@ -3150,19 +3287,16 @@
     $("estPopover").addEventListener("click", e => e.stopPropagation());
 
     $("estResetBtn").addEventListener("click", () => {
-      lsRemove("fastsh_rate_preset");
+      // Remove override keys (not write defaults) so the server estimate path reactivates.
+      for (const k of ["fastsh_rate_preset", "fastsh_bpt", "fastsh_custom_rate", "fastsh_spawn_ms", "fastsh_turn_s", "fastsh_shell_bpt", "fastsh_web_bpt", "fastsh_turn_ktok"]) lsRemove(k);
       st.presetExplicit = false;
       st.preset = st.snap ? inferHostPreset(st.snap) : DEFAULTS.preset;
       st.customRate = DEFAULTS.customRate;
       st.spawnMs = DEFAULTS.spawnMs;
       st.turnS = DEFAULTS.turnS;
-      st.bpt = DEFAULTS.bpt;
+      st.shellBpt = DEFAULTS.shellBpt;
+      st.webBpt = DEFAULTS.webBpt;
       st.turnKTok = DEFAULTS.turnKTok;
-      lsSet("fastsh_custom_rate", st.customRate);
-      lsSet("fastsh_spawn_ms", st.spawnMs);
-      lsSet("fastsh_turn_s", st.turnS);
-      lsSet("fastsh_bpt", st.bpt);
-      lsSet("fastsh_turn_ktok", st.turnKTok);
       renderPopoverInputs();
       if (st.snap) renderHero(st.snap);
       if ($("shareModal").classList.contains("open")) renderShareCard();
@@ -3177,6 +3311,7 @@
         lsSet("fastsh_rate_preset", "custom");
         lsSet("fastsh_custom_rate", v);
         $("presetGrid").querySelectorAll(".preset-btn").forEach(b => b.classList.remove("active"));
+        refreshMeasuredIfOpen();
         if (st.snap) renderHero(st.snap);
         if ($("shareModal").classList.contains("open")) renderShareCard();
       }
@@ -3187,6 +3322,7 @@
       if (Number.isFinite(v) && v >= 0) {
         st.turnKTok = v;
         lsSet("fastsh_turn_ktok", v);
+        refreshMeasuredIfOpen();
         if (st.snap) renderHero(st.snap);
         if ($("shareModal").classList.contains("open")) renderShareCard();
       }
@@ -3209,6 +3345,19 @@
         if (st.snap) renderHero(st.snap);
       }
     });
+
+    for (const [id, key, field] of [["inpShellBpt", "fastsh_shell_bpt", "shellBpt"], ["inpWebBpt", "fastsh_web_bpt", "webBpt"]]) {
+      $(id).addEventListener("input", e => {
+        const v = parseFloat(e.target.value);
+        if (Number.isFinite(v) && v >= 1) {
+          st[field] = v;
+          lsSet(key, v);
+          refreshMeasuredIfOpen();
+          if (st.snap) renderHero(st.snap);
+          if ($("shareModal").classList.contains("open")) renderShareCard();
+        }
+      });
+    }
 
     // Overflow menu
     $("moreBtn").addEventListener("click", e => {

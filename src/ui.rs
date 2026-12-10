@@ -1656,7 +1656,8 @@ mod tests {
         assert!(!rendered.contains("arbitraryPayload"));
         assert!(!rendered.contains("should_not_appear"));
         assert!(!rendered.contains("__FASTSH_SAVINGS_CONFIG__"));
-        assert!(rendered.contains("\"bytes_per_token\":3.8"));
+        assert!(rendered.contains("\"shell_bytes_per_token\":3.3"));
+        assert!(rendered.contains("\"web_bytes_per_token\":4.2"));
 
         // Verify ui.html P1 fixes & Wave 2 compression invariants
         assert!(!UI_HTML_TEMPLATE.contains("drawShareCard"));
@@ -1671,6 +1672,11 @@ mod tests {
         assert!(!UI_HTML_TEMPLATE.contains("if (cid === \"antigravity\") return \"gemini\""));
         assert!(UI_HTML_TEMPLATE.contains("/api/alerts/clear"));
         assert!(UI_HTML_TEMPLATE.contains("menu.clearAlerts"));
+        assert!(UI_HTML_TEMPLATE.contains("savings_estimate"));
+        assert!(UI_HTML_TEMPLATE.contains("inpShellBpt"));
+        assert!(UI_HTML_TEMPLATE.contains("estMeasMapped"));
+        assert!(UI_HTML_TEMPLATE.contains("overrideFlags"));
+        assert!(UI_HTML_TEMPLATE.contains("preset_id"));
         assert!(!UI_HTML_TEMPLATE.contains("/api/reset"));
         assert!(!UI_HTML_TEMPLATE.contains("Reset ledger"));
         assert!(!UI_HTML_TEMPLATE.contains("Telemetry Ledger"));
