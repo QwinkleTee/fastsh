@@ -4228,4 +4228,114 @@ mod tests {
         assert_eq!(arith_ops.exit_code, 0, "stderr={}", arith_ops.stderr);
         assert_eq!(arith_ops.stdout.trim(), "1");
     }
+
+    #[tokio::test]
+    async fn mv_and_cp_trailing_slash_into_missing_dir_fails_without_data_loss() {
+        let dir = std::env::temp_dir().join(format!(
+            "fastsh_mv_cp_trailing_slash_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+
+        // 1. mv file into missing newdir/ and newdir\ must fail without overwriting or creating file `newdir`
+        fs::write(dir.join("a.txt"), "AAA").unwrap();
+        fs::write(dir.join("b.txt"), "BBB").unwrap();
+
+        let mv1 = run_command("mv a.txt newdir/", Some(&cwd), None).await.unwrap();
+        assert_eq!(mv1.exit_code, 1);
+        assert!(mv1.stderr.contains("Not a directory"), "stderr={}", mv1.stderr);
+        assert!(!dir.join("newdir").exists());
+        assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "AAA");
+
+        let mv2 = run_command("mv b.txt newdir/", Some(&cwd), None).await.unwrap();
+        assert_eq!(mv2.exit_code, 1);
+        assert!(mv2.stderr.contains("Not a directory"), "stderr={}", mv2.stderr);
+        assert!(!dir.join("newdir").exists());
+        assert_eq!(fs::read_to_string(dir.join("b.txt")).unwrap(), "BBB");
+
+        let mv_bs = run_command(r#"mv a.txt newdir\"#, Some(&cwd), None).await.unwrap();
+        assert_eq!(mv_bs.exit_code, 1);
+        assert!(mv_bs.stderr.contains("Not a directory"), "stderr={}", mv_bs.stderr);
+        assert!(!dir.join("newdir").exists());
+        assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "AAA");
+
+        // 2. xargs -I{} mv {} archive/ must fail non-zero and preserve all source files
+        fs::write(dir.join("1.log"), "one\n").unwrap();
+        fs::write(dir.join("2.log"), "two\n").unwrap();
+        fs::write(dir.join("3.log"), "three\n").unwrap();
+        let xa = run_command("ls *.log | xargs -I{} mv {} archive/", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_ne!(xa.exit_code, 0);
+        assert!(!dir.join("archive").exists());
+        assert_eq!(fs::read_to_string(dir.join("1.log")).unwrap(), "one\n");
+        assert_eq!(fs::read_to_string(dir.join("2.log")).unwrap(), "two\n");
+        assert_eq!(fs::read_to_string(dir.join("3.log")).unwrap(), "three\n");
+
+        // 3. cp file into missing newd/ and newd\ must fail and not create file `newd`
+        let cp1 = run_command("cp a.txt newd/", Some(&cwd), None).await.unwrap();
+        assert_eq!(cp1.exit_code, 1);
+        assert!(cp1.stderr.contains("Not a directory"), "stderr={}", cp1.stderr);
+        assert!(!dir.join("newd").exists());
+
+        let cp_bs = run_command(r#"cp a.txt newd\"#, Some(&cwd), None).await.unwrap();
+        assert_eq!(cp_bs.exit_code, 1);
+        assert!(cp_bs.stderr.contains("Not a directory"), "stderr={}", cp_bs.stderr);
+        assert!(!dir.join("newd").exists());
+
+        // 4. Existing regular file with trailing slash must fail and leave target file untouched
+        let mv_existing_file = run_command("mv a.txt b.txt/", Some(&cwd), None).await.unwrap();
+        assert_eq!(mv_existing_file.exit_code, 1);
+        assert!(
+            mv_existing_file.stderr.contains("Not a directory"),
+            "stderr={}",
+            mv_existing_file.stderr
+        );
+        assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "AAA");
+        assert_eq!(fs::read_to_string(dir.join("b.txt")).unwrap(), "BBB");
+
+        let cp_existing_file = run_command("cp a.txt b.txt/", Some(&cwd), None).await.unwrap();
+        assert_eq!(cp_existing_file.exit_code, 1);
+        assert!(
+            cp_existing_file.stderr.contains("Not a directory"),
+            "stderr={}",
+            cp_existing_file.stderr
+        );
+        assert_eq!(fs::read_to_string(dir.join("b.txt")).unwrap(), "BBB");
+
+        // 5. Directory source cases keep working: `mv d1 nd/` and `cp -r d2 nc/`
+        fs::create_dir_all(dir.join("d1")).unwrap();
+        fs::write(dir.join("d1").join("inner.txt"), "d1").unwrap();
+        let mv_dir = run_command("mv d1 nd/", Some(&cwd), None).await.unwrap();
+        assert_eq!(mv_dir.exit_code, 0, "stderr={}", mv_dir.stderr);
+        assert!(!dir.join("d1").exists());
+        assert_eq!(fs::read_to_string(dir.join("nd").join("inner.txt")).unwrap(), "d1");
+
+        fs::create_dir_all(dir.join("d2")).unwrap();
+        fs::write(dir.join("d2").join("inner.txt"), "d2").unwrap();
+        let cp_dir = run_command("cp -r d2 nc/", Some(&cwd), None).await.unwrap();
+        assert_eq!(cp_dir.exit_code, 0, "stderr={}", cp_dir.stderr);
+        assert!(dir.join("d2").is_dir());
+        assert_eq!(fs::read_to_string(dir.join("nc").join("inner.txt")).unwrap(), "d2");
+
+        // 6. Moving file into existing directory with trailing slash moves inside it
+        fs::create_dir_all(dir.join("existing_dir")).unwrap();
+        let mv_into = run_command("mv a.txt existing_dir/", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(mv_into.exit_code, 0, "stderr={}", mv_into.stderr);
+        assert!(!dir.join("a.txt").exists());
+        assert_eq!(
+            fs::read_to_string(dir.join("existing_dir").join("a.txt")).unwrap(),
+            "AAA"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -1857,6 +1857,7 @@ pub(super) fn run_cp_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
         return (1, String::new(), "cp: missing file operand\n".to_string());
     }
     let dst_raw = paths.pop().unwrap();
+    let wants_dir = dst_raw.ends_with('/') || dst_raw.ends_with('\\');
     let dst = match ctx.resolve_path(cwd, &dst_raw, PathAccess::Write) {
         Ok(p) => p,
         Err(msg) => return (1, String::new(), format!("{msg}\n")),
@@ -1875,6 +1876,16 @@ pub(super) fn run_cp_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
                 continue;
             }
         };
+        if wants_dir && !dst.is_dir() {
+            let src_exists = fs::symlink_metadata(&src).is_ok();
+            if src_exists && (dst.exists() || !src.is_dir()) {
+                err.push_str(&format!(
+                    "cp: cannot create regular file '{dst_raw}': Not a directory\n"
+                ));
+                code = 1;
+                continue;
+            }
+        }
         let target_cand = if dst.is_dir() {
             match src.file_name() {
                 Some(n) => dst.join(n),
@@ -2033,6 +2044,7 @@ pub(super) fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
             "mv: cannot stat '': No such file or directory\n".to_string(),
         );
     }
+    let wants_dir = dst_raw.ends_with('/') || dst_raw.ends_with('\\');
     let dst = match ctx.resolve_path(cwd, &dst_raw, PathAccess::Write) {
         Ok(p) => p,
         Err(msg) => return (1, String::new(), format!("{msg}\n")),
@@ -2073,6 +2085,22 @@ pub(super) fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
                 continue;
             }
         }
+        let src_meta = fs::symlink_metadata(&src);
+        let src_is_sym = src_meta
+            .as_ref()
+            .map(is_reparse_or_symlink)
+            .unwrap_or(false);
+        if wants_dir && !dst.is_dir() {
+            let src_is_real_dir =
+                src_meta.as_ref().map(|m| m.is_dir()).unwrap_or(false) && !src_is_sym;
+            if src_meta.is_ok() && (dst.exists() || !src_is_real_dir) {
+                err.push_str(&format!(
+                    "mv: cannot move '{src_raw}' to '{dst_raw}': Not a directory\n"
+                ));
+                code = 1;
+                continue;
+            }
+        }
         let target_cand = if dst.is_dir() {
             match src.file_name() {
                 Some(n) => dst.join(n),
@@ -2105,9 +2133,6 @@ pub(super) fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
                 }
             }
         }
-        let src_is_sym = fs::symlink_metadata(&src)
-            .map(|m| is_reparse_or_symlink(&m))
-            .unwrap_or(false);
         let canon_src = if src_is_sym {
             src.parent()
                 .and_then(|p| canonicalize_clean(p).ok())
