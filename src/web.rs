@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
@@ -5,7 +6,7 @@ use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures::future::join_all;
@@ -48,7 +49,7 @@ struct MemCacheEntry {
     x_markdown_tokens: Option<String>,
     is_link_hub: bool,
     cache_path: PathBuf,
-    body: String,
+    body: Arc<str>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -216,7 +217,7 @@ struct CacheMeta {
 
 #[derive(Clone)]
 struct CachedRecord {
-    body: String,
+    body: Arc<str>,
     original_bytes: usize,
     kind: String,
     final_url: String,
@@ -248,7 +249,7 @@ fn read_cache_status(rt: &WebRuntime, url: &str, raw: bool) -> CacheLookup {
         if let Some(hit) = mem.get(&key) {
             if now.saturating_sub(hit.ts) < CACHE_TTL_SECS {
                 return CacheLookup::Fresh(CachedRecord {
-                    body: hit.body.clone(),
+                    body: Arc::clone(&hit.body),
                     original_bytes: hit.original_bytes,
                     kind: hit.kind.clone(),
                     final_url: hit.final_url.clone(),
@@ -288,8 +289,9 @@ fn read_cache_status(rt: &WebRuntime, url: &str, raw: bool) -> CacheLookup {
         meta.final_url
     };
     let orig_b = meta.original_bytes.max(body.len());
+    let body: Arc<str> = Arc::from(body.as_str());
     let rec = CachedRecord {
-        body: body.clone(),
+        body: Arc::clone(&body),
         original_bytes: orig_b,
         kind: meta.kind.clone(),
         final_url: final_url.clone(),
@@ -319,16 +321,18 @@ fn read_cache_status(rt: &WebRuntime, url: &str, raw: bool) -> CacheLookup {
     }
 }
 
-fn read_cached_body_by_path(url: &str, raw: bool, cache_path: Option<&Path>) -> Option<String> {
+fn read_cached_body_by_path(url: &str, raw: bool, cache_path: Option<&Path>) -> Option<Arc<str>> {
     if let Ok(rt) = web_runtime() {
         let key = cache_key(url, raw);
         if let Ok(mem) = rt.mem_cache.lock() {
             if let Some(hit) = mem.get(&key) {
-                return Some(hit.body.clone());
+                return Some(Arc::clone(&hit.body));
             }
         }
     }
-    cache_path.and_then(|p| fs::read_to_string(p).ok())
+    cache_path
+        .and_then(|p| fs::read_to_string(p).ok())
+        .map(|s| Arc::from(s.as_str()))
 }
 
 pub(crate) fn read_cached_display_body(
@@ -336,14 +340,16 @@ pub(crate) fn read_cached_display_body(
     raw: bool,
     keep_links: bool,
     cache_path: Option<&Path>,
-) -> Option<String> {
+) -> Option<Arc<str>> {
     let body = read_cached_body_by_path(url, raw, cache_path)?;
     if raw || keep_links {
         return Some(body);
     }
     let base = Url::parse(url).ok();
     let hub = is_link_hub(url, &body);
-    Some(strip_doc_links_for_display(&body, base.as_ref(), hub, keep_links))
+    Some(Arc::from(
+        strip_doc_links_for_display(&body, base.as_ref(), hub, keep_links).as_str(),
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -359,6 +365,35 @@ fn write_cache(
     x_markdown_tokens: Option<String>,
     is_link_hub: bool,
     body: &str,
+) -> PathBuf {
+    write_cache_arc(
+        rt,
+        url,
+        final_url,
+        raw,
+        status,
+        original_bytes,
+        kind,
+        etag,
+        x_markdown_tokens,
+        is_link_hub,
+        Arc::from(body),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_cache_arc(
+    rt: &WebRuntime,
+    url: &str,
+    final_url: &str,
+    raw: bool,
+    status: u16,
+    original_bytes: usize,
+    kind: &str,
+    etag: Option<String>,
+    x_markdown_tokens: Option<String>,
+    is_link_hub: bool,
+    body: Arc<str>,
 ) -> PathBuf {
     let key = cache_key(url, raw);
     let now = now_unix_secs();
@@ -377,7 +412,7 @@ fn write_cache(
             x_markdown_tokens: x_markdown_tokens.clone(),
             is_link_hub,
             cache_path: body_path.clone(),
-            body: body.to_string(),
+            body: Arc::clone(&body),
         },
     );
 
@@ -865,7 +900,7 @@ async fn fetch_url_internal(
                 }
                 let orig_b = rec.original_bytes.max(rec.body.len());
                 return match format_fetched_body_checked(
-                    rec.body,
+                    Cow::Borrowed(&rec.body),
                     &opts,
                     is_md,
                     &rec.final_url,
@@ -999,7 +1034,7 @@ async fn fetch_url_internal(
             let final_etag = resp_etag.or(rec.etag);
             let tokens = resp_md_tokens.or(rec.x_markdown_tokens);
             let orig_b = rec.original_bytes.max(rec.body.len());
-            let cache_path = write_cache(
+            let cache_path = write_cache_arc(
                 rt,
                 &opts.url,
                 &rec.final_url,
@@ -1010,7 +1045,7 @@ async fn fetch_url_internal(
                 final_etag,
                 tokens.clone(),
                 rec.is_link_hub,
-                &rec.body,
+                Arc::clone(&rec.body),
             );
             let is_md = !opts.raw && rec.kind == "md";
             let src_ref = build_source_ref(&opts, cache_path, &rec.kind);
@@ -1019,7 +1054,7 @@ async fn fetch_url_internal(
                 web_tag.push_str(&format!(" · {tok} tok"));
             }
             return match format_fetched_body_checked(
-                rec.body,
+                Cow::Borrowed(&rec.body),
                 &opts,
                 is_md,
                 &rec.final_url,
@@ -1073,7 +1108,7 @@ async fn fetch_url_internal(
                         }
                         let final_url_str = cur_url.as_str().to_string();
                         return match format_fetched_body_checked(
-                            raw_text,
+                            Cow::Owned(raw_text),
                             &opts,
                             false,
                             &final_url_str,
@@ -1353,7 +1388,7 @@ async fn fetch_url_internal(
                 }
                 let src_ref = build_source_ref(&opts, cache_path, "md");
                 match format_fetched_body_checked(
-                    canonical_md,
+                    Cow::Owned(canonical_md),
                     &opts,
                     true,
                     &final_url_str,
@@ -1424,7 +1459,7 @@ async fn fetch_url_internal(
         }
         let src_ref = build_source_ref(&opts, cache_path, kind);
         match format_fetched_body_checked(
-            text,
+            Cow::Owned(text),
             &opts,
             is_md,
             &final_url_str,
@@ -2004,20 +2039,32 @@ fn strip_leading_title_chars(md: &str) -> usize {
     body.trim().chars().count()
 }
 
+static HTML_TO_MD: OnceLock<HtmlToMarkdown> = OnceLock::new();
+
+fn html_to_md_converter() -> &'static HtmlToMarkdown {
+    // `HtmlToMarkdown` handlers are `Send + Sync`, conversion takes `&self`,
+    // and htmd keeps per-conversion anchor scopes in `thread_local!` storage,
+    // so one shared converter cannot bleed state across threads/conversions.
+    HTML_TO_MD.get_or_init(|| {
+        HtmlToMarkdown::builder()
+            .skip_tags(vec![
+                "script", "style", "nav", "header", "footer", "aside", "svg", "noscript",
+                "iframe", "template",
+            ])
+            .add_handler(
+                vec![
+                    "div", "section", "ul", "ol", "span", "p", "form", "dialog", "table", "a",
+                    "button",
+                ],
+                SkipHiddenAndChromeHandler,
+            )
+            .build()
+    })
+}
+
 /// Converts HTML to clean, compact Markdown, filtering ARIA/hidden chrome and multi-`<article>` threads cleanly.
 fn distill_html_rich(html: &str) -> Result<DistilledHtml, String> {
-    let converter = HtmlToMarkdown::builder()
-        .skip_tags(vec![
-            "script", "style", "nav", "header", "footer", "aside", "svg", "noscript", "iframe",
-            "template",
-        ])
-        .add_handler(
-            vec![
-                "div", "section", "ul", "ol", "span", "p", "form", "dialog", "table", "a", "button",
-            ],
-            SkipHiddenAndChromeHandler,
-        )
-        .build();
+    let converter = html_to_md_converter();
 
     let parsed_raw = converter
         .html_to_tree(html)
@@ -2364,7 +2411,7 @@ fn extract_section_md(md: &str, query: &str) -> Option<String> {
 }
 
 fn format_fetched_body_checked(
-    mut md: String,
+    mut md: Cow<'_, str>,
     opts: &FetchOptions,
     is_markdown: bool,
     final_url: &str,
@@ -2373,7 +2420,12 @@ fn format_fetched_body_checked(
 ) -> Result<String, (i32, String)> {
     let base_parsed = Url::parse(final_url).ok();
     if is_markdown && !opts.raw {
-        md = strip_doc_links_for_display(&md, base_parsed.as_ref(), link_hub, opts.keep_links);
+        md = Cow::Owned(strip_doc_links_for_display(
+            &md,
+            base_parsed.as_ref(),
+            link_hub,
+            opts.keep_links,
+        ));
     }
     let mut section_line_offset = 0usize;
     if let Some(ref sec) = opts.section {
@@ -2381,7 +2433,7 @@ fn format_fetched_body_checked(
             if let Some(extracted) = extract_section_md(&md, sec) {
                 let before_bytes = md.find(&extracted).unwrap_or(0);
                 section_line_offset = md[..before_bytes].lines().count();
-                md = extracted;
+                md = Cow::Owned(extracted);
             } else {
                 return Err((1, format!("fetch: section '{sec}' not found")));
             }
@@ -2398,17 +2450,21 @@ fn format_fetched_body_checked(
             Some(n) if n > 0 => n,
             _ => 12_000,
         };
-        md = digest::extract_query_chunks(
+        md = Cow::Owned(digest::extract_query_chunks(
             &md,
             q,
             budget,
             if is_markdown { Some("md") } else { None },
             section_line_offset,
             &jump,
-        );
+        ));
     }
     if let Some(ref pat) = opts.find {
-        md = digest::extract_find_with_breadcrumbs(&md, pat, section_line_offset)?;
+        md = Cow::Owned(digest::extract_find_with_breadcrumbs(
+            &md,
+            pat,
+            section_line_offset,
+        )?);
     }
     if let Some((start_l, end_l)) = opts.lines {
         if start_l > 0 && end_l >= start_l {
@@ -2416,7 +2472,9 @@ fn format_fetched_body_checked(
             let total_lines = all_lines.len();
             let s_idx = start_l.saturating_sub(1);
             if s_idx >= total_lines {
-                md = format!("[lines {start_l}-{end_l} out of range (document has {total_lines} lines)]");
+                md = Cow::Owned(format!(
+                    "[lines {start_l}-{end_l} out of range (document has {total_lines} lines)]"
+                ));
             } else {
                 let e_idx = end_l.min(total_lines);
                 let mut sliced = all_lines[s_idx..e_idx].join("\n");
@@ -2425,20 +2483,20 @@ fn format_fetched_body_checked(
                         "\n\n[showing lines {start_l}-{e_idx} of {total_lines} — omit --lines for all]"
                     ));
                 }
-                md = sliced;
+                md = Cow::Owned(sliced);
             }
         }
     }
     if opts.query.is_none() {
-        Ok(apply_max_chars(md, opts.max_chars.unwrap_or(0)))
+        Ok(apply_max_chars(md.into_owned(), opts.max_chars.unwrap_or(0)))
     } else {
-        Ok(md)
+        Ok(md.into_owned())
     }
 }
 
 #[cfg(test)]
 pub fn format_fetched_body(md: String, opts: &FetchOptions) -> String {
-    match format_fetched_body_checked(md, opts, !opts.raw, &opts.url, false, true) {
+    match format_fetched_body_checked(Cow::Owned(md), opts, !opts.raw, &opts.url, false, true) {
         Ok(s) => s,
         Err((_, msg)) => format!("[{msg}]"),
     }
@@ -3273,11 +3331,141 @@ mod tests {
         rt.mem_cache.lock().unwrap().clear();
         match read_cache_status(&rt, url, false) {
             CacheLookup::Fresh(rec) => {
-                assert_eq!(rec.body, body_text);
+                assert_eq!(&*rec.body, body_text);
                 assert_eq!(rec.x_markdown_tokens.as_deref(), Some("420"));
                 assert_eq!(rec.cache_path, body_path);
             }
             _ => panic!("expected Fresh hit from split cache"),
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn shared_converter_repeated_and_concurrent_distills_match() {
+        // The process-wide `OnceLock<HtmlToMarkdown>` must match sequential
+        // conversion exactly across repeated calls and threads: conversion
+        // only reads the shared handler config (htmd anchor scopes, used
+        // only for referenced-style links, are thread-local regardless).
+        let docs: Vec<String> = (0..6)
+            .map(|i| {
+                format!(
+                    "<html><head><title>Doc {i}</title></head><body><main>\
+                     <h1>Heading {i}</h1>\
+                     <p>See <a href=\"https://example.com/{i}\">link {i}</a> and \
+                     <a href=\"https://example.com/other\">other anchor</a> with enough prose.</p>\
+                     <ul><li>first item {i}</li><li>second item {i}</li></ul>\
+                     <div hidden>hidden chrome {i}</div>\
+                     </main></body></html>"
+                )
+            })
+            .collect();
+        let expected: Vec<String> = docs
+            .iter()
+            .map(|d| distill_html_rich(d).unwrap().md)
+            .collect();
+        for (doc, want) in docs.iter().zip(&expected) {
+            assert_eq!(&distill_html_rich(doc).unwrap().md, want);
+        }
+        let results: Vec<Vec<String>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let docs = &docs;
+                    scope.spawn(move || {
+                        docs.iter()
+                            .map(|d| distill_html_rich(d).unwrap().md)
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        for got in &results {
+            assert_eq!(got, &expected);
+        }
+        for (i, md) in expected.iter().enumerate() {
+            assert!(
+                md.contains(&format!("https://example.com/{i}")),
+                "doc {i} lost its link: {md}"
+            );
+            assert!(!md.contains("hidden chrome"), "doc {i} leaked hidden chrome: {md}");
+        }
+    }
+
+    #[test]
+    fn warm_arc_cache_hit_shares_body_and_preserves_etag_ttl_semantics() {
+        let tmp = std::env::temp_dir().join(format!("fastsh-web-arc-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let rt = WebRuntime {
+            strict_client: Client::new(),
+            loopback_client: Client::new(),
+            provider_client: Client::new(),
+            cache_dir: tmp.clone(),
+            mem_cache: Mutex::new(HashMap::new()),
+        };
+        let url = "https://arc-cache.test/doc";
+        let body_text = "# Arc Doc\nshared body line\n";
+        let body_path = write_cache(
+            &rt,
+            url,
+            url,
+            false,
+            200,
+            256,
+            "md",
+            Some("\"v1\"".into()),
+            Some("7".into()),
+            false,
+            body_text,
+        );
+        assert!(body_path.exists());
+
+        // Warm hits share the single mem-cache `Arc<str>` allocation.
+        let rec1 = match read_cache_status(&rt, url, false) {
+            CacheLookup::Fresh(r) => r,
+            _ => panic!("expected warm Fresh hit"),
+        };
+        let rec2 = match read_cache_status(&rt, url, false) {
+            CacheLookup::Fresh(r) => r,
+            _ => panic!("expected second warm Fresh hit"),
+        };
+        assert!(Arc::ptr_eq(&rec1.body, &rec2.body), "warm hits must share one Arc<str>");
+        assert_eq!(&*rec1.body, body_text);
+        assert_eq!(rec1.original_bytes, 256);
+        assert_eq!(rec1.kind, "md");
+        assert_eq!(rec1.final_url, url);
+        assert_eq!(rec1.x_markdown_tokens.as_deref(), Some("7"));
+        assert!(rec1.etag.is_none(), "warm mem hits carry no etag (disk record owns it)");
+
+        // Disk hit after mem eviction: record and mem entry share one Arc; etag restored.
+        rt.mem_cache.lock().unwrap().clear();
+        let disk = match read_cache_status(&rt, url, false) {
+            CacheLookup::Fresh(r) => r,
+            _ => panic!("expected Fresh disk hit"),
+        };
+        assert_eq!(disk.etag.as_deref(), Some("\"v1\""));
+        assert_eq!(&*disk.body, body_text);
+        {
+            let mem = rt.mem_cache.lock().unwrap();
+            let entry = mem
+                .get(&cache_key(url, false))
+                .expect("disk hit must populate mem cache");
+            assert!(Arc::ptr_eq(&disk.body, &entry.body), "disk hit must share Arc with mem entry");
+        }
+
+        // Expired disk record keeps body + etag for 304 revalidation.
+        rt.mem_cache.lock().unwrap().clear();
+        let meta_path = tmp.join(format!("{}.meta.json", cache_key(url, false)));
+        let mut meta_v: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&meta_path).unwrap()).unwrap();
+        meta_v["cached_at_secs"] = serde_json::json!(1u64);
+        fs::write(&meta_path, serde_json::to_string(&meta_v).unwrap()).unwrap();
+        match read_cache_status(&rt, url, false) {
+            CacheLookup::Expired(rec) => {
+                assert_eq!(rec.etag.as_deref(), Some("\"v1\""));
+                assert_eq!(&*rec.body, body_text);
+            }
+            _ => panic!("expected Expired hit for backdated disk record"),
         }
         let _ = fs::remove_dir_all(&tmp);
     }
