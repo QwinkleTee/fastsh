@@ -980,10 +980,9 @@ fn is_env_assignment_tok(tok: &str) -> bool {
     }
 }
 
-fn is_known_op_verb(verb: &str) -> bool {
+fn is_in_process_builtin_op(verb: &str) -> bool {
     matches!(
         verb,
-        // fastsh built-ins & self
         "awk"
             | "basename"
             | "cat"
@@ -1000,7 +999,6 @@ fn is_known_op_verb(verb: &str) -> bool {
             | "exit"
             | "export"
             | "false"
-            | "fastsh"
             | "fd"
             | "fetch"
             | "find"
@@ -1042,9 +1040,78 @@ fn is_known_op_verb(verb: &str) -> bool {
             | "which"
             | "whoami"
             | "xargs"
-            // Web
-            | "curl"
-            | "wget"
+    )
+}
+
+/// Environment setup and guard verbs that precede the real work of a command line
+/// (`export X=1 && …`, `source venv/bin/activate && …`, `[ -f x ] && …`).
+fn is_shell_preamble_op(verb: &str) -> bool {
+    matches!(
+        verb,
+        "export"
+            | "unset"
+            | "cd"
+            | "set"
+            | "shopt"
+            | "source"
+            | "pushd"
+            | "popd"
+            | "ulimit"
+            | "umask"
+            | "trap"
+            | "alias"
+            | "declare"
+            | "test"
+    )
+}
+
+/// Picks the op a command's time and failures should be attributed to: the first op that is not
+/// shell preamble and, when an external process ran, the first external one (a known tool before
+/// the anonymized `cmd`). A preamble-only command falls back to its own first verb.
+fn select_primary_op_ref(ops: &[String], prefer_external: bool) -> Option<&str> {
+    let substantive = || {
+        ops.iter()
+            .map(String::as_str)
+            .filter(|op| !is_shell_preamble_op(op))
+    };
+    if prefer_external {
+        if let Some(op) = substantive()
+            .filter(|op| !is_in_process_builtin_op(op))
+            .min_by_key(|op| *op == "cmd")
+        {
+            return Some(op);
+        }
+    }
+    substantive()
+        .next()
+        .or_else(|| ops.first().map(String::as_str))
+}
+
+fn select_primary_op(ops: &[String], prefer_external: bool) -> Option<String> {
+    select_primary_op_ref(ops, prefer_external).map(str::to_string)
+}
+
+fn is_known_op_verb(verb: &str) -> bool {
+    is_in_process_builtin_op(verb)
+        || matches!(
+            verb,
+            // Self & web
+            "fastsh"
+                | "curl"
+                | "wget"
+            // Shell setup verbs & command wrappers (see `is_shell_preamble_op` / `is_command_wrapper`)
+            | "alias"
+            | "declare"
+            | "nice"
+            | "nohup"
+            | "popd"
+            | "pushd"
+            | "source"
+            | "sudo"
+            | "timeout"
+            | "trap"
+            | "ulimit"
+            | "umask"
             // Build, package, test & language tools
             | "bun"
             | "bundle"
@@ -1317,54 +1384,127 @@ pub fn extract_primary_ops(cmd: &str) -> Vec<String> {
     let mut seen = HashSet::new();
 
     for seg in split_unquoted_commands(cmd) {
-        for tok in split_unquoted_tokens(&seg) {
-            if tok == "!"
-                || tok == "("
-                || tok == ")"
-                || tok == "{"
-                || tok == "}"
-                || tok == "&"
-                || tok == ";;"
-                || is_env_assignment_tok(&tok)
-            {
-                continue;
-            }
-            if matches!(
-                tok.as_str(),
-                "if" | "then"
-                    | "else"
-                    | "elif"
-                    | "fi"
-                    | "for"
-                    | "while"
-                    | "until"
-                    | "do"
-                    | "done"
-                    | "case"
-                    | "esac"
-                    | "time"
-                    | "command"
-                    | "exec"
-            ) {
-                continue;
-            }
-            if let Some(verb) = clean_verb(&tok) {
-                if seen.insert(verb.clone()) {
-                    out.push(verb);
-                    if out.len() >= 4 {
-                        return out;
-                    }
-                }
-            } else if seen.insert("cmd".to_string()) {
-                out.push("cmd".to_string());
+        if let Some(verb) = segment_primary_verb(&seg) {
+            if seen.insert(verb.clone()) {
+                out.push(verb);
                 if out.len() >= 4 {
                     return out;
                 }
             }
-            break;
         }
     }
     out
+}
+
+/// Tokens that never name the command of a segment: grouping, negation, env assignments,
+/// shell keywords and transparent prefixes (`time`, `command`, `exec`).
+fn is_segment_skip_tok(tok: &str) -> bool {
+    matches!(
+        tok,
+        "!" | "("
+            | ")"
+            | "{"
+            | "}"
+            | "&"
+            | ";;"
+            | "if"
+            | "then"
+            | "else"
+            | "elif"
+            | "fi"
+            | "for"
+            | "while"
+            | "until"
+            | "do"
+            | "done"
+            | "case"
+            | "esac"
+            | "time"
+            | "command"
+            | "exec"
+    ) || is_env_assignment_tok(tok)
+}
+
+/// Commands that launch the command named by their remaining arguments.
+fn is_command_wrapper(verb: &str) -> bool {
+    matches!(verb, "env" | "nice" | "nohup" | "sudo" | "timeout")
+}
+
+/// Whether `flag` of `wrapper` consumes the following token as its value.
+fn wrapper_flag_takes_value(wrapper: &str, flag: &str) -> bool {
+    match wrapper {
+        "env" => matches!(flag, "-u" | "-C" | "-S" | "--unset" | "--chdir" | "--split-string"),
+        "nice" => matches!(flag, "-n" | "--adjustment"),
+        "timeout" => matches!(flag, "-s" | "-k" | "--signal" | "--kill-after"),
+        "sudo" => matches!(
+            flag,
+            "-u" | "-g"
+                | "-C"
+                | "-D"
+                | "-p"
+                | "-r"
+                | "-t"
+                | "-T"
+                | "-U"
+                | "--user"
+                | "--group"
+                | "--close-from"
+                | "--chdir"
+                | "--prompt"
+                | "--role"
+                | "--type"
+                | "--command-timeout"
+                | "--other-user"
+        ),
+        _ => false,
+    }
+}
+
+/// Returns the primary verb of one command segment, or `None` when it holds no command.
+///
+/// Looks through wrappers (`env VAR=1 cargo test` → `cargo`, `timeout 60 npm test` → `npm`),
+/// maps `[` / `[[` to `test` and `.` to `source`; a wrapper with no command after it is
+/// recorded as itself. Wrapper flag values are skipped and never recorded.
+fn segment_primary_verb(seg: &str) -> Option<String> {
+    let mut outer_wrapper: Option<String> = None;
+    let mut wrapper: Option<String> = None;
+    let mut skip_value = false;
+    let mut skip_positional = 0u8;
+
+    for tok in split_unquoted_tokens(seg) {
+        if skip_value {
+            skip_value = false;
+            continue;
+        }
+        if is_segment_skip_tok(&tok) {
+            continue;
+        }
+        if let Some(w) = wrapper.as_deref() {
+            if tok.starts_with('-') {
+                skip_value = !tok.contains('=') && wrapper_flag_takes_value(w, &tok);
+                continue;
+            }
+            if skip_positional > 0 {
+                // `timeout DURATION cmd`
+                skip_positional -= 1;
+                continue;
+            }
+        }
+        let verb = match tok.as_str() {
+            "[" | "[[" => "test".to_string(),
+            "." => "source".to_string(),
+            _ => clean_verb(&tok).unwrap_or_else(|| "cmd".to_string()),
+        };
+        if !is_command_wrapper(&verb) {
+            return Some(verb);
+        }
+        skip_positional = u8::from(verb == "timeout");
+        if outer_wrapper.is_none() {
+            outer_wrapper = Some(verb.clone());
+        }
+        wrapper = Some(verb);
+    }
+    outer_wrapper
 }
 
 pub fn hash_op_sig(project: &str, cmd: &str) -> String {
@@ -1381,47 +1521,12 @@ pub fn hash_op_sig(project: &str, cmd: &str) -> String {
     format!("{h:016x}")
 }
 
-/// Returns the command verb of the final command segment in `cmd` (including `[`).
+/// Returns the command verb of the final command segment in `cmd`, looking through wrappers
+/// (`[` and `[[` report as `test`).
 fn last_command_verb(cmd: &str) -> Option<String> {
     let segs = split_unquoted_commands(cmd);
     let last_seg = segs.iter().rev().find(|s| !s.trim().is_empty())?;
-    for tok in split_unquoted_tokens(last_seg) {
-        if tok == "!"
-            || tok == "("
-            || tok == ")"
-            || tok == "{"
-            || tok == "}"
-            || tok == "&"
-            || tok == ";;"
-            || is_env_assignment_tok(&tok)
-        {
-            continue;
-        }
-        if matches!(
-            tok.as_str(),
-            "if" | "then"
-                | "else"
-                | "elif"
-                | "fi"
-                | "for"
-                | "while"
-                | "until"
-                | "do"
-                | "done"
-                | "case"
-                | "esac"
-                | "time"
-                | "command"
-                | "exec"
-        ) {
-            continue;
-        }
-        if tok == "[" {
-            return Some("[".to_string());
-        }
-        return clean_verb(&tok);
-    }
-    None
+    segment_primary_verb(last_seg)
 }
 
 /// Classifies whether a command result is an actual execution failure.
@@ -1462,7 +1567,7 @@ pub fn build_run_event(
     let sent_b = formatted.sent_bytes as u64;
     let effective_raw_b = (formatted.raw_bytes as u64).max(web_raw_b).max(sent_b);
     let web_hits = out.web_hits.max(usize::from(out.web_tag.is_some())) as u32;
-    let slowest_op = ops.first().cloned();
+    let slowest_op = select_primary_op(&ops, out.used_external);
     MetricEvent {
         v: SCHEMA_VERSION,
         ts: now_unix_ms(),
@@ -1555,7 +1660,7 @@ pub fn build_batch_event(
                 let j_ms = o.elapsed_ms as u64;
                 if j_ms >= slowest_ms {
                     slowest_ms = j_ms;
-                    slowest_op = job_ops.first().cloned().or(slowest_op);
+                    slowest_op = select_primary_op(&job_ops, o.used_external).or(slowest_op);
                 }
             }
             Err(_) => {
@@ -2067,7 +2172,17 @@ fn detect_alerts(
             let verbs = if best_sample.ops.is_empty() {
                 "command".to_string()
             } else {
-                best_sample.ops.join(", ")
+                let substantive: Vec<&str> = best_sample
+                    .ops
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|op| !is_shell_preamble_op(op))
+                    .collect();
+                if substantive.is_empty() {
+                    best_sample.ops.join(", ")
+                } else {
+                    substantive.join(", ")
+                }
             };
             let sig_short = &sig[..sig.len().min(6)];
             let mut params = serde_json::Map::new();
@@ -2141,7 +2256,17 @@ fn detect_alerts(
         let mut ext_ops: HashMap<&str, u64> = HashMap::new();
         for e in filtered {
             if e.external > 0 {
-                if let Some(op) = e.slowest_op.as_deref() {
+                let op = match e.slowest_op.as_deref() {
+                    Some(op) if !is_shell_preamble_op(op) && !is_in_process_builtin_op(op) => {
+                        Some(op)
+                    }
+                    // A batch's `ops` merge every job, so re-picking from them would charge the
+                    // slowest (in-process) job's time to a different job: leave it uncounted.
+                    _ if e.jobs > 1 => None,
+                    // Single command (incl. legacy records whose slowest_op is a preamble verb).
+                    slowest => select_primary_op_ref(&e.ops, true).or(slowest),
+                };
+                if let Some(op) = op {
                     *ext_ops.entry(op).or_insert(0) += e.slowest_ms.max(1);
                 }
             }
@@ -2214,8 +2339,12 @@ fn build_host_spill_alert(risks: &[&MetricEvent], is_antigravity: bool) -> Diagn
         if !is_antigravity && !distinct_clients.contains(&ev.client.as_str()) {
             distinct_clients.push(ev.client.as_str());
         }
+        let has_substantive = ev.ops.iter().any(|op| !is_shell_preamble_op(op));
         let mut recorded_any = false;
         for op in &ev.ops {
+            if has_substantive && is_shell_preamble_op(op) {
+                continue;
+            }
             let entry = op_stats.entry(op.as_str()).or_insert((0, 0));
             entry.0 += 1;
             entry.1 = entry.1.max(ev.sent_b);
@@ -3508,5 +3637,367 @@ mod tests {
 
         let _ = fs::remove_file(&tmp);
         let _ = fs::remove_file(&marker);
+    }
+
+    #[test]
+    fn slowest_op_skips_shell_preambles_and_prefers_external_when_external_ran() {
+        let fmt = FormattedOutput {
+            text: "ok".into(),
+            raw_bytes: 2,
+            sent_bytes: 2,
+            spilled: false,
+        };
+
+        let ext_out = mk_run_out("ok", true, 0, 0, 0);
+        let ev1 = build_run_event(
+            "antigravity",
+            "run",
+            "export PATH=\"/tool/bin:$PATH\" && cargo test",
+            Some("F:\\r\\alpha"),
+            &ext_out,
+            &fmt,
+        );
+        assert_eq!(ev1.ops, vec!["export", "cargo"]);
+        assert_eq!(ev1.slowest_op.as_deref(), Some("cargo"));
+
+        let ev2 = build_run_event(
+            "antigravity",
+            "run",
+            "export FOO=1 && which cargo && cargo build --release",
+            Some("F:\\r\\alpha"),
+            &ext_out,
+            &fmt,
+        );
+        assert_eq!(ev2.slowest_op.as_deref(), Some("cargo"));
+
+        let builtin_out = mk_run_out("match", false, 0, 0, 0);
+        let ev3 = build_run_event(
+            "antigravity",
+            "run",
+            "cd sub && rg foo src | head -n 5",
+            Some("F:\\r\\alpha"),
+            &builtin_out,
+            &fmt,
+        );
+        assert_eq!(ev3.slowest_op.as_deref(), Some("rg"));
+
+        // External fallback of a built-in verb still resolves cleanly when no non-builtin exists
+        let ev4 = build_run_event(
+            "antigravity",
+            "run",
+            "rg --unsupported-flag foo",
+            Some("F:\\r\\alpha"),
+            &ext_out,
+            &fmt,
+        );
+        assert_eq!(ev4.slowest_op.as_deref(), Some("rg"));
+
+        // Standalone preamble commands still fall back to themselves
+        let ev5 = build_run_event(
+            "antigravity",
+            "run",
+            "cd /tmp",
+            Some("F:\\r\\alpha"),
+            &builtin_out,
+            &fmt,
+        );
+        assert_eq!(ev5.slowest_op.as_deref(), Some("cd"));
+
+        let ev6 = build_run_event(
+            "antigravity",
+            "run",
+            "export FOO=1",
+            Some("F:\\r\\alpha"),
+            &builtin_out,
+            &fmt,
+        );
+        assert_eq!(ev6.slowest_op.as_deref(), Some("export"));
+
+        // Batch slowest job skips preamble too
+        let mut fast_out = mk_run_out("ok", false, 0, 0, 0);
+        fast_out.elapsed_ms = 2;
+        let mut slow_out = mk_run_out("ok", true, 0, 0, 0);
+        slow_out.elapsed_ms = 120;
+        let jobs = vec![
+            BatchJob {
+                id: None,
+                cmd: "echo ok".into(),
+                cwd: Some("F:\\r\\alpha".into()),
+                timeout_ms: None,
+                after: vec![],
+                after_any: vec![],
+            },
+            BatchJob {
+                id: None,
+                cmd: "export FOO=1 && cargo clippy".into(),
+                cwd: Some("F:\\r\\alpha".into()),
+                timeout_ms: None,
+                after: vec![],
+                after_any: vec![],
+            },
+        ];
+        let batch_ev = build_batch_event(
+            "antigravity",
+            "batch",
+            &jobs,
+            &BatchOutput {
+                results: vec![Ok(fast_out), Ok(slow_out)],
+                total_elapsed_ms: 120,
+            },
+            &fmt,
+        );
+        assert_eq!(batch_ev.slowest_op.as_deref(), Some("cargo"));
+    }
+
+    #[test]
+    fn diagnostic_alerts_filter_preamble_verbs_when_substantive_ops_exist() {
+        let now = 1_700_000_200_000u64;
+        let mut ext_fail_out = mk_run_out("", true, 1, 0, 0);
+        ext_fail_out.elapsed_ms = 250;
+        let big_fmt = FormattedOutput {
+            text: "x".repeat(12_000),
+            raw_bytes: 20_000,
+            sent_bytes: 12_000,
+            spilled: false,
+        };
+
+        // 1. Fresh events + legacy historical event (slowest_op: Some("export"))
+        let mut events = Vec::new();
+        for i in 0..9u64 {
+            let mut ev = build_run_event(
+                "antigravity",
+                "run",
+                "export PATH=/tmp && cargo test",
+                Some("F:\\r\\alpha"),
+                &ext_fail_out,
+                &big_fmt,
+            );
+            ev.ts = now - 60_000 + i * 1_000;
+            events.push(ev);
+        }
+        let mut legacy = build_run_event(
+            "antigravity",
+            "run",
+            "export PATH=/tmp && cargo test",
+            Some("F:\\r\\alpha"),
+            &ext_fail_out,
+            &big_fmt,
+        );
+        legacy.ts = now - 5_000;
+        legacy.slowest_op = Some("export".to_string());
+        events.push(legacy);
+
+        let snap = aggregate(&events, TimeWindow::H24, None, None, Vec::new(), now);
+
+        let ext_alert = snap
+            .alerts
+            .iter()
+            .find(|a| a.kind == "external_drag")
+            .expect("expected external_drag alert");
+        assert_eq!(
+            ext_alert.params.get("top_op").and_then(|v| v.as_str()),
+            Some("cargo"),
+            "detail: {}",
+            ext_alert.detail
+        );
+        assert!(!ext_alert.detail.contains("`export`"), "detail: {}", ext_alert.detail);
+
+        let spill_alert = snap
+            .alerts
+            .iter()
+            .find(|a| a.kind == "host_spill_risk")
+            .expect("expected host_spill_risk alert");
+        assert!(spill_alert.detail.contains("cargo ("), "detail: {}", spill_alert.detail);
+        assert!(!spill_alert.detail.contains("export ("), "detail: {}", spill_alert.detail);
+        let top_ops = spill_alert.params["top_ops"].as_array().unwrap();
+        assert_eq!(top_ops.len(), 1);
+        assert_eq!(top_ops[0]["op"].as_str(), Some("cargo"));
+
+        let loop_alert = snap
+            .alerts
+            .iter()
+            .find(|a| a.kind == "failure_loop")
+            .expect("expected failure_loop alert");
+        assert_eq!(
+            loop_alert.params.get("verbs").and_then(|v| v.as_str()),
+            Some("cargo"),
+            "detail: {}",
+            loop_alert.detail
+        );
+
+        // 2. Standalone failing/large preamble-only events still surface the preamble verb cleanly
+        let mut solo_events = Vec::new();
+        for i in 0..3u64 {
+            let mut ev = build_run_event(
+                "antigravity",
+                "run",
+                "cd missing_dir",
+                Some("F:\\r\\alpha"),
+                &ext_fail_out,
+                &big_fmt,
+            );
+            ev.ts = now - 10_000 + i * 1_000;
+            solo_events.push(ev);
+        }
+        let solo_snap = aggregate(&solo_events, TimeWindow::H24, None, None, Vec::new(), now);
+        let solo_loop = solo_snap
+            .alerts
+            .iter()
+            .find(|a| a.kind == "failure_loop")
+            .expect("expected solo failure_loop");
+        assert_eq!(
+            solo_loop.params.get("verbs").and_then(|v| v.as_str()),
+            Some("cd")
+        );
+        let solo_spill = solo_snap
+            .alerts
+            .iter()
+            .find(|a| a.kind == "host_spill_risk")
+            .expect("expected solo host_spill_risk");
+        assert!(solo_spill.detail.contains("cd ("), "detail: {}", solo_spill.detail);
+    }
+
+    #[test]
+    fn extract_primary_ops_looks_through_wrappers_guards_and_source() {
+        assert_eq!(extract_primary_ops("env RUST_LOG=debug cargo test"), vec!["cargo"]);
+        assert_eq!(extract_primary_ops("env -u HOME -C sub cargo build"), vec!["cargo"]);
+        assert_eq!(extract_primary_ops("timeout 300 cargo test"), vec!["cargo"]);
+        assert_eq!(
+            extract_primary_ops("timeout -k 5s --signal=KILL 1m npm test"),
+            vec!["npm"]
+        );
+        assert_eq!(extract_primary_ops("nohup nice -n 10 python train.py"), vec!["python"]);
+        assert_eq!(
+            extract_primary_ops("sudo -u builder env FOO=1 git status"),
+            vec!["git"]
+        );
+        // Bare wrappers still record themselves
+        assert_eq!(extract_primary_ops("env"), vec!["env"]);
+        assert_eq!(extract_primary_ops("env FOO=1"), vec!["env"]);
+        assert_eq!(extract_primary_ops("timeout 5"), vec!["timeout"]);
+        // Wrapper flag values never leak; an unknown wrapped binary stays anonymized
+        assert_eq!(extract_primary_ops("sudo -u alice ./secret-tool --x"), vec!["cmd"]);
+        // Guards and sourcing
+        assert_eq!(
+            extract_primary_ops("[ -f Cargo.toml ] && cargo build"),
+            vec!["test", "cargo"]
+        );
+        assert_eq!(extract_primary_ops("[[ -d target ]] && rg foo"), vec!["test", "rg"]);
+        assert_eq!(
+            extract_primary_ops("source .venv/bin/activate && pytest -q"),
+            vec!["source", "pytest"]
+        );
+        assert_eq!(
+            extract_primary_ops(". ~/.cargo/env && cargo build"),
+            vec!["source", "cargo"]
+        );
+    }
+
+    #[test]
+    fn select_primary_op_prefers_known_external_tools_over_cmd_and_guards() {
+        fn owned(v: &[&str]) -> Vec<String> {
+            v.iter().map(|s| s.to_string()).collect()
+        }
+        assert_eq!(select_primary_op(&owned(&["cmd", "cargo"]), true).as_deref(), Some("cargo"));
+        assert_eq!(select_primary_op(&owned(&["rg", "cmd"]), true).as_deref(), Some("cmd"));
+        assert_eq!(select_primary_op(&owned(&["source", "pytest"]), true).as_deref(), Some("pytest"));
+        assert_eq!(select_primary_op(&owned(&["test", "rg"]), false).as_deref(), Some("rg"));
+        assert_eq!(select_primary_op(&owned(&["source"]), true).as_deref(), Some("source"));
+        assert_eq!(select_primary_op(&[], true), None);
+
+        let fmt = FormattedOutput {
+            text: "ok".into(),
+            raw_bytes: 2,
+            sent_bytes: 2,
+            spilled: false,
+        };
+        let ext_out = mk_run_out("ok", true, 0, 0, 0);
+        let ev = build_run_event(
+            "antigravity",
+            "run",
+            "env RUST_BACKTRACE=1 timeout 600 cargo test --locked",
+            Some("F:\\r\\alpha"),
+            &ext_out,
+            &fmt,
+        );
+        assert_eq!(ev.slowest_op.as_deref(), Some("cargo"));
+    }
+
+    #[test]
+    fn command_failure_looks_through_wrappers_and_double_bracket_guards() {
+        let no_match = mk_run_out("", false, 1, 0, 0);
+        assert!(!is_command_failure("timeout 30 rg needle src", &no_match));
+        assert!(!is_command_failure("env LC_ALL=C grep -q x f", &no_match));
+        assert!(!is_command_failure("[[ -f missing ]]", &no_match));
+        assert!(is_command_failure("timeout 30 cargo test", &no_match));
+    }
+
+    #[test]
+    fn external_drag_does_not_charge_batch_in_process_time_to_another_job() {
+        let now = 1_700_000_300_000u64;
+        let fmt = FormattedOutput {
+            text: "ok".into(),
+            raw_bytes: 2,
+            sent_bytes: 2,
+            spilled: false,
+        };
+        let job = |cmd: &str| BatchJob {
+            id: None,
+            cmd: cmd.into(),
+            cwd: Some("F:\\r\\alpha".into()),
+            timeout_ms: None,
+            after: vec![],
+            after_any: vec![],
+        };
+
+        let mut events = Vec::new();
+        // Slow in-process `rg` job next to a fast external `git` job, repeated.
+        for i in 0..10u64 {
+            let mut slow_builtin = mk_run_out("hit", false, 0, 0, 0);
+            slow_builtin.elapsed_ms = 900;
+            let mut fast_external = mk_run_out("clean", true, 0, 0, 0);
+            fast_external.elapsed_ms = 10;
+            let mut ev = build_batch_event(
+                "antigravity",
+                "batch",
+                &[job("rg needle src"), job("git status")],
+                &BatchOutput {
+                    results: vec![Ok(slow_builtin), Ok(fast_external)],
+                    total_elapsed_ms: 900,
+                },
+                &fmt,
+            );
+            ev.ts = now - 60_000 + i * 1_000;
+            assert_eq!(ev.slowest_op.as_deref(), Some("rg"));
+            events.push(ev);
+        }
+        // A couple of genuinely external single commands.
+        for i in 0..2u64 {
+            let mut out = mk_run_out("ok", true, 0, 0, 0);
+            out.elapsed_ms = 50;
+            let mut ev = build_run_event(
+                "antigravity",
+                "run",
+                "export CI=1 && cargo test",
+                Some("F:\\r\\alpha"),
+                &out,
+                &fmt,
+            );
+            ev.ts = now - 5_000 + i * 1_000;
+            events.push(ev);
+        }
+
+        let snap = aggregate(&events, TimeWindow::H24, None, None, Vec::new(), now);
+        let ext_alert = snap
+            .alerts
+            .iter()
+            .find(|a| a.kind == "external_drag")
+            .expect("expected external_drag alert");
+        assert_eq!(
+            ext_alert.params.get("top_op").and_then(|v| v.as_str()),
+            Some("cargo"),
+            "detail: {}",
+            ext_alert.detail
+        );
     }
 }
