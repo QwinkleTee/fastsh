@@ -8,7 +8,7 @@ use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Once, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -46,6 +46,13 @@ use windows_sys::Win32::System::Threading::{
     PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
     WT_EXECUTEONLYONCE,
 };
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn AllocConsole() -> i32;
+}
+
+const ERROR_ACCESS_DENIED_WIN32: u32 = 5;
 
 const WAIT_TIMEOUT_WIN32: u32 = 0x0000_0102;
 const JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO: u32 = 4;
@@ -120,6 +127,35 @@ pub fn signal_event(handle: &OwnedHandle) {
             SetEvent(handle.raw());
         }
     }
+}
+
+/// Gives this process a console exactly once when it has none (for example an
+/// MCP server launched by a GUI host), and hides the new console window.
+/// Children then inherit this console instead of each creating a fresh one
+/// (and its conhost helper) per spawn, which measured roughly 15-20ms of
+/// startup latency per external command. A no-console cmd.exe intermediate
+/// also silently drops grandchild stdio, so children must not be detached.
+static PROCESS_HAS_CONSOLE: OnceLock<bool> = OnceLock::new();
+
+fn ensure_process_console() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let attached = unsafe {
+            if AllocConsole() != 0 {
+                crate::ui::hide_console_window();
+                true
+            } else {
+                // ERROR_ACCESS_DENIED means a console is already attached.
+                // It may have no window, so GetConsoleWindow cannot tell.
+                GetLastError() == ERROR_ACCESS_DENIED_WIN32
+            }
+        };
+        let _ = PROCESS_HAS_CONSOLE.set(attached);
+    });
+}
+
+fn process_has_console() -> bool {
+    PROCESS_HAS_CONSOLE.get().copied().unwrap_or(false)
 }
 
 struct AttrListBuf {
@@ -1079,6 +1115,15 @@ fn spawn_into_job_with_stdio(
 
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
 
+    ensure_process_console();
+    let mut creation_flags =
+        EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
+    if !process_has_console() {
+        // Console allocation failed (for example no interactive window station):
+        // keep the previous per-child hidden console behavior.
+        creation_flags |= CREATE_NO_WINDOW;
+    }
+
     let ok = unsafe {
         CreateProcessW(
             app_w.as_ptr(),
@@ -1086,10 +1131,7 @@ fn spawn_into_job_with_stdio(
             null(),
             null(),
             1, // bInheritHandles = TRUE (restricted to inherit_list via PROC_THREAD_ATTRIBUTE_HANDLE_LIST)
-            EXTENDED_STARTUPINFO_PRESENT
-                | CREATE_SUSPENDED
-                | CREATE_NO_WINDOW
-                | CREATE_UNICODE_ENVIRONMENT,
+            creation_flags,
             env_w.as_ptr() as *const c_void,
             cwd_w.as_ptr(),
             (&raw const si_ex) as *const STARTUPINFOW,
@@ -1623,11 +1665,22 @@ impl ManagedChild {
 
         loop {
             let pipes_done = stdout_slot.eof && stderr_slot.eof;
-            let proc_done = match mode {
-                ChildMode::OneShot => job_zero,
-                ChildMode::Session => job_zero || (primary_exited && pipes_done),
-            };
+            let proc_done = job_zero || (primary_exited && pipes_done);
             if pipes_done && proc_done {
+                if mode == ChildMode::OneShot && primary_exited && !job_zero && !reaped_done {
+                    // Primary exit plus EOF on both pipes already proves no job
+                    // process still writes to the pipes. Terminate any remaining
+                    // job members (for example a lingering conhost or a background
+                    // helper that closed its inherited handles) instead of waiting
+                    // for the job-zero packet.
+                    if !helper_pids.is_empty() {
+                        reaped_helpers = count_non_console_helpers(&helper_pids);
+                    }
+                    reaped_done = true;
+                    unsafe {
+                        TerminateJobObject(self.job.raw(), 1);
+                    }
+                }
                 break;
             }
 
