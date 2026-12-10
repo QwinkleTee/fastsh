@@ -3171,6 +3171,140 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn overlapping_and_duplicate_roots_do_not_poison_per_root_trees() {
+        let base = std::env::temp_dir().join(format!("fastsh_r1_overlap_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("A1/sub")).unwrap();
+        fs::write(base.join("A1/top.txt"), "NEEDLE top\n").unwrap();
+        fs::write(base.join("A1/sub/deep.txt"), "NEEDLE deep\n").unwrap();
+        fs::create_dir_all(base.join("A2/sub")).unwrap();
+        fs::write(base.join("A2/top.txt"), "NEEDLE top\n").unwrap();
+        fs::write(base.join("A2/sub/deep.txt"), "NEEDLE deep\n").unwrap();
+        fs::create_dir_all(base.join("A3/sub")).unwrap();
+        fs::write(base.join("A3/top.txt"), "NEEDLE top\n").unwrap();
+        fs::write(base.join("A3/sub/deep.txt"), "NEEDLE deep\n").unwrap();
+        fs::create_dir_all(base.join("B1")).unwrap();
+        fs::create_dir_all(base.join("B2")).unwrap();
+        fs::write(base.join("B1/x.txt"), "NEEDLE x\n").unwrap();
+        fs::write(base.join("B2/y.txt"), "NEEDLE y\n").unwrap();
+        let base_clean = canonicalize_clean(&base).unwrap();
+        let cwd_s = base_clean.to_string_lossy().into_owned();
+
+        // Ancestor + descendant roots cold, then the ancestor alone: the
+        // combined walk must not record a partial ancestor tree that drops
+        // the descendant file from later single-root hits.
+        let combined = run_command("rg --counts NEEDLE A1 A1/sub", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(combined.exit_code, 0, "stderr: {}", combined.stderr);
+        assert!(combined.stdout.contains("NEEDLE\t2"), "stdout: {}", combined.stdout);
+        let single = run_command("rg --counts NEEDLE A1", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(single.exit_code, 0, "stderr: {}", single.stderr);
+        assert!(single.stdout.contains("NEEDLE\t2"), "stdout: {}", single.stdout);
+        let sub_only = run_command("rg --counts NEEDLE A1/sub", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert!(sub_only.stdout.contains("NEEDLE\t1"), "stdout: {}", sub_only.stdout);
+
+        // Same overlap with the descendant root first.
+        let combined_rev = run_command("rg --counts NEEDLE A2/sub A2", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert!(combined_rev.stdout.contains("NEEDLE\t2"), "stdout: {}", combined_rev.stdout);
+        let single_rev = run_command("rg --counts NEEDLE A2", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert!(single_rev.stdout.contains("NEEDLE\t2"), "stdout: {}", single_rev.stdout);
+
+        // Duplicate identical roots cold, then the root alone: no empty
+        // bucket tree may replace the complete one.
+        let dup = run_command("rg --counts NEEDLE A3 A3", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert!(dup.stdout.contains("NEEDLE\t2"), "stdout: {}", dup.stdout);
+        let dup_single = run_command("rg --counts NEEDLE A3", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(dup_single.exit_code, 0, "stderr: {}", dup_single.stderr);
+        assert!(dup_single.stdout.contains("NEEDLE\t2"), "stdout: {}", dup_single.stdout);
+        let dup_rg = run_command("rg NEEDLE A3", Some(&cwd_s), None).await.unwrap();
+        assert_eq!(dup_rg.exit_code, 0, "stderr: {}", dup_rg.stderr);
+        assert!(dup_rg.stdout.contains("top"), "stdout: {}", dup_rg.stdout);
+        assert!(dup_rg.stdout.contains("deep"), "stdout: {}", dup_rg.stdout);
+
+        // Disjoint roots still record per-root trees and stay correct.
+        let disjoint = run_command("rg --counts NEEDLE B1 B2", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert!(disjoint.stdout.contains("NEEDLE\t2"), "stdout: {}", disjoint.stdout);
+        let disjoint_warm = run_command("rg --counts NEEDLE B1 B2", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert!(disjoint_warm.stdout.contains("NEEDLE\t2"), "stdout: {}", disjoint_warm.stdout);
+        let b1 = run_command("rg --counts NEEDLE B1", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert!(b1.stdout.contains("NEEDLE\t1"), "stdout: {}", b1.stdout);
+        let b2 = run_command("rg --counts NEEDLE B2", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert!(b2.stdout.contains("NEEDLE\t1"), "stdout: {}", b2.stdout);
+
+        workspace_cache::global().unwatch_root(&base_clean);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn junction_root_combined_with_target_does_not_poison_trees() {
+        let base = std::env::temp_dir().join(format!("fastsh_r1_junc_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("A/sub")).unwrap();
+        fs::write(base.join("A/top.txt"), "NEEDLE top\n").unwrap();
+        fs::write(base.join("A/sub/deep.txt"), "NEEDLE deep\n").unwrap();
+        let base_clean = canonicalize_clean(&base).unwrap();
+        let cwd_s = base_clean.to_string_lossy().into_owned();
+        let junc_path = base.join("L");
+        let junc_out = std::process::Command::new("cmd")
+            .args([
+                "/c",
+                "mklink",
+                "/J",
+                &junc_path.to_string_lossy(),
+                &base.join("A").to_string_lossy(),
+            ])
+            .output();
+        if !junc_out.is_ok_and(|o| o.status.success()) {
+            let _ = fs::remove_dir_all(&base);
+            return;
+        }
+
+        let combined = run_command("rg --counts NEEDLE L A", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(combined.exit_code, 0, "stderr: {}", combined.stderr);
+        assert!(combined.stdout.contains("NEEDLE\t2"), "stdout: {}", combined.stdout);
+        let a_only = run_command("rg --counts NEEDLE A", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert!(a_only.stdout.contains("NEEDLE\t2"), "stdout: {}", a_only.stdout);
+        let l_only = run_command("rg --counts NEEDLE L", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert!(l_only.stdout.contains("NEEDLE\t2"), "stdout: {}", l_only.stdout);
+        let combined2 = run_command("rg --counts NEEDLE L A", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert!(combined2.stdout.contains("NEEDLE\t2"), "stdout: {}", combined2.stdout);
+
+        let _ = fs::remove_dir(&junc_path);
+        workspace_cache::global().unwatch_root(&base_clean);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
     async fn tr_rejects_inverted_ranges_and_echo_supports_flags_and_raw_escapes() {
         // 1. `tr` rejects inverted ranges in set1 and set2, while ascending and escaped ranges succeed
         let tr_inv = run_command("printf 'abc' | tr z-a A-Z", None, None).await.unwrap();

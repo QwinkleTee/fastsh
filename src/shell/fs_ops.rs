@@ -388,7 +388,13 @@ pub(super) fn run_ls_sync(
         match fs::metadata(&resolved) {
             Ok(meta) => {
                 if opts.dir_only || !meta.is_dir() {
-                    files.push((t.clone(), resolved, meta));
+                    // Explicit operands use following metadata, so symlink
+                    // detection still needs its own lookup (few operands).
+                    let is_sym = (opts.long || opts.classify)
+                        && fs::symlink_metadata(&resolved)
+                            .map(|sm| is_reparse_or_symlink(&sm))
+                            .unwrap_or(false);
+                    files.push((t.clone(), resolved, meta, is_sym));
                 } else {
                     dirs.push((t.clone(), resolved));
                 }
@@ -402,8 +408,8 @@ pub(super) fn run_ls_sync(
 
     if !files.is_empty() {
         sort_ls_entries(&mut files, opts);
-        for (name, path, meta) in &files {
-            format_ls_entry(&mut out, name, path, meta, opts);
+        for (name, _path, meta, is_sym) in &files {
+            format_ls_entry(&mut out, name, meta, *is_sym, opts);
         }
     }
 
@@ -462,11 +468,17 @@ fn list_dir_recursive(
     let mut entries = Vec::new();
     if opts.all && !opts.almost_all {
         if let Ok(m) = fs::metadata(dir_path) {
-            entries.push((".".to_string(), dir_path.to_path_buf(), m));
+            let is_sym = fs::symlink_metadata(dir_path)
+                .map(|sm| is_reparse_or_symlink(&sm))
+                .unwrap_or(false);
+            entries.push((".".to_string(), dir_path.to_path_buf(), m, is_sym));
         }
         if let Some(parent) = dir_path.parent() {
             if let Ok(m) = fs::metadata(parent) {
-                entries.push(("..".to_string(), parent.to_path_buf(), m));
+                let is_sym = fs::symlink_metadata(parent)
+                    .map(|sm| is_reparse_or_symlink(&sm))
+                    .unwrap_or(false);
+                entries.push(("..".to_string(), parent.to_path_buf(), m, is_sym));
             }
         }
     }
@@ -477,14 +489,17 @@ fn list_dir_recursive(
             continue;
         }
         if let Ok(meta) = entry.metadata() {
-            entries.push((name, entry.path(), meta));
+            // DirEntry metadata does not traverse symlinks, so symlink and
+            // reparse detection come from the already-fetched metadata.
+            let is_sym = is_reparse_or_symlink(&meta);
+            entries.push((name, entry.path(), meta, is_sym));
         }
     }
 
     sort_ls_entries(&mut entries, opts);
     let mut subdirs = Vec::new();
-    for (name, path, meta) in &entries {
-        format_ls_entry(out, name, path, meta, opts);
+    for (name, path, meta, is_sym) in &entries {
+        format_ls_entry(out, name, meta, *is_sym, opts);
         if opts.recursive && meta.is_dir() && name != "." && name != ".." {
             let sub_disp = if display == "." {
                 name.clone()
@@ -501,7 +516,22 @@ fn list_dir_recursive(
     }
 }
 
-fn sort_ls_entries(entries: &mut [(String, PathBuf, fs::Metadata)], opts: LsOpts) {
+/// ASCII case-insensitive byte compare with no allocation. Byte-identical to
+/// comparing `to_ascii_lowercase()` copies because ASCII folding is per-byte.
+pub(super) fn cmp_ascii_ci(a: &str, b: &str) -> std::cmp::Ordering {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let n = a.len().min(b.len());
+    for i in 0..n {
+        let x = a[i].to_ascii_lowercase();
+        let y = b[i].to_ascii_lowercase();
+        if x != y {
+            return x.cmp(&y);
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+fn sort_ls_entries(entries: &mut [(String, PathBuf, fs::Metadata, bool)], opts: LsOpts) {
     entries.sort_by(|a, b| {
         let ord = if opts.sort_size {
             b.2.len().cmp(&a.2.len()).then_with(|| a.0.cmp(&b.0))
@@ -510,7 +540,7 @@ fn sort_ls_entries(entries: &mut [(String, PathBuf, fs::Metadata)], opts: LsOpts
             let tb = b.2.modified().unwrap_or(UNIX_EPOCH);
             tb.cmp(&ta).then_with(|| a.0.cmp(&b.0))
         } else {
-            a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase())
+            cmp_ascii_ci(&a.0, &b.0)
         };
         if opts.reverse { ord.reverse() } else { ord }
     });
@@ -539,11 +569,14 @@ fn ls_is_executable(name: &str, meta: &fs::Metadata) -> bool {
     }
 }
 
-fn format_ls_entry(out: &mut String, name: &str, path: &Path, meta: &fs::Metadata, opts: LsOpts) {
-    let is_sym = (opts.long || opts.classify)
-        && fs::symlink_metadata(path)
-            .map(|sm| is_reparse_or_symlink(&sm))
-            .unwrap_or(false);
+fn format_ls_entry(
+    out: &mut String,
+    name: &str,
+    meta: &fs::Metadata,
+    entry_is_sym: bool,
+    opts: LsOpts,
+) {
+    let is_sym = (opts.long || opts.classify) && entry_is_sym;
     let suffix = if opts.classify {
         if is_sym {
             "@"

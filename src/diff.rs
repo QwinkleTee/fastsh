@@ -1,5 +1,8 @@
 /// Linear-space Myers diff algorithm for arbitrary-size files without O(M*N) DP memory blowup.
-use std::{borrow::Cow, collections::HashMap};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+};
 
 const MAX_MYERS_D: usize = 16_380; // 2 * 16_380 + 5 = 32_765 isizes (~256 KiB per buffer)
 
@@ -93,27 +96,44 @@ pub fn compute_diff_ops_with_mode(
     let mid_a = &na[prefix..na.len() - suffix];
     let mid_b = &nb[prefix..nb.len() - suffix];
     if !mid_a.is_empty() || !mid_b.is_empty() {
-        let top_max_d = (mid_a.len() + mid_b.len()).div_ceil(2).min(MAX_MYERS_D);
-        let needs_myers = !mid_a.is_empty()
-            && !mid_b.is_empty()
-            && mid_a.len().saturating_mul(mid_b.len()) > 4096
-            && mid_a.len().abs_diff(mid_b.len()) <= 2 * top_max_d;
-        let (mut vf, mut vb) = if needs_myers {
-            let vec_len = 2 * top_max_d + 5;
-            (vec![-1isize; vec_len], vec![-1isize; vec_len])
-        } else {
-            (Vec::new(), Vec::new())
+        // Disjoint middles have an empty LCS, so the only valid edit script is
+        // delete-all + insert-all (the same shape Myers falls back to). Emit it
+        // directly instead of spending quadratic time proving maximal distance.
+        // Cost is one hash pass over the middle ids.
+        let disjoint_mid = mid_a.len().saturating_mul(mid_b.len()) > 4096 && {
+            let a_ids: HashSet<u32> = mid_a.iter().copied().collect();
+            mid_b.iter().all(|id| !a_ids.contains(id))
         };
-        myers_hirschberg(
-            mid_a,
-            mid_b,
-            prefix,
-            prefix,
-            &mut vf,
-            &mut vb,
-            top_max_d,
-            &mut ops,
-        );
+        if disjoint_mid {
+            for i in 0..mid_a.len() {
+                ops.push(DiffOp::Delete(prefix + i));
+            }
+            for j in 0..mid_b.len() {
+                ops.push(DiffOp::Insert(prefix + j));
+            }
+        } else {
+            let top_max_d = (mid_a.len() + mid_b.len()).div_ceil(2).min(MAX_MYERS_D);
+            let needs_myers = !mid_a.is_empty()
+                && !mid_b.is_empty()
+                && mid_a.len().saturating_mul(mid_b.len()) > 4096
+                && mid_a.len().abs_diff(mid_b.len()) <= 2 * top_max_d;
+            let (mut vf, mut vb) = if needs_myers {
+                let vec_len = 2 * top_max_d + 5;
+                (vec![-1isize; vec_len], vec![-1isize; vec_len])
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            myers_hirschberg(
+                mid_a,
+                mid_b,
+                prefix,
+                prefix,
+                &mut vf,
+                &mut vb,
+                top_max_d,
+                &mut ops,
+            );
+        }
     }
 
     for k in 0..suffix {
@@ -598,6 +618,19 @@ mod tests {
             .collect();
         assert_eq!(dels, vec![50]);
         assert_eq!(ins, vec![50]);
+    }
+
+    #[test]
+    fn disjoint_inputs_emit_delete_all_then_insert_all() {
+        let a: Vec<String> = (0..300).map(|i| format!("a{i}")).collect();
+        let b: Vec<String> = (0..300).map(|i| format!("b{i}")).collect();
+        let ops = compute_diff_ops(&a, &b, false, false);
+        assert_eq!(apply_ops(&a, &b, &ops), b);
+        let expected: Vec<DiffOp> = (0..300)
+            .map(DiffOp::Delete)
+            .chain((0..300).map(DiffOp::Insert))
+            .collect();
+        assert_eq!(ops, expected);
     }
 
     #[test]

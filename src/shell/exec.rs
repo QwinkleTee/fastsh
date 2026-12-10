@@ -2365,11 +2365,12 @@ impl ShellCommand for WordExecCommand {
 
             // LIFO drop order guarantees `run_stdout`/`run_stderr` file handles close
             // BEFORE `redirect_guard` invalidates WorkspaceCache on every exit path.
-            struct RedirectCacheGuard(Vec<PathBuf>);
+            struct RedirectCacheGuard(Vec<(PathBuf, bool)>);
             impl Drop for RedirectCacheGuard {
                 fn drop(&mut self) {
-                    for path in &self.0 {
-                        workspace_cache::global().invalidate_file_mutation(path, true);
+                    for (path, created_or_deleted) in &self.0 {
+                        workspace_cache::global()
+                            .invalidate_file_mutation(path, *created_or_deleted);
                     }
                 }
             }
@@ -2464,8 +2465,14 @@ impl ShellCommand for WordExecCommand {
                                             return ExecuteResult::Continue(1, changes, Vec::new());
                                         }
                                     }
-                                    workspace_cache::global().invalidate_file_mutation(&resolved, true);
-                                    redirect_guard.0.push(resolved.clone());
+                                    // Overwriting an existing target only drops
+                                    // that file's cached bytes; a genuinely new
+                                    // file still invalidates the tree. The guard
+                                    // replays the same decision on drop.
+                                    let existed_before = resolved.exists();
+                                    workspace_cache::global()
+                                        .invalidate_file_mutation(&resolved, !existed_before);
+                                    redirect_guard.0.push((resolved.clone(), !existed_before));
                                     let is_append = *op == RedirectOpOutput::Append;
                                     match std::fs::OpenOptions::new()
                                         .write(true)
@@ -3777,7 +3784,8 @@ impl ShellCommand for ExternalWinCommand {
                     abort_ev.as_deref(),
                 );
                 if !is_readonly_external(&command_name, &args) {
-                    workspace_cache::global().invalidate_tree(ctx.root.as_deref().unwrap_or(&cwd));
+                    workspace_cache::global()
+                        .invalidate_tree_external(ctx.root.as_deref().unwrap_or(&cwd));
                 }
                 match res {
                     Ok(ext) => {
@@ -4098,7 +4106,7 @@ async fn try_direct_external(
             abort_ev_for_ext.as_deref(),
         );
         if !is_readonly_external(&name_owned, &os_args) {
-            workspace_cache::global().invalidate_tree(&inv_root);
+            workspace_cache::global().invalidate_tree_external(&inv_root);
         }
         match res {
             Ok(ext) => {
@@ -4368,7 +4376,7 @@ async fn try_direct_builtin(
             .await
             .map_err(|e| anyhow::anyhow!("direct external fallback failed: {e}"))?;
             if !readonly_ext {
-                workspace_cache::global().invalidate_tree(&invalidate_root);
+                workspace_cache::global().invalidate_tree_external(&invalidate_root);
             }
             stats.used_builtin.store(false, Ordering::Relaxed);
             used_external = true;
@@ -4605,8 +4613,14 @@ async fn run_command_with_root_env_and_files_cancel_opts(
     let cache_tree_root = root_owned.clone().unwrap_or_else(|| resolved_cwd.clone());
     // Pre-evict output redirect targets so chained reads in the same command
     // (e.g. `echo new > f && rg new .`) cannot read stale cached bytes.
+    // Remember which targets already existed: overwriting one only drops
+    // that file's cached bytes, while creating a new file must still
+    // invalidate the tree. The post-execution pass below replays this.
+    let mut output_redirect_existed: Vec<bool> = Vec::with_capacity(output_redirects.len());
     for p in &output_redirects {
-        workspace_cache::global().invalidate_file_mutation(p, true);
+        let existed = p.exists();
+        output_redirect_existed.push(existed);
+        workspace_cache::global().invalidate_file_mutation(p, !existed);
     }
     if has_dynamic_output_redirect {
         workspace_cache::global().invalidate_tree(&cache_tree_root);
@@ -4869,8 +4883,8 @@ async fn run_command_with_root_env_and_files_cancel_opts(
     );
 
     // Post-execution cache invalidation for shell output redirects (`>` / `>>`).
-    for p in &output_redirects {
-        workspace_cache::global().invalidate_file_mutation(p, true);
+    for (p, existed) in output_redirects.iter().zip(output_redirect_existed.iter()) {
+        workspace_cache::global().invalidate_file_mutation(p, !existed);
     }
     if has_dynamic_output_redirect {
         workspace_cache::global().invalidate_tree(&cache_tree_root);
@@ -5089,7 +5103,8 @@ pub(crate) fn dispatch_subcommand(
         ctx.abort_event.as_deref(),
     );
     if !is_readonly_external(cmd_name, &os_args) {
-        workspace_cache::global().invalidate_tree(ctx.root.as_deref().unwrap_or(cwd));
+        workspace_cache::global()
+            .invalidate_tree_external(ctx.root.as_deref().unwrap_or(cwd));
     }
     match res {
         Ok(ext) => {

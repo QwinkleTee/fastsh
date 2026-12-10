@@ -356,7 +356,7 @@ fn compare_key_val(
     let ord = if spec.human || spec.numeric {
         ka.num.total_cmp(&kb.num)
     } else if spec.ignore_case {
-        sa.to_ascii_lowercase().cmp(&sb.to_ascii_lowercase())
+        super::fs_ops::cmp_ascii_ci(sa, sb)
     } else {
         sa.cmp(sb)
     };
@@ -449,9 +449,7 @@ pub(super) fn run_sort_sync(
             }
         }
         let tie = if global_spec.ignore_case && !has_explicit_keys {
-            a.line
-                .to_ascii_lowercase()
-                .cmp(&b.line.to_ascii_lowercase())
+            super::fs_ops::cmp_ascii_ci(&a.line, &b.line)
         } else {
             a.line.cmp(&b.line)
         };
