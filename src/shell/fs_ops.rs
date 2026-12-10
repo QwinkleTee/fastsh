@@ -1857,6 +1857,7 @@ pub(super) fn run_cp_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
         return (1, String::new(), "cp: missing file operand\n".to_string());
     }
     let dst_raw = paths.pop().unwrap();
+    let wants_dir = dst_raw.ends_with('/') || dst_raw.ends_with('\\');
     let dst = match ctx.resolve_path(cwd, &dst_raw, PathAccess::Write) {
         Ok(p) => p,
         Err(msg) => return (1, String::new(), format!("{msg}\n")),
@@ -1875,6 +1876,13 @@ pub(super) fn run_cp_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
                 continue;
             }
         };
+        if wants_dir && !dst.is_dir() && !src.is_dir() && fs::symlink_metadata(&src).is_ok() {
+            err.push_str(&format!(
+                "cp: cannot create regular file '{dst_raw}': Not a directory\n"
+            ));
+            code = 1;
+            continue;
+        }
         let target_cand = if dst.is_dir() {
             match src.file_name() {
                 Some(n) => dst.join(n),
@@ -2033,6 +2041,7 @@ pub(super) fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
             "mv: cannot stat '': No such file or directory\n".to_string(),
         );
     }
+    let wants_dir = dst_raw.ends_with('/') || dst_raw.ends_with('\\');
     let dst = match ctx.resolve_path(cwd, &dst_raw, PathAccess::Write) {
         Ok(p) => p,
         Err(msg) => return (1, String::new(), format!("{msg}\n")),
@@ -2072,6 +2081,13 @@ pub(super) fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
                 code = 1;
                 continue;
             }
+        }
+        if wants_dir && !dst.is_dir() && !src.is_dir() && fs::symlink_metadata(&src).is_ok() {
+            err.push_str(&format!(
+                "mv: cannot move '{src_raw}' to '{dst_raw}': Not a directory\n"
+            ));
+            code = 1;
+            continue;
         }
         let target_cand = if dst.is_dir() {
             match src.file_name() {

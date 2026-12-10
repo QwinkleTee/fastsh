@@ -2190,6 +2190,168 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mv_cp_file_into_missing_dir_with_trailing_slash_refuses_without_renaming() {
+        // Issue #59: `mv file newdir/` into a missing directory used to rename
+        // the file to a file named `newdir` (exit 0), so the next move silently
+        // overwrote it. GNU mv refuses with "Not a directory" instead.
+        let base = std::env::temp_dir().join(format!(
+            "fastsh_mv_cp_missing_dir_slash_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("a.txt"), "AAA\n").unwrap();
+        fs::write(base.join("b.txt"), "BBB\n").unwrap();
+        let cwd_str = base.to_string_lossy().into_owned();
+
+        // mv without --root: both moves refuse, sources intact, nothing created.
+        for cmd in ["mv a.txt newdir/", "mv b.txt newdir/"] {
+            let r = run_command(cmd, Some(&cwd_str), None).await.unwrap();
+            assert_eq!(r.exit_code, 1, "{cmd}: stderr={}", r.stderr);
+            assert!(
+                r.stderr.contains("Not a directory"),
+                "{cmd}: stderr={}",
+                r.stderr
+            );
+        }
+        assert_eq!(fs::read_to_string(base.join("a.txt")).unwrap(), "AAA\n");
+        assert_eq!(fs::read_to_string(base.join("b.txt")).unwrap(), "BBB\n");
+        assert!(!base.join("newdir").exists());
+
+        // mv under --root: same refusal.
+        let r = run_command_with_root("mv a.txt newroot/", Some(&cwd_str), None, Some(&base))
+            .await
+            .unwrap();
+        assert_eq!(r.exit_code, 1, "stderr={}", r.stderr);
+        assert!(
+            r.stderr.contains("Not a directory"),
+            "stderr={}",
+            r.stderr
+        );
+        assert!(base.join("a.txt").is_file());
+        assert!(!base.join("newroot").exists());
+
+        // Trailing backslash behaves the same as trailing slash.
+        let r = run_command(r"mv a.txt 'newdir\'", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(r.exit_code, 1, "stderr={}", r.stderr);
+        assert!(
+            r.stderr.contains("Not a directory"),
+            "stderr={}",
+            r.stderr
+        );
+        assert!(base.join("a.txt").is_file());
+        assert!(!base.join("newdir").exists());
+
+        // The agent pattern from #59: per-file moves into a forgotten folder
+        // must fail (non-zero xargs) and lose nothing.
+        for (name, body) in [("1.log", "one\n"), ("2.log", "two\n"), ("3.log", "three\n")] {
+            fs::write(base.join(name), body).unwrap();
+        }
+        let r = run_command("ls *.log | xargs -I{} mv {} archive/", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_ne!(r.exit_code, 0, "stderr={}", r.stderr);
+        for (name, body) in [("1.log", "one\n"), ("2.log", "two\n"), ("3.log", "three\n")] {
+            assert_eq!(fs::read_to_string(base.join(name)).unwrap(), body);
+        }
+        assert!(!base.join("archive").exists());
+
+        // cp into a missing `dir/`: refuse with "Not a directory" both without
+        // and with --root (with --root it used to create/overwrite a file).
+        let r = run_command("cp a.txt newd/", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(r.exit_code, 1, "stderr={}", r.stderr);
+        assert!(
+            r.stderr.contains("Not a directory"),
+            "stderr={}",
+            r.stderr
+        );
+        assert!(base.join("a.txt").is_file());
+        assert!(!base.join("newd").exists());
+
+        let r = run_command_with_root("cp a.txt newdroot/", Some(&cwd_str), None, Some(&base))
+            .await
+            .unwrap();
+        assert_eq!(r.exit_code, 1, "stderr={}", r.stderr);
+        assert!(
+            r.stderr.contains("Not a directory"),
+            "stderr={}",
+            r.stderr
+        );
+        assert!(base.join("a.txt").is_file());
+        assert!(!base.join("newdroot").exists());
+
+        // Missing source keeps its own error (GNU checks the source first);
+        // the trailing-slash guard must not mask it as "Not a directory".
+        for cmd in ["mv missing.txt newdir/", "cp missing.txt newd/"] {
+            let r = run_command(cmd, Some(&cwd_str), None).await.unwrap();
+            assert_eq!(r.exit_code, 1, "{cmd}: stderr={}", r.stderr);
+            assert!(
+                r.stderr.contains("missing.txt"),
+                "{cmd}: stderr={}",
+                r.stderr
+            );
+            assert!(
+                !r.stderr.contains("Not a directory"),
+                "{cmd}: stderr={}",
+                r.stderr
+            );
+        }
+        assert!(!base.join("newdir").exists());
+        assert!(!base.join("newd").exists());
+
+        // Guardrails: trailing slash into an existing directory still works,
+        // plain renames still work, and directory sources still rename/copy.
+        fs::create_dir_all(base.join("existdir")).unwrap();
+        let r = run_command("mv a.txt existdir/", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(r.exit_code, 0, "stderr={}", r.stderr);
+        assert_eq!(
+            fs::read_to_string(base.join("existdir").join("a.txt")).unwrap(),
+            "AAA\n"
+        );
+        assert!(!base.join("a.txt").exists());
+
+        let r = run_command("mv b.txt renamed.txt", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(r.exit_code, 0, "stderr={}", r.stderr);
+        assert_eq!(
+            fs::read_to_string(base.join("renamed.txt")).unwrap(),
+            "BBB\n"
+        );
+
+        let r = run_command("cp renamed.txt existdir/", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(r.exit_code, 0, "stderr={}", r.stderr);
+        assert!(base.join("existdir").join("renamed.txt").is_file());
+        assert!(base.join("renamed.txt").is_file());
+
+        fs::create_dir_all(base.join("d1")).unwrap();
+        fs::write(base.join("d1").join("f.txt"), "X\n").unwrap();
+        let r = run_command("mv d1 nd/", Some(&cwd_str), None).await.unwrap();
+        assert_eq!(r.exit_code, 0, "stderr={}", r.stderr);
+        assert_eq!(fs::read_to_string(base.join("nd").join("f.txt")).unwrap(), "X\n");
+        assert!(!base.join("d1").exists());
+
+        fs::create_dir_all(base.join("d2")).unwrap();
+        fs::write(base.join("d2").join("g.txt"), "Y\n").unwrap();
+        let r = run_command("cp -r d2 nc/", Some(&cwd_str), None)
+            .await
+            .unwrap();
+        assert_eq!(r.exit_code, 0, "stderr={}", r.stderr);
+        assert_eq!(fs::read_to_string(base.join("nc").join("g.txt")).unwrap(), "Y\n");
+
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
     async fn fetch_o_rejects_raw_dir_suffixes_under_root() {
         let base = std::env::temp_dir().join(format!("fastsh_fetch_dir_suffix_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
