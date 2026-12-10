@@ -47,6 +47,26 @@ pub struct HomePaths {
     pub pi_agent_home: PathBuf,
     /// Oh-My-Pi agent directory: `PI_CONFIG_DIR` (default `.omp`) + optional `OMP_PROFILE` -> `.../agent`.
     pub omp_agent_home: PathBuf,
+    /// OpenClaw state directory: `OPENCLAW_STATE_DIR` (with `~` expansion), else
+    /// `<OPENCLAW_HOME|%USERPROFILE%>\.openclaw-<OPENCLAW_PROFILE>` for a named profile, else `...\.openclaw`.
+    pub openclaw_home: PathBuf,
+    /// OpenClaw workspace (holds `AGENTS.md`): `OPENCLAW_WORKSPACE_DIR` (used verbatim, no `~` expansion,
+    /// matching OpenClaw), else `<openclaw_home>\workspace`.
+    pub openclaw_workspace: PathBuf,
+    /// Explicit OpenClaw config file from `OPENCLAW_CONFIG_PATH` (with `~` expansion); `None` uses
+    /// `<openclaw_home>\openclaw.json`.
+    pub openclaw_config_path: Option<PathBuf>,
+    /// MiniMax Code data directory: `MINIMAX_DATA_DIR` > `MAVIS_DATA_DIR` (with `~` expansion), else
+    /// `%USERPROFILE%\.minimax-<MINIMAX_PROFILE>` for a named profile, else `%USERPROFILE%\.minimax`.
+    pub minimax_home: PathBuf,
+    /// Kimi Code directory: `KIMI_CODE_HOME` (with `~` expansion), else `%USERPROFILE%\.kimi-code`.
+    pub kimi_code_home: PathBuf,
+    /// Copilot CLI directory: `COPILOT_HOME` (with `~` expansion), else `%USERPROFILE%\.copilot`.
+    pub copilot_home: PathBuf,
+    /// CodeBuddy directory: `CODEBUDDY_CONFIG_DIR` (with `~` expansion), else `%USERPROFILE%\.codebuddy`.
+    pub codebuddy_home: PathBuf,
+    /// Qoder CLI directory: `QODER_CONFIG_DIR` (with `~` expansion), else `%USERPROFILE%\.qoder`.
+    pub qoder_home: PathBuf,
     /// Optional explicit DSH profile name (`DSH_PROFILE` or `--profile <name>`).
     pub dsh_profile: Option<String>,
 }
@@ -213,10 +233,65 @@ fn resolve_omp_agent_home(
     }
 }
 
-fn resolve_codex_home(user_profile: &Path, codex_home_env: Option<&str>) -> PathBuf {
-    codex_home_env
+fn resolve_env_home(user_profile: &Path, env_val: Option<&str>, default_dir: &str) -> PathBuf {
+    env_val
         .and_then(|v| expand_tilde_env(v, user_profile))
-        .unwrap_or_else(|| user_profile.join(".codex"))
+        .unwrap_or_else(|| user_profile.join(default_dir))
+}
+
+fn resolve_codex_home(user_profile: &Path, codex_home_env: Option<&str>) -> PathBuf {
+    resolve_env_home(user_profile, codex_home_env, ".codex")
+}
+
+/// Validates a named profile used as a directory suffix (`.openclaw-<p>`, `.minimax-<p>`).
+/// Returns `None` for empty, `default`, or path-unsafe names so the unsuffixed default is used.
+fn named_profile_suffix(raw: Option<&str>) -> Option<String> {
+    raw.and_then(validate_dsh_profile_name)
+        .filter(|p| !p.eq_ignore_ascii_case("default"))
+}
+
+fn resolve_openclaw_home(
+    user_profile: &Path,
+    openclaw_home_env: Option<&str>,
+    state_dir_env: Option<&str>,
+    profile_env: Option<&str>,
+) -> PathBuf {
+    if let Some(p) = state_dir_env.and_then(|v| expand_tilde_env(v, user_profile)) {
+        return p;
+    }
+    let home = openclaw_home_env
+        .and_then(|v| expand_tilde_env(v, user_profile))
+        .unwrap_or_else(|| user_profile.to_path_buf());
+    match named_profile_suffix(profile_env) {
+        Some(profile) => home.join(format!(".openclaw-{profile}")),
+        None => home.join(".openclaw"),
+    }
+}
+
+fn resolve_openclaw_workspace(state_dir: &Path, workspace_env: Option<&str>) -> PathBuf {
+    workspace_env
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| state_dir.join("workspace"))
+}
+
+fn resolve_minimax_home(
+    user_profile: &Path,
+    data_dir_env: Option<&str>,
+    mavis_data_dir_env: Option<&str>,
+    profile_env: Option<&str>,
+) -> PathBuf {
+    if let Some(p) = data_dir_env
+        .and_then(|v| expand_tilde_env(v, user_profile))
+        .or_else(|| mavis_data_dir_env.and_then(|v| expand_tilde_env(v, user_profile)))
+    {
+        return p;
+    }
+    match named_profile_suffix(profile_env) {
+        Some(profile) => user_profile.join(format!(".minimax-{profile}")),
+        None => user_profile.join(".minimax"),
+    }
 }
 
 /// Returns `(claude_json_dir, claude_config_dir)`.
@@ -293,6 +368,45 @@ impl HomePaths {
             pi_config_dir.as_deref(),
             omp_profile.as_deref(),
         );
+        let openclaw_home = resolve_openclaw_home(
+            &user_profile,
+            std::env::var("OPENCLAW_HOME").ok().as_deref(),
+            std::env::var("OPENCLAW_STATE_DIR").ok().as_deref(),
+            std::env::var("OPENCLAW_PROFILE").ok().as_deref(),
+        );
+        let openclaw_workspace = resolve_openclaw_workspace(
+            &openclaw_home,
+            std::env::var("OPENCLAW_WORKSPACE_DIR").ok().as_deref(),
+        );
+        let openclaw_config_path = std::env::var("OPENCLAW_CONFIG_PATH")
+            .ok()
+            .and_then(|v| expand_tilde_env(&v, &user_profile));
+        let minimax_home = resolve_minimax_home(
+            &user_profile,
+            std::env::var("MINIMAX_DATA_DIR").ok().as_deref(),
+            std::env::var("MAVIS_DATA_DIR").ok().as_deref(),
+            std::env::var("MINIMAX_PROFILE").ok().as_deref(),
+        );
+        let kimi_code_home = resolve_env_home(
+            &user_profile,
+            std::env::var("KIMI_CODE_HOME").ok().as_deref(),
+            ".kimi-code",
+        );
+        let copilot_home = resolve_env_home(
+            &user_profile,
+            std::env::var("COPILOT_HOME").ok().as_deref(),
+            ".copilot",
+        );
+        let codebuddy_home = resolve_env_home(
+            &user_profile,
+            std::env::var("CODEBUDDY_CONFIG_DIR").ok().as_deref(),
+            ".codebuddy",
+        );
+        let qoder_home = resolve_env_home(
+            &user_profile,
+            std::env::var("QODER_CONFIG_DIR").ok().as_deref(),
+            ".qoder",
+        );
         let dsh_profile = std::env::var("DSH_PROFILE")
             .ok()
             .and_then(|v| validate_dsh_profile_name(&v));
@@ -307,6 +421,14 @@ impl HomePaths {
             claude_config_dir,
             pi_agent_home,
             omp_agent_home,
+            openclaw_home,
+            openclaw_workspace,
+            openclaw_config_path,
+            minimax_home,
+            kimi_code_home,
+            copilot_home,
+            codebuddy_home,
+            qoder_home,
             dsh_profile,
         })
     }
@@ -322,6 +444,21 @@ impl HomePaths {
             HomeBase::ClaudeConfigDir => &self.claude_config_dir,
             HomeBase::PiAgentHome => &self.pi_agent_home,
             HomeBase::OmpAgentHome => &self.omp_agent_home,
+            HomeBase::OpenClawHome => &self.openclaw_home,
+            HomeBase::OpenClawWorkspace => &self.openclaw_workspace,
+            HomeBase::MinimaxHome => &self.minimax_home,
+            HomeBase::KimiCodeHome => &self.kimi_code_home,
+            HomeBase::CopilotHome => &self.copilot_home,
+            HomeBase::CodeBuddyHome => &self.codebuddy_home,
+            HomeBase::QoderHome => &self.qoder_home,
+        }
+    }
+
+    /// Explicit config-file override for a home base (currently only `OPENCLAW_CONFIG_PATH`).
+    fn config_file_override(&self, base: HomeBase) -> Option<&Path> {
+        match base {
+            HomeBase::OpenClawHome => self.openclaw_config_path.as_deref(),
+            _ => None,
         }
     }
 
@@ -345,14 +482,31 @@ struct AgentTarget {
     kind: ConfigKindSpec,
 }
 
-fn resolve_config_file(dir: &Path, file_name: &str, preferred_alt: Option<&str>) -> PathBuf {
+/// Picks `preferred_alt` if it exists, else `file_name` if it exists, else `legacy` if it exists,
+/// else `file_name` (new configs are always created under `file_name`).
+fn resolve_config_file(
+    dir: &Path,
+    file_name: &str,
+    preferred_alt: Option<&str>,
+    legacy: Option<&str>,
+) -> PathBuf {
     if let Some(alt) = preferred_alt {
         let alt_path = dir.join(alt);
         if alt_path.is_file() {
             return alt_path;
         }
     }
-    dir.join(file_name)
+    let primary = dir.join(file_name);
+    if primary.is_file() {
+        return primary;
+    }
+    if let Some(legacy) = legacy {
+        let legacy_path = dir.join(legacy);
+        if legacy_path.is_file() {
+            return legacy_path;
+        }
+    }
+    primary
 }
 
 fn detect_targets(homes: &HomePaths) -> Vec<AgentTarget> {
@@ -428,7 +582,12 @@ fn detect_targets_with_opts(homes: &HomePaths, honor_pinned_profile: bool) -> Ve
             }
             DetectMode::FileOnly => {
                 let cfg_dir = homes.join_rel(cfg.base, cfg.rel_dir);
-                let cfg_path = resolve_config_file(&cfg_dir, cfg.file_name, cfg.preferred_alt_file_name);
+                let cfg_path = resolve_config_file(
+                    &cfg_dir,
+                    cfg.file_name,
+                    cfg.preferred_alt_file_name,
+                    cfg.legacy_file_name,
+                );
                 targets.push(AgentTarget {
                     id: spec.id,
                     canonical_name: spec.display_name,
@@ -445,7 +604,15 @@ fn detect_targets_with_opts(homes: &HomePaths, honor_pinned_profile: bool) -> Ve
                     .detect_rel_dir
                     .map(|segs| homes.join_rel(cfg.base, segs))
                     .unwrap_or_else(|| cfg_dir.clone());
-                let cfg_path = resolve_config_file(&cfg_dir, cfg.file_name, cfg.preferred_alt_file_name);
+                let cfg_path = match homes.config_file_override(cfg.base) {
+                    Some(p) => p.to_path_buf(),
+                    None => resolve_config_file(
+                        &cfg_dir,
+                        cfg.file_name,
+                        cfg.preferred_alt_file_name,
+                        cfg.legacy_file_name,
+                    ),
+                };
                 targets.push(AgentTarget {
                     id: spec.id,
                     canonical_name: spec.display_name,
@@ -2224,8 +2391,10 @@ fn json_servers_has_fastsh(raw: &str, path: &[&str], shape: JsonServerShape) -> 
         return false;
     };
     match shape {
-        JsonServerShape::Standard => true,
-        JsonServerShape::TypedStdio => entry.get("enabled").and_then(|b| b.as_bool()) != Some(false),
+        JsonServerShape::Standard | JsonServerShape::CopilotLocal => true,
+        JsonServerShape::TypedStdio | JsonServerShape::StandardEnabled => {
+            entry.get("enabled").and_then(|b| b.as_bool()) != Some(false)
+        }
         JsonServerShape::LocalArgv => entry.get("disabled").and_then(|b| b.as_bool()) != Some(true),
     }
 }
@@ -2288,6 +2457,34 @@ fn upsert_json_servers(
             entry.remove("enabled");
             if entry.get("disabled").and_then(|b| b.as_bool()) == Some(true) {
                 entry.remove("disabled");
+            }
+        }
+        JsonServerShape::CopilotLocal => {
+            entry.insert("type".to_string(), Value::String("local".to_string()));
+            entry.insert(
+                "command".to_string(),
+                Value::String(command.to_string_lossy().into_owned()),
+            );
+            entry.insert(
+                "args".to_string(),
+                Value::Array(args.iter().cloned().map(Value::String).collect()),
+            );
+            // Preserve a user-narrowed `tools` allowlist; only default to all tools when absent/invalid.
+            if !entry.get("tools").is_some_and(Value::is_array) {
+                entry.insert("tools".to_string(), json!(["*"]));
+            }
+        }
+        JsonServerShape::StandardEnabled => {
+            entry.insert(
+                "command".to_string(),
+                Value::String(command.to_string_lossy().into_owned()),
+            );
+            entry.insert(
+                "args".to_string(),
+                Value::Array(args.iter().cloned().map(Value::String).collect()),
+            );
+            if entry.get("enabled").and_then(|b| b.as_bool()) == Some(false) {
+                entry.remove("enabled");
             }
         }
     }
@@ -3735,12 +3932,20 @@ mod tests {
                 codex_home: up.join(".codex"),
                 claude_json_dir: up.clone(),
                 claude_config_dir: up.join(".claude"),
-                user_profile: up,
+                user_profile: up.clone(),
                 appdata: app,
                 local_appdata: loc.clone(),
                 hermes_home: loc.join("hermes"),
                 pi_agent_home: loc.join("pi").join("agent"),
                 omp_agent_home: loc.join("omp").join("agent"),
+                openclaw_home: up.join(".openclaw"),
+                openclaw_workspace: up.join(".openclaw").join("workspace"),
+                openclaw_config_path: None,
+                minimax_home: up.join(".minimax"),
+                kimi_code_home: up.join(".kimi-code"),
+                copilot_home: up.join(".copilot"),
+                codebuddy_home: up.join(".codebuddy"),
+                qoder_home: up.join(".qoder"),
                 dsh_profile: None,
             },
         )
@@ -5579,5 +5784,303 @@ model:
         ));
         assert!(!should_allow_native_shell("echo fastsh", false));
         assert!(!should_allow_native_shell("Get-ChildItem", false));
+    }
+
+    #[test]
+    fn resolve_new_client_homes_handles_env_tilde_and_fallbacks() {
+        let (base, homes) = temp_homes("resolve_new_homes");
+        let up = &homes.user_profile;
+
+        // Generic resolve_env_home
+        assert_eq!(
+            resolve_env_home(up, None, ".openclaw"),
+            up.join(".openclaw")
+        );
+        assert_eq!(
+            resolve_env_home(up, Some("~/custom-claw"), ".openclaw"),
+            up.join("custom-claw")
+        );
+        assert_eq!(
+            resolve_env_home(up, Some(r"D:\custom-minimax"), ".minimax"),
+            PathBuf::from(r"D:\custom-minimax")
+        );
+
+        // OpenClaw: OPENCLAW_STATE_DIR > <OPENCLAW_HOME|profile>/.openclaw[-<profile>]
+        assert_eq!(resolve_openclaw_home(up, None, None, None), up.join(".openclaw"));
+        assert_eq!(
+            resolve_openclaw_home(up, None, None, Some("work")),
+            up.join(".openclaw-work")
+        );
+        assert_eq!(
+            resolve_openclaw_home(up, None, None, Some("default")),
+            up.join(".openclaw")
+        );
+        assert_eq!(
+            resolve_openclaw_home(up, None, None, Some("../escape")),
+            up.join(".openclaw")
+        );
+        assert_eq!(
+            resolve_openclaw_home(up, Some("~/oc-home"), None, Some("work")),
+            up.join("oc-home").join(".openclaw-work")
+        );
+        assert_eq!(
+            resolve_openclaw_home(up, Some("~/oc-home"), Some("~/oc-state"), Some("work")),
+            up.join("oc-state")
+        );
+        let oc_state = up.join(".openclaw");
+        assert_eq!(
+            resolve_openclaw_workspace(&oc_state, None),
+            oc_state.join("workspace")
+        );
+        assert_eq!(
+            resolve_openclaw_workspace(&oc_state, Some(r"D:\oc-ws")),
+            PathBuf::from(r"D:\oc-ws")
+        );
+
+        // MiniMax: MINIMAX_DATA_DIR > MAVIS_DATA_DIR > .minimax-<profile> > .minimax
+        assert_eq!(resolve_minimax_home(up, None, None, None), up.join(".minimax"));
+        assert_eq!(
+            resolve_minimax_home(up, None, None, Some("work")),
+            up.join(".minimax-work")
+        );
+        assert_eq!(
+            resolve_minimax_home(up, None, Some("~/mavis"), Some("work")),
+            up.join("mavis")
+        );
+        assert_eq!(
+            resolve_minimax_home(up, Some("~/mm"), Some("~/mavis"), Some("work")),
+            up.join("mm")
+        );
+
+        // CodeBuddy-style file order: preferred alt > primary > legacy > primary (new)
+        let cb = up.join(".codebuddy-order");
+        fs::create_dir_all(&cb).unwrap();
+        assert_eq!(
+            resolve_config_file(&cb, ".mcp.json", None, Some("mcp.json")),
+            cb.join(".mcp.json")
+        );
+        fs::write(cb.join("mcp.json"), "{}").unwrap();
+        assert_eq!(
+            resolve_config_file(&cb, ".mcp.json", None, Some("mcp.json")),
+            cb.join("mcp.json")
+        );
+        fs::write(cb.join(".mcp.json"), "{}").unwrap();
+        assert_eq!(
+            resolve_config_file(&cb, ".mcp.json", None, Some("mcp.json")),
+            cb.join(".mcp.json")
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn install_rules_and_uninstall_roundtrip_for_six_new_clients() {
+        let (base, mut homes) = temp_homes("six_new_clients");
+        let exe = std::env::current_exe().unwrap();
+
+        // 1. OpenClaw: openclaw.json with existing keys; workspace/ absent initially
+        fs::create_dir_all(&homes.openclaw_home).unwrap();
+        let openclaw_cfg = homes.openclaw_home.join("openclaw.json");
+        fs::write(
+            &openclaw_cfg,
+            r#"{"gateway":{"port":3001},"mcp":{"servers":{"fastsh":{"command":"old.exe","enabled":false}}}}"#,
+        )
+        .unwrap();
+        assert!(!json_servers_has_fastsh(
+            &fs::read_to_string(&openclaw_cfg).unwrap(),
+            &["mcp", "servers"],
+            JsonServerShape::StandardEnabled
+        ));
+
+        // 2. MiniMax Code
+        fs::create_dir_all(&homes.minimax_home).unwrap();
+        let minimax_cfg = homes.minimax_home.join("mcp.json");
+
+        // 3. Kimi Code
+        fs::create_dir_all(&homes.kimi_code_home).unwrap();
+        let kimi_cfg = homes.kimi_code_home.join("mcp.json");
+
+        // 4. Copilot CLI (existing fastsh entry with a user-narrowed tools allowlist)
+        fs::create_dir_all(&homes.copilot_home).unwrap();
+        let copilot_cfg = homes.copilot_home.join("mcp-config.json");
+        fs::write(
+            &copilot_cfg,
+            r#"{"mcpServers":{"fastsh":{"type":"local","command":"old.exe","args":[],"tools":["run","run_batch"]}}}"#,
+        )
+        .unwrap();
+
+        // 5. CodeBuddy (no existing file -> recommended `.mcp.json` is created)
+        fs::create_dir_all(&homes.codebuddy_home).unwrap();
+        let codebuddy_cfg = homes.codebuddy_home.join(".mcp.json");
+
+        // 6. Qoder CLI (settings.json with existing preference)
+        fs::create_dir_all(&homes.qoder_home).unwrap();
+        let qoder_cfg = homes.qoder_home.join("settings.json");
+        fs::write(&qoder_cfg, r#"{"theme":"dark"}"#).unwrap();
+
+        let only_new: Vec<String> = [
+            "openclaw",
+            "minimax-code",
+            "kimi-code",
+            "copilot-cli",
+            "codebuddy",
+            "qoder-cli",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let out = run_install_filtered(&homes, &exe, false, None, true, false, Some(&only_new))
+            .unwrap();
+        assert!(out.contains("OpenClaw"), "out: {out}");
+        assert!(out.contains("MiniMax Code"), "out: {out}");
+        assert!(out.contains("Kimi Code"), "out: {out}");
+        assert!(out.contains("Copilot CLI"), "out: {out}");
+        assert!(out.contains("CodeBuddy"), "out: {out}");
+        assert!(out.contains("Qoder CLI"), "out: {out}");
+
+        // Verify OpenClaw MCP nested path and requires_dir guard for workspace/AGENTS.md
+        let oc_val: Value = serde_json::from_str(&fs::read_to_string(&openclaw_cfg).unwrap()).unwrap();
+        assert_eq!(oc_val["gateway"]["port"], 3001);
+        assert_eq!(oc_val["mcp"]["servers"]["fastsh"]["args"], json!(["mcp"]));
+        assert!(
+            oc_val["mcp"]["servers"]["fastsh"].get("enabled").is_none(),
+            "install must clear enabled:false"
+        );
+        assert!(json_servers_has_fastsh(
+            &fs::read_to_string(&openclaw_cfg).unwrap(),
+            &["mcp", "servers"],
+            JsonServerShape::StandardEnabled
+        ));
+        assert!(!homes.openclaw_workspace.join("AGENTS.md").exists());
+
+        // Create workspace/ and re-run to verify workspace/AGENTS.md is written when present
+        fs::create_dir_all(&homes.openclaw_workspace).unwrap();
+        run_install_filtered(&homes, &exe, false, None, true, false, Some(&only_new)).unwrap();
+        assert!(has_marked_block(
+            &homes.openclaw_workspace.join("AGENTS.md"),
+            RULE_BLOCK_START
+        ));
+
+        // Verify MiniMax Code, Kimi Code, CodeBuddy, Qoder CLI
+        assert!(json_servers_has_fastsh(
+            &fs::read_to_string(&minimax_cfg).unwrap(),
+            &["mcpServers"],
+            JsonServerShape::Standard
+        ));
+        assert!(has_marked_block(
+            &homes.minimax_home.join("AGENTS.md"),
+            RULE_BLOCK_START
+        ));
+
+        assert!(json_servers_has_fastsh(
+            &fs::read_to_string(&kimi_cfg).unwrap(),
+            &["mcpServers"],
+            JsonServerShape::Standard
+        ));
+        assert!(has_marked_block(
+            &homes.kimi_code_home.join("AGENTS.md"),
+            RULE_BLOCK_START
+        ));
+
+        let cp_val: Value = serde_json::from_str(&fs::read_to_string(&copilot_cfg).unwrap()).unwrap();
+        assert_eq!(cp_val["mcpServers"]["fastsh"]["type"], "local");
+        assert_eq!(cp_val["mcpServers"]["fastsh"]["args"], json!(["mcp"]));
+        assert_eq!(
+            cp_val["mcpServers"]["fastsh"]["tools"],
+            json!(["run", "run_batch"]),
+            "user-customized tools must be preserved"
+        );
+        assert_ne!(cp_val["mcpServers"]["fastsh"]["command"], "old.exe");
+        assert!(has_marked_block(
+            &homes.copilot_home.join("copilot-instructions.md"),
+            RULE_BLOCK_START
+        ));
+
+        assert!(json_servers_has_fastsh(
+            &fs::read_to_string(&codebuddy_cfg).unwrap(),
+            &["mcpServers"],
+            JsonServerShape::Standard
+        ));
+        assert!(has_marked_block(
+            &homes.codebuddy_home.join("CODEBUDDY.md"),
+            RULE_BLOCK_START
+        ));
+
+        let qd_val: Value = serde_json::from_str(&fs::read_to_string(&qoder_cfg).unwrap()).unwrap();
+        assert_eq!(qd_val["theme"], "dark");
+        assert_eq!(qd_val["mcpServers"]["fastsh"]["args"], json!(["mcp"]));
+        assert!(has_marked_block(
+            &homes.qoder_home.join("AGENTS.md"),
+            RULE_BLOCK_START
+        ));
+
+        // Uninstall removes fastsh MCP entries and rule blocks cleanly
+        run_uninstall_with_paths(&homes, false).unwrap();
+        assert!(!json_servers_has_fastsh(
+            &fs::read_to_string(&openclaw_cfg).unwrap(),
+            &["mcp", "servers"],
+            JsonServerShape::Standard
+        ));
+        assert!(!has_marked_block(
+            &homes.openclaw_workspace.join("AGENTS.md"),
+            RULE_BLOCK_START
+        ));
+        assert!(!json_servers_has_fastsh(
+            &fs::read_to_string(&copilot_cfg).unwrap(),
+            &["mcpServers"],
+            JsonServerShape::CopilotLocal
+        ));
+        assert!(!has_marked_block(
+            &homes.copilot_home.join("copilot-instructions.md"),
+            RULE_BLOCK_START
+        ));
+        assert!(!json_servers_has_fastsh(
+            &fs::read_to_string(&qoder_cfg).unwrap(),
+            &["mcpServers"],
+            JsonServerShape::Standard
+        ));
+        assert!(!has_marked_block(
+            &homes.qoder_home.join("AGENTS.md"),
+            RULE_BLOCK_START
+        ));
+
+        // CodeBuddy: an existing deprecated `mcp.json` (with no `.mcp.json`) is updated in place,
+        // because CodeBuddy reads only the first existing file and a new `.mcp.json` would shadow it.
+        let codebuddy_legacy = homes.codebuddy_home.join("mcp.json");
+        fs::remove_file(&codebuddy_cfg).unwrap();
+        fs::write(&codebuddy_legacy, r#"{"mcpServers":{"other":{"command":"x"}}}"#).unwrap();
+        let only_cb = ["codebuddy".to_string()];
+        run_install_filtered(&homes, &exe, false, None, false, false, Some(&only_cb)).unwrap();
+        assert!(!codebuddy_cfg.exists(), "must not create a shadowing .mcp.json");
+        let cb_val: Value =
+            serde_json::from_str(&fs::read_to_string(&codebuddy_legacy).unwrap()).unwrap();
+        assert_eq!(cb_val["mcpServers"]["other"]["command"], "x");
+        assert!(cb_val["mcpServers"]["fastsh"].is_object());
+        run_uninstall_with_paths(&homes, false).unwrap();
+        assert!(!json_servers_has_fastsh(
+            &fs::read_to_string(&codebuddy_legacy).unwrap(),
+            &["mcpServers"],
+            JsonServerShape::Standard
+        ));
+
+        // OpenClaw: OPENCLAW_CONFIG_PATH override is honored for install and uninstall
+        let oc_custom = base.join("custom-openclaw.json");
+        fs::write(&oc_custom, "{}").unwrap();
+        homes.openclaw_config_path = Some(oc_custom.clone());
+        let only_oc = ["openclaw".to_string()];
+        run_install_filtered(&homes, &exe, false, None, false, false, Some(&only_oc)).unwrap();
+        assert!(json_servers_has_fastsh(
+            &fs::read_to_string(&oc_custom).unwrap(),
+            &["mcp", "servers"],
+            JsonServerShape::StandardEnabled
+        ));
+        run_uninstall_with_paths(&homes, false).unwrap();
+        assert!(!json_servers_has_fastsh(
+            &fs::read_to_string(&oc_custom).unwrap(),
+            &["mcp", "servers"],
+            JsonServerShape::StandardEnabled
+        ));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
