@@ -3864,6 +3864,16 @@ mod tests {
             .unwrap();
         assert_eq!(r_echo_sub.stdout.trim(), "0", "stderr={}", r_echo_sub.stderr);
 
+        let r_last_sub = run_command("x=$(false)$(true); echo $?", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_last_sub.stdout.trim(), "0", "stderr={}", r_last_sub.stderr);
+
+        let r_export_sub = run_command("export x=$(false); echo $?", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_export_sub.stdout.trim(), "0", "stderr={}", r_export_sub.stderr);
+
         // Lowercase var inside $(...) including nested $(...) while still rejecting PATH collision
         let r_sub = run_command("x=$(val=42; echo $val); echo $x", Some(&cwd), None)
             .await
