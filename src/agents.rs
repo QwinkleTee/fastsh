@@ -96,6 +96,17 @@ pub enum RuntimeEnvRule {
     KeyValueContains { key: &'static str, substr: &'static str },
 }
 
+/// Tool-name style used when rendering fastsh usage rules for a host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleNaming {
+    /// Host surfaces fastsh tools as `mcp__fastsh__run` (Claude Code, DSH, Pi).
+    DoubleUnderscore,
+    /// Oh-My-Pi's MCP bridge mints `mcp__<server>_<tool>` names (`mcp__fastsh_run`).
+    Omp,
+    /// Unprefixed names (`run`, `run_batch`, `session`).
+    Plain,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuleFormat {
     OwnedFile {
@@ -103,7 +114,7 @@ pub enum RuleFormat {
         mcp_prefixed: bool,
     },
     MarkedBlock {
-        mcp_prefixed: bool,
+        naming: RuleNaming,
     },
 }
 
@@ -123,6 +134,7 @@ pub enum AgentHookKind {
     JsonZcode,
     DshGuard,
     PiGuardTs,
+    OmpGuardTs,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -389,7 +401,7 @@ pub const AGENTS: &[AgentSpec] = &[
             base: HomeBase::CodexHome,
             rel_path: &["AGENTS.md"],
             format: RuleFormat::MarkedBlock {
-                mcp_prefixed: false,
+                naming: RuleNaming::Plain,
             },
             requires_dir: None,
         }],
@@ -420,7 +432,7 @@ pub const AGENTS: &[AgentSpec] = &[
             base: HomeBase::UserProfile,
             rel_path: &[".zcode", "AGENTS.md"],
             format: RuleFormat::MarkedBlock {
-                mcp_prefixed: false,
+                naming: RuleNaming::Plain,
             },
             requires_dir: None,
         }],
@@ -456,7 +468,9 @@ pub const AGENTS: &[AgentSpec] = &[
         rules: &[AgentRuleSpec {
             base: HomeBase::UserProfile,
             rel_path: &[".dsh", "AGENTS.md"],
-            format: RuleFormat::MarkedBlock { mcp_prefixed: true },
+            format: RuleFormat::MarkedBlock {
+                naming: RuleNaming::DoubleUnderscore,
+            },
             requires_dir: None,
         }],
         hook: Some(AgentHookSpec {
@@ -486,7 +500,7 @@ pub const AGENTS: &[AgentSpec] = &[
             base: HomeBase::UserProfile,
             rel_path: &[".grok", "AGENTS.md"],
             format: RuleFormat::MarkedBlock {
-                mcp_prefixed: false,
+                naming: RuleNaming::Plain,
             },
             requires_dir: None,
         }],
@@ -515,7 +529,7 @@ pub const AGENTS: &[AgentSpec] = &[
             base: HomeBase::HermesHome,
             rel_path: &["SOUL.md"],
             format: RuleFormat::MarkedBlock {
-                mcp_prefixed: false,
+                naming: RuleNaming::Plain,
             },
             requires_dir: None,
         }],
@@ -546,7 +560,7 @@ pub const AGENTS: &[AgentSpec] = &[
             base: HomeBase::XdgConfig,
             rel_path: &["opencode", "AGENTS.md"],
             format: RuleFormat::MarkedBlock {
-                mcp_prefixed: false,
+                naming: RuleNaming::Plain,
             },
             requires_dir: None,
         }],
@@ -604,18 +618,19 @@ pub const AGENTS: &[AgentSpec] = &[
             detect_mode: DetectMode::FileOrDir,
             kind: ConfigKindSpec::JsonServers {
                 path: MCP_SERVERS_PATH,
-                shape: JsonServerShape::Standard,
+                // OMP's native mcp.json schema requires `type: "stdio"` per server entry.
+                shape: JsonServerShape::TypedStdio,
                 ensure_schema_version: None,
             },
         },
         rules: &[AgentRuleSpec {
             base: HomeBase::OmpAgentHome,
             rel_path: &["AGENTS.md"],
-            format: RuleFormat::MarkedBlock { mcp_prefixed: true },
+            format: RuleFormat::MarkedBlock { naming: RuleNaming::Omp },
             requires_dir: None,
         }],
         hook: Some(AgentHookSpec {
-            kind: AgentHookKind::PiGuardTs,
+            kind: AgentHookKind::OmpGuardTs,
             base: HomeBase::OmpAgentHome,
             rel_path: &["extensions", "fastsh-guard.ts"],
         }),
@@ -653,7 +668,9 @@ pub const AGENTS: &[AgentSpec] = &[
         rules: &[AgentRuleSpec {
             base: HomeBase::PiAgentHome,
             rel_path: &["AGENTS.md"],
-            format: RuleFormat::MarkedBlock { mcp_prefixed: true },
+            format: RuleFormat::MarkedBlock {
+                naming: RuleNaming::DoubleUnderscore,
+            },
             requires_dir: None,
         }],
         hook: Some(AgentHookSpec {

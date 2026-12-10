@@ -6,7 +6,8 @@ use std::time::{Instant, SystemTime};
 use serde_json::{json, Map, Value};
 
 use crate::agents::{
-    AgentHookKind, ConfigKindSpec, DetectMode, HomeBase, JsonServerShape, RuleFormat, AGENTS,
+    AgentHookKind, ConfigKindSpec, DetectMode, HomeBase, JsonServerShape, RuleFormat, RuleNaming,
+    AGENTS,
 };
 
 pub(crate) fn env_flag_str_enabled(v: &str) -> bool {
@@ -464,7 +465,7 @@ fn detect_targets_with_opts(homes: &HomePaths, honor_pinned_profile: bool) -> Ve
 
 fn render_rule_content(
     always_on_frontmatter: bool,
-    mcp_prefixed: bool,
+    naming: RuleNaming,
     include_allow_shell: bool,
 ) -> String {
     let mut out = String::new();
@@ -473,27 +474,31 @@ fn render_rule_content(
             "---\ntrigger: always_on\ndescription: \"Task-based Windows command, search, and web doc routing via fastsh MCP.\"\n---\n\n",
         );
     }
-    let (tools_list, batch_name, session_name, native_list) = if mcp_prefixed {
-        (
+    let (tools_list, batch_name, session_name, native_list) = match naming {
+        RuleNaming::DoubleUnderscore => (
             "`mcp__fastsh__run`, `mcp__fastsh__run_batch`, `mcp__fastsh__session`",
             "`mcp__fastsh__run_batch`",
             "`mcp__fastsh__session(action=\"start\", wait_for=\"READY\"|\"port:3000\")`",
             "built-in `bash`/`powershell`/`pwsh`",
-        )
-    } else if always_on_frontmatter {
-        (
+        ),
+        RuleNaming::Omp => (
+            "`mcp__fastsh_run`, `mcp__fastsh_run_batch`, `mcp__fastsh_session`",
+            "`mcp__fastsh_run_batch`",
+            "`mcp__fastsh_session(action=\"start\", wait_for=\"READY\"|\"port:3000\")`",
+            "the built-in `bash` tool",
+        ),
+        RuleNaming::Plain if always_on_frontmatter => (
             "`call_mcp_tool` with `ServerName: \"fastsh\"` and `ToolName: \"run\" | \"run_batch\" | \"session\"`",
             "`call_mcp_tool(ServerName=\"fastsh\", ToolName=\"run_batch\")`",
             "`call_mcp_tool(ServerName=\"fastsh\", ToolName=\"session\", Arguments={action:\"start\", wait_for:\"READY\"|\"port:3000\"})`",
             "PowerShell (`run_command`)",
-        )
-    } else {
-        (
+        ),
+        RuleNaming::Plain => (
             "`run`, `run_batch`, `session`",
             "`fastsh/run_batch`",
             "`session(action=\"start\", wait_for=\"READY\"|\"port:3000\")`",
             "PowerShell or Bash",
-        )
+        ),
     };
     out.push_str("# fastsh Usage (Windows)\n");
     out.push_str(&format!(
@@ -623,6 +628,81 @@ export default function fastshGuard(pi: PiApi) {
       block: true,
       reason:
         "Blocked by fastsh guard: use fastsh MCP (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, or `mcp__fastsh__session`) instead of built-in `bash`/`powershell`/`pwsh`. Include `# allow-shell` only if an interactive TTY or host-only shell env is strictly required.",
+    };
+    });
+}
+"##;
+
+const OMP_GUARD_TS: &str = r##"// Managed by fastsh (`fastsh install --with-rules`). Remove with `fastsh uninstall`.
+// Oh-My-Pi variant: OMP's MCP bridge names tools `mcp__fastsh_run` (single underscore), and its
+// built-in `bash` tool owns capabilities fastsh cannot express (pty sessions, managed services,
+// notify subscriptions, internal `scheme://` paths) that must stay reachable.
+type OmpApi = {
+  on(event: "tool_call", handler: (event: { toolName?: string; input?: Record<string, unknown> }) => unknown): void;
+  getActiveTools?: () => string[];
+  getAllTools?: () => Array<{ name: string }>;
+};
+
+const SHELL_TOOLS = ["bash", "powershell", "pwsh"];
+// OMP mints MCP tool names as `mcp__<server>_<tool>`; accept any underscore run so both the OMP
+// form (`mcp__fastsh_run`) and the Pi-style legacy form (`mcp__fastsh__run`) match.
+const FASTSH_RUN_RE = /^mcp_+fastsh_+run$/;
+const ALLOW_TOKENS = [
+  "# allow-shell",
+  "fastsh_allow_shell",
+  "fastsh.exe",
+  "fastsh-windows",
+  "fastsh install",
+  "fastsh uninstall",
+  // OMP internal URL schemes resolved by the embedded shell; fastsh cannot serve these.
+  "local://",
+  "proc://",
+  "skill://",
+  "attachment://",
+];
+
+function envFlagEnabled(name: string): boolean {
+  const v = (process.env[name] ?? "").trim().toLowerCase();
+  return Boolean(v && v !== "0" && v !== "false" && v !== "no" && v !== "off");
+}
+
+function fastshActive(omp: OmpApi): boolean {
+  try {
+    if (typeof omp.getActiveTools === "function") {
+      return omp.getActiveTools().some((name) => FASTSH_RUN_RE.test(name));
+    }
+    return typeof omp.getAllTools === "function"
+      && omp.getAllTools().some((tool) => FASTSH_RUN_RE.test(tool.name));
+  } catch {
+    return false;
+  }
+}
+
+export default function fastshGuard(omp: OmpApi) {
+  omp.on("tool_call", (event) => {
+    if (!event.toolName || !SHELL_TOOLS.includes(event.toolName)) return;
+    if (envFlagEnabled("FASTSH_DISABLE_HOOK")) return;
+    if (!fastshActive(omp)) return;
+    const input = event.input ?? {};
+    if (input.run_in_background || input.runInBackground) return;
+    if (input.pty === true) return;
+    if (typeof input.notify === "string" && input.notify.trim()) return;
+    if (
+      input.launch
+      && typeof input.launch === "object"
+      && (input.launch as { enabled?: unknown }).enabled
+    ) {
+      return;
+    }
+    if (typeof input.name === "string" && input.name.trim()) return;
+    const cmd = String(input.command ?? input.cmd ?? "").trim();
+    if (!cmd) return;
+    const low = cmd.toLowerCase();
+    if (ALLOW_TOKENS.some((token) => low.includes(token))) return;
+    return {
+      block: true,
+      reason:
+        "Blocked by fastsh guard: use fastsh MCP (`mcp__fastsh_run`, `mcp__fastsh_run_batch`, or `mcp__fastsh_session`) instead of the built-in `bash` tool. Include `# allow-shell` only for interactive TTY sessions or internal `scheme://` paths fastsh cannot handle.",
     };
   });
 }
@@ -947,9 +1027,14 @@ fn detect_rule_targets(
                     always_on_frontmatter,
                     mcp_prefixed,
                 } => {
+                    let naming = if mcp_prefixed {
+                        RuleNaming::DoubleUnderscore
+                    } else {
+                        RuleNaming::Plain
+                    };
                     let content = render_rule_content(
                         always_on_frontmatter,
-                        mcp_prefixed,
+                        naming,
                         include_allow_shell,
                     );
                     rules.push(RuleTarget::Standalone {
@@ -960,9 +1045,8 @@ fn detect_rule_targets(
                         detected,
                     });
                 }
-                RuleFormat::MarkedBlock { mcp_prefixed } => {
-                    let content =
-                        render_rule_content(false, mcp_prefixed, include_allow_shell);
+                RuleFormat::MarkedBlock { naming } => {
+                    let content = render_rule_content(false, naming, include_allow_shell);
                     rules.push(RuleTarget::MarkedBlock {
                         agent: spec.id,
                         path,
@@ -1038,12 +1122,17 @@ fn detect_hook_targets(homes: &HomePaths, targets: &[AgentTarget], dry_run: bool
                     });
                 }
             }
-            AgentHookKind::PiGuardTs => {
+            AgentHookKind::PiGuardTs | AgentHookKind::OmpGuardTs => {
+                let content = if hook.kind == AgentHookKind::OmpGuardTs {
+                    OMP_GUARD_TS
+                } else {
+                    PI_GUARD_TS
+                };
                 hooks.push(HookTarget::Standalone {
                     agent: spec.id,
                     path: homes.join_rel(hook.base, hook.rel_path),
                     marker: Some(MANAGED_JS_MARKER),
-                    content: PI_GUARD_TS,
+                    content,
                     cordis_patch: None,
                     detected: is_mcp_ready(targets, spec.id, dry_run),
                 });
@@ -5006,17 +5095,33 @@ model:
         // Live install wires both Pi and Oh-My-Pi independently
         run_install_with_opts(&homes, &exe, false, None, true, false).unwrap();
 
-        for (dir, sibling_key) in [
-            (&homes.pi_agent_home, "pi-tool"),
-            (&homes.omp_agent_home, "omp-tool"),
+        // OMP requires the typed stdio server shape; Pi uses the plain command/args shape.
+        let omp_v: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(homes.omp_agent_home.join("mcp.json")).unwrap()).unwrap();
+        assert_eq!(omp_v["mcpServers"]["fastsh"]["type"], "stdio");
+        assert_eq!(omp_v["mcpServers"]["fastsh"]["enabled"], true);
+        assert!(omp_v["mcpServers"]["omp-tool"].is_object());
+        let pi_v: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(homes.pi_agent_home.join("mcp.json")).unwrap()).unwrap();
+        assert!(pi_v["mcpServers"]["fastsh"].get("type").is_none());
+        assert!(pi_v["mcpServers"]["pi-tool"].is_object());
+        assert!(pi_v["mcpServers"]["fastsh"].is_object());
+
+        // OMP rules reference the single-underscore bridge names; Pi keeps the double-underscore ones.
+        let omp_rules = fs::read_to_string(homes.omp_agent_home.join("AGENTS.md")).unwrap();
+        assert!(omp_rules.contains("mcp__fastsh_run"));
+        assert!(!omp_rules.contains("mcp__fastsh__run"));
+        let pi_rules = fs::read_to_string(homes.pi_agent_home.join("AGENTS.md")).unwrap();
+        assert!(pi_rules.contains("mcp__fastsh__run"));
+
+        for (dir, guard_marker) in [
+            (&homes.pi_agent_home, "type PiApi"),
+            (&homes.omp_agent_home, "type OmpApi"),
         ] {
-            let cfg_txt = fs::read_to_string(dir.join("mcp.json")).unwrap();
-            let v: serde_json::Value = serde_json::from_str(&cfg_txt).unwrap();
-            assert!(v["mcpServers"][sibling_key].is_object());
-            assert!(v["mcpServers"]["fastsh"].is_object());
             assert!(has_marked_block(&dir.join("AGENTS.md"), RULE_BLOCK_START));
             let guard_txt = fs::read_to_string(dir.join("extensions").join("fastsh-guard.ts")).unwrap();
             assert!(guard_txt.contains(MANAGED_JS_MARKER));
+            assert!(guard_txt.contains(guard_marker));
         }
 
         // Uninstall removes fastsh entries and guards while preserving sibling configs
@@ -5557,14 +5662,22 @@ model:
 
     #[test]
     fn antigravity_rule_and_hook_support_subagents_and_fastsh_cli_fallback() {
-        let agy_rule = render_rule_content(true, false, true);
+        let agy_rule = render_rule_content(true, RuleNaming::Plain, true);
         assert!(agy_rule.contains("call_mcp_tool"), "{agy_rule}");
         assert!(agy_rule.contains("ServerName: \"fastsh\""), "{agy_rule}");
         assert!(agy_rule.contains("EnableMCPTools: true"), "{agy_rule}");
         assert!(agy_rule.contains("fastsh run"), "{agy_rule}");
 
-        let claude_rule = render_rule_content(false, true, true);
+        let claude_rule = render_rule_content(false, RuleNaming::DoubleUnderscore, true);
         assert!(!claude_rule.contains("EnableMCPTools"), "{claude_rule}");
+        assert!(claude_rule.contains("mcp__fastsh__run"), "{claude_rule}");
+
+        let omp_rule = render_rule_content(false, RuleNaming::Omp, true);
+        assert!(omp_rule.contains("mcp__fastsh_run"), "{omp_rule}");
+        assert!(omp_rule.contains("mcp__fastsh_run_batch"), "{omp_rule}");
+        assert!(omp_rule.contains("mcp__fastsh_session"), "{omp_rule}");
+        assert!(!omp_rule.contains("mcp__fastsh__"), "{omp_rule}");
+        assert!(omp_rule.contains("built-in `bash` tool"), "{omp_rule}");
 
         let deny = deny_json(HookHost::Antigravity);
         assert!(deny.contains("call_mcp_tool"), "{deny}");
