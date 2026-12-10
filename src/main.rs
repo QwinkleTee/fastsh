@@ -634,7 +634,7 @@ fn resolve_cli_effective_cwd_from(
     }
     let target = match explicit_cwd {
         Some(raw) if !raw.trim().is_empty() => {
-            let p = shell::normalize_windows_path(raw);
+            let p = shell::normalize_windows_path(raw.trim());
             if p.is_absolute()
                 || matches!(p.components().next(), Some(std::path::Component::Prefix(_)))
             {

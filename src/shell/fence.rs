@@ -83,7 +83,8 @@ impl ExecCtx {
 }
 
 /// Normalizes `/f/...`, `F:/...`, and `F:\...` into a native Windows `PathBuf`.
-/// Preserves leading and trailing spaces in filenames (leading spaces are valid on NTFS/ReFS).
+/// Passes surrounding whitespace through verbatim: quoting decides the name, and the OS
+/// decides what a trailing space resolves to.
 pub fn normalize_windows_path(raw: &str) -> PathBuf {
     let bytes = raw.as_bytes();
     if bytes.len() >= 2 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() {
@@ -270,7 +271,7 @@ pub fn resolve_cwd(cwd: Option<&str>) -> anyhow::Result<PathBuf> {
     let base = std::env::current_dir()?;
     let target = match cwd {
         Some(raw) if !raw.trim().is_empty() => {
-            let p = normalize_windows_path(raw);
+            let p = normalize_windows_path(raw.trim());
             if p.is_absolute() {
                 p
             } else {

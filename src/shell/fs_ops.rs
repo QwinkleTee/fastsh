@@ -1705,19 +1705,12 @@ fn trailing_dot_component(raw: &str) -> Option<&'static str> {
         trimmed
     };
     let last = without_drive.rsplit(['/', '\\']).next().unwrap_or(without_drive);
-    match last {
-        "." => Some("."),
-        ".." => Some(".."),
-        _ => {
-            // Non-verbatim Win32 APIs strip trailing dots and spaces from path components,
-            // so "...", ". ", ".. ", "   ", etc. resolve to "." or ".." and could wipe cwd/parent.
-            if !last.is_empty() && last.bytes().all(|b| b == b'.' || b == b' ') {
-                Some(".")
-            } else {
-                None
-            }
-        }
+    // Non-verbatim Win32 APIs strip trailing dots and spaces from a component, so ".", "..",
+    // "...", ". ", ".. " and "   " all resolve to the cwd or its parent.
+    if last.is_empty() || !last.bytes().all(|b| matches!(b, b'.' | b' ')) {
+        return None;
     }
+    Some(if last == ".." { ".." } else { "." })
 }
 
 pub(super) fn run_rm_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, String, String) {

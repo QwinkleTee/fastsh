@@ -369,7 +369,7 @@ impl SessionManager {
                 shell::canonicalize_clean(r).unwrap_or_else(|_| r.to_path_buf())
             }
             (Some(r), Some(raw)) => {
-                let p = shell::normalize_windows_path(raw);
+                let p = shell::normalize_windows_path(raw.trim());
                 let candidate = if p.is_absolute() { p } else { r.join(p) };
                 shell::check_path_within_root(r, &candidate)?
             }
