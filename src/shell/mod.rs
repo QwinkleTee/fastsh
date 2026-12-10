@@ -4324,7 +4324,54 @@ mod tests {
         assert!(dir.join("d2").is_dir());
         assert_eq!(fs::read_to_string(dir.join("nc").join("inner.txt")).unwrap(), "d2");
 
-        // 6. Moving file into existing directory with trailing slash moves inside it
+        // 6. Missing-source precedence: keep the missing-source error instead of masking as Not a directory
+        let mv_missing = run_command("mv missing.txt newdir/", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(mv_missing.exit_code, 1);
+        assert!(
+            !mv_missing.stderr.contains("Not a directory"),
+            "stderr={}",
+            mv_missing.stderr
+        );
+        assert!(!dir.join("newdir").exists());
+
+        let cp_missing = run_command("cp missing.txt newd/", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(cp_missing.exit_code, 1);
+        assert!(
+            !cp_missing.stderr.contains("Not a directory"),
+            "stderr={}",
+            cp_missing.stderr
+        );
+        assert!(!dir.join("newd").exists());
+
+        // 7. `--root` mode parity: mv and cp of a file into missing `dir/` fail with Not a directory
+        let mv_root = run_command_with_root("mv a.txt newdir/", Some(&cwd), None, Some(&dir))
+            .await
+            .unwrap();
+        assert_eq!(mv_root.exit_code, 1);
+        assert!(
+            mv_root.stderr.contains("Not a directory"),
+            "stderr={}",
+            mv_root.stderr
+        );
+        assert!(!dir.join("newdir").exists());
+        assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "AAA");
+
+        let cp_root = run_command_with_root("cp a.txt newd/", Some(&cwd), None, Some(&dir))
+            .await
+            .unwrap();
+        assert_eq!(cp_root.exit_code, 1);
+        assert!(
+            cp_root.stderr.contains("Not a directory"),
+            "stderr={}",
+            cp_root.stderr
+        );
+        assert!(!dir.join("newd").exists());
+
+        // 8. Moving file into existing directory with trailing slash moves inside it
         fs::create_dir_all(dir.join("existing_dir")).unwrap();
         let mv_into = run_command("mv a.txt existing_dir/", Some(&cwd), None)
             .await
