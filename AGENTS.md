@@ -34,8 +34,8 @@ Strictly **3 tools** (zero `anyOf`/`oneOf`):
 | `src/session.rs` | Background `SessionManager` + `fastsh doctor` |
 | `src/web.rs`, `src/digest.rs`, `src/output.rs`, `src/update.rs` | SChannel HTTPS `fetch` (route-first proxy/WinINET + SSRF guard), `websearch`, `smart_digest`, UTF-8 byte capping & spills, explicit SHA-256-verified `fastsh update [--check]` |
 | `src/atomic_fs.rs` | Shared fenced atomic file writer (`SafeAtomicFile` / `write_atomic_safe`) with transient Windows lock retry |
-| `src/agents.rs` | Canonical `AgentSpec` registry for all 21 supported coding agents |
-| `src/install.rs` | `AgentSpec`-driven 21-agent installer/uninstaller (`--only`, MSIX physical-exe resolution, span-preserving JSONC, Codex/Grok TOML, Hermes/DSH YAML), Win32 Start Menu `.lnk`, MCP-gated `--with-rules` & `PreToolUse` hooks/guards |
+| `src/agents.rs` | Canonical `AgentSpec` registry for all 22 supported coding agents |
+| `src/install.rs` | `AgentSpec`-driven 22-agent installer/uninstaller (`--only`, MSIX physical-exe resolution, span-preserving JSONC, Codex/Grok TOML, Hermes/DSH/Strata YAML), Win32 Start Menu `.lnk`, MCP-gated `--with-rules` & `PreToolUse` hooks/guards |
 | `src/metrics.rs`, `src/ui.rs`, `src/ui.html` | Privacy-safe `metrics.jsonl` (`FASTSH_NO_METRICS=1`, known-verb allowlist, wrapper/preamble-aware attribution, shared `SavingsConfig`, structured alert params), loopback `127.0.0.1` server + CSRF/framing guards, behavioral dashboard |
 
 ---

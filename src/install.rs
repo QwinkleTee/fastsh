@@ -68,6 +68,9 @@ pub struct HomePaths {
     pub codebuddy_home: PathBuf,
     /// Qoder CLI directory: `QODER_CONFIG_DIR` (with `~` expansion), else `%USERPROFILE%\.qoder`.
     pub qoder_home: PathBuf,
+    /// Strata home directory: `STRATA_HOME` (with `~` expansion), else `%USERPROFILE%\.strata`.
+    /// Its embedded DSH harness home lives at `<strata_home>\data\agent\home`.
+    pub strata_home: PathBuf,
     /// Optional explicit DSH profile name (`DSH_PROFILE` or `--profile <name>`).
     pub dsh_profile: Option<String>,
 }
@@ -408,6 +411,11 @@ impl HomePaths {
             std::env::var("QODER_CONFIG_DIR").ok().as_deref(),
             ".qoder",
         );
+        let strata_home = resolve_env_home(
+            &user_profile,
+            std::env::var("STRATA_HOME").ok().as_deref(),
+            ".strata",
+        );
         let dsh_profile = std::env::var("DSH_PROFILE")
             .ok()
             .and_then(|v| validate_dsh_profile_name(&v));
@@ -430,6 +438,7 @@ impl HomePaths {
             copilot_home,
             codebuddy_home,
             qoder_home,
+            strata_home,
             dsh_profile,
         })
     }
@@ -452,6 +461,7 @@ impl HomePaths {
             HomeBase::CopilotHome => &self.copilot_home,
             HomeBase::CodeBuddyHome => &self.codebuddy_home,
             HomeBase::QoderHome => &self.qoder_home,
+            HomeBase::StrataHome => &self.strata_home,
         }
     }
 
@@ -4843,6 +4853,7 @@ mod tests {
                 copilot_home: up.join(".copilot"),
                 codebuddy_home: up.join(".codebuddy"),
                 qoder_home: up.join(".qoder"),
+                strata_home: up.join(".strata"),
                 dsh_profile: None,
             },
         )
@@ -7276,6 +7287,106 @@ model:
             &["mcp", "servers"],
             JsonServerShape::StandardEnabled
         ));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn install_and_uninstall_strata_embedded_dsh() {
+        let (base, mut homes) = temp_homes("strata_embedded_dsh");
+        let exe = std::env::current_exe().unwrap();
+
+        let strata_agent_dir = homes.strata_home.join("data").join("agent");
+        let strata_dsh_home = strata_agent_dir.join("home");
+        let strata_web_dir = strata_dsh_home.join("profiles").join("web");
+        let strata_cordis = strata_web_dir.join("cordis.patch.yml");
+        let strata_guard = strata_web_dir.join("fastsh-guard.mjs");
+        let strata_agents_md = strata_dsh_home.join("AGENTS.md");
+
+        // 1. An empty ~/.strata folder (without data/agent) must not trigger detection.
+        fs::create_dir_all(&homes.strata_home).unwrap();
+        let only_strata = ["strata".to_string()];
+        let out_empty = run_install_filtered(
+            &homes,
+            &exe,
+            false,
+            None,
+            true,
+            false,
+            Some(&only_strata),
+        )
+        .unwrap();
+        assert!(!strata_cordis.exists(), "out: {out_empty}");
+        assert!(!strata_agents_md.exists());
+        assert!(!strata_guard.exists());
+
+        // 2. Once Strata's data/agent dir exists (even with DSH_PROFILE pinned to desktop for
+        //    standalone DSH), Strata always targets its own embedded `web` profile and does not
+        //    touch standalone ~/.dsh.
+        homes.dsh_profile = Some("desktop".to_string());
+        fs::create_dir_all(&strata_web_dir).unwrap();
+        fs::write(&strata_cordis, "# User Strata patch\n[]\n").unwrap();
+        fs::write(&strata_agents_md, "# User Strata notes\n").unwrap();
+
+        let out_no_hooks = run_install_filtered(
+            &homes,
+            &exe,
+            false,
+            None,
+            true,
+            true,
+            Some(&only_strata),
+        )
+        .unwrap();
+        assert!(out_no_hooks.contains("Strata"), "out: {out_no_hooks}");
+        let cordis_no_hooks = fs::read_to_string(&strata_cordis).unwrap();
+        assert!(cordis_no_hooks.contains("# User Strata patch"));
+        assert!(cordis_no_hooks.contains(DSH_MCP_START));
+        assert!(cordis_no_hooks.contains("id: mcp-fastsh"));
+        assert!(!cordis_no_hooks.contains(DSH_HOOK_START));
+        assert!(!strata_guard.exists(), "--no-hooks must skip fastsh-guard.mjs");
+        let rules_no_hooks = fs::read_to_string(&strata_agents_md).unwrap();
+        assert!(rules_no_hooks.contains("# User Strata notes"));
+        assert!(rules_no_hooks.contains("mcp__fastsh__run"));
+        assert!(!rules_no_hooks.contains("# allow-shell"));
+        assert!(
+            !homes.user_profile.join(".dsh").exists(),
+            "Strata install must stay isolated from standalone ~/.dsh"
+        );
+
+        // 3. Re-running with hooks enabled installs fastsh-guard.mjs and its Cordis hook block.
+        let out_hooks = run_install_filtered(
+            &homes,
+            &exe,
+            false,
+            None,
+            true,
+            false,
+            Some(&only_strata),
+        )
+        .unwrap();
+        assert!(out_hooks.contains("Strata"), "out: {out_hooks}");
+        let cordis_with_hooks = fs::read_to_string(&strata_cordis).unwrap();
+        assert!(cordis_with_hooks.contains(DSH_MCP_START));
+        assert!(cordis_with_hooks.contains(DSH_HOOK_START));
+        assert!(cordis_with_hooks.contains("id: fastsh-guard"));
+        assert!(strata_guard.is_file());
+        assert!(fs::read_to_string(&strata_guard)
+            .unwrap()
+            .contains(MANAGED_JS_MARKER));
+        let rules_with_hooks = fs::read_to_string(&strata_agents_md).unwrap();
+        assert!(rules_with_hooks.contains("# allow-shell"));
+
+        // 4. Uninstall cleanly strips MCP, guard, and AGENTS.md blocks while preserving user content.
+        run_uninstall_with_paths(&homes, false).unwrap();
+        let cordis_after = fs::read_to_string(&strata_cordis).unwrap();
+        assert!(cordis_after.contains("# User Strata patch"));
+        assert!(!cordis_after.contains(DSH_MCP_START));
+        assert!(!cordis_after.contains(DSH_HOOK_START));
+        assert!(!strata_guard.exists());
+        let rules_after = fs::read_to_string(&strata_agents_md).unwrap();
+        assert!(rules_after.contains("# User Strata notes"));
+        assert!(!rules_after.contains(RULE_BLOCK_START));
 
         let _ = fs::remove_dir_all(&base);
     }

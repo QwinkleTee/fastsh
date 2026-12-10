@@ -300,7 +300,8 @@ impl FastshMcp {
         let resolved = ctx
             .client_info()
             .as_ref()
-            .and_then(explicit_client_from_info)?;
+            .and_then(explicit_client_from_info)
+            .map(|c| metrics::resolve_mcp_client(&c))?;
         let _ = self.client_name.set(resolved.clone());
         Some(resolved)
     }
@@ -331,7 +332,10 @@ fn explicit_client_from_info(info: &rmcp::model::Implementation) -> Option<Strin
 }
 
 fn resolve_client_info(info: &rmcp::model::Implementation) -> String {
-    explicit_client_from_info(info).unwrap_or_else(|| metrics::resolve_mcp_client(""))
+    match explicit_client_from_info(info) {
+        Some(client) => metrics::resolve_mcp_client(&client),
+        None => metrics::resolve_mcp_client(""),
+    }
 }
 
 struct CancelBridgeGuard(Option<tokio::task::JoinHandle<()>>);

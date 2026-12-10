@@ -42,4 +42,4 @@
 - `src/shell/`, `src/builtins_text.rs`, `src/builtins_code.rs`, `src/diff.rs`, `src/encoding.rs`, `src/hash_ops.rs`: POSIX runtime, `--root` fence, built-ins, `iconv`/`sed -i` transcoding, native Windows CNG hashes
 - `src/runner_win.rs`, `src/workspace_cache.rs`, `src/session.rs`: Isolated `CreateProcessW`, 150 ms pipe close, 64 MB cache, `doctor`
 - `src/web.rs`, `src/digest.rs`, `src/output.rs`, `src/update.rs`: HTTPS `fetch` (proxy/WinINET + SSRF guard), `websearch`, `smart_digest`, output budgets, SHA-256-verified self-updater
-- `src/atomic_fs.rs`, `src/agents.rs`, `src/install.rs`, `src/metrics.rs`, `src/ui.rs`, `src/ui.html`: Atomic file writes, 21-agent registry, span-preserving JSONC installer/hooks/shortcut, metrics ledger, loopback UI
+- `src/atomic_fs.rs`, `src/agents.rs`, `src/install.rs`, `src/metrics.rs`, `src/ui.rs`, `src/ui.html`: Atomic file writes, 22-agent registry, span-preserving JSONC installer/hooks/shortcut, metrics ledger, loopback UI
