@@ -962,6 +962,24 @@ pub fn default_preset(id: &str) -> Option<&'static str> {
     find_agent(id).and_then(|a| a.default_preset)
 }
 
+/// Stable id for unrecognized clients: slugified raw name (<=48 chars), so distinct
+/// unknown hosts stay distinct rows instead of collapsing into one "other" bucket.
+fn client_slug(low: &str) -> String {
+    let mut slug = String::new();
+    for ch in low.chars() {
+        if ch.is_ascii_alphanumeric() { slug.push(ch); }
+        else if !slug.is_empty() && !slug.ends_with('-') { slug.push('-'); }
+        if slug.len() >= 48 { break; }
+    }
+    if slug.is_empty() { "other".to_string() } else { slug.trim_end_matches('-').to_string() }
+}
+
+/// True when an id came from the registry (or the cli pseudo-client), i.e. it should
+/// win over title/env fallbacks. Slug ids from client_slug are deliberately not known.
+pub fn client_is_known(id: &str) -> bool {
+    id == "cli" || find_agent(id).is_some()
+}
+
 pub fn normalize_client(raw: &str) -> String {
     let low = raw.trim().to_ascii_lowercase();
     if low.is_empty() {
@@ -975,7 +993,7 @@ pub fn normalize_client(raw: &str) -> String {
             return agent.id.to_string();
         }
     }
-    "other".to_string()
+    client_slug(&low)
 }
 
 pub fn is_static_env_key(key_upper: &str) -> bool {
@@ -1053,7 +1071,7 @@ pub fn resolve_mcp_client_with_env(
     envs: impl IntoIterator<Item = (String, String)>,
 ) -> String {
     let norm = normalize_client(raw);
-    if norm != "other" {
+    if client_is_known(&norm) {
         return norm;
     }
     let vars: Vec<(String, String)> = envs.into_iter().collect();
@@ -1066,7 +1084,7 @@ pub fn resolve_mcp_client_with_env(
             return agent.id.to_string();
         }
     }
-    "other".to_string()
+    norm
 }
 
 #[cfg(test)]
@@ -1256,15 +1274,15 @@ mod tests {
         assert_eq!(normalize_client("copilot"), "copilot-cli");
         assert_eq!(normalize_client("GitHub Copilot CLI"), "copilot-cli");
         // Copilot in IDEs (VS Code / JetBrains) must not be attributed to Copilot CLI.
-        assert_eq!(normalize_client("GitHub Copilot"), "other");
-        assert_eq!(normalize_client("github-copilot-chat"), "other");
+        assert_eq!(normalize_client("GitHub Copilot"), "github-copilot");
+        assert_eq!(normalize_client("github-copilot-chat"), "github-copilot-chat");
         // Other MiniMax products are not MiniMax Code.
-        assert_eq!(normalize_client("MiniMax Agent"), "other");
+        assert_eq!(normalize_client("MiniMax Agent"), "minimax-agent");
         assert_eq!(normalize_client("WorkBuddy"), "codebuddy");
         assert_eq!(normalize_client("CodeBuddy"), "codebuddy");
         assert_eq!(normalize_client("qodercli"), "qoder-cli");
         assert_eq!(normalize_client("Qoder CLI"), "qoder-cli");
-        assert_eq!(normalize_client("unknown-host"), "other");
+        assert_eq!(normalize_client("unknown-host"), "unknown-host");
 
         assert_eq!(display_name("cli"), "CLI");
         assert_eq!(display_name("codex"), "Codex CLI");

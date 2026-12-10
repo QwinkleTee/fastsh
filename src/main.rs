@@ -300,7 +300,7 @@ impl FastshMcp {
         let resolved = ctx
             .client_info()
             .as_ref()
-            .and_then(explicit_client_from_info)?;
+            .map(resolve_client_info)?;
         let _ = self.client_name.set(resolved.clone());
         Some(resolved)
     }
@@ -318,12 +318,12 @@ impl FastshMcp {
 
 fn explicit_client_from_info(info: &rmcp::model::Implementation) -> Option<String> {
     let by_name = metrics::normalize_client(&info.name);
-    if by_name != "other" {
+    if crate::agents::client_is_known(&by_name) {
         return Some(by_name);
     }
     if let Some(title) = info.title.as_deref() {
         let by_title = metrics::normalize_client(title);
-        if by_title != "other" {
+        if crate::agents::client_is_known(&by_title) {
             return Some(by_title);
         }
     }
@@ -331,7 +331,18 @@ fn explicit_client_from_info(info: &rmcp::model::Implementation) -> Option<Strin
 }
 
 fn resolve_client_info(info: &rmcp::model::Implementation) -> String {
-    explicit_client_from_info(info).unwrap_or_else(|| metrics::resolve_mcp_client(""))
+    if let Some(c) = explicit_client_from_info(info) {
+        return c;
+    }
+    let by_env = metrics::resolve_mcp_client("");
+    if by_env != "other" {
+        return by_env;
+    }
+    let by_name = metrics::normalize_client(&info.name);
+    if by_name != "other" {
+        return by_name;
+    }
+    info.title.as_deref().map(metrics::normalize_client).unwrap_or_else(|| "other".to_string())
 }
 
 struct CancelBridgeGuard(Option<tokio::task::JoinHandle<()>>);

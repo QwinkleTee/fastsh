@@ -1154,14 +1154,8 @@
               <label for="inpCustomRate" data-i18n="est.rate">Rate ($/M tok)</label>
               <input id="inpCustomRate" type="number" step="0.1" min="0.01">
             </div>
-            <div class="est-field">
-              <label for="inpShellBpt" data-i18n="est.shellBpt">Shell bytes / tok</label>
-              <input id="inpShellBpt" type="number" step="0.1" min="1">
-            </div>
-            <div class="est-field">
-              <label for="inpWebBpt" data-i18n="est.webBpt">Web bytes / tok</label>
-              <input id="inpWebBpt" type="number" step="0.1" min="1">
-            </div>
+            <div class="est-field"><label for="inpShellBpt" data-i18n="est.shellBpt">Shell bytes / tok</label><input id="inpShellBpt" type="number" step="0.1" min="1"></div>
+            <div class="est-field"><label for="inpWebBpt" data-i18n="est.webBpt">Web bytes / tok</label><input id="inpWebBpt" type="number" step="0.1" min="1"></div>
             <div class="est-field">
               <label for="inpTurnKTok" data-i18n="est.turnKTok">K tok / turn</label>
               <input id="inpTurnKTok" type="number" step="1" min="0">
@@ -2112,8 +2106,7 @@
     return p ? p.label : "Gemini";
   }
 
-  // [tokenOverrides, timeOverrides]: localStorage keys OR in-memory deviation (blocked-storage safe).
-  function overrideFlags() {
+  function overrideFlags() { // [tokenOverrides, timeOverrides]; ls keys or in-memory deviation
     const lsHas = keys => keys.some(k => lsGet(k, "") !== "");
     return [lsHas(["fastsh_turn_ktok", "fastsh_shell_bpt", "fastsh_web_bpt", "fastsh_bpt"]) || st.turnKTok !== DEFAULTS.turnKTok || st.shellBpt !== DEFAULTS.shellBpt || st.webBpt !== DEFAULTS.webBpt,
       lsHas(["fastsh_spawn_ms", "fastsh_turn_s"]) || st.spawnMs !== DEFAULTS.spawnMs || st.turnS !== DEFAULTS.turnS];
@@ -3031,12 +3024,7 @@
       });
     });
 
-    $("inpCustomRate").value = activeRate();
-    $("inpShellBpt").value = st.shellBpt;
-    $("inpWebBpt").value = st.webBpt;
-    $("inpTurnKTok").value = st.turnKTok;
-    $("inpSpawnMs").value = st.spawnMs;
-    $("inpTurnS").value = st.turnS;
+    for (const [id, v] of [["inpCustomRate", activeRate()], ["inpShellBpt", st.shellBpt], ["inpWebBpt", st.webBpt], ["inpTurnKTok", st.turnKTok], ["inpSpawnMs", st.spawnMs], ["inpTurnS", st.turnS]]) $(id).value = v;
     for (const [id, key] of [["inpCustomRate", "est.rateTip"], ["inpShellBpt", "est.shellBptTip"], ["inpWebBpt", "est.webBptTip"], ["inpTurnKTok", "est.turnKTokTip"]]) $(id).title = tr(key);
 
     updateMeasuredSection();
@@ -3317,39 +3305,10 @@
       }
     });
 
-    $("inpTurnKTok").addEventListener("input", e => {
-      const v = parseFloat(e.target.value);
-      if (Number.isFinite(v) && v >= 0) {
-        st.turnKTok = v;
-        lsSet("fastsh_turn_ktok", v);
-        refreshMeasuredIfOpen();
-        if (st.snap) renderHero(st.snap);
-        if ($("shareModal").classList.contains("open")) renderShareCard();
-      }
-    });
-
-    $("inpSpawnMs").addEventListener("input", e => {
-      const v = parseFloat(e.target.value);
-      if (Number.isFinite(v) && v >= 0) {
-        st.spawnMs = v;
-        lsSet("fastsh_spawn_ms", v);
-        if (st.snap) renderHero(st.snap);
-      }
-    });
-
-    $("inpTurnS").addEventListener("input", e => {
-      const v = parseFloat(e.target.value);
-      if (Number.isFinite(v) && v >= 0) {
-        st.turnS = v;
-        lsSet("fastsh_turn_s", v);
-        if (st.snap) renderHero(st.snap);
-      }
-    });
-
-    for (const [id, key, field] of [["inpShellBpt", "fastsh_shell_bpt", "shellBpt"], ["inpWebBpt", "fastsh_web_bpt", "webBpt"]]) {
+    for (const [id, key, field, min] of [["inpTurnKTok", "fastsh_turn_ktok", "turnKTok", 0], ["inpSpawnMs", "fastsh_spawn_ms", "spawnMs", 0], ["inpTurnS", "fastsh_turn_s", "turnS", 0], ["inpShellBpt", "fastsh_shell_bpt", "shellBpt", 1], ["inpWebBpt", "fastsh_web_bpt", "webBpt", 1]]) {
       $(id).addEventListener("input", e => {
         const v = parseFloat(e.target.value);
-        if (Number.isFinite(v) && v >= 1) {
+        if (Number.isFinite(v) && v >= min) {
           st[field] = v;
           lsSet(key, v);
           refreshMeasuredIfOpen();

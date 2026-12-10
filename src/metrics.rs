@@ -461,8 +461,7 @@ pub struct SavingsEstimate {
 }
 
 impl SavingsConfig {
-    /// Canonical snapshot estimate: tokens from `totals`, $/M = token-weighted blend of
-    /// per-client preset rates (unmapped clients at the fallback rate, banded at min/max).
+    /// Canonical snapshot estimate: tokens from `totals`, $/M = token-weighted blend of per-client presets.
     pub fn estimate_for(
         &self,
         totals: &MeasuredTotals,
@@ -1114,7 +1113,9 @@ pub fn resolve_mcp_client(raw: &str) -> String {
 }
 
 fn client_display_name(id: &str) -> String {
-    crate::agents::display_name(id).to_string()
+    let known = crate::agents::display_name(id);
+    if known != "Other" || id == "other" { return known.to_string(); }
+    id.split('-').filter(|w| !w.is_empty()).map(|w| w.chars().next().map_or_else(String::new, |f| f.to_uppercase().collect::<String>() + &w[f.len_utf8()..])).collect::<Vec<_>>().join(" ")
 }
 
 fn normalize_path_for_home_cmp(raw: &str) -> String {
@@ -3344,7 +3345,7 @@ mod tests {
         );
         assert_eq!(
             resolve_mcp_client_with_env("generic-host", Vec::new()),
-            "other"
+            "generic-host"
         );
 
         assert_eq!(normalize_client("zcode"), "zcode");
@@ -3424,13 +3425,14 @@ mod tests {
         assert_eq!(normalize_client("opencode-cli"), "opencode");
         assert_eq!(normalize_client("muse"), "muse");
         assert_eq!(normalize_client("Muse Code"), "muse");
-        assert_eq!(normalize_client("amusement"), "other");
+        assert_eq!(normalize_client("amusement"), "amusement");
+        assert_eq!(client_display_name("amusement"), "Amusement");
         assert_eq!(client_display_name("opencode"), "OpenCode");
         assert_eq!(client_display_name("muse"), "Muse");
 
         // Gemini CLI must NOT be misclassified as Antigravity; claude_code must map to claude-code
-        assert_eq!(normalize_client("gemini"), "other");
-        assert_eq!(normalize_client("gemini-cli"), "other");
+        assert_eq!(normalize_client("gemini"), "gemini");
+        assert_eq!(normalize_client("gemini-cli"), "gemini-cli");
         assert_eq!(normalize_client("antigravity"), "antigravity");
         assert_eq!(normalize_client("agy"), "antigravity");
         assert_eq!(normalize_client("claude_code"), "claude-code");
@@ -3440,7 +3442,10 @@ mod tests {
         assert_eq!(normalize_client("pi"), "pi");
         assert_eq!(normalize_client("pi-coding-agent"), "pi");
         assert_eq!(normalize_client("Pi"), "pi");
-        assert_eq!(normalize_client("pilot"), "other");
+        assert_eq!(normalize_client("pilot"), "pilot");
+        assert_eq!(normalize_client("T3 Code"), "t3-code");
+        assert_eq!(client_display_name("t3-code"), "T3 Code");
+        assert_eq!(client_display_name("other"), "Other");
         assert_eq!(client_display_name("pi"), "Pi");
 
         let pi_env = vec![("PI_CODING_AGENT".to_string(), "true".to_string())];
@@ -3667,7 +3672,6 @@ mod tests {
             turns_avoided: turns,
             ..Default::default()
         };
-        // Empty agents slice: presets come from the rows (registry-resolved in aggregate).
         let clients = vec![
             row("claude-code", 3_300, 4_200, 0), // 2000 tok @ $3.00
             row("antigravity", 3_300, 0, 1),     // 11000 tok @ $1.25
@@ -3680,8 +3684,7 @@ mod tests {
         assert_eq!(est.preset_label, "Mixed");
         assert!(est.blended);
         assert!((est.mapped_share - (13.0 / 14.0)).abs() < 1e-9);
-        // Fallback $1.25 == min preset, so low == point; high brackets unmapped at $3.00.
-        assert!((est.low_usd - 0.021).abs() < 1e-9, "low {}", est.low_usd);
+        assert!((est.low_usd - 0.021).abs() < 1e-9, "low {}", est.low_usd); // fallback $1.25 == min preset
         assert!((est.high_usd - 0.02275).abs() < 1e-9, "high {}", est.high_usd);
         assert!((est.time_sec - 2.8).abs() < 1e-9); // 1 * 2.5 + 1 * 0.3
     }
