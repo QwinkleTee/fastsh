@@ -3362,18 +3362,43 @@ impl AwkVm {
             .is_some_and(|s| s.abort_flag.load(Ordering::Relaxed))
     }
 
+    /// Write `part` into field slot `*cursor`, reusing the previous
+    /// record's `String` buffer when that slot still holds one, then
+    /// advance `cursor`. Mirrors `AwkVal::from_input` exactly.
+    fn push_field(&mut self, cursor: &mut usize, part: &str) {
+        let idx = *cursor;
+        *cursor += 1;
+        if idx >= self.fields.len() {
+            self.fields.push(AwkVal::from_input(part.to_string()));
+            return;
+        }
+        let old = std::mem::replace(&mut self.fields[idx], AwkVal::Uninit);
+        let buf = match old {
+            AwkVal::Str(mut s) | AwkVal::NumStr(mut s, _) => {
+                s.clear();
+                s.push_str(part);
+                s
+            }
+            AwkVal::Uninit | AwkVal::Num(_) => part.to_string(),
+        };
+        self.fields[idx] = match parse_strict_awk_num(&buf) {
+            Some(n) => AwkVal::NumStr(buf, n),
+            None => AwkVal::Str(buf),
+        };
+    }
+
     fn split_fields(&mut self, line: &str) {
-        self.fields.clear();
-        self.fields.push(AwkVal::from_input(line.to_string()));
+        let mut cursor = 0usize;
+        self.push_field(&mut cursor, line);
         if self.fs == " " {
             for part in line.split_whitespace() {
-                self.fields.push(AwkVal::from_input(part.to_string()));
+                self.push_field(&mut cursor, part);
             }
         } else if self.fs.chars().count() == 1 {
             if !line.is_empty() {
                 let delim = self.fs.chars().next().unwrap();
                 for part in line.split(delim) {
-                    self.fields.push(AwkVal::from_input(part.to_string()));
+                    self.push_field(&mut cursor, part);
                 }
             }
         } else if let Ok(rm) = RegexMatcherBuilder::new().build(&self.fs) {
@@ -3381,21 +3406,23 @@ impl AwkVm {
                 let mut last = 0usize;
                 let _ = rm.find_iter(line.as_bytes(), |m| {
                     if let Some(seg) = line.get(last..m.start()) {
-                        self.fields.push(AwkVal::from_input(seg.to_string()));
+                        self.push_field(&mut cursor, seg);
                         last = m.end();
                         true
                     } else {
                         false
                     }
                 });
-                self.fields
-                    .push(AwkVal::from_input(line.get(last..).unwrap_or("").to_string()));
+                self.push_field(&mut cursor, line.get(last..).unwrap_or(""));
             }
         } else if !line.is_empty() {
-            for part in line.split(&self.fs) {
-                self.fields.push(AwkVal::from_input(part.to_string()));
+            let fs = std::mem::take(&mut self.fs);
+            for part in line.split(&fs) {
+                self.push_field(&mut cursor, part);
             }
+            self.fs = fs;
         }
+        self.fields.truncate(cursor);
         self.pinned &= !awk_pin("NF");
     }
 
@@ -3459,6 +3486,13 @@ impl AwkVm {
             self.ofs = val.to_awk_str().into_owned();
         } else if name == "SUBSEP" {
             self.subsep = val.to_awk_str().into_owned();
+        } else if name == "NR" {
+            // Seed the counter so the next record advance continues from
+            // the assigned value once the pin clears; the pin itself keeps
+            // BEGIN reads returning the assigned value verbatim.
+            self.nr = awk_record_no_seed(&val);
+        } else if name == "FNR" {
+            self.fnr = awk_record_no_seed(&val);
         }
         self.vars.insert(name, val);
     }
@@ -4078,6 +4112,18 @@ fn awk_pin(name: &str) -> u8 {
         "NR" => 2,
         "FNR" => 4,
         _ => 0,
+    }
+}
+
+/// Counter seed for an `NR`/`FNR` assignment: non-negative integer
+/// conversion (`as_num` prefix parse, truncating, clamped at 0 below;
+/// huge finite values saturate via `as usize`, non-finite seeds 0).
+fn awk_record_no_seed(val: &AwkVal) -> usize {
+    let n = val.as_num();
+    if n.is_finite() && n > 0.0 {
+        n as usize
+    } else {
+        0
     }
 }
 
@@ -5398,13 +5444,15 @@ pub(crate) fn run_awk_sync(
             ctx.record_lossy_replacements(dec_in.invalid_sequences);
             let text = dec_in.text;
             vm.fnr = 0;
+            vm.pinned &= !awk_pin("FNR");
             for raw_line in text.lines() {
                 if vm.exit_code.is_some() || vm.aborted() {
                     break;
                 }
                 let line = raw_line.trim_end_matches('\r');
-                vm.nr += 1;
-                vm.fnr += 1;
+                vm.nr = vm.nr.saturating_add(1);
+                vm.fnr = vm.fnr.saturating_add(1);
+                vm.pinned &= !(awk_pin("NR") | awk_pin("FNR"));
                 vm.next_flag = false;
                 vm.split_fields(line);
 
@@ -6372,5 +6420,220 @@ mod tests {
             };
         }
         drop(deep_stmt);
+    }
+
+    #[tokio::test]
+    async fn awk_nr_fnr_assignment_seeds_then_advances() {
+        // Assigned NR is visible verbatim in BEGIN (pin preserved) ...
+        let begin = crate::shell::run_command("awk -v NR=5 'BEGIN { print NR }'", None, None)
+            .await
+            .unwrap();
+        assert_eq!(begin.exit_code, 0, "stderr: {}", begin.stderr);
+        assert_eq!(begin.stdout.replace("\r\n", "\n"), "5\n");
+
+        // ... and non-numeric BEGIN assignment still reads back as assigned.
+        let begin_str =
+            crate::shell::run_command("awk 'BEGIN { NR = \"foo\"; print NR }'", None, None)
+                .await
+                .unwrap();
+        assert_eq!(begin_str.exit_code, 0, "stderr: {}", begin_str.stderr);
+        assert_eq!(begin_str.stdout.replace("\r\n", "\n"), "foo\n");
+
+        // Seeded NR then advances normally per record instead of staying pinned.
+        let seeded = crate::shell::run_command(
+            "printf 'a\\nb\\nc\\n' | awk -v NR=5 '{ print NR }'",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(seeded.exit_code, 0, "stderr: {}", seeded.stderr);
+        assert_eq!(seeded.stdout.replace("\r\n", "\n"), "6\n7\n8\n");
+
+        // Mid-program NR assignment holds for that record, then advances.
+        let mid = crate::shell::run_command(
+            "printf 'a\\nb\\n' | awk '{ if (NR == 1) NR = 10; print NR }'",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(mid.exit_code, 0, "stderr: {}", mid.stderr);
+        assert_eq!(mid.stdout.replace("\r\n", "\n"), "10\n11\n");
+
+        // Seeded FNR: visible in BEGIN, resets per target (stdin here), then counts.
+        let stdin_fnr = crate::shell::run_command(
+            "printf 'x\\ny\\n' | awk -v FNR=5 '{ print FNR }'",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(stdin_fnr.exit_code, 0, "stderr: {}", stdin_fnr.stderr);
+        assert_eq!(stdin_fnr.stdout.replace("\r\n", "\n"), "1\n2\n");
+
+        // Multi-file: FNR resets at each file while NR keeps counting.
+        let dir = std::env::temp_dir();
+        let f1 = dir.join(format!("fastsh_awk_fnr_f1_{}.txt", std::process::id()));
+        let f2 = dir.join(format!("fastsh_awk_fnr_f2_{}.txt", std::process::id()));
+        std::fs::write(&f1, "a1\na2\n").unwrap();
+        std::fs::write(&f2, "b1\nb2\nb3\n").unwrap();
+        let p1 = f1.to_string_lossy().replace('\\', "/");
+        let p2 = f2.to_string_lossy().replace('\\', "/");
+        let cmd = format!(
+            "awk -v FNR=5 'BEGIN {{ print \"B\", FNR }} {{ print FNR, NR, $0 }} END {{ print \"E\", FNR, NR }}' \"{p1}\" \"{p2}\""
+        );
+        let multi = crate::shell::run_command(&cmd, None, None).await.unwrap();
+        let _ = std::fs::remove_file(&f1);
+        let _ = std::fs::remove_file(&f2);
+        assert_eq!(multi.exit_code, 0, "stderr: {}", multi.stderr);
+        assert_eq!(
+            multi.stdout.replace("\r\n", "\n"),
+            "B 5\n1 1 a1\n2 2 a2\n1 3 b1\n2 4 b2\n3 5 b3\nE 3 5\n"
+        );
+
+        // Fractional seed truncates for advancement; "foo" seed starts at 0.
+        let frac = crate::shell::run_command(
+            "printf 'a\\nb\\nc\\n' | awk -v NR=5.9 '{ print NR }'",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(frac.exit_code, 0, "stderr: {}", frac.stderr);
+        assert_eq!(frac.stdout.replace("\r\n", "\n"), "6\n7\n8\n");
+        let foo_adv = crate::shell::run_command(
+            "printf 'a\\nb\\n' | awk 'BEGIN { NR = \"foo\" } { print NR }'",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(foo_adv.exit_code, 0, "stderr: {}", foo_adv.stderr);
+        assert_eq!(foo_adv.stdout.replace("\r\n", "\n"), "1\n2\n");
+
+        // NR++ in a record re-seeds, so the next record advances from it.
+        let post_inc = crate::shell::run_command(
+            "printf 'a\\nb\\nc\\n' | awk '{ print NR; NR++ }'",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(post_inc.exit_code, 0, "stderr: {}", post_inc.stderr);
+        assert_eq!(post_inc.stdout.replace("\r\n", "\n"), "1\n3\n5\n");
+
+        // Zero-line middle target still resets FNR for the next file.
+        // (f1 was deleted above; recreate it for this case.)
+        std::fs::write(&f1, "a1\na2\n").unwrap();
+        let f3 = dir.join(format!("fastsh_awk_fnr_f3_{}.txt", std::process::id()));
+        let fempty = dir.join(format!("fastsh_awk_fnr_empty_{}.txt", std::process::id()));
+        std::fs::write(&f3, "c1\n").unwrap();
+        std::fs::write(&fempty, "").unwrap();
+        let p3 = f3.to_string_lossy().replace('\\', "/");
+        let pe = fempty.to_string_lossy().replace('\\', "/");
+        let cmd = format!(
+            "awk '{{ print FNR, NR, $0 }} END {{ print \"E\", FNR, NR }}' \"{p1}\" \"{pe}\" \"{p3}\""
+        );
+        let with_empty = crate::shell::run_command(&cmd, None, None).await.unwrap();
+        let _ = std::fs::remove_file(&f1);
+        let _ = std::fs::remove_file(&f3);
+        let _ = std::fs::remove_file(&fempty);
+        assert_eq!(with_empty.exit_code, 0, "stderr: {}", with_empty.stderr);
+        assert_eq!(
+            with_empty.stdout.replace("\r\n", "\n"),
+            "1 1 a1\n2 2 a2\n1 3 c1\nE 1 3\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn awk_split_fields_reuse_across_grow_shrink_and_dynamic_fs() {
+        // 5 fields -> 2 fields -> 6 fields: slot reuse must keep NF, $0
+        // rebuild on $2 assignment, and exact values at every index.
+        let rebuilt = crate::shell::run_command(
+            "printf 'one two three four five\\n10 20\\na b c d e f\\n' | awk '{ $2 = \"x\"; print NF \":\" $0 \":\" $1 \":\" $2 \":\" $5 }'",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(rebuilt.exit_code, 0, "stderr: {}", rebuilt.stderr);
+        assert_eq!(
+            rebuilt.stdout.replace("\r\n", "\n"),
+            "5:one x three four five:one:x:five\n2:10 x:10:x:\n6:a x c d e f:a:x:e\n"
+        );
+
+        // A reused slot previously holding a string must become numeric
+        // again for "10" on the short line (from_input semantics preserved).
+        let numeric = crate::shell::run_command(
+            "printf 'one two three four five\\n10 20\\na b c d e f\\n' | awk '{ print NF, $1 + 0 }'",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(numeric.exit_code, 0, "stderr: {}", numeric.stderr);
+        assert_eq!(numeric.stdout.replace("\r\n", "\n"), "5 0\n2 10\n6 0\n");
+
+        // Multi-char regex FS, changed mid-program, applies from next record.
+        let dyn_fs = crate::shell::run_command(
+            "printf 'a,b;c\\nx:y:z\\n' | awk 'BEGIN { FS = \"[,;]\" } { print NF, $1, $2, $3; FS = \":\" }'",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(dyn_fs.exit_code, 0, "stderr: {}", dyn_fs.stderr);
+        assert_eq!(dyn_fs.stdout.replace("\r\n", "\n"), "3 a b c\n3 x y z\n");
+
+        // Str vs NumStr is observable through typed comparison: a reused
+        // slot holding "one" must become NumStr("007", 7) on the next
+        // record ($1 == 7 numerically), and Str("10abc") must stay string.
+        let typed = crate::shell::run_command(
+            "printf 'one two\\n007 20\\n10abc 30\\n' | awk '{ print $1, ($1 == 7), ($1 == \"10abc\") }'",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(typed.exit_code, 0, "stderr: {}", typed.stderr);
+        assert_eq!(
+            typed.stdout.replace("\r\n", "\n"),
+            "one 0 0\n007 1 0\n10abc 0 1\n"
+        );
+
+        // $0 assignment re-enters split_fields after shrink/grow.
+        let resplit = crate::shell::run_command(
+            "printf 'one two three four five\\nx\\n' | awk '{ if (NR == 1) { $0 = \"p q\"; print NF, $0, $2 } else { $0 = \"m n o p\"; print NF, $0, $4 } }'",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(resplit.exit_code, 0, "stderr: {}", resplit.stderr);
+        assert_eq!(resplit.stdout.replace("\r\n", "\n"), "2 p q q\n4 m n o p p\n");
+
+        // Field assignment extends past a truncated (shrunk) record.
+        let extend = crate::shell::run_command(
+            "printf 'a b c d e\\nx y\\n' | awk '{ if (NR == 2) { $5 = \"z\"; print NF, $0 } }'",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(extend.exit_code, 0, "stderr: {}", extend.stderr);
+        assert_eq!(extend.stdout.replace("\r\n", "\n"), "5 x y   z\n");
+
+        // Invalid-regex multi-char FS falls back to literal split, and FS
+        // is intact again on the following record (mem::take restored).
+        let literal = crate::shell::run_command(
+            "printf 'a(*b(*c\\nd(*e\\n' | awk 'BEGIN { FS = \"(*\" } { print NF \":\" $1 \":\" $2 \":\" $3 }'",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(literal.exit_code, 0, "stderr: {}", literal.stderr);
+        assert_eq!(literal.stdout.replace("\r\n", "\n"), "3:a:b:c\n2:d:e:\n");
     }
 }
