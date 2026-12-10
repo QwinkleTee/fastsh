@@ -20,7 +20,8 @@ use crate::runner_win;
 use crate::shell::{
     arg_strings, dispatch_subcommand, format_path_display, lookup_env_ci, raw_implies_dir_target,
     read_text_inputs, stdin_is_connected, utc_ymdhms_from_secs,
-    validate_safe_write_path_components, ExecCtx, ExecStats, PathAccess, RegexClassState,
+    validate_safe_write_path_components, write_pipes_async, ExecCtx, ExecStats, PathAccess,
+    RegexClassState,
 };
 use crate::workspace_cache;
 
@@ -1517,13 +1518,23 @@ pub enum PathUtilKind {
 impl ShellCommand for PathUtilCommand {
     fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
         self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
-        let args = arg_strings(&context.args);
-        let cwd = context.state.cwd().clone();
-        let mut stdout = context.stdout;
-        let mut stderr = context.stderr;
-        let (code, out, err) = run_path_util_sync(self.kind, &args, &cwd, &self.ctx);
-        pipe_bytes(&mut stdout, &mut stderr, out.as_bytes(), err.as_bytes());
-        Box::pin(futures::future::ready(ExecuteResult::from_exit_code(code)))
+        let kind = self.kind;
+        let ctx = self.ctx.clone();
+        async move {
+            let args = arg_strings(&context.args);
+            let cwd = context.state.cwd().clone();
+            let mut stdout = context.stdout;
+            let mut stderr = context.stderr;
+            let code = tokio::task::spawn_blocking(move || {
+                let (c, out, err) = run_path_util_sync(kind, &args, &cwd, &ctx);
+                pipe_bytes(&mut stdout, &mut stderr, out.as_bytes(), err.as_bytes());
+                c
+            })
+            .await
+            .unwrap_or(1);
+            ExecuteResult::from_exit_code(code)
+        }
+        .boxed_local()
     }
 }
 
@@ -1618,13 +1629,24 @@ pub struct TouchCommand {
 }
 
 impl ShellCommand for TouchCommand {
-    fn execute(&self, mut context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
         self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
-        let args = arg_strings(&context.args);
-        let cwd = context.state.cwd().clone();
-        let (code, out, err) = run_touch_sync(&args, &cwd, &self.ctx);
-        pipe_bytes(&mut context.stdout, &mut context.stderr, out.as_bytes(), err.as_bytes());
-        Box::pin(futures::future::ready(ExecuteResult::from_exit_code(code)))
+        let ctx = self.ctx.clone();
+        async move {
+            let args = arg_strings(&context.args);
+            let cwd = context.state.cwd().clone();
+            let mut stdout = context.stdout;
+            let mut stderr = context.stderr;
+            let code = tokio::task::spawn_blocking(move || {
+                let (c, out, err) = run_touch_sync(&args, &cwd, &ctx);
+                pipe_bytes(&mut stdout, &mut stderr, out.as_bytes(), err.as_bytes());
+                c
+            })
+            .await
+            .unwrap_or(1);
+            ExecuteResult::from_exit_code(code)
+        }
+        .boxed_local()
     }
 }
 
@@ -1729,12 +1751,17 @@ pub struct PrintfCommand {
 }
 
 impl ShellCommand for PrintfCommand {
-    fn execute(&self, mut context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
         self.stats.used_builtin.store(true, Ordering::Relaxed);
         let args = arg_strings(&context.args);
         let (code, out, err) = run_printf_sync(&args);
-        pipe_bytes(&mut context.stdout, &mut context.stderr, out.as_bytes(), err.as_bytes());
-        Box::pin(futures::future::ready(ExecuteResult::from_exit_code(code)))
+        let stdout = context.stdout;
+        let stderr = context.stderr;
+        async move {
+            write_pipes_async(stdout, stderr, out.into_bytes(), err.into_bytes()).await;
+            ExecuteResult::from_exit_code(code)
+        }
+        .boxed_local()
     }
 }
 
@@ -2217,14 +2244,24 @@ pub struct WhichCommand {
 }
 
 impl ShellCommand for WhichCommand {
-    fn execute(&self, mut context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
         self.stats.used_builtin.store(true, Ordering::Relaxed);
-        let args = arg_strings(&context.args);
-        let cwd = context.state.cwd().clone();
-        let env = context.state.env_vars().clone();
-        let (code, out, err) = run_which_sync(&args, &cwd, &env);
-        pipe_bytes(&mut context.stdout, &mut context.stderr, out.as_bytes(), err.as_bytes());
-        Box::pin(futures::future::ready(ExecuteResult::from_exit_code(code)))
+        async move {
+            let args = arg_strings(&context.args);
+            let cwd = context.state.cwd().clone();
+            let env = context.state.env_vars().clone();
+            let mut stdout = context.stdout;
+            let mut stderr = context.stderr;
+            let code = tokio::task::spawn_blocking(move || {
+                let (c, out, err) = run_which_sync(&args, &cwd, &env);
+                pipe_bytes(&mut stdout, &mut stderr, out.as_bytes(), err.as_bytes());
+                c
+            })
+            .await
+            .unwrap_or(1);
+            ExecuteResult::from_exit_code(code)
+        }
+        .boxed_local()
     }
 }
 
@@ -2456,17 +2493,26 @@ pub struct SysUtilCommand {
 impl ShellCommand for SysUtilCommand {
     fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
         self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
-        let args = arg_strings(&context.args);
-        let env_map = context.state.env_vars().clone();
-        let mut stdout = context.stdout;
-        let mut stderr = context.stderr;
-        let (code, out, err) = match self.kind {
-            SysUtilKind::Date => run_date_sync(&args),
-            SysUtilKind::Hostname => run_hostname_sync(&args, &env_map),
-            SysUtilKind::Whoami => run_whoami_sync(&args, &env_map),
-        };
-        pipe_bytes(&mut stdout, &mut stderr, out.as_bytes(), err.as_bytes());
-        Box::pin(futures::future::ready(ExecuteResult::from_exit_code(code)))
+        let kind = self.kind;
+        async move {
+            let args = arg_strings(&context.args);
+            let env_map = context.state.env_vars().clone();
+            let mut stdout = context.stdout;
+            let mut stderr = context.stderr;
+            let code = tokio::task::spawn_blocking(move || {
+                let (c, out, err) = match kind {
+                    SysUtilKind::Date => run_date_sync(&args),
+                    SysUtilKind::Hostname => run_hostname_sync(&args, &env_map),
+                    SysUtilKind::Whoami => run_whoami_sync(&args, &env_map),
+                };
+                pipe_bytes(&mut stdout, &mut stderr, out.as_bytes(), err.as_bytes());
+                c
+            })
+            .await
+            .unwrap_or(1);
+            ExecuteResult::from_exit_code(code)
+        }
+        .boxed_local()
     }
 }
 
@@ -2649,12 +2695,19 @@ pub struct PrintenvCommand {
 impl ShellCommand for PrintenvCommand {
     fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
         self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
-        let args = arg_strings(&context.args);
-        let env_map = context.state.env_vars().clone();
-        let mut stdout = context.stdout;
-        let mut stderr = context.stderr;
-        let code = run_printenv_sync(&args, &env_map, &mut stdout, &mut stderr);
-        Box::pin(futures::future::ready(ExecuteResult::from_exit_code(code)))
+        async move {
+            let args = arg_strings(&context.args);
+            let env_map = context.state.env_vars().clone();
+            let mut stdout = context.stdout;
+            let mut stderr = context.stderr;
+            let code = tokio::task::spawn_blocking(move || {
+                run_printenv_sync(&args, &env_map, &mut stdout, &mut stderr)
+            })
+            .await
+            .unwrap_or(1);
+            ExecuteResult::from_exit_code(code)
+        }
+        .boxed_local()
     }
 }
 
