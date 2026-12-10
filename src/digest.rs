@@ -1308,41 +1308,76 @@ pub(crate) fn extract_query_chunks(
     }
 
     let n_docs = sub_chunks.len() as f64;
-    let mut chunk_tfs: Vec<(HashMap<String, f64>, usize)> = Vec::with_capacity(sub_chunks.len());
-    let mut df: HashMap<String, usize> = HashMap::new();
+    // Query-only BM25: counts and df are indexed by 0..k over the
+    // deduplicated query terms instead of full-vocabulary HashMaps.
+    // Bit-exactness vs the full-vocabulary computation is preserved by
+    // keeping: doc_len/avg_len over ALL body tokens, body(+1.0)-then-
+    // breadcrumb(+2.5) accumulation order, df counting body-OR-breadcrumb
+    // presence, and the original idf/score expressions in term order.
+    let k = terms.len();
+    // Lookup only (counts/df stay Vec-indexed by 0..k): linear probe for
+    // the common small-query case, borrowed hash index for large k.
+    let term_index: Option<HashMap<&str, usize>> = (k > 8).then(|| {
+        terms
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.as_str(), i))
+            .collect()
+    });
+    let find_term = |tok: &str| -> Option<usize> {
+        match &term_index {
+            Some(index) => index.get(tok).copied(),
+            None => terms.iter().position(|t| t.as_str() == tok),
+        }
+    };
+    let mut chunk_tfs: Vec<(Vec<f64>, usize)> = Vec::with_capacity(sub_chunks.len());
+    let mut df = vec![0usize; k];
     let mut total_len = 0usize;
 
     for c in &sub_chunks {
-        let mut counts: HashMap<String, f64> = HashMap::new();
+        let mut counts = vec![0.0f64; k];
         let body_toks = tokenize_bm25(&text[c.byte_start..c.byte_end]);
         let doc_len = body_toks.len().max(1);
         total_len += doc_len;
-        for tok in body_toks {
-            *counts.entry(tok).or_insert(0.0) += 1.0;
+        for tok in &body_toks {
+            if let Some(ti) = find_term(tok) {
+                counts[ti] += 1.0;
+            }
         }
         if !c.breadcrumb.is_empty() {
             for tok in tokenize_bm25(&c.breadcrumb) {
-                *counts.entry(tok).or_insert(0.0) += 2.5;
+                if let Some(ti) = find_term(&tok) {
+                    counts[ti] += 2.5;
+                }
             }
         }
-        for term in counts.keys() {
-            *df.entry(term.clone()).or_insert(0) += 1;
+        for (ti, &tf) in counts.iter().enumerate() {
+            if tf != 0.0 {
+                df[ti] += 1;
+            }
         }
         chunk_tfs.push((counts, doc_len));
     }
 
     let avg_len = (total_len as f64 / n_docs).max(1.0);
+    let idfs: Vec<f64> = df
+        .iter()
+        .map(|&term_df| {
+            let term_df = term_df.max(1) as f64;
+            ((n_docs - term_df + 0.5) / (term_df + 0.5) + 1.0).ln().max(0.1)
+        })
+        .collect();
     let q_low = query.trim().to_lowercase();
     let mut scored: Vec<(usize, f64)> = Vec::with_capacity(sub_chunks.len());
 
     for (idx, (counts, doc_len)) in chunk_tfs.iter().enumerate() {
         let mut score = 0.0f64;
-        for term in &terms {
-            let Some(&tf) = counts.get(term) else {
+        for ti in 0..k {
+            let tf = counts[ti];
+            if tf == 0.0 {
                 continue;
-            };
-            let term_df = df.get(term).copied().unwrap_or(1) as f64;
-            let idf = ((n_docs - term_df + 0.5) / (term_df + 0.5) + 1.0).ln().max(0.1);
+            }
+            let idf = idfs[ti];
             let k1 = 1.2;
             let b = 0.75;
             let denom = tf + k1 * (1.0 - b + b * (*doc_len as f64 / avg_len));
@@ -2949,6 +2984,320 @@ mod tests {
 
         let miss = extract_query_chunks(doc, "nonexistentterm", 800, Some("md"), 0, &JumpHint::None);
         assert!(miss.contains("no matches for query"));
+    }
+
+    // Frozen copy of the original full-vocabulary BM25 implementation of
+    // `extract_query_chunks` (per-chunk `HashMap<String, f64>` + global
+    // `HashMap<String, usize>` df), kept solely as the bit-exact reference
+    // for the query-only optimization equivalence test below.
+    fn extract_query_chunks_reference(
+        text: &str,
+        query: &str,
+        budget_bytes: usize,
+        kind_hint: Option<&str>,
+        line_offset: usize,
+        jump_hint: &JumpHint,
+    ) -> String {
+        let profile = DocProfile::analyze(text, kind_hint, true);
+        let kind = profile.kind;
+        let base_chunks = profile.chunks;
+        let sub_chunks = split_for_bm25(text, &base_chunks);
+        let terms = query_terms(query);
+
+        if sub_chunks.is_empty() || terms.is_empty() {
+            let mut res = format!("[no searchable query terms for '{query}']\n");
+            if budget_bytes > 0 {
+                let rem = budget_bytes.saturating_sub(res.len());
+                if rem > 0 {
+                    res.push_str(&smart_digest(
+                        text,
+                        rem,
+                        kind_hint,
+                        line_offset,
+                        jump_hint,
+                    ));
+                }
+                return truncate_utf8_fence_safe(&res, budget_bytes);
+            }
+            return res;
+        }
+
+        let n_docs = sub_chunks.len() as f64;
+        let mut chunk_tfs: Vec<(HashMap<String, f64>, usize)> = Vec::with_capacity(sub_chunks.len());
+        let mut df: HashMap<String, usize> = HashMap::new();
+        let mut total_len = 0usize;
+
+        for c in &sub_chunks {
+            let mut counts: HashMap<String, f64> = HashMap::new();
+            let body_toks = tokenize_bm25(&text[c.byte_start..c.byte_end]);
+            let doc_len = body_toks.len().max(1);
+            total_len += doc_len;
+            for tok in body_toks {
+                *counts.entry(tok).or_insert(0.0) += 1.0;
+            }
+            if !c.breadcrumb.is_empty() {
+                for tok in tokenize_bm25(&c.breadcrumb) {
+                    *counts.entry(tok).or_insert(0.0) += 2.5;
+                }
+            }
+            for term in counts.keys() {
+                *df.entry(term.clone()).or_insert(0) += 1;
+            }
+            chunk_tfs.push((counts, doc_len));
+        }
+
+        let avg_len = (total_len as f64 / n_docs).max(1.0);
+        let q_low = query.trim().to_lowercase();
+        let mut scored: Vec<(usize, f64)> = Vec::with_capacity(sub_chunks.len());
+
+        for (idx, (counts, doc_len)) in chunk_tfs.iter().enumerate() {
+            let mut score = 0.0f64;
+            for term in &terms {
+                let Some(&tf) = counts.get(term) else {
+                    continue;
+                };
+                let term_df = df.get(term).copied().unwrap_or(1) as f64;
+                let idf = ((n_docs - term_df + 0.5) / (term_df + 0.5) + 1.0).ln().max(0.1);
+                let k1 = 1.2;
+                let b = 0.75;
+                let denom = tf + k1 * (1.0 - b + b * (*doc_len as f64 / avg_len));
+                score += idf * (tf * (k1 + 1.0)) / denom;
+            }
+            if score > 0.0 {
+                if q_low.len() >= 3
+                    && text[sub_chunks[idx].byte_start..sub_chunks[idx].byte_end]
+                        .to_lowercase()
+                        .contains(&q_low)
+                {
+                    score += 2.0;
+                }
+                if sub_chunks[idx].is_boilerplate {
+                    score *= 0.65;
+                }
+                scored.push((idx, score));
+            }
+        }
+
+        if scored.is_empty() {
+            let header = format!("[no matches for query '{query}' — showing document map]\n");
+            let digest = smart_digest(
+                text,
+                if budget_bytes == 0 {
+                    4096
+                } else {
+                    budget_bytes.saturating_sub(header.len()).max(128)
+                },
+                kind_hint,
+                line_offset,
+                jump_hint,
+            );
+            let out = format!("{header}{digest}");
+            return if budget_bytes > 0 {
+                truncate_utf8_fence_safe(&out, budget_bytes)
+            } else {
+                out
+            };
+        }
+
+        scored.sort_by(|a, b| {
+            b.1.partial_cmp(&a.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| sub_chunks[a.0].start_line.cmp(&sub_chunks[b.0].start_line))
+        });
+
+        let eff_budget = if budget_bytes == 0 { 12_000 } else { budget_bytes };
+        let jump_str = format_jump_line(jump_hint, eff_budget, None, None, kind == DocKind::Json);
+        let reserved_footer = jump_str.len() + 260;
+        let body_budget = eff_budget.saturating_sub(reserved_footer).max(eff_budget / 2);
+
+        let mut chosen_indices = Vec::new();
+        let mut used_bytes = 0usize;
+        for &(idx, _) in &scored {
+            let c = &sub_chunks[idx];
+            let raw_slice = text[c.byte_start..c.byte_end].trim();
+            let hdr_len = c.breadcrumb.len() + 32;
+            if chosen_indices.is_empty() {
+                chosen_indices.push(idx);
+                used_bytes += (raw_slice.len() + hdr_len).min(body_budget);
+            } else if used_bytes + raw_slice.len() + hdr_len + 4 <= body_budget {
+                chosen_indices.push(idx);
+                used_bytes += raw_slice.len() + hdr_len + 4;
+            }
+            if chosen_indices.len() >= 8 {
+                break;
+            }
+        }
+
+        // Re-sort top-K hits into document reading order
+        chosen_indices.sort_unstable_by_key(|&idx| sub_chunks[idx].start_line);
+
+        let mut excluded = HashSet::new();
+        let mut out = String::new();
+        let per_hit_fallback_cap = body_budget.max(180);
+
+        for (pos, &idx) in chosen_indices.iter().enumerate() {
+            if pos > 0 {
+                out.push_str("\n---\n");
+            }
+            let c = &sub_chunks[idx];
+            excluded.insert(c.start_line);
+            let s = c.start_line + line_offset;
+            let e = c.end_line + line_offset;
+            let tag = if c.breadcrumb.is_empty() {
+                format!("[in: L{s}-{e}]\n")
+            } else {
+                format!("[in: {} (L{s}-{e})]\n", c.breadcrumb)
+            };
+            let raw_slice = text[c.byte_start..c.byte_end].trim();
+            let avail = eff_budget
+                .saturating_sub(out.len() + tag.len() + jump_str.len() + 32)
+                .min(per_hit_fallback_cap);
+            if avail == 0 {
+                break;
+            }
+            out.push_str(&tag);
+            let snippet = if raw_slice.len() <= avail {
+                output::fit_utf8_fence_safe(raw_slice, avail, output::CutMode::Head)
+            } else {
+                truncate_utf8_fence_safe(raw_slice, avail)
+            };
+            out.push_str(&snippet);
+            out.push('\n');
+        }
+
+        let rem_space = eff_budget.saturating_sub(out.len() + jump_str.len() + 8);
+        let index_line = format_section_index(&base_chunks, &excluded, line_offset, rem_space);
+        if !index_line.is_empty() {
+            out.push('\n');
+            out.push_str(&index_line);
+        }
+        if !jump_str.is_empty() && out.len() + jump_str.len() + 2 <= eff_budget {
+            out.push('\n');
+            out.push_str(&jump_str);
+        }
+
+        if budget_bytes > 0 && out.len() > budget_bytes {
+            truncate_utf8_fence_safe(&out, budget_bytes)
+        } else {
+            out
+        }
+    }
+
+    #[test]
+    fn bm25_query_only_matches_full_vocab_reference_bit_exactly() {
+        // Rich corpus: breadcrumb-only heading term, exact-tie duplicate
+        // sections, CJK body, camelCase/snake_case identifiers, and a long
+        // section that split_for_bm25 cuts into sub-chunks.
+        let mut doc = String::from(
+            "# Fastsh Guide\n\nIntro filler watcher buffer alpha beta normal words.\n\n\
+             ## Watcher\nCalls ReadDirectoryChangesW cleanly and watches buffer changes.\n\n\
+             ## Limits\nCaps max_output_bytes at 16KB. buffer output bytes tuning notes.\n\n\
+             ## BufferPool\nPlain filler snowball meadow harbor lantern without the heading term.\n\n\
+             ## Duplicate\nAlpha beta gamma filler tokens here.\n\n\
+             ## Duplicate\nAlpha beta gamma filler tokens here.\n\n\
+             ## CJK\n支持测试中文检索。中文检索支持测试。\n",
+        );
+        doc.push_str("\n## Long\n");
+        for i in 0..40 {
+            doc.push_str(&format!("Long watcher buffer line {i} filler snowball.\n"));
+        }
+
+        let queries = [
+            "watcher watcher buffer buffer",
+            "bufferpool",
+            "alpha beta",
+            "测试中文",
+            "directory changes output bytes ReadDirectoryChangesW max_output_bytes",
+            "watcher buffer alpha beta gamma filler tokens guide fastsh limits duplicate long",
+            "watcher nonexistentterm",
+            "WATCHER BUFFER",
+            "nonexistentterm",
+            "",
+            "the and for",
+        ];
+        for query in queries {
+            for budget in [0usize, 700, 2000, 12_000] {
+                let optimized =
+                    extract_query_chunks(&doc, query, budget, Some("md"), 0, &JumpHint::None);
+                let reference =
+                    extract_query_chunks_reference(&doc, query, budget, Some("md"), 0, &JumpHint::None);
+                assert_eq!(optimized, reference, "mismatch query={query:?} budget={budget}");
+            }
+        }
+
+        // Corpus sanity: the scenarios above are not vacuous.
+        let breadcrumb_only =
+            extract_query_chunks(&doc, "bufferpool", 4000, Some("md"), 0, &JumpHint::None);
+        assert!(breadcrumb_only.contains("## BufferPool"), "{breadcrumb_only}");
+        assert!(!breadcrumb_only.contains("no matches"), "{breadcrumb_only}");
+
+        let cjk = extract_query_chunks(&doc, "测试中文", 4000, Some("md"), 0, &JumpHint::None);
+        assert!(cjk.contains("支持测试中文检索"), "{cjk}");
+
+        let ties = extract_query_chunks(&doc, "alpha beta", 12_000, Some("md"), 0, &JumpHint::None);
+        assert_eq!(
+            ties.matches("[in: # Fastsh Guide > ## Duplicate").count(),
+            2,
+            "{ties}"
+        );
+
+        let idents = extract_query_chunks(
+            &doc,
+            "directory changes output bytes",
+            4000,
+            Some("md"),
+            0,
+            &JumpHint::None,
+        );
+        assert!(idents.contains("## Watcher"), "{idents}");
+        assert!(idents.contains("## Limits"), "{idents}");
+    }
+
+    #[test]
+    #[ignore = "micro-timing print only; run with cargo test --locked -- --ignored bm25_query_only_timing"]
+    fn bm25_query_only_timing_print() {
+        let mut doc = String::from("# Big\n\n");
+        for i in 0..120 {
+            doc.push_str(&format!("## Section {i}\n"));
+            for j in 0..300 {
+                doc.push_str(&format!("value{i}_{j} "));
+            }
+            doc.push_str("watcher buffer ");
+            doc.push('\n');
+        }
+        let query = "watcher buffer nonexistentterm";
+        let optimized = extract_query_chunks(&doc, query, 4000, Some("md"), 0, &JumpHint::None);
+        let reference =
+            extract_query_chunks_reference(&doc, query, 4000, Some("md"), 0, &JumpHint::None);
+        assert_eq!(optimized, reference);
+
+        const REPS: usize = 20;
+        for _ in 0..2 {
+            let _ = std::hint::black_box(extract_query_chunks(
+                &doc, query, 4000, Some("md"), 0, &JumpHint::None,
+            ));
+            let _ = std::hint::black_box(extract_query_chunks_reference(
+                &doc, query, 4000, Some("md"), 0, &JumpHint::None,
+            ));
+        }
+        let start = std::time::Instant::now();
+        for _ in 0..REPS {
+            let _ = std::hint::black_box(extract_query_chunks(
+                &doc, query, 4000, Some("md"), 0, &JumpHint::None,
+            ));
+        }
+        let optimized_elapsed = start.elapsed();
+        let start = std::time::Instant::now();
+        for _ in 0..REPS {
+            let _ = std::hint::black_box(extract_query_chunks_reference(
+                &doc, query, 4000, Some("md"), 0, &JumpHint::None,
+            ));
+        }
+        let reference_elapsed = start.elapsed();
+        println!(
+            "bm25 {REPS} reps over {}-byte doc: query-only {optimized_elapsed:?} vs full-vocab reference {reference_elapsed:?}",
+            doc.len()
+        );
     }
 
     #[test]
