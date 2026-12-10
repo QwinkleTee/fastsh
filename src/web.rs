@@ -5,7 +5,7 @@ use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures::future::join_all;
@@ -57,13 +57,167 @@ enum SsrfPolicy {
     LoopbackOnly,
 }
 
+/// Opt-in CIDR allow-list that exempts named ranges from the reserved/private
+/// IP rejection. The default (empty) keeps the guard fail-closed.
+///
+/// Some Windows setups never expose the real destination IP: a TUN-mode VPN or
+/// a fake-IP DNS (Clash, mihomo, sing-box and friends rewrite public hosts into
+/// `198.18.0.0/15` / `fc00::/18`) hands the process a synthetic address that a
+/// transparent proxy later routes to the real destination. The guard cannot
+/// tell those synthetic addresses from genuine private targets, so every fetch
+/// is rejected. `FASTSH_SSRF_ALLOW_CIDRS` lets the user name the synthetic
+/// range explicitly; everything else stays blocked.
+#[derive(Debug, Default, Clone)]
+struct SsrfAllowList {
+    v4: Vec<(u32, u32)>,
+    v6: Vec<(u128, u128)>,
+    warnings: Vec<String>,
+}
+
+impl SsrfAllowList {
+    /// Parse a comma-separated list of CIDRs and/or bare IPs. Invalid entries
+    /// are collected in `warnings` rather than aborting the whole list.
+    fn parse(spec: &str) -> Self {
+        let mut out = SsrfAllowList::default();
+        for raw in spec.split(',') {
+            let entry = raw.trim();
+            if entry.is_empty() {
+                continue;
+            }
+            match parse_cidr(entry) {
+                Some((ip, prefix)) => match ip {
+                    IpAddr::V4(v4) => {
+                        let net = u32::from(v4);
+                        let mask = prefix_mask_v4(prefix);
+                        out.v4.push((net & mask, net | !mask));
+                    }
+                    IpAddr::V6(v6) => {
+                        let net = u128::from(v6);
+                        let mask = prefix_mask_v6(prefix);
+                        out.v6.push((net & mask, net | !mask));
+                    }
+                },
+                None => out.warnings.push(entry.to_string()),
+            }
+        }
+        out
+    }
+
+    fn is_empty(&self) -> bool {
+        self.v4.is_empty() && self.v6.is_empty()
+    }
+
+    fn contains(&self, ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(v4) => {
+                let n = u32::from(v4);
+                self.v4.iter().any(|(lo, hi)| n >= *lo && n <= *hi)
+            }
+            IpAddr::V6(v6) => {
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    let n = u32::from(v4);
+                    if self.v4.iter().any(|(lo, hi)| n >= *lo && n <= *hi) {
+                        return true;
+                    }
+                }
+                let n = u128::from(v6);
+                self.v6.iter().any(|(lo, hi)| n >= *lo && n <= *hi)
+            }
+        }
+    }
+}
+
+fn prefix_mask_v4(prefix: u8) -> u32 {
+    if prefix == 0 {
+        0
+    } else if prefix >= 32 {
+        u32::MAX
+    } else {
+        u32::MAX << (32 - prefix)
+    }
+}
+
+fn prefix_mask_v6(prefix: u8) -> u128 {
+    if prefix == 0 {
+        0
+    } else if prefix >= 128 {
+        u128::MAX
+    } else {
+        u128::MAX << (128 - prefix)
+    }
+}
+
+/// Accepts `addr/prefix` or a bare address (treated as a host route).
+fn parse_cidr(entry: &str) -> Option<(IpAddr, u8)> {
+    let (addr_part, prefix_part) = match entry.split_once('/') {
+        Some((a, p)) => (a.trim(), Some(p.trim())),
+        None => (entry, None),
+    };
+    let ip: IpAddr = addr_part.parse().ok()?;
+    let default_prefix = if ip.is_ipv4() { 32 } else { 128 };
+    let prefix = match prefix_part {
+        Some(p) => {
+            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let v: u16 = p.parse().ok()?;
+            if v > default_prefix as u16 {
+                return None;
+            }
+            v as u8
+        }
+        None => default_prefix,
+    };
+    Some((ip, prefix))
+}
+
+/// `FASTSH_SSRF_ALLOW_CIDRS=198.18.0.0/15,fc00::/18` — read once per process.
+fn ssrf_allow_list() -> Arc<SsrfAllowList> {
+    static ALLOW: OnceLock<Arc<SsrfAllowList>> = OnceLock::new();
+    Arc::clone(ALLOW.get_or_init(|| {
+        let spec = std::env::var("FASTSH_SSRF_ALLOW_CIDRS").unwrap_or_default();
+        let list = SsrfAllowList::parse(&spec);
+        for bad in &list.warnings {
+            eprintln!("[fastsh: ignoring invalid FASTSH_SSRF_ALLOW_CIDRS entry '{bad}']");
+        }
+        Arc::new(list)
+    }))
+}
+
+fn in_benchmark_range(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            oct[0] == 198 && (oct[1] & 0xfe) == 18
+        }
+        IpAddr::V6(_) => false,
+    }
+}
+
+/// Hint appended to the block message so the fake-IP symptom is self-explaining.
+fn fake_ip_hint(ip: IpAddr, allow: &SsrfAllowList) -> &'static str {
+    if allow.is_empty() && in_benchmark_range(ip) {
+        " (synthetic fake-IP DNS detected; set FASTSH_SSRF_ALLOW_CIDRS=198.18.0.0/15 to allow this TUN/proxy setup)"
+    } else {
+        ""
+    }
+}
+
+/// Allow-listed addresses bypass the reserved/private rejection; everything
+/// else still goes through `is_ip_allowed`.
+fn is_ip_allowed_or_allowlisted(ip: IpAddr, policy: SsrfPolicy, allow: &SsrfAllowList) -> bool {
+    allow.contains(ip) || is_ip_allowed(ip, policy)
+}
+
 struct SsrfSafeResolver {
     policy: SsrfPolicy,
+    allow: Arc<SsrfAllowList>,
 }
 
 impl reqwest::dns::Resolve for SsrfSafeResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
         let policy = self.policy;
+        let allow = Arc::clone(&self.allow);
         let host = name.as_str().to_string();
         Box::pin(async move {
             if is_disallowed_hostname(&host, policy) {
@@ -88,12 +242,13 @@ impl reqwest::dns::Resolve for SsrfSafeResolver {
                 )) as Box<dyn std::error::Error + Send + Sync>);
             }
             for addr in &addrs {
-                if !is_ip_allowed(addr.ip(), policy) {
+                if !is_ip_allowed_or_allowlisted(addr.ip(), policy, &allow) {
                     return Err(Box::new(std::io::Error::new(
                         std::io::ErrorKind::PermissionDenied,
                         format!(
-                            "[blocked by SSRF guard: host '{host}' resolves to disallowed IP '{}']",
-                            addr.ip()
+                            "[blocked by SSRF guard: host '{host}' resolves to disallowed IP '{}']{}",
+                            addr.ip(),
+                            fake_ip_hint(addr.ip(), &allow)
                         ),
                     )) as Box<dyn std::error::Error + Send + Sync>);
                 }
@@ -145,11 +300,14 @@ fn build_http_client(resolver: Option<SsrfSafeResolver>) -> Result<Client, Strin
 fn web_runtime() -> Result<&'static WebRuntime, String> {
     WEB_RUNTIME
         .get_or_init(|| {
+            let allow = ssrf_allow_list();
             let strict_client = build_http_client(Some(SsrfSafeResolver {
                 policy: SsrfPolicy::Strict,
+                allow: Arc::clone(&allow),
             }))?;
             let loopback_client = build_http_client(Some(SsrfSafeResolver {
                 policy: SsrfPolicy::LoopbackOnly,
+                allow,
             }))?;
             let provider_client = build_http_client(None)?;
 
@@ -663,7 +821,11 @@ fn is_loopback_origin(url: &Url) -> bool {
     clean.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
 }
 
-async fn validate_url_ssrf_with_policy(url_str: &str, policy: SsrfPolicy) -> Result<Url, String> {
+async fn validate_url_ssrf_with_policy(
+    url_str: &str,
+    policy: SsrfPolicy,
+    allow: &SsrfAllowList,
+) -> Result<Url, String> {
     let parsed = Url::parse(url_str)
         .map_err(|_| format!("fetch: invalid URL '{url_str}' (expected http:// or https://)"))?;
     if !matches!(parsed.scheme(), "http" | "https") {
@@ -682,9 +844,10 @@ async fn validate_url_ssrf_with_policy(url_str: &str, policy: SsrfPolicy) -> Res
     }
     let clean_ip_host = host_str.trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = clean_ip_host.parse::<IpAddr>() {
-        if !is_ip_allowed(ip, policy) {
+        if !is_ip_allowed_or_allowlisted(ip, policy, allow) {
             return Err(format!(
-                "[blocked by SSRF guard: IP '{ip}' is not allowed]"
+                "[blocked by SSRF guard: IP '{ip}' is not allowed]{}",
+                fake_ip_hint(ip, allow)
             ));
         }
         return Ok(parsed);
@@ -702,10 +865,11 @@ async fn validate_url_ssrf_with_policy(url_str: &str, policy: SsrfPolicy) -> Res
         ));
     }
     for addr in addrs {
-        if !is_ip_allowed(addr.ip(), policy) {
+        if !is_ip_allowed_or_allowlisted(addr.ip(), policy, allow) {
             return Err(format!(
-                "[blocked by SSRF guard: host '{host_str}' resolves to disallowed IP '{}']",
-                addr.ip()
+                "[blocked by SSRF guard: host '{host_str}' resolves to disallowed IP '{}']{}",
+                addr.ip(),
+                fake_ip_hint(addr.ip(), allow)
             ));
         }
     }
@@ -719,7 +883,71 @@ pub(crate) async fn validate_url_ssrf(url_str: &str, allow_local: bool) -> Resul
     } else {
         SsrfPolicy::Strict
     };
-    validate_url_ssrf_with_policy(url_str, policy).await
+    validate_url_ssrf_with_policy(url_str, policy, &SsrfAllowList::default()).await
+}
+
+#[cfg(test)]
+mod ssrf_allow_tests {
+    use super::*;
+
+    #[test]
+    fn parses_cidrs_bare_ips_and_reports_invalid_entries() {
+        let l = SsrfAllowList::parse("198.18.0.0/15, 10.1.2.3 ,fc00::/18,,bogus,1.2.3.4/33");
+        assert!(l.contains("198.18.0.107".parse().unwrap()));
+        assert!(l.contains("198.19.255.255".parse().unwrap()));
+        assert!(!l.contains("198.20.0.1".parse().unwrap()));
+        assert!(l.contains("10.1.2.3".parse().unwrap()));
+        assert!(!l.contains("10.1.2.4".parse().unwrap()));
+        assert!(l.contains("fc00::1".parse().unwrap()));
+        // v4-mapped v6 form must hit the v4 ranges
+        assert!(l.contains("::ffff:198.18.0.107".parse().unwrap()));
+        assert_eq!(
+            l.warnings,
+            vec!["bogus".to_string(), "1.2.3.4/33".to_string()]
+        );
+    }
+
+    #[test]
+    fn empty_allow_list_keeps_every_block_in_place() {
+        let l = SsrfAllowList::default();
+        assert!(l.is_empty());
+        for ip in ["169.254.169.254", "198.18.0.107", "127.0.0.1", "10.0.0.1"] {
+            assert!(
+                !is_ip_allowed_or_allowlisted(ip.parse().unwrap(), SsrfPolicy::Strict, &l),
+                "{ip} must stay blocked without an allow-list"
+            );
+        }
+    }
+
+    #[test]
+    fn allow_listed_fake_ip_passes_while_imds_and_rfc1918_stay_blocked() {
+        let l = SsrfAllowList::parse("198.18.0.0/15");
+        assert!(is_ip_allowed_or_allowlisted(
+            "198.18.0.107".parse().unwrap(),
+            SsrfPolicy::Strict,
+            &l
+        ));
+        assert!(!is_ip_allowed_or_allowlisted(
+            "169.254.169.254".parse().unwrap(),
+            SsrfPolicy::Strict,
+            &l
+        ));
+        assert!(!is_ip_allowed_or_allowlisted(
+            "10.0.0.1".parse().unwrap(),
+            SsrfPolicy::Strict,
+            &l
+        ));
+    }
+
+    #[test]
+    fn fake_ip_hint_only_fires_for_the_benchmark_range() {
+        let empty = SsrfAllowList::default();
+        let fake: IpAddr = "198.18.0.107".parse().unwrap();
+        assert!(fake_ip_hint(fake, &empty).contains("FASTSH_SSRF_ALLOW_CIDRS"));
+        assert!(fake_ip_hint("10.0.0.1".parse().unwrap(), &empty).is_empty());
+        let allowed = SsrfAllowList::parse("198.18.0.0/15");
+        assert!(fake_ip_hint(fake, &allowed).is_empty());
+    }
 }
 
 fn validate_out_target_pre_request(dst: &Path, root: Option<&Path>) -> Result<(), String> {
@@ -847,10 +1075,12 @@ async fn fetch_url_internal(
     } else {
         SsrfPolicy::Strict
     };
-    let initial_url = match validate_url_ssrf_with_policy(&opts.url, initial_policy).await {
-        Ok(u) => u,
-        Err(msg) => return fail_fetch(start, msg, 2, "web · blocked"),
-    };
+    let allow_cidrs = ssrf_allow_list();
+    let initial_url =
+        match validate_url_ssrf_with_policy(&opts.url, initial_policy, &allow_cidrs).await {
+            Ok(u) => u,
+            Err(msg) => return fail_fetch(start, msg, 2, "web · blocked"),
+        };
 
     // Fast path: in-memory + local TTL disk cache (< 1 ms)
     let mut expired_cached: Option<CachedRecord> = None;
@@ -971,7 +1201,9 @@ async fn fetch_url_internal(
             } else {
                 SsrfPolicy::Strict
             };
-            if let Err(msg) = validate_url_ssrf_with_policy(next_url.as_str(), next_policy).await {
+            if let Err(msg) =
+                validate_url_ssrf_with_policy(next_url.as_str(), next_policy, &allow_cidrs).await
+            {
                 return fail_fetch(start, msg, 2, "web · blocked");
             }
             cur_url = next_url;
@@ -3526,8 +3758,10 @@ mod tests {
 
         // Direct SsrfSafeResolver checks
         use reqwest::dns::Resolve;
+        let empty_allow = Arc::new(SsrfAllowList::default());
         let strict_res = SsrfSafeResolver {
             policy: SsrfPolicy::Strict,
+            allow: Arc::clone(&empty_allow),
         };
         assert!(strict_res
             .resolve("localhost".parse().unwrap())
@@ -3539,6 +3773,7 @@ mod tests {
             .is_err());
         let loop_res = SsrfSafeResolver {
             policy: SsrfPolicy::LoopbackOnly,
+            allow: empty_allow,
         };
         assert!(loop_res
             .resolve("metadata".parse().unwrap())

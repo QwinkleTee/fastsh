@@ -157,6 +157,7 @@ DSH (`~/.dsh/profiles/web/cordis.patch.yml`):
 | `FASTSH_MAX_OUTPUT_BYTES` | Override caps (`16384` `run` / `8800` `run_batch`, `0` disables) | `12000` |
 | `FASTSH_FALLBACK_ENCODING` | Fallback encoding for non-UTF-8 files (`rg` / `iconv`, e.g. `cp932`, `utf-16le`) | `cp932` |
 | `FASTSH_NO_CACHE` | Disable the 64 MB RAM workspace cache (`1`/`true`/`yes`) | `1` |
+| `FASTSH_SSRF_ALLOW_CIDRS` | Comma-separated CIDRs/bare IPs exempt from the `fetch` reserved-IP block; needed when a TUN VPN or fake-IP DNS (Clash/mihomo/sing-box) rewrites public hosts into synthetic addresses. Default empty (fail-closed). | `198.18.0.0/15` |
 | `FASTSH_QUIET` | Suppress interactive CLI `fastsh run` timing footnote on stderr (`1`/`true`/`yes`; pipes/redirects are always clean) | `1` |
 | `FASTSH_NO_METRICS` | Disable `%LOCALAPPDATA%\fastsh\metrics.jsonl` recording (any value except `0`/`false`/`no`/`off`) | `1` |
 | `FASTSH_METRICS_PATH` | Override local telemetry ledger path | `C:\path\to\metrics.jsonl` |
