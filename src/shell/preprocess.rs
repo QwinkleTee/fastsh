@@ -714,10 +714,12 @@ pub fn preprocess_command(cmd: &str) -> String {
 
                 if cur == b'\\' && i + 1 < bytes.len() {
                     let next_ch = cmd[i + 1..].chars().next().unwrap();
-                    if next_ch == '\'' {
-                        // `deno_task_shell` 0.33 mistakenly treats `\'` as an escape inside double
-                        // quotes instead of unquoted mode; emitting `\\'` preserves POSIX `\'`.
-                        out.push_str("\\\\'");
+                    if matches!(next_ch, '\'' | '(' | ')' | '~') {
+                        // `deno_task_shell` 0.33 mistakenly treats `\'`, `\(`, `\)`, `\~` as escapes
+                        // inside double quotes instead of unquoted mode; emitting `\\X` preserves
+                        // POSIX `\X` (only `$`, `` ` ``, `"`, `\`, newline are escapes in dq).
+                        out.push_str("\\\\");
+                        out.push(next_ch);
                     } else {
                         out.push('\\');
                         out.push(next_ch);
@@ -3351,6 +3353,132 @@ pub(super) fn decode_param_payload(raw: &str) -> Result<(bool, String), String> 
     }
 }
 
+/// Parses a heredoc redirect at `bytes[lt..]` (`<<`, `<<-`, optionally quoted delimiter).
+/// Returns `(delimiter, strip_tabs, end)` with `end` just past the delimiter word, or `None`
+/// when the delimiter is empty. Callers must exclude `<<<` herestrings.
+fn parse_heredoc_redirect(bytes: &[u8], lt: usize) -> Option<(Vec<u8>, bool, usize)> {
+    let mut j = lt + 2;
+    let strip_tabs = if bytes.get(j) == Some(&b'-') {
+        j += 1;
+        true
+    } else {
+        false
+    };
+    while j < bytes.len() && matches!(bytes[j], b' ' | b'\t') {
+        j += 1;
+    }
+    let mut delim = Vec::new();
+    while j < bytes.len()
+        && !matches!(
+            bytes[j],
+            b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'|' | b'(' | b')' | b'<' | b'>'
+        )
+    {
+        match bytes[j] {
+            b'\'' => {
+                j += 1;
+                while j < bytes.len() && bytes[j] != b'\'' {
+                    delim.push(bytes[j]);
+                    j += 1;
+                }
+                if j < bytes.len() {
+                    j += 1;
+                }
+            }
+            b'"' => {
+                j += 1;
+                while j < bytes.len() && bytes[j] != b'"' {
+                    if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                        j += 1;
+                    }
+                    delim.push(bytes[j]);
+                    j += 1;
+                }
+                if j < bytes.len() {
+                    j += 1;
+                }
+            }
+            b'\\' if j + 1 < bytes.len() => {
+                j += 1;
+                delim.push(bytes[j]);
+                j += 1;
+            }
+            ch => {
+                delim.push(ch);
+                j += 1;
+            }
+        }
+    }
+    if delim.is_empty() {
+        None
+    } else {
+        Some((delim, strip_tabs, j))
+    }
+}
+
+/// Lexer-aware scan for a real heredoc redirect (`<<D`, `<<'D'`, `<<-"D"`, …) outside single
+/// quotes, double quotes, comments, `${...}`, and `$((...))` arithmetic. `<<<` herestrings and
+/// `<<` in arithmetic (`$((1 << 2))`) or quotes do not count.
+pub(super) fn contains_heredoc_redirect(cmd: &str) -> bool {
+    let bytes = cmd.as_bytes();
+    let mut i = 0usize;
+    let mut in_sq = false;
+    let mut in_dq = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_sq {
+            if b == b'\'' {
+                in_sq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if !in_dq && b == b'\'' {
+            in_sq = true;
+            i += 1;
+            continue;
+        }
+        if b == b'"' {
+            in_dq = !in_dq;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
+            let next_len = cmd[i + 1..].chars().next().map_or(1, char::len_utf8);
+            i += 1 + next_len;
+            continue;
+        }
+        if !in_dq && b == b'#' && (i == 0 || is_shell_op_byte(bytes[i - 1])) {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i..].starts_with(b"$((") {
+            i = find_arith_close(cmd, i).unwrap_or(i + 3);
+            continue;
+        }
+        if bytes[i..].starts_with(b"${") {
+            i = find_param_close(cmd, i, in_dq).unwrap_or(i + 2);
+            continue;
+        }
+        if !in_dq && bytes[i..].starts_with(b"<<") {
+            if bytes.get(i + 2) == Some(&b'<') {
+                i += 3;
+                continue;
+            }
+            if parse_heredoc_redirect(bytes, i).is_some() {
+                return true;
+            }
+            i += 2;
+            continue;
+        }
+        let ch = cmd[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+    false
+}
+
 /// Validates and rewrites POSIX `${...}` parameter expansions before `$(( ))` and `parser::parse`.
 pub(super) fn preprocess_param_expansions(cmd: &str) -> Result<String, String> {
     preprocess_param_expansions_depth(cmd, 0)
@@ -3370,6 +3498,13 @@ fn preprocess_param_expansions_depth(cmd: &str, depth: usize) -> Result<String, 
     let mut i = 0usize;
     let mut in_sq = false;
     let mut in_dq = false;
+    // Heredoc redirects queued on the current line; bodies are copied verbatim (no `${`
+    // rewriting) once the line-terminating newline is reached. `arith_end` is the byte index
+    // just past the enclosing `$((...))` span (0 = outside arithmetic), suppressing heredoc
+    // detection for `<<` shifts while `${` rewriting inside arithmetic stays intact.
+    let mut pending_heredocs: std::collections::VecDeque<(Vec<u8>, bool)> =
+        std::collections::VecDeque::new();
+    let mut arith_end = 0usize;
 
     while i < bytes.len() {
         let b = bytes[i];
@@ -3406,6 +3541,57 @@ fn preprocess_param_expansions_depth(cmd: &str, depth: usize) -> Result<String, 
                 let ch = cmd[i..].chars().next().unwrap();
                 out.push(ch);
                 i += ch.len_utf8();
+            }
+            continue;
+        }
+        if i >= arith_end {
+            arith_end = 0;
+            if bytes[i..].starts_with(b"$((") {
+                if let Some(end) = find_arith_close(cmd, i) {
+                    arith_end = end;
+                }
+            }
+        }
+        if !in_dq && arith_end == 0 && bytes[i..].starts_with(b"<<") {
+            if bytes.get(i + 2) == Some(&b'<') {
+                out.push_str("<<<");
+                i += 3;
+                continue;
+            }
+            if let Some((delim, strip_tabs, end)) = parse_heredoc_redirect(bytes, i) {
+                out.push_str(&cmd[i..end]);
+                pending_heredocs.push_back((delim, strip_tabs));
+                i = end;
+                continue;
+            }
+        }
+        if b == b'\n' && !in_dq && !pending_heredocs.is_empty() {
+            out.push('\n');
+            i += 1;
+            while let Some((delim, strip_tabs)) = pending_heredocs.pop_front() {
+                while i < bytes.len() {
+                    let line_start = i;
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                    let line_end = i;
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                    out.push_str(&cmd[line_start..i]);
+                    let mut line = &bytes[line_start..line_end];
+                    if line.ends_with(b"\r") {
+                        line = &line[..line.len() - 1];
+                    }
+                    if strip_tabs {
+                        while line.starts_with(b"\t") {
+                            line = &line[1..];
+                        }
+                    }
+                    if line == delim.as_slice() {
+                        break;
+                    }
+                }
             }
             continue;
         }
