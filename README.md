@@ -43,10 +43,17 @@ arguments. This also works for paths containing spaces and for GUI clients with
 a different `PATH` from Terminal. If you move the executable, update the client
 configuration. See the [agent setup guide](docs/AGENT_SETUP.md).
 
-The universal executable is ad-hoc signed. A browser download may trigger
-Gatekeeper because the release workflow does not notarize it. The port was tested
-on macOS 27.2.1, natively on Apple Silicon and with the Intel executable under
-Rosetta. Physical Intel hardware and earlier macOS versions still need validation.
+The universal executable has an ad-hoc signature with no signing identity.
+Gatekeeper rejected this build when assessed as an Internet download. To use
+it locally, follow the [source build instructions](CONTRIBUTING.md#development-checks).
+Anyone redistributing a trusted download is responsible for their own Developer ID
+signing and Apple notarization. This project does not submit builds to Apple.
+
+The port was tested locally on macOS 27.2.1, natively on Apple Silicon and with
+the Intel executable under Rosetta. The extracted universal ZIP also passed
+`doctor` and the MCP smoke tests on native Intel and Apple Silicon macOS 15
+runners. The [macOS workflow](.github/workflows/macos.yml) repeats those checks.
+Earlier macOS versions have not been verified.
 The optional `fastsh update` installs the release for the running architecture.
 Use a new universal ZIP to retain both architectures.
 
