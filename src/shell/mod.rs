@@ -5149,4 +5149,106 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    async fn issue95_dq_backslash_paren_tilde_preserved() {
+        // `deno_task_shell` 0.33 strips `\(` `\)` `\~` (like `\'`) inside double quotes;
+        // preprocessing must double the backslash so POSIX dq semantics survive.
+        assert_eq!(preprocess_command(r##"echo "\(""##), r##"echo "\\(""##);
+        assert_eq!(preprocess_command(r#"echo "\)""#), r#"echo "\\)""#);
+        assert_eq!(preprocess_command(r#"echo "\~""#), r#"echo "\\~""#);
+        assert_eq!(preprocess_command(r#"echo "\a""#), r#"echo "\a""#);
+
+        let r1 = run_command(r#"echo "drop\(close\(""#, None, Some(5_000)).await.unwrap();
+        assert_eq!(r1.exit_code, 0, "stderr={}", r1.stderr);
+        assert_eq!(r1.stdout.trim(), r"drop\(close\(");
+
+        let r2 = run_command(r#"echo "\(\)\~""#, None, Some(5_000)).await.unwrap();
+        assert_eq!(r2.exit_code, 0, "stderr={}", r2.stderr);
+        assert_eq!(r2.stdout.trim(), r"\(\)\~");
+
+        // Existing `\'` behavior (backslash kept) is unchanged.
+        let r3 = run_command(r#"echo "a\'b""#, None, Some(5_000)).await.unwrap();
+        assert_eq!(r3.exit_code, 0, "stderr={}", r3.stderr);
+        assert_eq!(r3.stdout.trim(), r"a\'b");
+
+        // Sweep: every other `\X` in double quotes keeps its backslash exactly as before.
+        for ch in "()~[]{}+*?^.|/".chars() {
+            let cmd = format!("echo \"\\{ch}\"");
+            let r = run_command(&cmd, None, Some(5_000)).await.unwrap();
+            assert_eq!(r.exit_code, 0, "cmd={cmd} stderr={}", r.stderr);
+            assert_eq!(r.stdout.trim(), format!("\\{ch}"), "cmd={cmd}");
+        }
+    }
+
+    #[tokio::test]
+    async fn issue94_heredoc_clear_error_and_lexer_guards() {
+        // Direct param preprocessing: heredoc bodies are copied verbatim (`${` untouched),
+        // while `${` inside `$((...))` still rewrites and the `<<` shift survives.
+        let hd = "cat <<'PY'\n${foo.bar}\nPY";
+        assert_eq!(preprocess::preprocess_param_expansions(hd).unwrap(), hd);
+        let arith = "echo $(( ${UNSET:-2} << 1 ))";
+        let arith_out = preprocess::preprocess_param_expansions(arith).unwrap();
+        assert!(arith_out.contains("__fastsh_param") && arith_out.contains("<<"), "{arith_out}");
+        assert!(preprocess::contains_heredoc_redirect("cat <<'PY'\nhello\nPY"));
+        assert!(preprocess::contains_heredoc_redirect("cat <<-\"EOF\"\nhello\nEOF"));
+        assert!(!preprocess::contains_heredoc_redirect("echo $((1 << 2))"));
+        assert!(!preprocess::contains_heredoc_redirect("echo \"${UNSET:-<<}\""));
+        assert!(!preprocess::contains_heredoc_redirect("cat <<<hello"));
+        assert!(!preprocess::contains_heredoc_redirect("echo \"a << b\""));
+
+        // Quoted heredoc: clear message, not deno's `Expected redirect path`.
+        let err1 = run_command("cat <<'PY'\nhello\nPY", None, Some(5_000))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err1.contains("heredocs (<<) are not supported"), "{err1}");
+        assert!(!err1.contains("Expected redirect path"), "{err1}");
+
+        let err2 = run_command("python - <<'PY'\nprint(1)\nPY", None, Some(5_000))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err2.contains("heredocs (<<) are not supported"), "{err2}");
+        assert!(!err2.contains("Expected redirect path"), "{err2}");
+
+        // Unsupported-looking `${...}` inside a quoted heredoc body: heredoc message wins.
+        let err3 = run_command("cat <<'PY'\n${foo.bar}\nPY", None, Some(5_000))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err3.contains("heredocs (<<) are not supported"), "{err3}");
+        assert!(!err3.contains("unsupported parameter expansion"), "{err3}");
+
+        // `<<-` with double-quoted delimiter and an unquoted heredoc behave the same.
+        for hd_cmd in [
+            "cat <<-\"EOF\"\n${foo.bar}\nEOF",
+            "cat <<EOF\n${UNSET:-body}\nEOF",
+        ] {
+            let err = run_command(hd_cmd, None, Some(5_000)).await.unwrap_err().to_string();
+            assert!(err.contains("heredocs (<<) are not supported"), "{hd_cmd}: {err}");
+            assert!(!err.contains("unsupported parameter expansion"), "{hd_cmd}: {err}");
+        }
+
+        // Unaffected by the detector: arithmetic shifts, `<<` in quotes/params.
+        for (cmd, expected) in [
+            ("echo $((1 << 2))", "4"),
+            ("echo $(( ${UNSET:-2} << 1 ))", "4"),
+            ("echo \"${UNSET:-<<}\"", "<<"),
+            ("echo \"a << b\"", "a << b"),
+            ("echo 'a << b'", "a << b"),
+        ] {
+            let r = run_command(cmd, None, Some(5_000)).await.unwrap();
+            assert_eq!(r.exit_code, 0, "cmd={cmd} stderr={}", r.stderr);
+            assert_eq!(r.stdout.trim(), expected, "cmd={cmd}");
+        }
+
+        // Herestrings keep their existing behavior (not rewritten to the heredoc message).
+        let err4 = run_command("cat <<<hello", None, Some(5_000))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err4.contains("Expected redirect path"), "{err4}");
+        assert!(!err4.contains("heredocs (<<)"), "{err4}");
+    }
 }

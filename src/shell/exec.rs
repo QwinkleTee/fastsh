@@ -5004,8 +5004,14 @@ async fn run_command_with_root_env_and_files_cancel_opts(
         preprocess_param_expansions(&multi_cmd).map_err(anyhow::Error::msg)?;
     let arith_cmd =
         preprocess_arithmetic(&param_cmd).map_err(anyhow::Error::msg)?;
-    let mut list =
-        parser::parse(&arith_cmd).map_err(|e| anyhow::Error::msg(format_shell_parse_error(e)))?;
+    let mut list = parser::parse(&arith_cmd).map_err(|e| {
+        anyhow::Error::msg(if super::preprocess::contains_heredoc_redirect(cmd) {
+            "shell parse error: heredocs (<<) are not supported; pass via -c/-e or a temp file"
+                .to_string()
+        } else {
+            format_shell_parse_error(e)
+        })
+    })?;
 
     let mut ast_info = AstWalkInfo::default();
     if let Some(extra) = extra_env {
