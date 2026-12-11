@@ -1101,6 +1101,12 @@ impl OutputCodec {
     }
 }
 
+/// Resolves the effective `compact` flag: an explicit caller choice always
+/// wins; when unset, only build-log output auto-enables folding.
+pub(crate) fn resolve_compact_for_codec(explicit: Option<bool>, codec: &OutputCodec) -> bool {
+    explicit.unwrap_or(matches!(codec, OutputCodec::BuildLog { .. }))
+}
+
 fn split_shell_top_level(cmd: &str, split_pipes: bool) -> Vec<&str> {
     let bytes = cmd.as_bytes();
     let mut parts = Vec::new();
@@ -1792,7 +1798,17 @@ pub fn format_capped_run_measured_for_cmd(
     max_bytes: usize,
     compact: bool,
 ) -> FormattedOutput {
+    format_capped_run_measured_for_cmd_opt(out, cmd, max_bytes, Some(compact))
+}
+
+pub fn format_capped_run_measured_for_cmd_opt(
+    out: &RunOutput,
+    cmd: Option<&str>,
+    max_bytes: usize,
+    compact: Option<bool>,
+) -> FormattedOutput {
     let codec = cmd.map(classify_command_codec).unwrap_or(OutputCodec::Auto);
+    let compact = resolve_compact_for_codec(compact, &codec);
     let streams = StreamBody::from_run_for_codec(out, compact, &codec);
     let timing_footer = out.timing_footer();
     let body_len = streams.combined_len();
@@ -2812,6 +2828,15 @@ pub fn format_budgeted_batch_measured(
     total_budget: usize,
     compact: bool,
 ) -> FormattedOutput {
+    format_budgeted_batch_measured_opt(batch, jobs, total_budget, Some(compact))
+}
+
+pub fn format_budgeted_batch_measured_opt(
+    batch: &BatchOutput,
+    jobs: &[BatchJob],
+    total_budget: usize,
+    compact: Option<bool>,
+) -> FormattedOutput {
     let codecs: Vec<OutputCodec> = jobs
         .iter()
         .map(|j| classify_command_codec(&j.cmd))
@@ -2855,7 +2880,8 @@ pub fn format_budgeted_batch_measured(
                     error_count += 1;
                 }
                 exit_failed_flags.push(failed);
-                streams_list.push(StreamBody::from_run_for_codec(run, compact, codec));
+                let job_compact = resolve_compact_for_codec(compact, codec);
+                streams_list.push(StreamBody::from_run_for_codec(run, job_compact, codec));
                 footers.push(run.timing_footer());
                 src_refs.push(run.source_ref.as_ref());
             }
@@ -4366,5 +4392,82 @@ test result: FAILED. 11 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;
                 "cargo test job did not fold warnings:\n{rendered}"
             );
         }
+    }
+
+    #[test]
+    fn compact_defaults_on_for_build_log_only() {
+        let buildlog = OutputCodec::BuildLog {
+            preserve_warnings: false,
+        };
+        assert!(resolve_compact_for_codec(None, &buildlog));
+        assert!(!resolve_compact_for_codec(Some(false), &buildlog));
+        assert!(resolve_compact_for_codec(Some(true), &buildlog));
+        for codec in [OutputCodec::Auto, OutputCodec::Slice, OutputCodec::Search] {
+            assert!(!resolve_compact_for_codec(None, &codec));
+            assert!(resolve_compact_for_codec(Some(true), &codec));
+        }
+
+        let mut body = String::new();
+        for i in 0..10 {
+            body.push_str(&format!("   Compiling crate_{i} v0.1.0\n"));
+        }
+        body.push_str("error[E0308]: mismatched types\n");
+        let run = mk_run(&body);
+
+        // BuildLog + unset folds chatter but keeps the error.
+        let auto =
+            format_capped_run_measured_for_cmd_opt(&run, Some("cargo build"), 0, None).text;
+        assert!(auto.contains("folded 10 build/compile"), "{auto}");
+        assert!(auto.contains("error[E0308]: mismatched types"), "{auto}");
+        assert!(!auto.contains("Compiling crate_3"), "{auto}");
+
+        // Explicit Some(false) keeps everything verbatim.
+        let off =
+            format_capped_run_measured_for_cmd_opt(&run, Some("cargo build"), 0, Some(false)).text;
+        assert!(off.contains("Compiling crate_3 v0.1.0\n"), "{off}");
+        assert!(!off.contains("folded 10 build/compile"), "{off}");
+
+        // Non-build commands stay unfolded by default.
+        let plain =
+            format_capped_run_measured_for_cmd_opt(&run, Some("cat build.log"), 0, None).text;
+        assert!(plain.contains("Compiling crate_3 v0.1.0\n"), "{plain}");
+        assert!(!plain.contains("folded 10 build/compile"), "{plain}");
+    }
+
+    #[test]
+    fn compact_default_mixed_batch_folds_only_build_jobs() {
+        let mut body = String::new();
+        for i in 0..10 {
+            body.push_str(&format!("   Compiling crate_{i} v0.1.0\n"));
+        }
+        body.push_str("error[E0308]: mismatched types\n");
+        let jobs = vec![
+            BatchJob {
+                id: None,
+                cmd: "cargo build".into(),
+                cwd: None,
+                timeout_ms: None,
+                after: vec![],
+                after_any: vec![],
+            },
+            BatchJob {
+                id: None,
+                cmd: "cat build.log".into(),
+                cwd: None,
+                timeout_ms: None,
+                after: vec![],
+                after_any: vec![],
+            },
+        ];
+        let batch = BatchOutput {
+            results: vec![Ok(mk_run(&body)), Ok(mk_run(&body))],
+            total_elapsed_ms: 5,
+        };
+        let rendered =
+            format_budgeted_batch_measured_opt(&batch, &jobs, DEFAULT_BATCH_MAX_OUTPUT_BYTES, None)
+                .text;
+        cleanup_test_spill(&rendered);
+        assert!(rendered.contains("folded 10 build/compile"), "{rendered}");
+        assert_eq!(rendered.matches("Compiling crate_3").count(), 1, "{rendered}");
     }
 }
