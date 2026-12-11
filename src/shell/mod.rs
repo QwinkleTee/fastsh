@@ -13,7 +13,7 @@ use std::sync::Arc;
 pub use batch::{run_batch, run_batch_with_opts_cancel, run_batch_with_root};
 #[allow(unused_imports)]
 pub use batch::run_batch_with_opts;
-pub(crate) use exec::{dispatch_subcommand, lookup_env_ci};
+pub(crate) use exec::{dispatch_subcommand, lookup_env_ci, write_pipes_async};
 #[allow(unused_imports)]
 pub use exec::run_command_with_root;
 pub use exec::{is_builtin_name, run_cli_command_with_root, run_command, run_command_with_root_cancel};
@@ -4693,5 +4693,460 @@ mod tests {
             .unwrap();
         assert_eq!(r_dbl_bs.exit_code, 0, "stderr={}", r_dbl_bs.stderr);
         assert!(r_dbl_bs.stdout.ends_with("hi"), "stdout={:?}", r_dbl_bs.stdout);
+    }
+
+    #[tokio::test]
+    async fn sed_inplace_refuses_lossy_non_utf8_and_preserves_valid_encodings_issue82() {
+        let dir = std::env::temp_dir().join(format!("fastsh_sed_enc82_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cwd = dir.to_string_lossy().to_string();
+
+        // 1. Non-UTF-8 Latin-1/CP1252 bytes (`caf\xe9\n`) under default env (when non-CP1252
+        //    or forced `FASTSH_FALLBACK_ENCODING=none`) MUST refuse without corrupting disk or leaving `.bak`.
+        let latin1_bytes = b"foo caf\xe9\n";
+        let f_latin1 = dir.join("latin1.txt");
+        fs::write(&f_latin1, latin1_bytes).unwrap();
+        let mut none_env = std::collections::HashMap::new();
+        none_env.insert(std::ffi::OsString::from("FASTSH_FALLBACK_ENCODING"), std::ffi::OsString::from("none"));
+        let r_refuse = exec::run_command_with_root_env_and_files_cancel(
+            "sed -i.bak 's/foo/bar/' latin1.txt",
+            Some(&cwd),
+            Some(5_000),
+            None,
+            Some(&none_env),
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_refuse.exit_code, 2, "stderr={}", r_refuse.stderr);
+        assert!(
+            r_refuse.stderr.contains("FASTSH_FALLBACK_ENCODING"),
+            "stderr={}",
+            r_refuse.stderr
+        );
+        assert_eq!(fs::read(&f_latin1).unwrap(), latin1_bytes, "file must remain untouched");
+        assert!(!dir.join("latin1.txt.bak").exists(), "failed sed -i must not leave .bak");
+
+        // 2. Explicit matching codepage (`windows-1252`) edits cleanly and preserves original bytes.
+        let mut cp1252_env = std::collections::HashMap::new();
+        cp1252_env.insert(
+            std::ffi::OsString::from("FASTSH_FALLBACK_ENCODING"),
+            std::ffi::OsString::from("windows-1252"),
+        );
+        let r_ok = exec::run_command_with_root_env_and_files_cancel(
+            "sed -i 's/foo/bar/' latin1.txt",
+            Some(&cwd),
+            Some(5_000),
+            None,
+            Some(&cp1252_env),
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_ok.exit_code, 0, "stderr={}", r_ok.stderr);
+        assert_eq!(fs::read(&f_latin1).unwrap(), b"bar caf\xe9\n");
+
+        // 3. Explicit codepage editing with unmappable Unicode replacement MUST refuse (no `&#...;` corruption).
+        let r_unmap = exec::run_command_with_root_env_and_files_cancel(
+            "sed -i.bak 's/bar/\u{1F680}/' latin1.txt",
+            Some(&cwd),
+            Some(5_000),
+            None,
+            Some(&cp1252_env),
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_unmap.exit_code, 2, "stderr={}", r_unmap.stderr);
+        assert_eq!(fs::read(&f_latin1).unwrap(), b"bar caf\xe9\n");
+        assert!(!dir.join("latin1.txt.bak").exists());
+
+        // 4. Wrong explicit encoding (`cp932` on invalid Shift_JIS bytes `0x81 0x01`) MUST refuse.
+        let bad_sjis = b"hello \x81\xff world\n";
+        let f_bad = dir.join("bad_sjis.txt");
+        fs::write(&f_bad, bad_sjis).unwrap();
+        let mut sjis_env = std::collections::HashMap::new();
+        sjis_env.insert(std::ffi::OsString::from("FASTSH_FALLBACK_ENCODING"), std::ffi::OsString::from("cp932"));
+        let r_wrong = exec::run_command_with_root_env_and_files_cancel(
+            "sed -i 's/hello/hi/' bad_sjis.txt",
+            Some(&cwd),
+            Some(5_000),
+            None,
+            Some(&sjis_env),
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_wrong.exit_code, 2, "stderr={}", r_wrong.stderr);
+        assert_eq!(fs::read(&f_bad).unwrap(), bad_sjis);
+
+        // 5. Valid UTF-8 containing a literal U+FFFD (`EF BF BD`) MUST still be allowed.
+        let f_fffd = dir.join("valid_fffd.txt");
+        let valid_fffd = "foo \u{FFFD} end\n";
+        fs::write(&f_fffd, valid_fffd.as_bytes()).unwrap();
+        let r_fffd = run_command("sed -i 's/foo/bar/' valid_fffd.txt", Some(&cwd), Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(r_fffd.exit_code, 0, "stderr={}", r_fffd.stderr);
+        assert_eq!(fs::read_to_string(&f_fffd).unwrap(), "bar \u{FFFD} end\n");
+
+        // 6. UTF-16LE with BOM round-trips cleanly.
+        let f_u16 = dir.join("u16.txt");
+        let mut u16_bytes = vec![0xFF, 0xFE];
+        for u in "foo line\r\n".encode_utf16() {
+            u16_bytes.extend_from_slice(&u.to_le_bytes());
+        }
+        fs::write(&f_u16, &u16_bytes).unwrap();
+        let r_u16 = run_command("sed -i 's/foo/bar/' u16.txt", Some(&cwd), Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(r_u16.exit_code, 0, "stderr={}", r_u16.stderr);
+        let mut expected_u16 = vec![0xFF, 0xFE];
+        for u in "bar line\r\n".encode_utf16() {
+            expected_u16.extend_from_slice(&u.to_le_bytes());
+        }
+        assert_eq!(fs::read(&f_u16).unwrap(), expected_u16);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn bare_assignment_command_sub_status_and_arith_isolation_issue83() {
+        let cases = [
+            ("x=$(false) && echo yes || echo no", "no"),
+            ("x=$(exit 3); echo $?", "3"),
+            ("x=$(true) && echo yes", "yes"),
+            ("x=$(echo hi; exit 2); echo \"$x $?\"", "hi 2"),
+            ("false; x=1; echo $?", "0"),
+            ("echo $(false); echo $?", "0"),
+            ("x=$(false)$(true); echo $?", "0"),
+            ("x=$(true)$(false); echo $?", "1"),
+            ("export x=$(false); echo $?", "0"),
+            ("x=${FASTSH_UNSET_83:-$(false)}; echo $?", "1"),
+            // Arithmetic expansion is not a user command substitution and must not clobber `$(false)`.
+            ("x=$(false)$((1+1)); echo \"$x $?\"", "2 1"),
+            // Nested scopes stay isolated.
+            ("x=$(y=$(false); echo $?); echo \"$x $?\"", "1 0"),
+        ];
+        for (cmd, expected) in cases {
+            let res = run_command(cmd, None, Some(5_000)).await.unwrap();
+            assert_eq!(res.stdout.trim(), expected, "cmd={cmd} stderr={}", res.stderr);
+        }
+        // Failing arithmetic expansion still fails: constant at parse time, variable at runtime.
+        assert!(run_command("x=$((1/0)); echo $?", None, Some(5_000)).await.is_err());
+        let r_div0 = run_command("z=0; x=$((1/z)); echo $?", None, Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(r_div0.stdout.trim(), "1", "stderr={}", r_div0.stderr);
+    }
+
+    #[tokio::test]
+    async fn echo_printf_and_builtins_large_pipe_no_deadlock_and_outer_watchdog_issue86() {
+        let payload = "a".repeat(65_536);
+        let chunk = "a".repeat(3_000);
+        for (cmd, expected) in [
+            (format!("echo {payload} | wc -c"), "65537"),
+            (format!("printf '%s' {payload} | wc -c"), "65536"),
+            (format!("(echo {chunk}; echo {chunk}) | wc -c"), "6002"),
+        ] {
+            let t0 = Instant::now();
+            let res = run_command(&cmd, None, Some(3_000)).await.unwrap();
+            assert_eq!(res.exit_code, 0, "stderr={}", res.stderr);
+            assert_eq!(res.stdout.trim(), expected);
+            assert!(t0.elapsed() < Duration::from_millis(2_500));
+        }
+
+        let mut extra_env = std::collections::HashMap::new();
+        extra_env.insert(std::ffi::OsString::from("FASTSH_BIG_86"), std::ffi::OsString::from("x".repeat(65_536)));
+        let r_printenv = exec::run_command_with_root_env_and_files_cancel(
+            "printenv | wc -c",
+            None,
+            Some(3_000),
+            None,
+            Some(&extra_env),
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_printenv.exit_code, 0, "stderr={}", r_printenv.stderr);
+        assert!(r_printenv.stdout.trim().parse::<usize>().unwrap() >= 65_536);
+
+        let r_param = exec::run_command_with_root_env_and_files_cancel(
+            "printf '%s' \"${FASTSH_BIG_86:-fallback}\" | wc -c",
+            None,
+            Some(3_000),
+            None,
+            Some(&extra_env),
+            Vec::new(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_param.exit_code, 0);
+        assert_eq!(r_param.stdout.trim(), "65536");
+
+        let dir = std::env::temp_dir().join(format!("fastsh_issue86_pipe_{}", std::process::id()));
+        let sub = dir.join("sub");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&sub).unwrap();
+        let dir_s = dir.to_string_lossy().to_string();
+
+        let missing: String = (1..=1000)
+            .map(|i| format!("missing_{i}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let r_rm = run_command(&format!("rm {missing} 2>&1 | wc -l"), Some(&dir_s), Some(3_000))
+            .await
+            .unwrap();
+        assert_eq!(r_rm.exit_code, 0, "stderr={}", r_rm.stderr);
+        assert_eq!(r_rm.stdout.trim(), "1000");
+
+        let r_cd_dash = run_command("cd sub && cd - | wc -c", Some(&dir_s), Some(3_000))
+            .await
+            .unwrap();
+        assert_eq!(r_cd_dash.exit_code, 0, "stderr={}", r_cd_dash.stderr);
+        assert!(r_cd_dash.stdout.trim().parse::<usize>().unwrap() > 1);
+
+        let pwd_seq = format!("({}) | wc -l", vec!["pwd"; 200].join("; "));
+        let r_pwd = run_command(&pwd_seq, Some(&dir_s), Some(3_000)).await.unwrap();
+        assert_eq!(r_pwd.exit_code, 0);
+        assert_eq!(r_pwd.stdout.trim(), "200");
+
+        let r_test = run_command("test -d sub && [ -d sub ] && echo ok", Some(&dir_s), Some(3_000))
+            .await
+            .unwrap();
+        assert_eq!(r_test.exit_code, 0);
+        assert_eq!(r_test.stdout.trim(), "ok");
+
+        // Outer watchdog breaks a wedged LocalSet on both timeout and cancel.
+        let gate_to = exec::install_test_localset_block_gate();
+        let t_to = Instant::now();
+        let r_to = run_command("__fastsh_block_localset; echo after", None, Some(400))
+            .await
+            .unwrap();
+        exec::release_test_localset_block_gate(&gate_to);
+        assert_eq!(r_to.exit_code, 124);
+        assert!(r_to.timed_out);
+        assert!(r_to.stderr.contains("watchdog fired"), "stderr={}", r_to.stderr);
+        assert!(t_to.elapsed() < Duration::from_millis(2_500));
+
+        let gate_cancel = exec::install_test_localset_block_gate();
+        let cancel = CancelHandle::new();
+        let cancel_trigger = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            cancel_trigger.cancel();
+        });
+        let r_cancel = run_command_with_root_cancel(
+            "__fastsh_block_localset; echo after",
+            None,
+            None,
+            None,
+            Some(cancel),
+        )
+        .await
+        .unwrap();
+        exec::release_test_localset_block_gate(&gate_cancel);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(r_cancel.exit_code, 124);
+        assert!(!r_cancel.timed_out);
+        assert!(r_cancel.stderr.contains("watchdog fired"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn multiple_redirects_unified_table_security_and_state_pr84() {
+        let dir = std::env::temp_dir().join(format!("fastsh_mr84_{}", std::process::id()));
+        let sub = dir.join("sub");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(dir.join("in.txt"), "hello-in\n").unwrap();
+        fs::write(dir.join("secret.txt"), "TOP_SECRET\n").unwrap();
+        let cwd = dir.to_string_lossy().to_string();
+        let sub_cwd = sub.to_string_lossy().to_string();
+
+        // 1. Combined `>out 2>&1` and reverse order `2>&1 >out` (stderr stays on terminal).
+        let r_comb = run_command("rm missing_mr_file >comb.txt 2>&1; echo ok >>comb.txt 2>&1", Some(&cwd), Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(r_comb.exit_code, 0, "stderr={}", r_comb.stderr);
+        let comb = fs::read_to_string(dir.join("comb.txt")).unwrap();
+        assert!(comb.contains("missing_mr_file") && comb.contains("ok"), "comb={comb:?}");
+
+        let r_rev = run_command("rm missing_mr_rev 2>&1 >rev_out.txt", Some(&cwd), Some(5_000))
+            .await
+            .unwrap();
+        assert!(r_rev.stdout.contains("missing_mr_rev"), "2>&1 before >file must route stderr to stdout: stdout={:?} stderr={:?}", r_rev.stdout, r_rev.stderr);
+        assert_eq!(fs::read_to_string(dir.join("rev_out.txt")).unwrap(), "");
+
+        // 2. Split `>out 2>err` + `<in >out 2>&1` + `#hash.txt` target + trailing comment + subshell.
+        let r_split = run_command("cat <in.txt >split_out.txt 2>split_err.txt # trailing comment", Some(&cwd), Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(r_split.exit_code, 0, "stderr={}", r_split.stderr);
+        assert_eq!(fs::read_to_string(dir.join("split_out.txt")).unwrap(), "hello-in\n");
+        assert_eq!(fs::read_to_string(dir.join("split_err.txt")).unwrap(), "");
+
+        let r_hash = run_command("echo hashed >\"#hash.txt\" 2>hash_err.txt", Some(&cwd), Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(r_hash.exit_code, 0, "stderr={}", r_hash.stderr);
+        assert_eq!(fs::read_to_string(dir.join("#hash.txt")).unwrap().trim(), "hashed");
+
+        let r_sub = run_command("(echo a; rm nope_sub) >sub_both.txt 2>&1", Some(&cwd), Some(5_000))
+            .await
+            .unwrap();
+        assert_ne!(r_sub.exit_code, 0);
+        let sub_both = fs::read_to_string(dir.join("sub_both.txt")).unwrap();
+        assert!(sub_both.contains("a") && sub_both.contains("nope_sub"), "sub_both={sub_both:?}");
+
+        // 3. State preservation across ALL commands (`cd`, `export`, `exit`, `${VAR:=val}`, `$cmd`).
+        let r_state = run_command(
+            "cd sub >cd_out.txt 2>cd_err.txt && export MR_EXP=yes >exp_o.txt 2>exp_e.txt && echo \"${MR_SET:=kept}\" >set_o.txt 2>&1 && pwd && echo \"$MR_EXP:$MR_SET\"",
+            Some(&cwd),
+            Some(5_000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_state.exit_code, 0, "stderr={}", r_state.stderr);
+        assert!(r_state.stdout.contains("sub") && r_state.stdout.contains("yes:kept"), "stdout={:?}", r_state.stdout);
+
+        let r_exit = run_command("exit 7 >ex_o.txt 2>ex_e.txt", Some(&cwd), Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(r_exit.exit_code, 7, "stderr={}", r_exit.stderr);
+
+        let r_dyn = run_command("c=cd; $c sub >dyn_o.txt 2>dyn_e.txt && pwd", Some(&cwd), Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(r_dyn.exit_code, 0, "stderr={}", r_dyn.stderr);
+        assert!(r_dyn.stdout.to_ascii_lowercase().contains("sub"), "stdout={:?}", r_dyn.stdout);
+
+        // 4. Anti-injection check: unquoted redirect variable containing `-- echo PWNED` MUST NEVER execute `echo PWNED`.
+        let r_inj = run_command(
+            "TARGET='inj.txt -- echo PWNED'; cd sub >$TARGET 2>inj_err.txt",
+            Some(&cwd),
+            Some(5_000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_inj.exit_code, 1, "expected ambiguous redirect error, stdout={:?} stderr={:?}", r_inj.stdout, r_inj.stderr);
+        assert!(!r_inj.stdout.contains("PWNED"), "command injection occurred!");
+        assert!(r_inj.stderr.contains("redirect path must be 1 argument"), "stderr={}", r_inj.stderr);
+
+        // 5. Unsupported multi-redirect (`2>&-`) fails cleanly at parse time before creating any file.
+        let err_u = run_command("echo nope >never_created.txt 2>&-", Some(&cwd), Some(5_000))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err_u.contains("unsupported redirection"), "{err_u}");
+        assert!(!dir.join("never_created.txt").exists());
+
+        // 6. `--root` fence: blocks outside targets AND blocks follow-on relative escape after wrapped cd.
+        let r_root_esc = run_command_with_root(
+            "echo hi >../escape_mr.txt 2>err_mr.txt",
+            Some(&sub_cwd),
+            Some(5_000),
+            Some(&sub),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_root_esc.exit_code, 1);
+        assert!(r_root_esc.stderr.contains("[blocked by --root"), "stderr={}", r_root_esc.stderr);
+        assert!(!dir.join("escape_mr.txt").exists());
+
+        let r_root_cd = run_command_with_root(
+            "cd .. >o1.txt 2>e1.txt && cat <../secret.txt",
+            Some(&sub_cwd),
+            Some(5_000),
+            Some(&sub),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_root_cd.exit_code, 1);
+        assert!(r_root_cd.stderr.contains("[blocked by --root"), "stderr={}", r_root_cd.stderr);
+        assert!(!r_root_cd.stdout.contains("TOP_SECRET"));
+
+        // 7. Large pipe through `2>&1 >out | wc -c` does not deadlock above 4096 B.
+        let big = "z".repeat(16_384);
+        let r_pipe = run_command(&format!("echo {big} >big_out.txt 2>&1 | wc -c"), Some(&cwd), Some(3_000))
+            .await
+            .unwrap();
+        assert_eq!(r_pipe.exit_code, 0, "stderr={}", r_pipe.stderr);
+        assert_eq!(r_pipe.stdout.trim(), "0");
+        assert_eq!(fs::read_to_string(dir.join("big_out.txt")).unwrap().len(), 16_385);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn fd_max_results_and_actionable_hints_pr81() {
+        let dir = std::env::temp_dir().join(format!("fastsh_fd_max_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+            fs::write(dir.join(name), name).unwrap();
+        }
+        let cwd = dir.to_string_lossy().to_string();
+
+        let r2 = run_command("fd -e txt --max-results 2 .", Some(&cwd), Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(r2.exit_code, 0, "stderr={}", r2.stderr);
+        assert_eq!(r2.stdout.lines().collect::<Vec<_>>(), vec!["a.txt", "b.txt"]);
+
+        let r1 = run_command("fd -e txt -1 .", Some(&cwd), Some(5_000)).await.unwrap();
+        assert_eq!(r1.stdout.lines().collect::<Vec<_>>(), vec!["a.txt"]);
+
+        let r_ov1 = run_command("fd -e txt --max-results 3 -1 .", Some(&cwd), Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(r_ov1.stdout.lines().collect::<Vec<_>>(), vec!["a.txt"]);
+
+        let r_ov3 = run_command("fd -e txt -1 --max-results 3 .", Some(&cwd), Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(r_ov3.stdout.lines().collect::<Vec<_>>(), vec!["a.txt", "b.txt", "c.txt"]);
+
+        let r_zero = run_command("fd --max-results 0 .", Some(&cwd), Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(r_zero.exit_code, 2);
+
+        for bad in [
+            "for d in a b; do echo $d; done",
+            "while true; do echo x; done",
+            "if true; then echo x; fi",
+        ] {
+            let err = run_command(bad, None, Some(5_000)).await.unwrap_err().to_string();
+            assert!(err.contains("shell parse error:") && err.contains("run_batch"), "{err}");
+        }
+
+        let pos_err = run_command("echo ${2:-15}", None, Some(5_000))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(pos_err.contains("positional parameters"), "{pos_err}");
+
+        for cmdlet in ["Get-ChildItem .", "Expand-Archive a.zip"] {
+            let ps = run_command(cmdlet, None, Some(5_000)).await.unwrap();
+            assert_eq!(ps.exit_code, 127);
+            assert!(ps.stderr.contains("command not found") && ps.stderr.contains("PowerShell cmdlet"), "{}", ps.stderr);
+        }
+
+        for plain in ["fastsh-nonexistent-tool-xyz", "test-runner"] {
+            let res = run_command(plain, None, Some(5_000)).await.unwrap();
+            assert_eq!(res.exit_code, 127);
+            assert!(res.stderr.contains("command not found") && !res.stderr.contains("PowerShell cmdlet"), "{}", res.stderr);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

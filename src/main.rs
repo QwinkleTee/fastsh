@@ -175,7 +175,7 @@ struct RunArgs {
     timeout_ms: Option<u64>,
     /// Fold repetitive build/test chatter and duplicate lines (default false)
     compact: Option<bool>,
-    /// Max response bytes before head+tail spill to %TEMP% (default 16384; 0 disables)
+    /// Max response bytes before content-typed framing + %TEMP% spill (default 8800 on Antigravity/unknown, 16384 on Claude/Codex/Cursor; >9500 spills in Antigravity; 0 disables)
     max_output_bytes: Option<usize>,
 }
 
@@ -207,7 +207,7 @@ struct RunBatchArgs {
     timeout_ms: Option<u64>,
     /// Maximum concurrent jobs (defaults to CPU count, up to 32)
     max_concurrency: Option<usize>,
-    /// Total batch response byte cap (default 8800; 0 disables)
+    /// Total batch response byte cap (default 8800; >9500 spills in Antigravity; 0 disables)
     max_output_bytes: Option<usize>,
     /// Fold repetitive build/test chatter and duplicate lines (default false)
     compact: Option<bool>,
@@ -250,8 +250,7 @@ struct FastshMcp {
     sessions: Arc<SessionManager>,
     metrics_writer: Arc<metrics::MetricsWriter>,
     root: Option<PathBuf>,
-    run_max_output_bytes: usize,
-    batch_max_output_bytes: usize,
+    env_max_output_bytes: Option<usize>,
     client_name: Arc<OnceLock<String>>,
 }
 
@@ -283,10 +282,19 @@ impl FastshMcp {
             sessions: Arc::new(SessionManager::new()),
             metrics_writer,
             root,
-            run_max_output_bytes: output::configured_max_output_bytes(output::DEFAULT_RUN_MAX_OUTPUT_BYTES),
-            batch_max_output_bytes: output::configured_max_output_bytes(output::DEFAULT_BATCH_MAX_OUTPUT_BYTES),
+            env_max_output_bytes: output::env_max_output_bytes(),
             client_name: Arc::new(OnceLock::new()),
         }
+    }
+
+    fn default_run_cap_for_client(&self, client: &str) -> usize {
+        self.env_max_output_bytes
+            .unwrap_or_else(|| output::host_default_run_mtu(client))
+    }
+
+    fn default_batch_cap(&self) -> usize {
+        self.env_max_output_bytes
+            .unwrap_or(output::DEFAULT_BATCH_MAX_OUTPUT_BYTES)
     }
 
     fn metrics_writer(&self) -> Arc<metrics::MetricsWriter> {
@@ -332,7 +340,7 @@ fn explicit_client_from_info(info: &rmcp::model::Implementation) -> Option<Strin
 
 fn resolve_client_info(info: &rmcp::model::Implementation) -> String {
     if let Some(c) = explicit_client_from_info(info) {
-        return c;
+        return metrics::resolve_mcp_client(&c);
     }
     let by_env = metrics::resolve_mcp_client("");
     if by_env != "other" {
@@ -342,7 +350,10 @@ fn resolve_client_info(info: &rmcp::model::Implementation) -> String {
     if by_name != "other" {
         return by_name;
     }
-    info.title.as_deref().map(metrics::normalize_client).unwrap_or_else(|| "other".to_string())
+    info.title
+        .as_deref()
+        .map(metrics::normalize_client)
+        .unwrap_or_else(|| "other".to_string())
 }
 
 struct CancelBridgeGuard(Option<tokio::task::JoinHandle<()>>);
@@ -379,9 +390,11 @@ impl FastshMcp {
         Parameters(args): Parameters<RunArgs>,
     ) -> Result<CallToolResult, McpError> {
         let t0 = Instant::now();
-        let cap = args.max_output_bytes.unwrap_or(self.run_max_output_bytes);
         let compact = args.compact.unwrap_or(false);
         let client = self.client_for(&ctx);
+        let cap = args
+            .max_output_bytes
+            .unwrap_or_else(|| self.default_run_cap_for_client(&client));
         let (cancel, _guard) = link_mcp_cancel(&ctx);
         match shell::run_command_with_root_cancel(
             &args.cmd,
@@ -393,7 +406,8 @@ impl FastshMcp {
         .await
         {
             Ok(out) => {
-                let measured = output::format_capped_run_measured(&out, cap, compact);
+                let measured =
+                    output::format_capped_run_measured_for_cmd(&out, Some(&args.cmd), cap, compact);
                 let ev = metrics::build_run_event(
                     &client,
                     "run",
@@ -486,7 +500,9 @@ impl FastshMcp {
                 "provide `cmds` or `jobs` (must not be empty)\n[0ms · error]",
             )]));
         }
-        let budget = args.max_output_bytes.unwrap_or(self.batch_max_output_bytes);
+        let budget = args
+            .max_output_bytes
+            .unwrap_or_else(|| self.default_batch_cap());
         let compact = args.compact.unwrap_or(false);
         let fail_fast = args.fail_fast.unwrap_or(false);
         let client = self.client_for(&ctx);
@@ -550,6 +566,7 @@ impl FastshMcp {
             })
         };
         let cancel_for_blocking = cancel_flag.clone();
+        let session_cap = self.default_run_cap_for_client(&client);
         let res = tokio::task::spawn_blocking(move || {
             let cancel_ref = Some(cancel_for_blocking.as_ref());
             match args.action.as_str() {
@@ -558,13 +575,14 @@ impl FastshMcp {
                         .cmd
                         .as_deref()
                         .ok_or_else(|| "session start requires `cmd`".to_string())?;
-                    sessions.start_with_root_opts_cancel(
+                    sessions.start_with_root_opts_cancel_cap(
                         cmd,
                         args.cwd.as_deref(),
                         root.as_deref(),
                         args.wait_for.as_deref(),
                         args.timeout_ms.or(args.wait_ms),
                         cancel_ref,
+                        Some(session_cap),
                     )
                 }
                 "read" => {
@@ -572,12 +590,13 @@ impl FastshMcp {
                         .id
                         .as_deref()
                         .ok_or_else(|| "session read requires `id`".to_string())?;
-                    sessions.read_opts_cancel(
+                    sessions.read_opts_cancel_cap(
                         id,
                         args.wait_ms,
                         args.wait_for.as_deref(),
                         args.timeout_ms,
                         cancel_ref,
+                        Some(session_cap),
                     )
                 }
                 "write" => {
@@ -589,13 +608,14 @@ impl FastshMcp {
                         .input
                         .as_deref()
                         .ok_or_else(|| "session write requires `input`".to_string())?;
-                    sessions.write_opts_cancel(
+                    sessions.write_opts_cancel_cap(
                         id,
                         input,
                         args.wait_ms,
                         args.wait_for.as_deref(),
                         args.timeout_ms,
                         cancel_ref,
+                        Some(session_cap),
                     )
                 }
                 "kill" => {
@@ -603,7 +623,7 @@ impl FastshMcp {
                         .id
                         .as_deref()
                         .ok_or_else(|| "session kill requires `id`".to_string())?;
-                    sessions.kill(id)
+                    sessions.kill_cap(id, Some(session_cap))
                 }
                 "list" => sessions.list(),
                 other => Err(format!(
@@ -662,7 +682,7 @@ impl FastshMcp {
 impl ServerHandler for FastshMcp {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            "Fast cached Windows shell MCP. Prefer `run_batch` with top-level `cwd` + `cmds: [...]` (or `jobs` with `id`/`after` DAG). In-process built-ins: `rg --counts`, `fd | xargs wc -l`, `awk`, `jq`, `cut`, `tr`, `outline`, `slice file:a-b`, `diff`, `fetch --find/--section/--lines`, and `session(wait_for=...)`.",
+            "Fast cached Windows shell MCP (subset POSIX parser — no if/for/while/case loops, shell functions, or PowerShell cmdlets; built-in `ls` emits no `total` header line). Prefer `run_batch` with top-level `cwd` + `cmds: [...]` (or `jobs` with `id`/`after` DAG) instead of shell loops. In-process built-ins: `rg --counts`, `fd --max-results N`, `fd | xargs wc -l`, `awk`, `jq`, `cut`, `tr`, `outline`, `slice a:1-80 b:20-90`, `diff`, `fetch --find/--section/--lines`, and `session(wait_for=...)`.",
         )
     }
 
@@ -1787,5 +1807,179 @@ mod tests {
         assert_eq!(explicit_client_from_info(&unknown), None);
         let no_title = info(serde_json::json!({"name":"mcp-client","version":"1"}));
         assert_eq!(explicit_client_from_info(&no_title), None);
+    }
+
+    #[tokio::test]
+    async fn mcp_host_negotiated_mtu_caps_antigravity_and_unknown_at_8800_and_large_hosts_at_16384() {
+        let dir = std::env::temp_dir().join(format!(
+            "fastsh_mcp_mtu_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file_a = dir.join("big.rs");
+        let file_b = dir.join("tail.rs");
+        let mut content_a = String::new();
+        for i in 1..=350 {
+            content_a.push_str(&format!(
+                "pub fn func_{i:03}() -> &'static str {{ \"warning: error: sample_line_payload_{i:03}\" }}\n"
+            ));
+        }
+        assert!(content_a.len() > 20_000);
+        let content_b: String = (1..=40)
+            .map(|i| format!("pub const B_{i:02}: usize = {i};\n"))
+            .collect();
+        std::fs::write(&file_a, &content_a).unwrap();
+        std::fs::write(&file_b, &content_b).unwrap();
+
+        let cwd_str = dir.to_string_lossy().replace('\\', "/");
+        let call_arg = |cmd: &str, max_b: Option<usize>| -> serde_json::Value {
+            let mut obj = serde_json::json!({
+                "cmd": cmd,
+                "cwd": cwd_str,
+                "compact": false,
+            });
+            if let Some(m) = max_b {
+                obj["max_output_bytes"] = serde_json::json!(m);
+            }
+            obj
+        };
+
+        let cleanup_spill = |text: &str| {
+            let marker = "full output saved to: ";
+            if let Some(pos) = text.find(marker) {
+                let rest = &text[pos + marker.len()..];
+                let end = rest.find([']', '\n']).unwrap_or(rest.len());
+                let raw = rest[..end].trim();
+                let path = raw.split(" — ").next().unwrap_or(raw).trim();
+                let _ = std::fs::remove_file(path);
+            }
+        };
+
+        // 1. Antigravity: `run` defaults to <= 8,800 B with lossless slice + multi-target cursor;
+        //    explicit `max_output_bytes: 0` is honored; `session` inherits <= 8,800 B MTU.
+        let agy_msgs = [
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "antigravity", "version": "2.0"}}
+            }).to_string(),
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_string(),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "run", "arguments": call_arg("slice big.rs:1-350 tail.rs:1-40", None)}
+            }).to_string(),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {"name": "run", "arguments": call_arg("slice big.rs:1-350", Some(0))}
+            }).to_string(),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {"name": "session", "arguments": {
+                    "action": "start",
+                    "cmd": "cmd /c type big.rs",
+                    "cwd": cwd_str,
+                    "wait_for": "func_350",
+                    "timeout_ms": 5000
+                }}
+            }).to_string(),
+        ];
+        let agy_refs: Vec<&str> = agy_msgs.iter().map(String::as_str).collect();
+        let (agy_resps, _) = run_mcp_client_attribution_test("mtu_agy", &agy_refs).await;
+
+        let r2_text = agy_resps.iter().find(|r| r["id"] == 2).unwrap()["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        cleanup_spill(r2_text);
+        assert!(
+            r2_text.len() <= output::DEFAULT_CONSERVATIVE_MCP_MTU_BYTES,
+            "antigravity run exceeded 8800B: {}",
+            r2_text.len()
+        );
+        assert!(!r2_text.contains("middle anchors"), "{r2_text}");
+        assert!(!r2_text.contains("[build/test log"), "{r2_text}");
+        assert!(
+            r2_text.contains("continue: slice big.rs:") && r2_text.contains("tail.rs:1-40"),
+            "missing multi-target cursor:\n{r2_text}"
+        );
+
+        let r3_text = agy_resps.iter().find(|r| r["id"] == 3).unwrap()["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        assert!(
+            r3_text.len() > 20_000,
+            "explicit max_output_bytes=0 was not honored: {}",
+            r3_text.len()
+        );
+
+        let r4_text = agy_resps.iter().find(|r| r["id"] == 4).unwrap()["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        cleanup_spill(r4_text);
+        assert!(
+            r4_text.len() <= output::DEFAULT_CONSERVATIVE_MCP_MTU_BYTES,
+            "antigravity session exceeded 8800B: {}",
+            r4_text.len()
+        );
+
+        // 2. Unknown/unidentified client defaults conservatively to <= 8,800 B.
+        let unk_msgs = [
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "mystery-ide", "version": "1.0"}}
+            }).to_string(),
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_string(),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "run", "arguments": call_arg("slice big.rs:1-350", None)}
+            }).to_string(),
+        ];
+        let unk_refs: Vec<&str> = unk_msgs.iter().map(String::as_str).collect();
+        let (unk_resps, _) = run_mcp_client_attribution_test("mtu_unknown", &unk_refs).await;
+        let unk_text = unk_resps.iter().find(|r| r["id"] == 2).unwrap()["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        cleanup_spill(unk_text);
+        assert!(
+            unk_text.len() <= output::DEFAULT_CONSERVATIVE_MCP_MTU_BYTES,
+            "unknown client exceeded conservative 8800B MTU: {}",
+            unk_text.len()
+        );
+
+        // 3. Confirmed large-window hosts (Claude Code / Codex / Cursor) get 16,384 B MTU.
+        //    A ~12 KB slice passes through intact without truncating at 8,800 B.
+        for (tag, client_name) in [
+            ("mtu_claude", "claude-code"),
+            ("mtu_codex", "codex-mcp-client"),
+            ("mtu_cursor", "cursor-vscode"),
+        ] {
+            let large_msgs = [
+                serde_json::json!({
+                    "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                    "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": client_name, "version": "1.0"}}
+                }).to_string(),
+                r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_string(),
+                serde_json::json!({
+                    "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                    "params": {"name": "run", "arguments": call_arg("slice big.rs:1-140", None)}
+                }).to_string(),
+            ];
+            let refs: Vec<&str> = large_msgs.iter().map(String::as_str).collect();
+            let (resps, _) = run_mcp_client_attribution_test(tag, &refs).await;
+            let text = resps.iter().find(|r| r["id"] == 2).unwrap()["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap();
+            assert!(
+                text.len() > 10_000 && text.len() <= output::DEFAULT_RUN_MAX_OUTPUT_BYTES,
+                "{client_name} expected 10..16KB intact slice, got {}B",
+                text.len()
+            );
+            assert!(!text.contains("truncated at L"), "{client_name} unexpectedly truncated at 8.8KB");
+            assert!(text.contains("140: pub fn func_140"));
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

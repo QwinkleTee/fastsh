@@ -1317,14 +1317,28 @@ pub(super) fn run_sed_sync(
                         ctx.fallback_preference(),
                         true,
                     );
-                    if decoded.is_binary {
-                        let _ = stderr.write_line(&format!(
-                            "sed: {f}: refusing to edit binary file in-place"
-                        ));
+                    if let Err(msg) = crate::encoding::verify_lossless_source_roundtrip(
+                        &raw_bytes,
+                        &decoded,
+                        src_enc,
+                    ) {
+                        let _ = stderr.write_line(&format!("sed: {f}: {msg}"));
                         code = 2;
                         continue;
                     }
-                    ctx.record_lossy_replacements(decoded.invalid_sequences);
+                    let raw = decoded.text;
+                    let eol = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+                    let trailing_nl = raw.is_empty() || raw.ends_with('\n');
+                    let lines: Vec<String> = raw.lines().map(|l| l.to_string()).collect();
+                    let updated = apply_lines(lines, eol, trailing_nl);
+                    let encoded = match crate::encoding::encode_text_for_source(&updated, src_enc) {
+                        Ok(b) => b,
+                        Err(msg) => {
+                            let _ = stderr.write_line(&format!("sed: {f}: {msg}"));
+                            code = 2;
+                            continue;
+                        }
+                    };
                     if !backup_ext.is_empty() {
                         let mut bak_os = clean.as_os_str().to_os_string();
                         bak_os.push(&backup_ext);
@@ -1350,19 +1364,6 @@ pub(super) fn run_sed_sync(
                             continue;
                         }
                     }
-                    let raw = decoded.text;
-                    let eol = if raw.contains("\r\n") { "\r\n" } else { "\n" };
-                    let trailing_nl = raw.is_empty() || raw.ends_with('\n');
-                    let lines: Vec<String> = raw.lines().map(|l| l.to_string()).collect();
-                    let updated = apply_lines(lines, eol, trailing_nl);
-                    let encoded = match crate::encoding::encode_text_for_source(&updated, src_enc) {
-                        Ok(b) => b,
-                        Err(msg) => {
-                            let _ = stderr.write_line(&format!("sed: {f}: {msg}"));
-                            code = 2;
-                            continue;
-                        }
-                    };
                     if let Err(e) =
                         write_atomic_safe(&clean, &encoded, ctx.root.as_deref(), true)
                     {

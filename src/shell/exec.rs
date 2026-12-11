@@ -49,13 +49,14 @@ use super::fs_ops::{
 };
 use super::preprocess::{
     collect_ast_commands, decode_param_payload, eval_arith_expr, find_arith_close,
-    find_cmd_subst_close, find_param_close, is_param_subst_list, literal_simple_command,
-    literal_word_text, param_glob_strip, parse_param_spec, preprocess_arithmetic,
-    preprocess_command, preprocess_param_expansions, rewrite_dynamic_commands, rewrite_shell_words,
-    rewrite_shell_words_into, unescape_backtick_body, uppercase_var_names,
-    validate_shell_complexity, AstWalkInfo, FetchPipeSpec, ParamOp, RewriteEntry, RewriteTable,
-    ARITH_EXEC_INTERNAL, DYN_EXEC_INTERNAL, MAX_SHELL_NEST_DEPTH, PARAM_EXEC_INTERNAL,
-    WORD_EXEC_INTERNAL, WORD_SETVAR_INTERNAL,
+    find_cmd_subst_close, find_param_close, is_arith_subst_list, is_param_subst_list,
+    literal_simple_command, literal_word_text, param_glob_strip, parse_param_spec,
+    preprocess_arithmetic, preprocess_command, preprocess_multiple_redirects,
+    preprocess_param_expansions, rewrite_dynamic_commands, rewrite_shell_words_into,
+    unescape_backtick_body, uppercase_var_names, validate_shell_complexity, AstWalkInfo,
+    FetchPipeSpec, MultiRedirOp, MultiRedirSpec, ParamOp, RewriteEntry, RewriteTable,
+    ARITH_EXEC_INTERNAL, DYN_EXEC_INTERNAL, MAX_SHELL_NEST_DEPTH, MULTI_REDIR_INTERNAL,
+    PARAM_EXEC_INTERNAL, WORD_EXEC_INTERNAL, WORD_SETVAR_INTERNAL,
 };
 use super::search::{
     run_fd_sync, run_find_sync, run_search_sync, FdCommand, FindCommand, SearchCommand,
@@ -1032,7 +1033,14 @@ static BUILTIN_REGISTRY: &[BuiltinSpec] = &[
     BuiltinSpec::full("true", None, d_true, DirectTier::Instant, true, true),
     BuiltinSpec::full("false", None, d_false, DirectTier::Instant, true, true),
     BuiltinSpec::full(":", None, d_true, DirectTier::Instant, true, true),
-    BuiltinSpec::full("pwd", None, d_pwd, DirectTier::Instant, true, true),
+    BuiltinSpec::full(
+        "pwd",
+        Some(|c, _, _| Some(Rc::new(PwdCommand { ctx: c.clone() }))),
+        d_pwd,
+        DirectTier::Instant,
+        true,
+        true,
+    ),
     BuiltinSpec::deno_only("exit", None, false, true),
     BuiltinSpec::deno_only("set", None, false, true),
     BuiltinSpec::deno_only("shopt", None, false, true),
@@ -1243,7 +1251,7 @@ fn resolve_safe_external_fallback(
 }
 
 impl ShellCommand for OptOutBuiltinCommand {
-    fn execute(&self, mut context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
         self.ctx.record_fallback_from_env(context.state.env_vars());
         if is_builtin_opted_out_state(self.spec, &context.state) {
             ExternalWinCommand {
@@ -1263,16 +1271,28 @@ impl ShellCommand for OptOutBuiltinCommand {
                 )
                 .is_some()
                 {
-                    let _ = context.stderr.write_line(&format!(
+                    let fallback_msg = format!(
                         "[fastsh: {reason} — falling back to external '{}']",
                         self.spec.name
-                    ));
-                    return ExternalWinCommand {
-                        command_name: self.spec.name.to_string(),
-                        ctx: self.ctx.clone(),
-                        deadline: self.deadline,
+                    );
+                    let mut fallback_stderr = context.stderr.clone();
+                    let command_name = self.spec.name.to_string();
+                    let ctx = self.ctx.clone();
+                    let deadline = self.deadline;
+                    return async move {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let _ = fallback_stderr.write_line(&fallback_msg);
+                        })
+                        .await;
+                        ExternalWinCommand {
+                            command_name,
+                            ctx,
+                            deadline,
+                        }
+                        .execute(context)
+                        .await
                     }
-                    .execute(context);
+                    .boxed_local();
                 }
             }
             self.builtin.execute(context)
@@ -1285,7 +1305,7 @@ struct ArithCommand {
 }
 
 impl ShellCommand for ArithCommand {
-    fn execute(&self, mut context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
         self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
         let expr = arg_strings(&context.args).join(" ");
         let res = eval_arith_expr(&expr, &|name| {
@@ -1294,17 +1314,20 @@ impl ShellCommand for ArithCommand {
                 .get_var(OsStr::new(name))
                 .map(|v| v.to_string_lossy().into_owned())
         });
-        match res {
-            Ok(val) => {
-                let _ = context.stdout.write_line(&val.to_string());
-                Box::pin(futures::future::ready(ExecuteResult::from_exit_code(0)))
-            }
+        let (code, out, err) = match res {
+            Ok(val) => (0, format!("{val}\n").into_bytes(), Vec::new()),
             Err(msg) => {
                 self.ctx.stats.arith_failed.store(true, Ordering::Relaxed);
-                let _ = context.stderr.write_line(&format!("arithmetic error: {msg}"));
-                Box::pin(futures::future::ready(ExecuteResult::from_exit_code(1)))
+                (1, Vec::new(), format!("arithmetic error: {msg}\n").into_bytes())
             }
+        };
+        let stdout = context.stdout;
+        let stderr = context.stderr;
+        async move {
+            write_pipes_async(stdout, stderr, out, err).await;
+            ExecuteResult::from_exit_code(code)
         }
+        .boxed_local()
     }
 }
 
@@ -1546,6 +1569,21 @@ fn expand_unquoted_glob(
     }
 }
 
+tokio::task_local! {
+    // Exit status of the last user command substitution evaluated inside a
+    // `with_sub_status` scope (bare assignments like `x=$(false)`).
+    static LAST_SUB_STATUS: std::cell::Cell<Option<i32>>;
+}
+
+async fn with_sub_status<F: std::future::Future>(fut: F) -> (F::Output, Option<i32>) {
+    LAST_SUB_STATUS
+        .scope(std::cell::Cell::new(None), async move {
+            let out = fut.await;
+            (out, LAST_SUB_STATUS.with(|s| s.get()))
+        })
+        .await
+}
+
 fn execute_sub_raw<'a>(
     sub: SequentialList,
     state: &'a ShellState,
@@ -1555,6 +1593,7 @@ fn execute_sub_raw<'a>(
 ) -> LocalBoxFuture<'a, Result<OsString, String>> {
     Box::pin(async move {
         let mut list = sub;
+        let is_arith = is_arith_subst_list(&list);
         uppercase_var_names(&mut list);
         rewrite_shell_words_into(&mut list, table);
         rewrite_dynamic_commands(&mut list);
@@ -1564,7 +1603,13 @@ fn execute_sub_raw<'a>(
             let _ = stdout_r.pipe_to(&mut buf);
             buf
         });
-        let _ = execute_with_pipes(list, state.with_child_signal(), stdin, stdout_w, stderr).await;
+        let code =
+            execute_with_pipes(list, state.with_child_signal(), stdin, stdout_w, stderr).await;
+        // Arithmetic expansion `$((...))` is lowered to `$(__fastsh_arith ...)`, so a
+        // succeeding arithmetic expansion must not clobber an earlier `$(...)` exit status.
+        if !is_arith || code != 0 {
+            let _ = LAST_SUB_STATUS.try_with(|s| s.set(Some(code)));
+        }
         let data = trim_trailing_cmd_newlines(out_handle.await.unwrap_or_default());
         Ok(bytes_to_os_string(data))
     })
@@ -1588,7 +1633,8 @@ fn eval_param_sub_snippet<'a>(
         }
         validate_shell_complexity(&snippet)?;
         let p1 = preprocess_command(&snippet);
-        let p2 = preprocess_param_expansions(&p1)?;
+        let p_mr = preprocess_multiple_redirects(&p1, table)?;
+        let p2 = preprocess_param_expansions(&p_mr)?;
         let p3 = preprocess_arithmetic(&p2)?;
         let dummy = format!("__w \"{p3}\"");
         validate_shell_complexity(&dummy)?;
@@ -2219,25 +2265,114 @@ fn eval_word_parts_bash<'a>(
     })
 }
 
+// LIFO drop order guarantees redirect `File` handles close BEFORE
+// `RedirectCacheGuard` invalidates `WorkspaceCache` on every exit path.
+struct RedirectCacheGuard(Vec<PathBuf>);
+
+impl Drop for RedirectCacheGuard {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            workspace_cache::global().invalidate_file_mutation(path, true);
+        }
+    }
+}
+
+async fn async_err_continue(
+    stdout: ShellPipeWriter,
+    stderr: ShellPipeWriter,
+    msg: impl Into<String>,
+    code: i32,
+    changes: Vec<EnvChange>,
+) -> ExecuteResult {
+    let mut bytes = msg.into().into_bytes();
+    if !bytes.ends_with(b"\n") {
+        bytes.push(b'\n');
+    }
+    write_pipes_async(stdout, stderr, Vec::new(), bytes).await;
+    ExecuteResult::Continue(code, changes, Vec::new())
+}
+
+async fn open_input_redirect_async(
+    cwd: PathBuf,
+    raw_path: String,
+    root: Option<PathBuf>,
+) -> Result<ShellPipeReader, String> {
+    tokio::task::spawn_blocking(move || {
+        let resolved = resolve_arg_path(&cwd, &raw_path);
+        if let Some(ref r) = root {
+            check_path_within_root_access(r, &resolved, PathAccess::Read)?;
+        }
+        File::open(&resolved).map(ShellPipeReader::from_std).map_err(|err| {
+            format!("error opening file for redirect ({}). {err:#}", resolved.display())
+        })
+    })
+    .await
+    .map_err(|e| format!("redirect open task failed: {e}"))?
+}
+
+async fn open_output_redirect_async(
+    cwd: PathBuf,
+    raw_path: String,
+    is_append: bool,
+    root: Option<PathBuf>,
+) -> Result<(ShellPipeWriter, Option<PathBuf>), String> {
+    if raw_path == "/dev/null" || raw_path.eq_ignore_ascii_case("NUL") {
+        return Ok((ShellPipeWriter::null(), None));
+    }
+    tokio::task::spawn_blocking(move || {
+        let norm = normalize_windows_path(&raw_path);
+        let resolved = if norm.is_absolute() {
+            norm
+        } else {
+            resolve_arg_path(&cwd, &raw_path)
+        };
+        if let Some(ref r) = root {
+            check_path_within_root_access(r, &resolved, PathAccess::Write)?;
+        }
+        workspace_cache::global().invalidate_file_mutation(&resolved, true);
+        let f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .append(is_append)
+            .truncate(!is_append)
+            .open(&resolved)
+            .map_err(|err| {
+                format!("error opening file for redirect ({}). {err:#}", resolved.display())
+            })?;
+        Ok((ShellPipeWriter::from_std(f), Some(resolved)))
+    })
+    .await
+    .map_err(|e| format!("redirect open task failed: {e}"))?
+}
+
 struct ParamCommand {
     ctx: ExecCtx,
     table: RewriteTable,
 }
 
 impl ShellCommand for ParamCommand {
-    fn execute(&self, mut context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
         self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
         let Some(hex) = context.args.first().and_then(|a| a.to_str()).map(str::to_string) else {
-            let _ = context.stderr.write_line("parameter expansion missing body");
-            return Box::pin(futures::future::ready(ExecuteResult::from_exit_code(1)));
+            return async move {
+                async_err_continue(
+                    context.stdout,
+                    context.stderr,
+                    "parameter expansion missing body",
+                    1,
+                    Vec::new(),
+                )
+                .await
+            }
+            .boxed_local();
         };
         let table = self.table.clone();
         Box::pin(async move {
             let (outer_dq, body) = match decode_param_payload(&hex) {
                 Ok(b) => b,
                 Err(e) => {
-                    let _ = context.stderr.write_line(&e);
-                    return ExecuteResult::from_exit_code(1);
+                    return async_err_continue(context.stdout, context.stderr, e, 1, Vec::new())
+                        .await;
                 }
             };
             let mut eval_state = context.state.clone();
@@ -2255,12 +2390,12 @@ impl ShellCommand for ParamCommand {
             .await
             {
                 Ok(val) => {
-                    let _ = context.stdout.write_all(val.to_string_lossy().as_bytes());
+                    let bytes = val.to_string_lossy().into_owned().into_bytes();
+                    write_pipes_async(context.stdout, context.stderr, bytes, Vec::new()).await;
                     ExecuteResult::Continue(0, changes, Vec::new())
                 }
                 Err(msg) => {
-                    let _ = context.stderr.write_line(&msg);
-                    ExecuteResult::Continue(1, changes, Vec::new())
+                    async_err_continue(context.stdout, context.stderr, msg, 1, changes).await
                 }
             }
         })
@@ -2273,7 +2408,7 @@ struct SetVarCommand {
 }
 
 impl ShellCommand for SetVarCommand {
-    fn execute(&self, mut context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
         self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
         let entry = context
             .args
@@ -2282,14 +2417,23 @@ impl ShellCommand for SetVarCommand {
             .and_then(|s| s.parse::<usize>().ok())
             .and_then(|idx| self.table.get(idx));
         let Some(RewriteEntry::SetVar(env_var)) = entry else {
-            let _ = context.stderr.write_line("internal setvar entry missing");
-            return Box::pin(futures::future::ready(ExecuteResult::from_exit_code(127)));
+            return async move {
+                async_err_continue(
+                    context.stdout,
+                    context.stderr,
+                    "internal setvar entry missing",
+                    127,
+                    Vec::new(),
+                )
+                .await
+            }
+            .boxed_local();
         };
         let table = self.table.clone();
         Box::pin(async move {
             let mut eval_state = context.state.clone();
             let mut changes = Vec::new();
-            let vals = match eval_word_parts_bash(
+            let (evaluated, sub_status) = with_sub_status(eval_word_parts_bash(
                 env_var.value.into_parts(),
                 true,
                 true,
@@ -2299,19 +2443,242 @@ impl ShellCommand for SetVarCommand {
                 context.stderr.clone(),
                 &table,
                 0,
-            )
-            .await
-            {
+            ))
+            .await;
+            let vals = match evaluated {
                 Ok(v) => v,
                 Err(msg) => {
-                    let _ = context.stderr.write_line(&msg);
-                    return ExecuteResult::Continue(1, changes, Vec::new());
+                    return async_err_continue(context.stdout, context.stderr, msg, 1, changes)
+                        .await;
                 }
             };
             let val = vals.into_iter().next().unwrap_or_default();
             changes.push(EnvChange::SetShellVar(canon_var_name(&env_var.name), val));
-            ExecuteResult::Continue(0, changes, Vec::new())
+            ExecuteResult::Continue(sub_status.unwrap_or(0), changes, Vec::new())
         })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_redirect_specs_async(
+    specs: Vec<MultiRedirSpec>,
+    eval_state: &mut ShellState,
+    changes: &mut Vec<EnvChange>,
+    orig_stdin: &ShellPipeReader,
+    orig_stderr: &ShellPipeWriter,
+    run_stdin: &mut ShellPipeReader,
+    run_stdout: &mut ShellPipeWriter,
+    run_stderr: &mut ShellPipeWriter,
+    redirect_guard: &mut RedirectCacheGuard,
+    ctx: &ExecCtx,
+    table: &RewriteTable,
+) -> Result<(), String> {
+    for spec in specs {
+        match spec.op {
+            MultiRedirOp::Dup { from, to } => {
+                if from == 2 && to == 1 {
+                    *run_stderr = run_stdout.clone();
+                } else if from == 1 && to == 2 {
+                    *run_stdout = run_stderr.clone();
+                } else if from != to {
+                    return Err(
+                        "only duplicating between stdout (1) and stderr (2) is supported"
+                            .to_string(),
+                    );
+                }
+            }
+            MultiRedirOp::Input | MultiRedirOp::Output { .. } => {
+                let word = spec
+                    .target
+                    .ok_or_else(|| "redirect path was empty".to_string())?;
+                let targets = eval_word_parts_bash(
+                    word.into_parts(),
+                    false,
+                    false,
+                    eval_state,
+                    changes,
+                    orig_stdin.clone(),
+                    orig_stderr.clone(),
+                    table,
+                    0,
+                )
+                .await?;
+                if targets.len() != 1 {
+                    return Err(format!(
+                        "redirect path must be 1 argument, but found {}",
+                        targets.len()
+                    ));
+                }
+                let raw_path = targets[0].to_string_lossy().into_owned();
+                if raw_path.is_empty() {
+                    return Err("redirect path was empty".to_string());
+                }
+                match spec.op {
+                    MultiRedirOp::Input => {
+                        *run_stdin = open_input_redirect_async(
+                            eval_state.cwd().clone(),
+                            raw_path,
+                            ctx.root.clone(),
+                        )
+                        .await?;
+                    }
+                    MultiRedirOp::Output { fd, append } => {
+                        let (pipe_w, path_opt) = open_output_redirect_async(
+                            eval_state.cwd().clone(),
+                            raw_path,
+                            append,
+                            ctx.root.clone(),
+                        )
+                        .await?;
+                        if let Some(p) = path_opt {
+                            redirect_guard.0.push(p);
+                        }
+                        match fd {
+                            1 => *run_stdout = pipe_w,
+                            2 => *run_stderr = pipe_w,
+                            12 => {
+                                *run_stdout = pipe_w.clone();
+                                *run_stderr = pipe_w;
+                            }
+                            _ => {
+                                return Err(
+                                    "only redirecting to stdout (1) and stderr (2) is supported"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                    }
+                    MultiRedirOp::Dup { .. } => unreachable!(),
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn single_redirect_to_spec(redir: parser::Redirect) -> Result<Option<MultiRedirSpec>, String> {
+    match redir.io_file {
+        IoFile::Word(w) => match redir.op {
+            RedirectOp::Input(RedirectOpInput::Redirect) => {
+                if redir.maybe_fd.is_some() {
+                    return Err(
+                        "input redirects with file descriptors are not supported".to_string()
+                    );
+                }
+                Ok(Some(MultiRedirSpec {
+                    op: MultiRedirOp::Input,
+                    target: Some(w),
+                }))
+            }
+            RedirectOp::Output(op) => {
+                let fd = match redir.maybe_fd {
+                    Some(RedirectFd::Fd(1)) | None => 1,
+                    Some(RedirectFd::Fd(2)) => 2,
+                    Some(RedirectFd::StdoutStderr) => 12,
+                    Some(RedirectFd::Fd(_)) => {
+                        return Err(
+                            "only redirecting to stdout (1) and stderr (2) is supported"
+                                .to_string(),
+                        );
+                    }
+                };
+                Ok(Some(MultiRedirSpec {
+                    op: MultiRedirOp::Output {
+                        fd,
+                        append: op == RedirectOpOutput::Append,
+                    },
+                    target: Some(w),
+                }))
+            }
+        },
+        IoFile::Fd(fd) => {
+            if let RedirectOp::Output(_) = redir.op {
+                if fd == 1 && redir.maybe_fd == Some(RedirectFd::Fd(2)) {
+                    return Ok(Some(MultiRedirSpec {
+                        op: MultiRedirOp::Dup { from: 2, to: 1 },
+                        target: None,
+                    }));
+                } else if fd == 2 && matches!(redir.maybe_fd, Some(RedirectFd::Fd(1)) | None) {
+                    return Ok(Some(MultiRedirSpec {
+                        op: MultiRedirOp::Dup { from: 1, to: 2 },
+                        target: None,
+                    }));
+                }
+            }
+            Ok(None)
+        }
+    }
+}
+
+async fn dispatch_evaluated_command(
+    mut sub_ctx: ShellCommandContext,
+    ctx: ExecCtx,
+    deadline: Option<Instant>,
+    mut changes: Vec<EnvChange>,
+    allow_multiredir: bool,
+) -> ExecuteResult {
+    if sub_ctx.args.is_empty() {
+        return ExecuteResult::Continue(0, changes, Vec::new());
+    }
+    let cmd_os = sub_ctx.args.remove(0);
+    let cmd_str = cmd_os.to_string_lossy().into_owned();
+    if cmd_str.is_empty() {
+        return async_err_continue(
+            sub_ctx.stdout,
+            sub_ctx.stderr,
+            "command name was empty",
+            1,
+            changes,
+        )
+        .await;
+    }
+    if matches!(
+        cmd_str.as_str(),
+        DYN_EXEC_INTERNAL
+            | WORD_EXEC_INTERNAL
+            | WORD_SETVAR_INTERNAL
+            | PARAM_EXEC_INTERNAL
+            | FG_DONE_INTERNAL
+    ) || (cmd_str == MULTI_REDIR_INTERNAL && !allow_multiredir)
+    {
+        return async_err_continue(
+            sub_ctx.stdout,
+            sub_ctx.stderr,
+            format!("{cmd_str}: command not found"),
+            127,
+            changes,
+        )
+        .await;
+    }
+    let resolved_cmd = sub_ctx.state.resolve_custom_command(&cmd_os).or_else(|| {
+        let lower = cmd_str.to_ascii_lowercase();
+        if is_builtin_name(&lower) {
+            sub_ctx.state.resolve_custom_command(OsStr::new(&lower))
+        } else {
+            None
+        }
+    });
+    let res = if let Some(cmd_impl) = resolved_cmd {
+        cmd_impl.execute(sub_ctx).await
+    } else {
+        ExternalWinCommand {
+            command_name: cmd_str,
+            ctx,
+            deadline,
+        }
+        .execute(sub_ctx)
+        .await
+    };
+    if changes.is_empty() {
+        res
+    } else {
+        match res {
+            ExecuteResult::Exit(code, handles) => ExecuteResult::Exit(code, handles),
+            ExecuteResult::Continue(code, sub_changes, handles) => {
+                changes.extend(sub_changes);
+                ExecuteResult::Continue(code, changes, handles)
+            }
+        }
     }
 }
 
@@ -2322,7 +2689,7 @@ struct WordExecCommand {
 }
 
 impl ShellCommand for WordExecCommand {
-    fn execute(&self, mut context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
         let entry = context
             .args
             .first()
@@ -2330,16 +2697,30 @@ impl ShellCommand for WordExecCommand {
             .and_then(|s| s.parse::<usize>().ok())
             .and_then(|idx| self.table.get(idx));
         let Some(RewriteEntry::ExecCmd { command, redirect }) = entry else {
-            let _ = context.stderr.write_line("internal word_exec entry missing");
-            return Box::pin(futures::future::ready(ExecuteResult::from_exit_code(127)));
+            return async move {
+                async_err_continue(
+                    context.stdout,
+                    context.stderr,
+                    "internal word_exec entry missing",
+                    127,
+                    Vec::new(),
+                )
+                .await
+            }
+            .boxed_local();
         };
+        let allow_multiredir = command
+            .args
+            .first()
+            .and_then(literal_word_text)
+            .as_deref()
+            == Some(MULTI_REDIR_INTERNAL);
         let ctx = self.ctx.clone();
         let deadline = self.deadline;
         let table = self.table.clone();
         Box::pin(async move {
             let mut eval_state = context.state.clone();
             let mut changes = Vec::new();
-
             let mut evaluated_args = Vec::new();
             for w in command.args {
                 match eval_word_parts_bash(
@@ -2357,160 +2738,43 @@ impl ShellCommand for WordExecCommand {
                 {
                     Ok(items) => evaluated_args.extend(items),
                     Err(msg) => {
-                        let _ = context.stderr.write_line(&msg);
-                        return ExecuteResult::Continue(1, changes, Vec::new());
+                        return async_err_continue(context.stdout, context.stderr, msg, 1, changes)
+                            .await;
                     }
                 }
             }
 
-            // LIFO drop order guarantees `run_stdout`/`run_stderr` file handles close
-            // BEFORE `redirect_guard` invalidates WorkspaceCache on every exit path.
-            struct RedirectCacheGuard(Vec<PathBuf>);
-            impl Drop for RedirectCacheGuard {
-                fn drop(&mut self) {
-                    for path in &self.0 {
-                        workspace_cache::global().invalidate_file_mutation(path, true);
-                    }
-                }
-            }
             let mut redirect_guard = RedirectCacheGuard(Vec::new());
             let mut run_stdin = context.stdin.clone();
             let mut run_stdout = context.stdout.clone();
             let mut run_stderr = context.stderr.clone();
 
             if let Some(redir) = redirect {
-                match &redir.io_file {
-                    IoFile::Word(w) => {
-                        let targets = match eval_word_parts_bash(
-                            w.clone().into_parts(),
-                            false,
-                            false,
-                            &mut eval_state,
-                            &mut changes,
-                            context.stdin.clone(),
-                            context.stderr.clone(),
-                            &table,
-                            0,
-                        )
-                        .await
-                        {
-                            Ok(v) => v,
-                            Err(msg) => {
-                                let _ = context.stderr.write_line(&msg);
-                                return ExecuteResult::Continue(1, changes, Vec::new());
-                            }
-                        };
-                        if targets.len() != 1 {
-                            let _ = context.stderr.write_line(&format!(
-                                "redirect path must be 1 argument, but found {}",
-                                targets.len()
-                            ));
-                            return ExecuteResult::Continue(1, changes, Vec::new());
-                        }
-                        let raw_path = targets[0].to_string_lossy().into_owned();
-                        if raw_path.is_empty() {
-                            let _ = context.stderr.write_line("redirect path was empty");
-                            return ExecuteResult::Continue(1, changes, Vec::new());
-                        }
-                        match &redir.op {
-                            RedirectOp::Input(RedirectOpInput::Redirect) => {
-                                if redir.maybe_fd.is_some() {
-                                    let _ = context
-                                        .stderr
-                                        .write_line("input redirects with file descriptors are not supported");
-                                    return ExecuteResult::Continue(1, changes, Vec::new());
-                                }
-                                let resolved = resolve_arg_path(eval_state.cwd(), &raw_path);
-                                if let Some(ref root) = ctx.root {
-                                    if let Err(msg) = check_path_within_root_access(
-                                        root,
-                                        &resolved,
-                                        PathAccess::Read,
-                                    ) {
-                                        let _ = context.stderr.write_line(&msg);
-                                        return ExecuteResult::Continue(1, changes, Vec::new());
-                                    }
-                                }
-                                match File::open(&resolved) {
-                                    Ok(f) => run_stdin = ShellPipeReader::from_std(f),
-                                    Err(err) => {
-                                        let _ = context.stderr.write_line(&format!(
-                                            "error opening file for redirect ({}). {err:#}",
-                                            resolved.display()
-                                        ));
-                                        return ExecuteResult::Continue(1, changes, Vec::new());
-                                    }
-                                }
-                            }
-                            RedirectOp::Output(op) => {
-                                let pipe_w = if raw_path == "/dev/null"
-                                    || raw_path.eq_ignore_ascii_case("NUL")
-                                {
-                                    ShellPipeWriter::null()
-                                } else {
-                                    let norm = normalize_windows_path(&raw_path);
-                                    let resolved = if norm.is_absolute() {
-                                        norm
-                                    } else {
-                                        resolve_arg_path(eval_state.cwd(), &raw_path)
-                                    };
-                                    if let Some(ref root) = ctx.root {
-                                        if let Err(msg) = check_path_within_root_access(
-                                            root,
-                                            &resolved,
-                                            PathAccess::Write,
-                                        ) {
-                                            let _ = context.stderr.write_line(&msg);
-                                            return ExecuteResult::Continue(1, changes, Vec::new());
-                                        }
-                                    }
-                                    workspace_cache::global().invalidate_file_mutation(&resolved, true);
-                                    redirect_guard.0.push(resolved.clone());
-                                    let is_append = *op == RedirectOpOutput::Append;
-                                    match std::fs::OpenOptions::new()
-                                        .write(true)
-                                        .create(true)
-                                        .append(is_append)
-                                        .truncate(!is_append)
-                                        .open(&resolved)
-                                    {
-                                        Ok(f) => ShellPipeWriter::from_std(f),
-                                        Err(err) => {
-                                            let _ = context.stderr.write_line(&format!(
-                                                "error opening file for redirect ({}). {err:#}",
-                                                resolved.display()
-                                            ));
-                                            return ExecuteResult::Continue(1, changes, Vec::new());
-                                        }
-                                    }
-                                };
-                                match redir.maybe_fd {
-                                    Some(RedirectFd::Fd(2)) => run_stderr = pipe_w,
-                                    Some(RedirectFd::Fd(1)) | None => run_stdout = pipe_w,
-                                    Some(RedirectFd::StdoutStderr) => {
-                                        run_stdout = pipe_w.clone();
-                                        run_stderr = pipe_w;
-                                    }
-                                    Some(RedirectFd::Fd(_)) => {
-                                        let _ = context.stderr.write_line(
-                                            "only redirecting to stdout (1) and stderr (2) is supported",
-                                        );
-                                        return ExecuteResult::Continue(1, changes, Vec::new());
-                                    }
-                                }
-                            }
-                        }
+                let spec_opt = match single_redirect_to_spec(redir) {
+                    Ok(s) => s,
+                    Err(msg) => {
+                        return async_err_continue(context.stdout, context.stderr, msg, 1, changes)
+                            .await;
                     }
-                    IoFile::Fd(fd) => {
-                        if let RedirectOp::Output(_) = &redir.op {
-                            if *fd == 1 && redir.maybe_fd == Some(RedirectFd::Fd(2)) {
-                                run_stderr = run_stdout.clone();
-                            } else if *fd == 2
-                                && matches!(redir.maybe_fd, Some(RedirectFd::Fd(1)) | None)
-                            {
-                                run_stdout = run_stderr.clone();
-                            }
-                        }
+                };
+                if let Some(spec) = spec_opt {
+                    if let Err(msg) = apply_redirect_specs_async(
+                        vec![spec],
+                        &mut eval_state,
+                        &mut changes,
+                        &context.stdin,
+                        &context.stderr,
+                        &mut run_stdin,
+                        &mut run_stdout,
+                        &mut run_stderr,
+                        &mut redirect_guard,
+                        &ctx,
+                        &table,
+                    )
+                    .await
+                    {
+                        return async_err_continue(context.stdout, context.stderr, msg, 1, changes)
+                            .await;
                     }
                 }
             }
@@ -2535,84 +2799,103 @@ impl ShellCommand for WordExecCommand {
                         cmd_state.apply_env_var(OsStr::new(&ev.name), OsStr::new(&v));
                     }
                     Err(msg) => {
-                        let _ = context.stderr.write_line(&msg);
-                        return ExecuteResult::Continue(1, changes, Vec::new());
+                        return async_err_continue(context.stdout, context.stderr, msg, 1, changes)
+                            .await;
                     }
                 }
             }
 
-            if evaluated_args.is_empty() {
-                return ExecuteResult::Continue(0, changes, Vec::new());
-            }
-
-            let cmd_os = evaluated_args[0].clone();
-            let cmd_str = cmd_os.to_string_lossy().into_owned();
-            if cmd_str.is_empty() {
-                let _ = run_stderr.write_line("command name was empty");
-                return ExecuteResult::Continue(1, changes, Vec::new());
-            }
-            if matches!(
-                cmd_str.as_str(),
-                DYN_EXEC_INTERNAL
-                    | WORD_EXEC_INTERNAL
-                    | WORD_SETVAR_INTERNAL
-                    | PARAM_EXEC_INTERNAL
-                    | FG_DONE_INTERNAL
-            ) {
-                let _ = run_stderr.write_line(&format!("{cmd_str}: command not found"));
-                return ExecuteResult::Continue(127, changes, Vec::new());
-            }
-
-            let resolved_cmd = cmd_state.resolve_custom_command(&cmd_os).or_else(|| {
-                let lower = cmd_str.to_ascii_lowercase();
-                if is_builtin_name(&lower) {
-                    cmd_state.resolve_custom_command(OsStr::new(&lower))
-                } else {
-                    None
-                }
-            });
-
-            let res = if let Some(cmd_impl) = resolved_cmd {
-                evaluated_args.remove(0);
-                let sub_ctx = ShellCommandContext {
+            dispatch_evaluated_command(
+                ShellCommandContext {
                     args: evaluated_args,
                     state: cmd_state,
                     stdin: run_stdin,
                     stdout: run_stdout,
                     stderr: run_stderr,
                     execute_command_args: context.execute_command_args,
-                };
-                cmd_impl.execute(sub_ctx).await
-            } else {
-                evaluated_args.remove(0);
-                let sub_ctx = ShellCommandContext {
-                    args: evaluated_args,
-                    state: cmd_state,
-                    stdin: run_stdin,
-                    stdout: run_stdout,
-                    stderr: run_stderr,
-                    execute_command_args: context.execute_command_args,
-                };
-                ExternalWinCommand {
-                    command_name: cmd_str,
-                    ctx,
-                    deadline,
-                }
-                .execute(sub_ctx)
+                },
+                ctx,
+                deadline,
+                changes,
+                allow_multiredir,
+            )
+            .await
+        })
+    }
+}
+
+struct MultiRedirExecCommand {
+    ctx: ExecCtx,
+    deadline: Option<Instant>,
+    table: RewriteTable,
+}
+
+impl ShellCommand for MultiRedirExecCommand {
+    fn execute(&self, mut context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        let entry = context
+            .args
+            .first()
+            .and_then(|a| a.to_str())
+            .and_then(|s| s.parse::<usize>().ok())
+            .and_then(|idx| self.table.get(idx));
+        let Some(RewriteEntry::MultiRedir(specs)) = entry else {
+            return async move {
+                async_err_continue(
+                    context.stdout,
+                    context.stderr,
+                    "internal multiredir entry missing",
+                    127,
+                    Vec::new(),
+                )
                 .await
-            };
-
-            if changes.is_empty() {
-                res
-            } else {
-                match res {
-                    ExecuteResult::Exit(code, handles) => ExecuteResult::Exit(code, handles),
-                    ExecuteResult::Continue(code, sub_changes, handles) => {
-                        changes.extend(sub_changes);
-                        ExecuteResult::Continue(code, changes, handles)
-                    }
-                }
             }
+            .boxed_local();
+        };
+        context.args.remove(0);
+        let ctx = self.ctx.clone();
+        let deadline = self.deadline;
+        let table = self.table.clone();
+        Box::pin(async move {
+            let mut eval_state = context.state.clone();
+            let mut changes = Vec::new();
+            let mut redirect_guard = RedirectCacheGuard(Vec::new());
+            let mut run_stdin = context.stdin.clone();
+            let mut run_stdout = context.stdout.clone();
+            let mut run_stderr = context.stderr.clone();
+
+            if let Err(msg) = apply_redirect_specs_async(
+                specs,
+                &mut eval_state,
+                &mut changes,
+                &context.stdin,
+                &context.stderr,
+                &mut run_stdin,
+                &mut run_stdout,
+                &mut run_stderr,
+                &mut redirect_guard,
+                &ctx,
+                &table,
+            )
+            .await
+            {
+                return async_err_continue(context.stdout, context.stderr, msg, 1, changes).await;
+            }
+
+            dispatch_evaluated_command(
+                ShellCommandContext {
+                    args: context.args,
+                    state: eval_state,
+                    stdin: run_stdin,
+                    stdout: run_stdout,
+                    stderr: run_stderr,
+                    execute_command_args: context.execute_command_args,
+                },
+                ctx,
+                deadline,
+                changes,
+                false,
+            )
+            .await
         })
     }
 }
@@ -2683,6 +2966,14 @@ fn build_custom_commands(
                 table: table.clone(),
             }),
         );
+        map.insert(
+            MULTI_REDIR_INTERNAL.to_string(),
+            Rc::new(MultiRedirExecCommand {
+                ctx: ctx.clone(),
+                deadline,
+                table: table.clone(),
+            }),
+        );
     }
     for alias in &info.builtin_aliases {
         let lower = alias.to_ascii_lowercase();
@@ -2690,6 +2981,11 @@ fn build_custom_commands(
             map.insert(alias.clone(), target);
         }
     }
+    #[cfg(test)]
+    map.insert(
+        TEST_BLOCK_LOCALSET_INTERNAL.to_string(),
+        Rc::new(TestBlockLocalsetCommand),
+    );
     for ext_name in &info.externals {
         if !map.contains_key(ext_name) {
             map.insert(
@@ -2705,8 +3001,138 @@ fn build_custom_commands(
     map
 }
 
+#[cfg(test)]
+const TEST_BLOCK_LOCALSET_INTERNAL: &str = "__fastsh_block_localset";
+
+#[cfg(test)]
+pub(super) type TestBlockGate = Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>;
+
+#[cfg(test)]
+static TEST_BLOCK_GATE: parking_lot::Mutex<Option<TestBlockGate>> =
+    parking_lot::const_mutex(None);
+
+#[cfg(test)]
+pub(super) fn install_test_localset_block_gate() -> TestBlockGate {
+    let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    *TEST_BLOCK_GATE.lock() = Some(gate.clone());
+    gate
+}
+
+#[cfg(test)]
+pub(super) fn release_test_localset_block_gate(gate: &TestBlockGate) {
+    let (lock, cvar) = &**gate;
+    if let Ok(mut released) = lock.lock() {
+        *released = true;
+        cvar.notify_all();
+    }
+    let mut active = TEST_BLOCK_GATE.lock();
+    if active.as_ref().is_some_and(|g| Arc::ptr_eq(g, gate)) {
+        *active = None;
+    }
+}
+
+#[cfg(test)]
+struct TestBlockLocalsetCommand;
+
+#[cfg(test)]
+impl ShellCommand for TestBlockLocalsetCommand {
+    fn execute(&self, _context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        let gate = TEST_BLOCK_GATE.lock().clone();
+        if let Some(gate) = gate {
+            let (lock, cvar) = &*gate;
+            if let Ok(mut released) = lock.lock() {
+                let cap = Instant::now() + Duration::from_secs(10);
+                while !*released {
+                    let Some(rem) = cap.checked_duration_since(Instant::now()) else {
+                        break;
+                    };
+                    let (guard, timeout_res) = cvar.wait_timeout(released, rem).unwrap();
+                    released = guard;
+                    if timeout_res.timed_out() {
+                        break;
+                    }
+                }
+            }
+        }
+        Box::pin(futures::future::ready(ExecuteResult::from_exit_code(0)))
+    }
+}
+
 const BG_ASYNC_GRACE_MS: u64 = 150;
 const BG_ABORT_GRACE_MS: u64 = 20;
+const WATCHDOG_GRACE_MS: u64 = 1000;
+const WATCHDOG_STDERR_MARKER: &str =
+    "[fastsh: watchdog fired — internal deadlock, worker thread leaked]\n";
+const WATCHDOG_HINT: &str =
+    "command stalled an internal worker thread; please report an issue with the command";
+
+struct PwdCommand {
+    ctx: ExecCtx,
+}
+
+impl ShellCommand for PwdCommand {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+        let args = arg_strings(&context.args);
+        let mut logical = false;
+        let mut err_msg: Option<String> = None;
+        for arg in &args {
+            if arg == "--" {
+                break;
+            }
+            if arg.starts_with("--") {
+                err_msg = Some(format!("pwd: unsupported flag: {arg}\n"));
+                break;
+            }
+            if arg.starts_with('-') && arg.len() > 1 {
+                for ch in arg[1..].chars() {
+                    match ch {
+                        'L' => logical = true,
+                        'P' => logical = false,
+                        other => {
+                            err_msg = Some(format!("pwd: unsupported flag: -{other}\n"));
+                            break;
+                        }
+                    }
+                }
+                if err_msg.is_some() {
+                    break;
+                }
+            }
+        }
+        let stdout = context.stdout;
+        let stderr = context.stderr;
+        if let Some(err) = err_msg {
+            return async move {
+                write_pipes_async(stdout, stderr, Vec::new(), err.into_bytes()).await;
+                ExecuteResult::from_exit_code(1)
+            }
+            .boxed_local();
+        }
+        let cwd = context.state.cwd().clone();
+        if !logical {
+            let out = format!("{}\n", cwd.display()).into_bytes();
+            return async move {
+                write_pipes_async(stdout, stderr, out, Vec::new()).await;
+                ExecuteResult::from_exit_code(0)
+            }
+            .boxed_local();
+        }
+        async move {
+            let code = tokio::task::spawn_blocking(move || {
+                let resolved = canonicalize_clean(&cwd).unwrap_or(cwd);
+                let mut stdout = stdout;
+                let _ = stdout.write_line(&resolved.to_string_lossy());
+                0
+            })
+            .await
+            .unwrap_or(1);
+            ExecuteResult::from_exit_code(code)
+        }
+        .boxed_local()
+    }
+}
+
 const FG_DONE_INTERNAL: &str = "__fastsh_fg_done";
 const FG_EXIT_INTERNAL: &str = "__fastsh_fg_exit";
 const BG_SESSION_HINT: &str = "use session(action=\"start\") for persistent servers";
@@ -2759,8 +3185,8 @@ struct FgExitCommand {
 }
 
 impl ShellCommand for FgExitCommand {
-    fn execute(&self, mut context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
-        let res = match context.args.len() {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        let (res, err_line) = match context.args.len() {
             0 => {
                 let code = context
                     .state
@@ -2768,25 +3194,34 @@ impl ShellCommand for FgExitCommand {
                     .and_then(|v| v.to_str())
                     .and_then(|s| s.parse::<i32>().ok())
                     .unwrap_or(0);
-                ExecuteResult::Exit(code, Vec::new())
+                (ExecuteResult::Exit(code, Vec::new()), None)
             }
             1 => {
                 let raw = context.args[0].to_string_lossy();
                 match raw.parse::<i32>() {
-                    Ok(n) => ExecuteResult::Exit(n.rem_euclid(256), Vec::new()),
-                    Err(_) => {
-                        let _ = context.stderr.write_line("exit: numeric argument required.");
-                        ExecuteResult::Exit(2, Vec::new())
-                    }
+                    Ok(n) => (ExecuteResult::Exit(n.rem_euclid(256), Vec::new()), None),
+                    Err(_) => (
+                        ExecuteResult::Exit(2, Vec::new()),
+                        Some("exit: numeric argument required.\n"),
+                    ),
                 }
             }
-            _ => {
-                let _ = context.stderr.write_line("exit: too many arguments");
-                ExecuteResult::Exit(2, Vec::new())
-            }
+            _ => (
+                ExecuteResult::Exit(2, Vec::new()),
+                Some("exit: too many arguments\n"),
+            ),
         };
         if let ExecuteResult::Exit(code, _) = &res {
             self.tracker.record(*code);
+        }
+        if let Some(msg) = err_line {
+            let stdout = context.stdout;
+            let stderr = context.stderr;
+            return async move {
+                write_pipes_async(stdout, stderr, Vec::new(), msg.as_bytes().to_vec()).await;
+                res
+            }
+            .boxed_local();
         }
         Box::pin(futures::future::ready(res))
     }
@@ -2842,14 +3277,17 @@ fn rewrite_top_level_exit_seq(seq: &mut parser::Sequence) {
         parser::Sequence::Pipeline(p) => {
             if let parser::PipelineInner::Command(c) = &mut p.inner {
                 if let parser::CommandInner::Simple(simple) = &mut c.inner {
-                    if simple
-                        .args
-                        .first()
-                        .and_then(literal_word_text)
-                        .as_deref()
-                        == Some("exit")
-                    {
-                        simple.args[0] = parser::Word::new_word(FG_EXIT_INTERNAL);
+                    match simple.args.first().and_then(literal_word_text).as_deref() {
+                        Some("exit") => {
+                            simple.args[0] = parser::Word::new_word(FG_EXIT_INTERNAL);
+                        }
+                        Some(MULTI_REDIR_INTERNAL)
+                            if simple.args.get(2).and_then(literal_word_text).as_deref()
+                                == Some("exit") =>
+                        {
+                            simple.args[2] = parser::Word::new_word(FG_EXIT_INTERNAL);
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -2878,12 +3316,17 @@ struct EchoCommand {
 }
 
 impl ShellCommand for EchoCommand {
-    fn execute(&self, mut context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
         self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
         let args = arg_strings(&context.args);
         let out = format_echo_output_bytes(&args);
-        let _ = context.stdout.write_all(&out);
-        Box::pin(futures::future::ready(ExecuteResult::from_exit_code(0)))
+        let stdout = context.stdout;
+        let stderr = context.stderr;
+        async move {
+            write_pipes_async(stdout, stderr, out, Vec::new()).await;
+            ExecuteResult::from_exit_code(0)
+        }
+        .boxed_local()
     }
 }
 
@@ -2892,17 +3335,24 @@ struct GuardedExportCommand {
 }
 
 impl ShellCommand for GuardedExportCommand {
-    fn execute(&self, mut context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
         self.stats.used_builtin.store(true, Ordering::Relaxed);
         let mut changes = Vec::new();
         for arg in &context.args {
             if let Some(s) = arg.to_str() {
                 if let Some((name, val)) = s.split_once('=') {
                     if name.eq_ignore_ascii_case("PWD") {
-                        let _ = context
-                            .stderr
-                            .write_line("[blocked by --root: cannot export PWD under --root]");
-                        return Box::pin(futures::future::ready(ExecuteResult::from_exit_code(1)));
+                        return async move {
+                            async_err_continue(
+                                context.stdout,
+                                context.stderr,
+                                "[blocked by --root: cannot export PWD under --root]",
+                                1,
+                                Vec::new(),
+                            )
+                            .await
+                        }
+                        .boxed_local();
                     }
                     changes.push(EnvChange::SetEnvVar(name.into(), val.into()));
                 }
@@ -3030,20 +3480,38 @@ fn run_test_sync(
     }
 }
 
+fn exec_blocking_test(
+    context: ShellCommandContext,
+    ctx: &ExecCtx,
+    is_bracket: bool,
+) -> LocalBoxFuture<'static, ExecuteResult> {
+    ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+    let ctx = ctx.clone();
+    let args = arg_strings(&context.args);
+    let cwd = context.state.cwd().clone();
+    let mut stderr = context.stderr;
+    async move {
+        let code = tokio::task::spawn_blocking(move || {
+            let (code, _, err) = run_test_sync(&args, &cwd, &ctx, is_bracket);
+            if !err.is_empty() {
+                let _ = stderr.write_all(err.as_bytes());
+            }
+            code
+        })
+        .await
+        .unwrap_or(1);
+        ExecuteResult::from_exit_code(code)
+    }
+    .boxed_local()
+}
+
 struct GuardedTestCommand {
     ctx: ExecCtx,
 }
 
 impl ShellCommand for GuardedTestCommand {
-    fn execute(&self, mut context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
-        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
-        let args = arg_strings(&context.args);
-        let cwd = context.state.cwd().clone();
-        let (code, _, err) = run_test_sync(&args, &cwd, &self.ctx, false);
-        if !err.is_empty() {
-            let _ = context.stderr.write_all(err.as_bytes());
-        }
-        Box::pin(futures::future::ready(ExecuteResult::from_exit_code(code)))
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        exec_blocking_test(context, &self.ctx, false)
     }
 }
 
@@ -3052,15 +3520,8 @@ struct BracketTestCommand {
 }
 
 impl ShellCommand for BracketTestCommand {
-    fn execute(&self, mut context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
-        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
-        let args = arg_strings(&context.args);
-        let cwd = context.state.cwd().clone();
-        let (code, _, err) = run_test_sync(&args, &cwd, &self.ctx, true);
-        if !err.is_empty() {
-            let _ = context.stderr.write_all(err.as_bytes());
-        }
-        Box::pin(futures::future::ready(ExecuteResult::from_exit_code(code)))
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        exec_blocking_test(context, &self.ctx, true)
     }
 }
 
@@ -3077,15 +3538,39 @@ impl ShellCommand for DynExecCommand {
         let cmd_os = context.args.remove(0);
         let cmd_str = cmd_os.to_string_lossy().into_owned();
         if cmd_str.is_empty() {
-            let _ = context.stderr.write_line("command name was empty");
-            return Box::pin(futures::future::ready(ExecuteResult::from_exit_code(1)));
+            return async move {
+                async_err_continue(
+                    context.stdout,
+                    context.stderr,
+                    "command name was empty",
+                    1,
+                    Vec::new(),
+                )
+                .await
+            }
+            .boxed_local();
         }
         if matches!(
             cmd_str.as_str(),
-            DYN_EXEC_INTERNAL | FG_DONE_INTERNAL | FG_EXIT_INTERNAL
+            DYN_EXEC_INTERNAL
+                | WORD_EXEC_INTERNAL
+                | WORD_SETVAR_INTERNAL
+                | PARAM_EXEC_INTERNAL
+                | MULTI_REDIR_INTERNAL
+                | FG_DONE_INTERNAL
+                | FG_EXIT_INTERNAL
         ) {
-            let _ = context.stderr.write_line(&format!("{cmd_str}: command not found"));
-            return Box::pin(futures::future::ready(ExecuteResult::from_exit_code(127)));
+            return async move {
+                async_err_continue(
+                    context.stdout,
+                    context.stderr,
+                    format!("{cmd_str}: command not found"),
+                    127,
+                    Vec::new(),
+                )
+                .await
+            }
+            .boxed_local();
         }
         if let Some(cmd) = context.state.resolve_custom_command(&cmd_os) {
             return cmd.execute(context);
@@ -3112,19 +3597,17 @@ struct WindowsUnsetCommand {
 }
 
 impl ShellCommand for WindowsUnsetCommand {
-    fn execute(&self, mut context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
         self.stats.used_builtin.store(true, Ordering::Relaxed);
         let args = arg_strings(&context.args);
         let parsed = match PosixArgParser::parse("unset", UNSET_FLAGS, &args, ParseOptions::default())
         {
             Ok(p) => p,
             Err(msg) => {
-                let _ = context.stderr.write_line(&msg);
-                return Box::pin(futures::future::ready(ExecuteResult::Continue(
-                    1,
-                    Vec::new(),
-                    Vec::new(),
-                )));
+                return async move {
+                    async_err_continue(context.stdout, context.stderr, msg, 1, Vec::new()).await
+                }
+                .boxed_local();
             }
         };
         let mut changes = Vec::new();
@@ -3143,7 +3626,7 @@ impl ShellCommand for WindowsUnsetCommand {
     }
 }
 
-async fn write_pipes_async(
+pub(crate) async fn write_pipes_async(
     mut stdout: ShellPipeWriter,
     mut stderr: ShellPipeWriter,
     out: Vec<u8>,
@@ -3210,7 +3693,7 @@ impl ShellCommand for FetchCommand {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
             let stdout = context.stdout;
-            let mut stderr = context.stderr;
+            let stderr = context.stderr;
 
             let (is_piped, pipe_lines) = if let Some((_, piped, lines)) =
                 fetch_pipes.iter().find(|(ak, _, _)| *ak == args)
@@ -3229,9 +3712,8 @@ impl ShellCommand for FetchCommand {
                     return ExecuteResult::from_exit_code(0);
                 }
                 Err(msg) => {
-                    let _ = stderr.write_line(&msg);
                     let code = if msg.starts_with("[blocked by --root") { 1 } else { 2 };
-                    return ExecuteResult::from_exit_code(code);
+                    return async_err_continue(stdout, stderr, msg, code, Vec::new()).await;
                 }
             };
 
@@ -3375,7 +3857,7 @@ impl ShellCommand for WebsearchCommand {
         async move {
             let args = arg_strings(&context.args);
             let stdout = context.stdout;
-            let mut stderr = context.stderr;
+            let stderr = context.stderr;
 
             let env = context.state.env_vars().clone();
             let opts = match parse_websearch_args(&args) {
@@ -3385,8 +3867,7 @@ impl ShellCommand for WebsearchCommand {
                     return ExecuteResult::from_exit_code(0);
                 }
                 Err(msg) => {
-                    let _ = stderr.write_line(&msg);
-                    return ExecuteResult::from_exit_code(2);
+                    return async_err_continue(stdout, stderr, msg, 2, Vec::new()).await;
                 }
             };
 
@@ -3816,6 +4297,17 @@ impl ShellCommand for ExternalWinCommand {
 // Command Execution & Dispatch
 // ============================================================================
 
+fn format_shell_parse_error(err: impl std::fmt::Display) -> String {
+    let raw = err.to_string();
+    if raw.contains("Unsupported reserved word") {
+        format!(
+            "shell parse error: {raw}\nHint: fastsh uses a subset POSIX parser (no `if`/`for`/`while`/`until`/`case` or shell functions); fan out multi-target checks with `run_batch` (`cmds`) or fall back to the native shell."
+        )
+    } else {
+        format!("shell parse error: {raw}")
+    }
+}
+
 /// Runs a single command string in `deno_task_shell` with embedded multi-threaded built-ins.
 pub async fn run_command(
     cmd: &str,
@@ -4025,7 +4517,7 @@ async fn try_direct_external(
         return Ok(None);
     }
     let lower = name.to_ascii_lowercase();
-    if is_reserved_shell_command(&lower) {
+    if is_reserved_shell_command(&lower) || name.eq_ignore_ascii_case(MULTI_REDIR_INTERNAL) {
         return Ok(None);
     }
     if let Some(spec) = BUILTIN_REGISTRY.iter().find(|b| b.name == lower) {
@@ -4505,12 +4997,15 @@ async fn run_command_with_root_env_and_files_cancel_opts(
 
     validate_shell_complexity(cmd).map_err(anyhow::Error::msg)?;
     let normalized_cmd = preprocess_command(cmd);
+    let rewrite_table = RewriteTable::default();
+    let multi_cmd =
+        preprocess_multiple_redirects(&normalized_cmd, &rewrite_table).map_err(anyhow::Error::msg)?;
     let param_cmd =
-        preprocess_param_expansions(&normalized_cmd).map_err(anyhow::Error::msg)?;
+        preprocess_param_expansions(&multi_cmd).map_err(anyhow::Error::msg)?;
     let arith_cmd =
         preprocess_arithmetic(&param_cmd).map_err(anyhow::Error::msg)?;
     let mut list =
-        parser::parse(&arith_cmd).map_err(|e| anyhow::anyhow!("shell parse error: {e}"))?;
+        parser::parse(&arith_cmd).map_err(|e| anyhow::Error::msg(format_shell_parse_error(e)))?;
 
     let mut ast_info = AstWalkInfo::default();
     if let Some(extra) = extra_env {
@@ -4519,8 +5014,13 @@ async fn run_command_with_root_env_and_files_cancel_opts(
             .map(|k| k.to_string_lossy().to_ascii_uppercase())
             .collect();
     }
-    if let Err(msg) = collect_ast_commands(&list, &resolved_cwd, root_owned.as_deref(), &mut ast_info)
-    {
+    if let Err(msg) = collect_ast_commands(
+        &list,
+        &resolved_cwd,
+        root_owned.as_deref(),
+        &rewrite_table,
+        &mut ast_info,
+    ) {
         return Ok(quick_error_output(start, &msg, 1));
     }
     let allowed_read_files = Arc::new(allowed_read_files);
@@ -4560,7 +5060,7 @@ async fn run_command_with_root_env_and_files_cancel_opts(
     if has_async {
         rewrite_top_level_exit(&mut list);
     }
-    let rewrite_table = rewrite_shell_words(&mut list);
+    rewrite_shell_words_into(&mut list, &rewrite_table);
     rewrite_dynamic_commands(&mut list);
     if has_async {
         append_fg_done_sentinel(&mut list);
@@ -4621,7 +5121,10 @@ async fn run_command_with_root_env_and_files_cancel_opts(
     ctx.record_fallback_from_env(&env_vars);
     let ctx_for_decode = ctx.clone();
 
-    let (exit_code, stdout_bytes, stderr_bytes) =
+    let abort_event_outer = abort_event.clone();
+    let stats_outer = stats.clone();
+    let cancel_outer = cancel.clone();
+    let mut exec_handle =
         tokio::task::spawn_blocking(move || -> anyhow::Result<(i32, Vec<u8>, Vec<u8>)> {
             let local = tokio::task::LocalSet::new();
             handle.block_on(local.run_until(async move {
@@ -4848,8 +5351,84 @@ async fn run_command_with_root_env_and_files_cancel_opts(
                 };
                 Ok((exit_code, stdout, stderr))
             }))
-        })
-        .await??;
+        });
+
+    let (exit_code, stdout_bytes, stderr_bytes, watchdog_timed_out) =
+        if timeout_ms.is_none() && cancel_outer.is_none() {
+            let (code, out, err) = exec_handle.await??;
+            (code, out, err, None)
+        } else {
+            type ExecJoinResult =
+                Result<anyhow::Result<(i32, Vec<u8>, Vec<u8>)>, tokio::task::JoinError>;
+            enum RaceOutcome {
+                Done(ExecJoinResult),
+                Cancelled,
+                TimedOut,
+            }
+            let cancel_fut = async {
+                match cancel_outer.as_ref() {
+                    Some(c) => c.cancelled().await,
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            let timeout_fut = async {
+                match timeout_ms {
+                    // Grace exceeds inner timeout + pipe drain + BG_ASYNC_GRACE_MS so
+                    // normal timeouts complete inside LocalSet with partial output intact.
+                    Some(ms) => {
+                        tokio::time::sleep(Duration::from_millis(
+                            ms.saturating_add(WATCHDOG_GRACE_MS),
+                        ))
+                        .await
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            };
+            let outcome = tokio::select! {
+                biased;
+                res = &mut exec_handle => RaceOutcome::Done(res),
+                _ = cancel_fut => RaceOutcome::Cancelled,
+                _ = timeout_fut => RaceOutcome::TimedOut,
+            };
+            let fire_watchdog = |exec_handle, timed_out: bool| {
+                if timed_out {
+                    stats_outer.timed_out.store(true, Ordering::Release);
+                }
+                stats_outer.abort_flag.store(true, Ordering::Release);
+                if let Some(ref ev) = abort_event_outer {
+                    runner_win::signal_event(ev);
+                }
+                stats_outer.meta.lock().hint = Some(WATCHDOG_HINT.to_string());
+                drop(exec_handle);
+                (
+                    124,
+                    Vec::new(),
+                    WATCHDOG_STDERR_MARKER.as_bytes().to_vec(),
+                    Some(timed_out),
+                )
+            };
+            match outcome {
+                RaceOutcome::Done(res) => {
+                    let (code, out, err) = res??;
+                    (code, out, err, None)
+                }
+                RaceOutcome::Cancelled => {
+                    match tokio::time::timeout(
+                        Duration::from_millis(WATCHDOG_GRACE_MS),
+                        &mut exec_handle,
+                    )
+                    .await
+                    {
+                        Ok(res) => {
+                            let (code, out, err) = res??;
+                            (code, out, err, None)
+                        }
+                        Err(_) => fire_watchdog(exec_handle, false),
+                    }
+                }
+                RaceOutcome::TimedOut => fire_watchdog(exec_handle, true),
+            }
+        };
 
     let final_pref = ctx_for_decode.fallback_preference();
     let (dec_out, raw_stdout_bytes) = crate::encoding::decode_vec_smart_preserving_binary(
@@ -4898,7 +5477,7 @@ async fn run_command_with_root_env_and_files_cancel_opts(
         used_builtin: stats.used_builtin.load(Ordering::Relaxed),
         used_external: stats.used_external.load(Ordering::Relaxed),
         reaped_helpers: stats.reaped_helpers.load(Ordering::Relaxed),
-        timed_out: stats.timed_out.load(Ordering::Relaxed),
+        timed_out: watchdog_timed_out.unwrap_or_else(|| stats.timed_out.load(Ordering::Relaxed)),
         web_tag,
         hint,
         source_ref,

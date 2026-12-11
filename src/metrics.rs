@@ -469,12 +469,19 @@ impl SavingsConfig {
         by_client: &[ClientRow],
         rate_override: Option<f64>,
     ) -> SavingsEstimate {
-        let label_of = |id: &str| self.presets.iter().find(|p| p.id == id).map(|p| p.label).unwrap_or("Gemini");
+        let label_of = |id: &str| {
+            self.presets
+                .iter()
+                .find(|p| p.id == id)
+                .map(|p| p.label)
+                .unwrap_or("Gemini")
+        };
         let shell_f = totals.shell_trimmed_b as f64 / self.shell_bytes_per_token.max(1.0);
         let web_f = totals.web_trimmed_b as f64 / self.web_bytes_per_token.max(1.0);
         let turn_f = totals.turns_avoided as f64 * self.turn_k_tokens * 1_000.0;
         let total_f = shell_f + web_f + turn_f;
-        let time_sec = (totals.turns_avoided as f64) * self.turn_s + (totals.builtin_jobs as f64) * (self.spawn_ms / 1_000.0);
+        let time_sec = (totals.turns_avoided as f64) * self.turn_s
+            + (totals.builtin_jobs as f64) * (self.spawn_ms / 1_000.0);
         let (rate_per_m, preset_label, blended, mapped_share, low_usd, high_usd) =
             if let Some(rate) = rate_override {
                 let money = (total_f / 1_000_000.0) * rate;
@@ -483,8 +490,14 @@ impl SavingsConfig {
                 (self.rate_per_m, label_of(self.preset), false, 0.0, 0.0, 0.0)
             } else {
                 let preset_rate = |c: &ClientRow| -> Option<&'static RatePreset> {
-                    let pid = c.preset_id
-                        .or_else(|| agents.iter().find(|a| a.id == c.id).and_then(|a| a.default_preset))
+                    let pid = c
+                        .preset_id
+                        .or_else(|| {
+                            agents
+                                .iter()
+                                .find(|a| a.id == c.id)
+                                .and_then(|a| a.default_preset)
+                        })
                         .or_else(|| crate::agents::default_preset(&c.id))?;
                     self.presets.iter().find(|p| p.id == pid)
                 };
@@ -510,7 +523,9 @@ impl SavingsConfig {
                             weighted_low += tok * p.rate;
                             weighted_high += tok * p.rate;
                             mapped_tokens += tok;
-                            if !distinct.contains(&p.id) { distinct.push(p.id); }
+                            if !distinct.contains(&p.id) {
+                                distinct.push(p.id);
+                            }
                         }
                         None => {
                             weighted += tok * self.rate_per_m;
@@ -525,7 +540,11 @@ impl SavingsConfig {
                 } else {
                     let mapped_share = (mapped_tokens / denom).clamp(0.0, 1.0);
                     let single_mapped = mapped_share >= 1.0 - 1e-9 && distinct.len() == 1;
-                    let label = if single_mapped { label_of(distinct[0]) } else { "Mixed" };
+                    let label = if single_mapped {
+                        label_of(distinct[0])
+                    } else {
+                        "Mixed"
+                    };
                     (
                         weighted / denom,
                         label,
@@ -1114,8 +1133,18 @@ pub fn resolve_mcp_client(raw: &str) -> String {
 
 fn client_display_name(id: &str) -> String {
     let known = crate::agents::display_name(id);
-    if known != "Other" || id == "other" { return known.to_string(); }
-    id.split('-').filter(|w| !w.is_empty()).map(|w| w.chars().next().map_or_else(String::new, |f| f.to_uppercase().collect::<String>() + &w[f.len_utf8()..])).collect::<Vec<_>>().join(" ")
+    if known != "Other" || id == "other" {
+        return known.to_string();
+    }
+    id.split('-')
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            w.chars().next().map_or_else(String::new, |f| {
+                f.to_uppercase().collect::<String>() + &w[f.len_utf8()..]
+            })
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn normalize_path_for_home_cmp(raw: &str) -> String {
@@ -2151,13 +2180,18 @@ pub fn aggregate_with_alerts_since(
     )
 }
 
-/// Split one event's saved bytes into (web, shell) trimmed bytes, proportionally
+/// Splits one event's saved bytes into `(web_trimmed, shell_trimmed)`, proportionally
 /// to its web share of raw bytes. Single source for totals and per-client rows.
 fn saved_split(e: &MetricEvent) -> (u64, u64) {
     let ev_saved = e.effective_raw_b.saturating_sub(e.sent_b);
-    let web_trimmed = if ev_saved == 0 || e.web_raw_b == 0 { 0 }
-        else if e.effective_raw_b <= e.web_raw_b { ev_saved }
-        else { ((ev_saved as u128 * e.web_raw_b as u128) / e.effective_raw_b as u128) as u64 }.min(ev_saved);
+    let web_trimmed = if ev_saved == 0 || e.web_raw_b == 0 {
+        0
+    } else if e.effective_raw_b <= e.web_raw_b {
+        ev_saved
+    } else {
+        ((ev_saved as u128 * e.web_raw_b as u128) / e.effective_raw_b as u128) as u64
+    }
+    .min(ev_saved);
     (web_trimmed, ev_saved - web_trimmed)
 }
 
@@ -2281,8 +2315,10 @@ pub fn aggregate_with_date_range(
     } else {
         totals.compression_ratio = 1.0;
     }
-    totals.est_tokens_saved = ((totals.shell_trimmed_b as f64) / DEFAULT_SAVINGS_CONFIG.shell_bytes_per_token.max(1.0)
-        + (totals.web_trimmed_b as f64) / DEFAULT_SAVINGS_CONFIG.web_bytes_per_token.max(1.0)).round() as u64;
+    totals.est_tokens_saved = ((totals.shell_trimmed_b as f64)
+        / DEFAULT_SAVINGS_CONFIG.shell_bytes_per_token.max(1.0)
+        + (totals.web_trimmed_b as f64) / DEFAULT_SAVINGS_CONFIG.web_bytes_per_token.max(1.0))
+    .round() as u64;
 
     if !latencies.is_empty() {
         latencies.sort_unstable();
@@ -3023,7 +3059,9 @@ pub fn format_stats_cli(snap: &DashboardSnapshot) -> String {
         let blended_suffix = if est.blended { " blended" } else { "" };
         let range_suffix = if est.high_usd > est.low_usd {
             format!(", range ${:.2}-${:.2}", est.low_usd, est.high_usd)
-        } else { String::new() };
+        } else {
+            String::new()
+        };
         out.push_str(&format!(
             "Savings         [ESTIMATED]: ~{:.1}m agent wait saved · ~${:.2} input-token spend ({} @ ${:.2}/M{}, {:.0}ms/spawn, {:.1}s/turn, {:.0}K tok/turn{})\n",
             est_mins, est.money_usd, est.preset_label, est.rate_per_m, blended_suffix, cfg.spawn_ms, cfg.turn_s, cfg.turn_k_tokens, range_suffix
@@ -3662,11 +3700,20 @@ mod tests {
     #[test]
     fn blended_estimate_weights_client_rates_and_brackets_unmapped_tokens() {
         let cfg = DEFAULT_SAVINGS_CONFIG;
-        // 3000 shell tok @ 3.3 b/t + 1000 web tok @ 4.2 b/t + 10000 turn tok = 14000 tok.
-        let totals = MeasuredTotals { shell_trimmed_b: 9_900, web_trimmed_b: 4_200, turns_avoided: 1, builtin_jobs: 1, ..Default::default() };
+        let totals = MeasuredTotals {
+            shell_trimmed_b: 9_900,
+            web_trimmed_b: 4_200,
+            turns_avoided: 1,
+            builtin_jobs: 1,
+            ..Default::default()
+        };
         let row = |id: &str, shell: u64, web: u64, turns: u64| ClientRow {
             id: id.into(),
-            preset_id: match id { "claude-code" => Some("claude"), "antigravity" => Some("gemini"), _ => None },
+            preset_id: match id {
+                "claude-code" => Some("claude"),
+                "antigravity" => Some("gemini"),
+                _ => None,
+            },
             shell_trimmed_b: shell,
             web_trimmed_b: web,
             turns_avoided: turns,
@@ -3678,25 +3725,41 @@ mod tests {
             row("cursor", 3_300, 0, 0),          // 1000 tok @ $1.25 fallback
         ];
         let est = cfg.estimate_for(&totals, &[], &clients, None);
-        assert_eq!((est.shell_tokens, est.web_tokens, est.trimmed_tokens, est.turn_tokens, est.total_tokens), (3_000, 1_000, 4_000, 10_000, 14_000));
-        assert!((est.rate_per_m - 1.5).abs() < 1e-9, "rate {}", est.rate_per_m);
-        assert!((est.money_usd - 0.021).abs() < 1e-9, "money {}", est.money_usd);
+        assert_eq!(
+            (est.shell_tokens, est.web_tokens, est.trimmed_tokens, est.turn_tokens, est.total_tokens),
+            (3_000, 1_000, 4_000, 10_000, 14_000)
+        );
+        assert!((est.rate_per_m - 1.5).abs() < 1e-9);
+        assert!((est.money_usd - 0.021).abs() < 1e-9);
         assert_eq!(est.preset_label, "Mixed");
         assert!(est.blended);
         assert!((est.mapped_share - (13.0 / 14.0)).abs() < 1e-9);
-        assert!((est.low_usd - 0.021).abs() < 1e-9, "low {}", est.low_usd); // fallback $1.25 == min preset
-        assert!((est.high_usd - 0.02275).abs() < 1e-9, "high {}", est.high_usd);
-        assert!((est.time_sec - 2.8).abs() < 1e-9); // 1 * 2.5 + 1 * 0.3
+        assert!((est.low_usd - 0.021).abs() < 1e-9);
+        assert!((est.high_usd - 0.02275).abs() < 1e-9);
+        assert!((est.time_sec - 2.8).abs() < 1e-9);
+
+        let zero = cfg.estimate_for(&MeasuredTotals::default(), &[], &[], None);
+        assert_eq!((zero.total_tokens, zero.preset_label, zero.blended), (0, "Gemini", false));
+        let custom = cfg.estimate_for(&MeasuredTotals { shell_trimmed_b: 3_300, ..Default::default() }, &[], &[], Some(2.0));
+        assert_eq!((custom.preset_label, custom.blended), ("Custom", false));
+        assert!((custom.money_usd - 0.002).abs() < 1e-9);
+        assert!((custom.low_usd - custom.high_usd).abs() < 1e-9);
     }
 
     #[test]
     fn aggregate_splits_web_and_shell_per_client_and_computes_snapshot_estimate() {
         let now = 2_000_000_000_000u64;
         let out = mk_run_out("ok\n", false, 0, 0, 0);
-        let fmt = FormattedOutput { text: "ok\n".into(), raw_bytes: 4_200, sent_bytes: 0, spilled: false };
+        let fmt = FormattedOutput {
+            text: "ok\n".into(),
+            raw_bytes: 4_200,
+            sent_bytes: 0,
+            spilled: false,
+        };
         let mut ev = build_run_event("claude-code", "run", "rg foo", Some("F:\\r\\alpha"), &out, &fmt);
         ev.ts = now - 10_000;
-        ev.web_raw_b = 4_200; ev.effective_raw_b = 4_200;
+        ev.web_raw_b = 4_200;
+        ev.effective_raw_b = 4_200;
         let snap = aggregate(&[ev], TimeWindow::H24, None, None, vec![], now);
         let row = snap.by_client.iter().find(|c| c.id == "claude-code").unwrap();
         assert_eq!(row.web_trimmed_b, 4_200);
@@ -3708,15 +3771,29 @@ mod tests {
         assert!(!snap.savings_estimate.blended);
         assert!((snap.savings_estimate.mapped_share - 1.0).abs() < 1e-9);
         // Fully mapped: the sensitivity band collapses onto the point estimate.
-        assert!((snap.savings_estimate.low_usd - snap.savings_estimate.money_usd).abs() < 1e-9 && (snap.savings_estimate.high_usd - snap.savings_estimate.money_usd).abs() < 1e-9);
+        assert!((snap.savings_estimate.low_usd - snap.savings_estimate.money_usd).abs() < 1e-9);
+        assert!((snap.savings_estimate.high_usd - snap.savings_estimate.money_usd).abs() < 1e-9);
     }
 
     #[test]
     fn estimate_for_edge_cases_zero_tokens_and_custom_override() {
         let zero = DEFAULT_SAVINGS_CONFIG.estimate_for(&MeasuredTotals::default(), &[], &[], None);
-        assert_eq!((zero.total_tokens, zero.preset_label, zero.blended, zero.money_usd, zero.low_usd, zero.high_usd), (0, "Gemini", false, 0.0, 0.0, 0.0));
+        assert_eq!(
+            (
+                zero.total_tokens,
+                zero.preset_label,
+                zero.blended,
+                zero.money_usd,
+                zero.low_usd,
+                zero.high_usd
+            ),
+            (0, "Gemini", false, 0.0, 0.0, 0.0)
+        );
 
-        let totals = MeasuredTotals { shell_trimmed_b: 3_300, ..Default::default() };
+        let totals = MeasuredTotals {
+            shell_trimmed_b: 3_300,
+            ..Default::default()
+        };
         let est = DEFAULT_SAVINGS_CONFIG.estimate_for(&totals, &[], &[], Some(2.0));
         assert_eq!(est.preset_label, "Custom");
         assert!(!est.blended);

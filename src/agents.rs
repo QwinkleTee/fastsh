@@ -34,6 +34,9 @@ pub enum HomeBase {
     CopilotHome,
     CodeBuddyHome,
     QoderHome,
+    /// Strata home directory: `STRATA_HOME` if set, else `%USERPROFILE%\.strata`.
+    /// Its embedded DSH harness home lives at `<strata_home>\data\agent\home`.
+    StrataHome,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,7 +190,7 @@ const DEVIN_BASE: HomeBase = if cfg!(windows) {
     HomeBase::XdgConfig
 };
 
-/// Canonical registry of all 21 supported coding agents.
+/// Canonical registry of all 22 supported coding agents.
 /// Ordering matters: `claude-code` MUST precede `claude-desktop`, `devin` MUST precede `windsurf`,
 /// and `oh-my-pi` MUST precede `pi`.
 pub const AGENTS: &[AgentSpec] = &[
@@ -945,6 +948,43 @@ pub const AGENTS: &[AgentSpec] = &[
         }],
         hook: None,
     },
+    // 22. Strata (embeds DeepSeek Harness under `<STRATA_HOME|%USERPROFILE%\.strata>\data\agent\home`,
+    //     always launching the `web` profile with `@deepseek-ai/dsh-agent-instructions` enabled).
+    AgentSpec {
+        id: "strata",
+        display_name: "Strata",
+        default_preset: None,
+        client_matchers: &[ClientMatcher::Contains("strata")],
+        runtime_env_rules: &[
+            RuntimeEnvRule::RuntimePrefix("STRATA_"),
+            RuntimeEnvRule::NonEmptyKey("STRATA_MEMORY_API"),
+            RuntimeEnvRule::NonEmptyKey("STRATA_VISUAL_BROWSER_API"),
+        ],
+        config: AgentConfigSpec {
+            label: "Strata",
+            base: HomeBase::StrataHome,
+            rel_dir: &["data", "agent", "home", "profiles", "web"],
+            detect_rel_dir: Some(&["data", "agent"]),
+            file_name: "cordis.patch.yml",
+            preferred_alt_file_name: None,
+            legacy_file_name: None,
+            detect_mode: DetectMode::FileOrDir,
+            kind: ConfigKindSpec::DshCordisYaml,
+        },
+        rules: &[AgentRuleSpec {
+            base: HomeBase::StrataHome,
+            rel_path: &["data", "agent", "home", "AGENTS.md"],
+            format: RuleFormat::MarkedBlock {
+                naming: RuleNaming::DoubleUnderscore,
+            },
+            requires_dir: None,
+        }],
+        hook: Some(AgentHookSpec {
+            kind: AgentHookKind::DshGuard,
+            base: HomeBase::StrataHome,
+            rel_path: &["data", "agent", "home", "profiles", "web"],
+        }),
+    },
 ];
 
 pub fn find_agent(id: &str) -> Option<&'static AgentSpec> {
@@ -962,26 +1002,39 @@ pub fn default_preset(id: &str) -> Option<&'static str> {
     find_agent(id).and_then(|a| a.default_preset)
 }
 
-/// Stable id for unrecognized clients: slugified raw name (<=48 chars), so distinct
-/// unknown hosts stay distinct rows instead of collapsing into one "other" bucket.
-/// Over-long slugs keep a 39-char prefix plus 8 hex digits of FNV-1a over the full
-/// name, so names sharing a 48-char prefix still land on distinct rows.
+/// Stable privacy-safe id for unrecognized clients: slugified raw name (<=48 chars),
+/// rejecting path/email delimiters (`\`, `/`, `:`, `@`) so distinct unknown hosts stay
+/// separate rows without risking PII/path persistence in `metrics.jsonl`. Over-long
+/// slugs keep a 39-char prefix plus 8 hex digits of FNV-1a over the full name, so
+/// names sharing a 48-char prefix still land on distinct rows.
 fn client_slug(low: &str) -> String {
+    if low.contains('\\') || low.contains('/') || low.contains(':') || low.contains('@') {
+        return "other".to_string();
+    }
     let mut slug = String::new();
     for ch in low.chars() {
-        if ch.is_ascii_alphanumeric() { slug.push(ch); }
-        else if !slug.is_empty() && !slug.ends_with('-') { slug.push('-'); }
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch);
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
     }
     let slug = slug.trim_end_matches('-');
-    if slug.is_empty() { return "other".to_string(); }
-    if slug.len() <= 48 { return slug.to_string(); }
+    if slug.is_empty() {
+        return "other".to_string();
+    }
+    if slug.len() <= 48 {
+        return slug.to_string();
+    }
     let mut h: u64 = 0xcbf29ce484222325;
-    for b in low.bytes() { h ^= b as u64; h = h.wrapping_mul(0x100000001b3); }
+    for b in low.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
     format!("{}-{:08x}", slug[..39].trim_end_matches('-'), h as u32)
 }
 
-/// True when an id came from the registry (or the cli pseudo-client), i.e. it should
-/// win over title/env fallbacks. Slug ids from client_slug are deliberately not known.
+/// True when an id came from the canonical registry (or the `cli` pseudo-client).
 pub fn client_is_known(id: &str) -> bool {
     id == "cli" || find_agent(id).is_some()
 }
@@ -1077,10 +1130,24 @@ pub fn resolve_mcp_client_with_env(
     envs: impl IntoIterator<Item = (String, String)>,
 ) -> String {
     let norm = normalize_client(raw);
-    if client_is_known(&norm) {
+    if client_is_known(&norm) && norm != "dsh" {
         return norm;
     }
     let vars: Vec<(String, String)> = envs.into_iter().collect();
+    if norm == "dsh" {
+        // Strata embeds DSH (`dsh-mcp-client`); refine to `strata` only when Strata's
+        // ephemeral runtime env markers are present (never from static path vars).
+        if let Some(strata) = find_agent("strata") {
+            if strata
+                .runtime_env_rules
+                .iter()
+                .any(|rule| matches_runtime_env_rule(&vars, *rule))
+            {
+                return strata.id.to_string();
+            }
+        }
+        return norm;
+    }
     for agent in AGENTS {
         if agent
             .runtime_env_rules
@@ -1099,8 +1166,8 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn registry_has_21_unique_agents_in_canonical_order() {
-        assert_eq!(AGENTS.len(), 21);
+    fn registry_has_22_unique_agents_in_canonical_order() {
+        assert_eq!(AGENTS.len(), 22);
         let ids: Vec<&str> = AGENTS.iter().map(|a| a.id).collect();
         assert_eq!(
             ids,
@@ -1126,14 +1193,15 @@ mod tests {
                 "copilot-cli",
                 "codebuddy",
                 "qoder-cli",
+                "strata",
             ]
         );
 
         let unique_ids: HashSet<&str> = ids.iter().copied().collect();
-        assert_eq!(unique_ids.len(), 21);
+        assert_eq!(unique_ids.len(), 22);
 
         let unique_names: HashSet<&str> = AGENTS.iter().map(|a| a.display_name).collect();
-        assert_eq!(unique_names.len(), 21);
+        assert_eq!(unique_names.len(), 22);
     }
 
     #[test]
@@ -1184,6 +1252,9 @@ mod tests {
             ("WORKBUDDY_CONFIG_DIR".to_string(), "C:\\workbuddy".to_string()),
             ("CODEBUDDY_CONFIG_DIR".to_string(), "C:\\codebuddy".to_string()),
             ("QODER_CONFIG_DIR".to_string(), "C:\\qoder".to_string()),
+            ("STRATA_HOME".to_string(), "C:\\strata".to_string()),
+            ("STRATA_HARNESS_DIR".to_string(), "C:\\strata\\harness".to_string()),
+            ("STRATA_UPDATE_PAUSE_FILE".to_string(), "C:\\strata\\pause".to_string()),
             ("MAVIS_DATA_DIR".to_string(), "C:\\mavis".to_string()),
             ("OPENCLAW_CONFIG_PATH".to_string(), "C:\\oc.json".to_string()),
             ("OPENCLAW_WORKSPACE_DIR".to_string(), "C:\\oc-ws".to_string()),
@@ -1203,12 +1274,32 @@ mod tests {
             ("WORKBUDDY_SESSION_ID", "codebuddy"),
             ("CODEBUDDY_SESSION_ID", "codebuddy"),
             ("QODER_SESSION_ID", "qoder-cli"),
+            ("STRATA_SESSION_ID", "strata"),
+            ("STRATA_MEMORY_API", "strata"),
+            ("STRATA_VISUAL_BROWSER_API", "strata"),
         ] {
             assert_eq!(
                 resolve_mcp_client_with_env("", vec![(key.to_string(), "s1".to_string())]),
                 expected
             );
         }
+
+        // Strata embeds DSH (`dsh-mcp-client`): refine `"dsh"` to `"strata"` only on ephemeral
+        // runtime markers, never from static path vars like `STRATA_HOME`.
+        assert_eq!(
+            resolve_mcp_client_with_env(
+                "dsh-mcp-client",
+                vec![("STRATA_MEMORY_API".to_string(), "http://127.0.0.1:41234".to_string())],
+            ),
+            "strata"
+        );
+        assert_eq!(
+            resolve_mcp_client_with_env(
+                "dsh-mcp-client",
+                vec![("STRATA_HOME".to_string(), "C:\\Users\\demo\\.strata".to_string())],
+            ),
+            "dsh"
+        );
 
         assert_eq!(
             resolve_mcp_client_with_env(
@@ -1288,7 +1379,13 @@ mod tests {
         assert_eq!(normalize_client("CodeBuddy"), "codebuddy");
         assert_eq!(normalize_client("qodercli"), "qoder-cli");
         assert_eq!(normalize_client("Qoder CLI"), "qoder-cli");
+        assert_eq!(normalize_client("Strata"), "strata");
+        assert_eq!(normalize_client("strata-desktop"), "strata");
         assert_eq!(normalize_client("unknown-host"), "unknown-host");
+        // Privacy guard: path/email-like clientInfo strings must collapse to "other".
+        assert_eq!(normalize_client(r"C:\Users\Demo\agent"), "other");
+        assert_eq!(normalize_client("/home/demo/bot"), "other");
+        assert_eq!(normalize_client("dev@example.com"), "other");
         // Long names sharing a 48-char prefix stay distinct via the hash suffix.
         let (la, lb) = ("a".repeat(60) + "-one", "a".repeat(60) + "-two");
         let (sa, sb) = (normalize_client(&la), normalize_client(&lb));
@@ -1305,6 +1402,7 @@ mod tests {
         assert_eq!(display_name("copilot-cli"), "Copilot CLI");
         assert_eq!(display_name("codebuddy"), "CodeBuddy");
         assert_eq!(display_name("qoder-cli"), "Qoder CLI");
+        assert_eq!(display_name("strata"), "Strata");
         assert_eq!(display_name("missing"), "Other");
 
         assert_eq!(default_preset("antigravity"), Some("gemini"));

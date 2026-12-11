@@ -68,6 +68,9 @@ pub struct HomePaths {
     pub codebuddy_home: PathBuf,
     /// Qoder CLI directory: `QODER_CONFIG_DIR` (with `~` expansion), else `%USERPROFILE%\.qoder`.
     pub qoder_home: PathBuf,
+    /// Strata home directory: `STRATA_HOME` (with `~` expansion), else `%USERPROFILE%\.strata`.
+    /// Its embedded DSH harness home lives at `<strata_home>\data\agent\home`.
+    pub strata_home: PathBuf,
     /// Optional explicit DSH profile name (`DSH_PROFILE` or `--profile <name>`).
     pub dsh_profile: Option<String>,
 }
@@ -408,6 +411,11 @@ impl HomePaths {
             std::env::var("QODER_CONFIG_DIR").ok().as_deref(),
             ".qoder",
         );
+        let strata_home = resolve_env_home(
+            &user_profile,
+            std::env::var("STRATA_HOME").ok().as_deref(),
+            ".strata",
+        );
         let dsh_profile = std::env::var("DSH_PROFILE")
             .ok()
             .and_then(|v| validate_dsh_profile_name(&v));
@@ -430,6 +438,7 @@ impl HomePaths {
             copilot_home,
             codebuddy_home,
             qoder_home,
+            strata_home,
             dsh_profile,
         })
     }
@@ -452,6 +461,7 @@ impl HomePaths {
             HomeBase::CopilotHome => &self.copilot_home,
             HomeBase::CodeBuddyHome => &self.codebuddy_home,
             HomeBase::QoderHome => &self.qoder_home,
+            HomeBase::StrataHome => &self.strata_home,
         }
     }
 
@@ -675,7 +685,7 @@ fn render_rule_content(
         "- Batch independent lookups in 1 call with {batch_name} (`cwd` + `cmds: [...]`), or chain dependent steps via `jobs: [{{id, cmd, after: [\"prev\"]}}]` (`$OUT_prev` / `$FILE_prev`).\n"
     ));
     out.push_str(
-        "- Built-ins (0ms spawn, 64 MB cached): `rg --counts -F -e pat1 -e pat2`, `fd -e py . | xargs wc -l | grep -v ' total$' | sort -rn | head -n 5`, `awk`, `jq`, `cut`, `tr`, `outline`, `slice file:a-b`, `diff`.\n",
+        "- Built-ins (0ms spawn, 64 MB cached): `rg --counts -F -e pat1 -e pat2`, `fd -e py . | xargs wc -l | grep -v ' total$' | sort -rn | head -n 5`, `awk`, `jq`, `cut`, `tr`, `outline`, `slice a:1-80 b:20-90`, `diff`.\n",
     );
     out.push_str(
         "- Web docs: `fetch <url>` then drill from 1h cache via `--query`, `--find`, `--section`, or `--lines A-B`.\n",
@@ -686,9 +696,9 @@ fn render_rule_content(
     out.push_str(&format!(
         "- Background servers/REPLs: {session_name}, then `read`, `write`, `kill`.\n"
     ));
-    out.push_str(
-        "- If `fastsh` reports `shell parse error` or `unsupported flag`, fall back immediately to the native shell or bypass a shadowed built-in with `FASTSH_NO_BUILTIN=<tool>`.\n",
-    );
+    out.push_str(&format!(
+        "- Subset POSIX parser (no `if`/`for`/`while`/`case` loops, shell functions, or PowerShell cmdlets like `Get-ChildItem`; built-in `ls` omits `total` header lines): use {batch_name} (`cmds`) instead of loops. If `fastsh` reports `shell parse error` or `unsupported flag`, fall back immediately to the native shell or bypass a shadowed built-in with `FASTSH_NO_BUILTIN=<tool>`.\n"
+    ));
     if naming == RuleNaming::AntigravityCallMcp {
         out.push_str(
             "- Antigravity subagents and `/swarm` workers: enable MCP via `define_subagent(..., EnableMCPTools: true)` or `TypeName: \"self\"`, and invoke `call_mcp_tool` (`ServerName: \"fastsh\"`). If a subagent or worker has no MCP tools, run `fastsh run \"<cmd>\"` or `fastsh batch --cwd \"<dir>\" \"<cmd1>\" \"<cmd2>\"` (supports `--stdin`, or invoke via `& \"$env:LOCALAPPDATA\\fastsh\\fastsh.exe\"`) instead of writing raw PowerShell.\n",
@@ -696,7 +706,7 @@ fn render_rule_content(
     }
     if include_allow_shell {
         out.push_str(
-            "- Include `# allow-shell` only when an interactive TTY, host-only shell environment variable, or immediate native-shell fallback is required while enforcement hooks are active.\n",
+            "- Include `# allow-shell` when shell loops/PowerShell cmdlets, interactive TTYs, host-only shell environment variables, long-running (>30s) tasks, or immediate native-shell fallback after `shell parse error` are required while enforcement hooks are active.\n",
         );
     }
     out
@@ -741,7 +751,7 @@ export function apply(ctx) {
     ) {
       return undefined;
     }
-    return 'Blocked by fastsh guard: use fastsh MCP (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, or `mcp__fastsh__session`) instead of built-in `bash`/`powershell`/`pwsh`. Include `# allow-shell` only if an interactive TTY or host-only shell env is strictly required.';
+    return 'Blocked by fastsh guard: use fastsh MCP (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, or `mcp__fastsh__session`) instead of built-in `bash`/`powershell`/`pwsh`. Include `# allow-shell` (or set `run_in_background: true`) for shell loops/PowerShell cmdlets, long-running (>30s) tasks, interactive TTYs, host-only shell env, or fallback after `shell parse error`.';
   });
 }
 "#;
@@ -794,7 +804,7 @@ export default function fastshGuard(pi: PiApi) {
     return {
       block: true,
       reason:
-        "Blocked by fastsh guard: use fastsh MCP (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, or `mcp__fastsh__session`) instead of built-in `bash`/`powershell`/`pwsh`. Include `# allow-shell` only if an interactive TTY or host-only shell env is strictly required.",
+        "Blocked by fastsh guard: use fastsh MCP (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, or `mcp__fastsh__session`) instead of built-in `bash`/`powershell`/`pwsh`. Include `# allow-shell` (or set `run_in_background: true`) for shell loops/PowerShell cmdlets, long-running (>30s) tasks, interactive TTYs, host-only shell env, or fallback after `shell parse error`.",
     };
   });
 }
@@ -869,7 +879,7 @@ export default function fastshGuard(omp: OmpApi) {
     return {
       block: true,
       reason:
-        "Blocked by fastsh guard: use fastsh MCP (`mcp__fastsh_run`, `mcp__fastsh_run_batch`, or `mcp__fastsh_session`) instead of the built-in `bash` tool. Include `# allow-shell` only for interactive TTY sessions or internal `scheme://` paths fastsh cannot handle.",
+        "Blocked by fastsh guard: use fastsh MCP (`mcp__fastsh_run`, `mcp__fastsh_run_batch`, or `mcp__fastsh_session`) instead of the built-in `bash` tool. Include `# allow-shell` for shell loops/PowerShell cmdlets, interactive TTY sessions, long-running (>30s) tasks, fallback after `shell parse error`, or internal `scheme://` paths fastsh cannot handle.",
     };
   });
 }
@@ -915,14 +925,14 @@ fn deny_json(host: HookHost) -> String {
     match host {
         HookHost::Antigravity => serde_json::to_string(&json!({
             "decision": "deny",
-            "reason": "Blocked by fastsh hook: use call_mcp_tool with ServerName \"fastsh\" (run, run_batch, or session) instead of built-in run_command. In subagents or /swarm workers without MCP tools, run `fastsh run \"<cmd>\"` or `fastsh batch --cwd \"<dir>\" \"<cmd1>\" \"<cmd2>\"` (supports `--stdin`, or invoke via `& \"$env:LOCALAPPDATA\\fastsh\\fastsh.exe\"`). Include `# allow-shell` only if an interactive TTY or host-only shell env is strictly required."
+            "reason": "Blocked by fastsh hook: use call_mcp_tool with ServerName \"fastsh\" (run, run_batch, or session) instead of built-in run_command. In subagents or /swarm workers without MCP tools, run `fastsh run \"<cmd>\"` or `fastsh batch --cwd \"<dir>\" \"<cmd1>\" \"<cmd2>\"` (supports `--stdin`, or invoke via `& \"$env:LOCALAPPDATA\\fastsh\\fastsh.exe\"`). Include `# allow-shell` for shell loops/PowerShell cmdlets, long-running (>30s) tasks, interactive TTYs, host-only shell env, or fallback after `shell parse error`."
         }))
         .unwrap_or_else(|_| r#"{"decision":"deny","reason":"Use fastsh MCP instead of run_command."}"#.to_string()),
         HookHost::ClaudeCode => serde_json::to_string(&json!({
             "hookSpecificOutput": {
                 "hookEventName": "PreToolUse",
                 "permissionDecision": "deny",
-                "permissionDecisionReason": "Blocked by fastsh hook: use fastsh MCP (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, or `mcp__fastsh__session`) instead of built-in Bash/PowerShell. Include `# allow-shell` only if an interactive TTY is strictly required."
+                "permissionDecisionReason": "Blocked by fastsh hook: use fastsh MCP (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, or `mcp__fastsh__session`) instead of built-in Bash/PowerShell. Include `# allow-shell` (or `run_in_background: true`) for shell loops/PowerShell cmdlets, long-running (>30s) tasks, interactive TTYs, or fallback after `shell parse error`."
             }
         }))
         .unwrap_or_else(|_| "{}".to_string()),
@@ -930,7 +940,7 @@ fn deny_json(host: HookHost) -> String {
             "hookSpecificOutput": {
                 "hookEventName": "PreToolUse",
                 "permissionDecision": "deny",
-                "permissionDecisionReason": "Blocked by fastsh hook: use fastsh MCP (run, run_batch, or session) instead of built-in Bash. Include `# allow-shell` only if an interactive TTY is strictly required."
+                "permissionDecisionReason": "Blocked by fastsh hook: use fastsh MCP (run, run_batch, or session) instead of built-in Bash. Include `# allow-shell` (or `run_in_background: true`) for shell loops/PowerShell cmdlets, long-running (>30s) tasks, interactive TTYs, or fallback after `shell parse error`."
             }
         }))
         .unwrap_or_else(|_| "{}".to_string()),
@@ -4843,6 +4853,7 @@ mod tests {
                 copilot_home: up.join(".copilot"),
                 codebuddy_home: up.join(".codebuddy"),
                 qoder_home: up.join(".qoder"),
+                strata_home: up.join(".strata"),
                 dsh_profile: None,
             },
         )
@@ -6059,6 +6070,9 @@ model:
             assert!(!rule.to_ascii_lowercase().contains("always route"), "{rule}");
             assert!(!rule.contains("# allow-shell"), "{rule}");
             assert!(rule.contains("shell parse error"), "{rule}");
+            assert!(rule.contains("Subset POSIX parser"), "{rule}");
+            assert!(rule.contains("Get-ChildItem"), "{rule}");
+            assert!(rule.contains("omits `total` header lines"), "{rule}");
             assert!(rule.contains("unsupported flag"), "{rule}");
             assert!(!rule.contains("$(("), "{rule}");
             assert!(rule.contains("FASTSH_NO_BUILTIN"), "{rule}");
@@ -7276,6 +7290,102 @@ model:
             &["mcp", "servers"],
             JsonServerShape::StandardEnabled
         ));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn install_and_uninstall_strata_embedded_dsh() {
+        let (base, mut homes) = temp_homes("strata_embedded_dsh");
+        let exe = std::env::current_exe().unwrap();
+
+        let strata_agent_dir = homes.strata_home.join("data").join("agent");
+        let strata_dsh_home = strata_agent_dir.join("home");
+        let strata_web_dir = strata_dsh_home.join("profiles").join("web");
+        let strata_cordis = strata_web_dir.join("cordis.patch.yml");
+        let strata_guard = strata_web_dir.join("fastsh-guard.mjs");
+        let strata_agents_md = strata_dsh_home.join("AGENTS.md");
+
+        // 1. Empty ~/.strata without data/agent must not trigger detection.
+        fs::create_dir_all(&homes.strata_home).unwrap();
+        let only_strata = ["strata".to_string()];
+        let out_empty = run_install_filtered(
+            &homes,
+            &exe,
+            false,
+            None,
+            true,
+            false,
+            Some(&only_strata),
+        )
+        .unwrap();
+        assert!(!strata_cordis.exists(), "out: {out_empty}");
+        assert!(!strata_agents_md.exists());
+        assert!(!strata_guard.exists());
+
+        // 2. Once data/agent exists, Strata installs into its embedded `web` profile regardless of
+        //    DSH_PROFILE and never touches standalone ~/.dsh.
+        homes.dsh_profile = Some("desktop".to_string());
+        fs::create_dir_all(&strata_web_dir).unwrap();
+        fs::write(&strata_cordis, "# User Strata patch\n[]\n").unwrap();
+        fs::write(&strata_agents_md, "# User Strata notes\n").unwrap();
+
+        let out_no_hooks = run_install_filtered(
+            &homes,
+            &exe,
+            false,
+            None,
+            true,
+            true,
+            Some(&only_strata),
+        )
+        .unwrap();
+        assert!(out_no_hooks.contains("Strata"), "out: {out_no_hooks}");
+        let cordis_no_hooks = fs::read_to_string(&strata_cordis).unwrap();
+        assert!(cordis_no_hooks.contains("# User Strata patch"));
+        assert!(cordis_no_hooks.contains(DSH_MCP_START));
+        assert!(cordis_no_hooks.contains("id: mcp-fastsh"));
+        assert!(!cordis_no_hooks.contains(DSH_HOOK_START));
+        assert!(!strata_guard.exists());
+        let rules_no_hooks = fs::read_to_string(&strata_agents_md).unwrap();
+        assert!(rules_no_hooks.contains("# User Strata notes"));
+        assert!(rules_no_hooks.contains("mcp__fastsh__run"));
+        assert!(!rules_no_hooks.contains("# allow-shell"));
+        assert!(!homes.user_profile.join(".dsh").exists());
+
+        // 3. With hooks enabled: installs fastsh-guard.mjs and Cordis hook block.
+        let out_hooks = run_install_filtered(
+            &homes,
+            &exe,
+            false,
+            None,
+            true,
+            false,
+            Some(&only_strata),
+        )
+        .unwrap();
+        assert!(out_hooks.contains("Strata"), "out: {out_hooks}");
+        let cordis_with_hooks = fs::read_to_string(&strata_cordis).unwrap();
+        assert!(cordis_with_hooks.contains(DSH_HOOK_START));
+        assert!(cordis_with_hooks.contains("id: fastsh-guard"));
+        assert!(strata_guard.is_file());
+        assert!(fs::read_to_string(&strata_guard)
+            .unwrap()
+            .contains(MANAGED_JS_MARKER));
+        assert!(fs::read_to_string(&strata_agents_md)
+            .unwrap()
+            .contains("# allow-shell"));
+
+        // 4. Uninstall cleanly strips MCP, guard, and rules while preserving user notes.
+        run_uninstall_with_paths(&homes, false).unwrap();
+        let cordis_after = fs::read_to_string(&strata_cordis).unwrap();
+        assert!(cordis_after.contains("# User Strata patch"));
+        assert!(!cordis_after.contains(DSH_MCP_START));
+        assert!(!cordis_after.contains(DSH_HOOK_START));
+        assert!(!strata_guard.exists());
+        let rules_after = fs::read_to_string(&strata_agents_md).unwrap();
+        assert!(rules_after.contains("# User Strata notes"));
+        assert!(!rules_after.contains(RULE_BLOCK_START));
 
         let _ = fs::remove_dir_all(&base);
     }

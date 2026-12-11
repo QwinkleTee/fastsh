@@ -10,6 +10,7 @@ use crate::web;
 
 pub const DEFAULT_RUN_MAX_OUTPUT_BYTES: usize = 16_384;
 pub const DEFAULT_BATCH_MAX_OUTPUT_BYTES: usize = 8_800;
+pub const DEFAULT_CONSERVATIVE_MCP_MTU_BYTES: usize = 8_800;
 const MAX_CMD_HEADER_CHARS: usize = 72;
 const COMPACT_CMD_HEADER_CHARS: usize = 28;
 const OVERFLOW_RETENTION_SECS: u64 = 6 * 3600;
@@ -19,11 +20,25 @@ const MAX_CSI_SEQ_BYTES: usize = 256;
 
 static OVERFLOW_SEQ: AtomicU64 = AtomicU64::new(1);
 
-pub fn configured_max_output_bytes(default_bytes: usize) -> usize {
+pub fn env_max_output_bytes() -> Option<usize> {
     std::env::var("FASTSH_MAX_OUTPUT_BYTES")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(default_bytes)
+}
+
+pub fn configured_max_output_bytes(default_bytes: usize) -> usize {
+    env_max_output_bytes().unwrap_or(default_bytes)
+}
+
+/// Returns the default MCP wire MTU for a normalized client slug.
+/// Confirmed large-window hosts (`claude-code`, `claude-desktop`, `codex`, `cursor`)
+/// get `16,384 B`; Antigravity and unknown/unidentified clients default conservatively
+/// to `8,800 B` so Antigravity's 10 KB inline spill cliff is never crossed accidentally.
+pub fn host_default_run_mtu(client: &str) -> usize {
+    match client {
+        "claude-code" | "claude-desktop" | "codex" | "cursor" => DEFAULT_RUN_MAX_OUTPUT_BYTES,
+        _ => DEFAULT_CONSERVATIVE_MCP_MTU_BYTES,
+    }
 }
 
 fn is_fastsh_overflow_filename(name: &str) -> bool {
@@ -1047,6 +1062,571 @@ pub fn cap_mcp_output(text: String, max_bytes: usize) -> String {
     truncate_head_tail_strict(&cleaned, max_bytes, &saved_note)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ExactReadKind {
+    Diff,
+    Cat,
+    Lines,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum OutputCodec {
+    Slice,
+    Search,
+    ExactRead {
+        kind: ExactReadKind,
+        single_file: Option<String>,
+    },
+    BuildLog {
+        preserve_warnings: bool,
+    },
+    Auto,
+}
+
+impl OutputCodec {
+    pub(crate) fn is_exact(&self) -> bool {
+        matches!(
+            self,
+            OutputCodec::Slice | OutputCodec::Search | OutputCodec::ExactRead { .. }
+        )
+    }
+
+    fn preserve_warnings(&self) -> bool {
+        matches!(
+            self,
+            OutputCodec::BuildLog {
+                preserve_warnings: true
+            }
+        )
+    }
+}
+
+fn split_shell_top_level(cmd: &str, split_pipes: bool) -> Vec<&str> {
+    let bytes = cmd.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut paren_depth = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if in_double {
+            if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => {
+                in_single = true;
+                i += 1;
+            }
+            b'"' => {
+                in_double = true;
+                i += 1;
+            }
+            b'(' => {
+                paren_depth += 1;
+                i += 1;
+            }
+            b')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                i += 1;
+            }
+            b';' | b'\n' if !split_pipes && paren_depth == 0 => {
+                let seg = cmd[start..i].trim();
+                if !seg.is_empty() {
+                    parts.push(seg);
+                }
+                i += 1;
+                start = i;
+            }
+            b'&' if !split_pipes && paren_depth == 0 && bytes.get(i + 1) == Some(&b'&') => {
+                let seg = cmd[start..i].trim();
+                if !seg.is_empty() {
+                    parts.push(seg);
+                }
+                i += 2;
+                start = i;
+            }
+            b'|' if paren_depth == 0 => {
+                let is_or = bytes.get(i + 1) == Some(&b'|');
+                if !split_pipes && is_or {
+                    let seg = cmd[start..i].trim();
+                    if !seg.is_empty() {
+                        parts.push(seg);
+                    }
+                    i += 2;
+                    start = i;
+                } else if split_pipes && !is_or {
+                    let seg = cmd[start..i].trim();
+                    if !seg.is_empty() {
+                        parts.push(seg);
+                    }
+                    i += if bytes.get(i + 1) == Some(&b'&') { 2 } else { 1 };
+                    start = i;
+                } else {
+                    i += if is_or { 2 } else { 1 };
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    let tail = cmd[start..].trim();
+    if !tail.is_empty() {
+        parts.push(tail);
+    }
+    parts
+}
+
+fn tokenize_stage_without_redirects(stage: &str) -> Vec<String> {
+    let mut raw_tokens: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut has_token = false;
+    let mut chars = stage.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        if in_single {
+            if c == '\'' {
+                in_single = false;
+            } else {
+                cur.push(c);
+            }
+            has_token = true;
+            continue;
+        }
+        if in_double {
+            if c == '"' {
+                in_double = false;
+            } else if c == '\\' {
+                if let Some(&next) = chars.peek() {
+                    if matches!(next, '"' | '\\' | '$' | '`') {
+                        cur.push(chars.next().unwrap());
+                    } else {
+                        cur.push(c);
+                    }
+                } else {
+                    cur.push(c);
+                }
+            } else {
+                cur.push(c);
+            }
+            has_token = true;
+            continue;
+        }
+        match c {
+            '\'' => {
+                in_single = true;
+                has_token = true;
+            }
+            '"' => {
+                in_double = true;
+                has_token = true;
+            }
+            '\\' => {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                    has_token = true;
+                }
+            }
+            ch if ch.is_ascii_whitespace() => {
+                if has_token {
+                    raw_tokens.push(std::mem::take(&mut cur));
+                    has_token = false;
+                }
+            }
+            '>' | '<' => {
+                let fd_prefix = !cur.is_empty() && cur.bytes().all(|b| b.is_ascii_digit());
+                let amp_prefix = cur == "&" && c == '>';
+                if has_token && !fd_prefix && !amp_prefix {
+                    raw_tokens.push(std::mem::take(&mut cur));
+                }
+                cur.push(c);
+                if matches!(chars.peek(), Some('>' | '&' | '<')) {
+                    cur.push(chars.next().unwrap());
+                }
+                // Consume inline fd/target like `2>&1` or `>/dev/null` as part of this redirect token
+                while let Some(&p) = chars.peek() {
+                    if p.is_ascii_whitespace() || matches!(p, '>' | '<') {
+                        break;
+                    }
+                    cur.push(chars.next().unwrap());
+                }
+                raw_tokens.push(std::mem::take(&mut cur));
+                has_token = false;
+            }
+            _ => {
+                cur.push(c);
+                has_token = true;
+            }
+        }
+    }
+    if has_token {
+        raw_tokens.push(cur);
+    }
+
+    let mut out = Vec::with_capacity(raw_tokens.len());
+    let mut skip_next = false;
+    for tok in raw_tokens {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        let is_bare_redir = matches!(
+            tok.as_str(),
+            ">" | ">>" | "<" | "<<" | "&>" | "&>>" | "1>" | "1>>" | "2>" | "2>>" | "<>"
+        );
+        if is_bare_redir {
+            skip_next = true;
+            continue;
+        }
+        let is_attached_redir = tok.starts_with(['>', '<'])
+            || tok.starts_with("&>")
+            || tok.split_once(['>', '<']).is_some_and(|(lhs, _)| {
+                !lhs.is_empty() && lhs.bytes().all(|b| b.is_ascii_digit())
+            });
+        if is_attached_redir {
+            continue;
+        }
+        out.push(tok);
+    }
+    out
+}
+
+fn is_env_assignment_tok(tok: &str) -> bool {
+    let Some((k, _)) = tok.split_once('=') else {
+        return false;
+    };
+    !k.is_empty()
+        && k.bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && k.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn normalize_cmd_verb(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    let low = base.to_ascii_lowercase();
+    low.strip_suffix(".exe")
+        .or_else(|| low.strip_suffix(".cmd"))
+        .or_else(|| low.strip_suffix(".bat"))
+        .unwrap_or(&low)
+        .to_string()
+}
+
+fn args_request_warnings(args: &[String], env_has_warnings: bool) -> bool {
+    if env_has_warnings {
+        return true;
+    }
+    let mut prev_cap_d = false;
+    for a in args {
+        let low = a.to_ascii_lowercase();
+        if prev_cap_d {
+            prev_cap_d = false;
+            if low == "warnings" || low.starts_with("clippy::") {
+                return true;
+            }
+        }
+        if low == "--warnings"
+            || low == "-dwarnings"
+            || low.starts_with("--max-warnings")
+            || a.starts_with("-W")
+            || low.contains("clippy::")
+        {
+            return true;
+        }
+        if a == "-D" {
+            prev_cap_d = true;
+        }
+    }
+    false
+}
+
+fn first_subcommand_skipping<'a>(
+    args: &'a [String],
+    flags_with_val: &[&str],
+) -> Option<(usize, &'a str)> {
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            return None;
+        }
+        if flags_with_val.contains(&a) {
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') || a.starts_with('+') {
+            i += 1;
+            continue;
+        }
+        return Some((i, a));
+    }
+    None
+}
+
+pub(crate) fn classify_command_codec(cmd: &str) -> OutputCodec {
+    let cmds = split_shell_top_level(cmd, false);
+    let Some(&last_cmd) = cmds.last() else {
+        return OutputCodec::Auto;
+    };
+    let stages = split_shell_top_level(last_cmd, true);
+    let Some(&final_stage) = stages.last() else {
+        return OutputCodec::Auto;
+    };
+    let tokens = tokenize_stage_without_redirects(final_stage);
+    if tokens.is_empty() {
+        return OutputCodec::Auto;
+    }
+
+    let mut idx = 0usize;
+    let mut env_has_warnings = false;
+    loop {
+        while idx < tokens.len() && is_env_assignment_tok(&tokens[idx]) {
+            let low = tokens[idx].to_ascii_lowercase();
+            if low.contains("warnings") || low.contains("clippy::") {
+                env_has_warnings = true;
+            }
+            idx += 1;
+        }
+        if idx >= tokens.len() {
+            return OutputCodec::Auto;
+        }
+        let v = normalize_cmd_verb(&tokens[idx]);
+        match v.as_str() {
+            "env" => {
+                idx += 1;
+                while idx < tokens.len() {
+                    if tokens[idx] == "-u" || tokens[idx] == "-C" {
+                        idx += 2;
+                    } else if tokens[idx].starts_with('-') {
+                        idx += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            "command" | "exec" | "nohup" | "time" => {
+                idx += 1;
+                while idx < tokens.len() && tokens[idx].starts_with('-') {
+                    idx += 1;
+                }
+            }
+            "nice" => {
+                idx += 1;
+                if tokens.get(idx).is_some_and(|t| t == "-n") {
+                    idx += 2;
+                } else if tokens.get(idx).is_some_and(|t| t.starts_with('-')) {
+                    idx += 1;
+                }
+            }
+            "stdbuf" => {
+                idx += 1;
+                while idx < tokens.len() && tokens[idx].starts_with('-') {
+                    let take_val = matches!(tokens[idx].as_str(), "-i" | "-o" | "-e");
+                    idx += if take_val { 2 } else { 1 };
+                }
+            }
+            "timeout" => {
+                idx += 1;
+                while idx < tokens.len() && tokens[idx].starts_with('-') {
+                    let take_val = matches!(tokens[idx].as_str(), "-k" | "-s" | "--kill-after" | "--signal");
+                    idx += if take_val { 2 } else { 1 };
+                }
+                if idx < tokens.len() {
+                    idx += 1; // duration arg
+                }
+            }
+            _ => break,
+        }
+    }
+    if idx >= tokens.len() {
+        return OutputCodec::Auto;
+    }
+
+    let verb = normalize_cmd_verb(&tokens[idx]);
+    let args = &tokens[idx + 1..];
+
+    match verb.as_str() {
+        "slice" => OutputCodec::Slice,
+        "rg" | "grep" | "egrep" | "fgrep" | "ripgrep" => OutputCodec::Search,
+        "diff" => OutputCodec::ExactRead {
+            kind: ExactReadKind::Diff,
+            single_file: None,
+        },
+        "outline" | "fd" | "find" | "ls" | "dir" | "head" | "tail" | "nl" => {
+            OutputCodec::ExactRead {
+                kind: ExactReadKind::Lines,
+                single_file: None,
+            }
+        }
+        "cat" => {
+            let mut squeezes = false;
+            let mut files: Vec<&str> = Vec::new();
+            let mut after_dd = false;
+            for a in args {
+                if !after_dd && a == "--" {
+                    after_dd = true;
+                    continue;
+                }
+                if !after_dd && a.starts_with('-') && a.len() > 1 {
+                    if a == "-s" || a == "--squeeze-blank" {
+                        squeezes = true;
+                    }
+                    continue;
+                }
+                files.push(a.as_str());
+            }
+            let single_file = if !squeezes && files.len() == 1 && files[0] != "-" {
+                Some(files[0].to_string())
+            } else {
+                None
+            };
+            OutputCodec::ExactRead {
+                kind: ExactReadKind::Cat,
+                single_file,
+            }
+        }
+        "git" => {
+            let sub = first_subcommand_skipping(
+                args,
+                &["-C", "-c", "--git-dir", "--work-tree", "--namespace"],
+            )
+            .map(|(_, s)| s);
+            match sub {
+                Some("grep") => OutputCodec::Search,
+                Some("diff" | "show") => OutputCodec::ExactRead {
+                    kind: ExactReadKind::Diff,
+                    single_file: None,
+                },
+                Some("status" | "ls-files" | "blame" | "log") => OutputCodec::ExactRead {
+                    kind: ExactReadKind::Lines,
+                    single_file: None,
+                },
+                _ => OutputCodec::Auto,
+            }
+        }
+        "cargo" => {
+            let sub = first_subcommand_skipping(
+                args,
+                &["-C", "--manifest-path", "--color", "--config", "--target-dir"],
+            )
+            .map(|(_, s)| s);
+            match sub {
+                Some("clippy") => OutputCodec::BuildLog {
+                    preserve_warnings: true,
+                },
+                Some(
+                    "test" | "t" | "nextest" | "build" | "b" | "check" | "c" | "run" | "r"
+                    | "bench" | "doc" | "rustc" | "fix" | "install",
+                ) => OutputCodec::BuildLog {
+                    preserve_warnings: args_request_warnings(args, env_has_warnings),
+                },
+                _ => OutputCodec::Auto,
+            }
+        }
+        "go" => {
+            let sub = first_subcommand_skipping(args, &["-C"]).map(|(_, s)| s);
+            match sub {
+                Some("vet") => OutputCodec::BuildLog {
+                    preserve_warnings: true,
+                },
+                Some("test" | "build" | "run" | "generate" | "install") => OutputCodec::BuildLog {
+                    preserve_warnings: args_request_warnings(args, env_has_warnings),
+                },
+                _ => OutputCodec::Auto,
+            }
+        }
+        "rustc" | "pytest" | "py.test" | "vitest" | "jest" | "mocha" | "ava" | "tsc" | "javac"
+        | "gcc" | "g++" | "clang" | "clang++" | "cl" | "msbuild" | "make" | "cmake" | "ninja"
+        | "bazel" | "gradle" | "gradlew" | "mvn" | "mvnw" | "dotnet" | "ctest" => {
+            OutputCodec::BuildLog {
+                preserve_warnings: args_request_warnings(args, env_has_warnings),
+            }
+        }
+        "eslint" | "ruff" | "flake8" | "mypy" | "pylint" | "pyright" | "biome" | "oxlint"
+        | "golangci-lint" | "clippy-driver" => OutputCodec::BuildLog {
+            preserve_warnings: true,
+        },
+        "npm" | "pnpm" | "yarn" | "bun" | "npx" | "pnpx" | "uv" | "poetry" => {
+            let sub = first_subcommand_skipping(args, &["-C", "--prefix", "--dir", "--cwd"]);
+            match sub {
+                Some((sub_idx, s)) => {
+                    let s_low = s.to_ascii_lowercase();
+                    let script = if s_low == "run" || s_low == "exec" {
+                        args.get(sub_idx + 1)
+                            .map(|x| x.to_ascii_lowercase())
+                            .unwrap_or_default()
+                    } else {
+                        s_low.clone()
+                    };
+                    if matches!(
+                        script.as_str(),
+                        "lint" | "eslint" | "ruff" | "flake8" | "mypy" | "pylint" | "pyright"
+                            | "biome" | "oxlint"
+                    ) || script.starts_with("lint:")
+                    {
+                        OutputCodec::BuildLog {
+                            preserve_warnings: true,
+                        }
+                    } else if matches!(
+                        script.as_str(),
+                        "test" | "build" | "check" | "typecheck" | "tsc" | "vitest" | "jest"
+                            | "pytest" | "mocha"
+                    ) || script.starts_with("test:")
+                        || script.starts_with("build:")
+                    {
+                        OutputCodec::BuildLog {
+                            preserve_warnings: args_request_warnings(args, env_has_warnings),
+                        }
+                    } else {
+                        OutputCodec::Auto
+                    }
+                }
+                None => OutputCodec::Auto,
+            }
+        }
+        "python" | "python3" | "py" => {
+            if let Some(m_pos) = args.iter().position(|a| a == "-m") {
+                if let Some(mod_name) = args.get(m_pos + 1).map(|s| s.to_ascii_lowercase()) {
+                    if matches!(
+                        mod_name.as_str(),
+                        "mypy" | "ruff" | "flake8" | "pylint" | "pyright"
+                    ) {
+                        return OutputCodec::BuildLog {
+                            preserve_warnings: true,
+                        };
+                    }
+                    if matches!(mod_name.as_str(), "pytest" | "unittest") {
+                        return OutputCodec::BuildLog {
+                            preserve_warnings: args_request_warnings(args, env_has_warnings),
+                        };
+                    }
+                }
+            }
+            OutputCodec::Auto
+        }
+        _ => OutputCodec::Auto,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct StreamBody {
     pub stdout: String,
@@ -1054,21 +1634,22 @@ pub(crate) struct StreamBody {
 }
 
 impl StreamBody {
-    pub(crate) fn from_run(out: &RunOutput, compact: bool) -> Self {
-        let clean_stream = |raw: &str| -> String {
+    pub(crate) fn from_run_for_codec(out: &RunOutput, compact: bool, codec: &OutputCodec) -> Self {
+        let fold_stdout = compact && !codec.is_exact();
+        let clean_stream = |raw: &str, do_fold: bool| -> String {
             if raw.is_empty() {
                 return String::new();
             }
             let cleaned = strip_ansi(raw);
-            if compact {
+            if do_fold {
                 fold_compact(&cleaned)
             } else {
                 cleaned
             }
         };
         Self {
-            stdout: clean_stream(&out.stdout),
-            stderr: clean_stream(&out.stderr),
+            stdout: clean_stream(&out.stdout, fold_stdout),
+            stderr: clean_stream(&out.stderr, compact),
         }
     }
 
@@ -1184,7 +1765,17 @@ pub struct FormattedOutput {
 
 #[cfg(test)]
 pub fn format_capped_run(out: &RunOutput, max_bytes: usize, compact: bool) -> String {
-    format_capped_run_measured(out, max_bytes, compact).text
+    format_capped_run_measured_for_cmd(out, None, max_bytes, compact).text
+}
+
+#[cfg(test)]
+pub fn format_capped_run_for_cmd(
+    out: &RunOutput,
+    cmd: &str,
+    max_bytes: usize,
+    compact: bool,
+) -> String {
+    format_capped_run_measured_for_cmd(out, Some(cmd), max_bytes, compact).text
 }
 
 pub fn format_capped_run_measured(
@@ -1192,7 +1783,17 @@ pub fn format_capped_run_measured(
     max_bytes: usize,
     compact: bool,
 ) -> FormattedOutput {
-    let streams = StreamBody::from_run(out, compact);
+    format_capped_run_measured_for_cmd(out, None, max_bytes, compact)
+}
+
+pub fn format_capped_run_measured_for_cmd(
+    out: &RunOutput,
+    cmd: Option<&str>,
+    max_bytes: usize,
+    compact: bool,
+) -> FormattedOutput {
+    let codec = cmd.map(classify_command_codec).unwrap_or(OutputCodec::Auto);
+    let streams = StreamBody::from_run_for_codec(out, compact, &codec);
     let timing_footer = out.timing_footer();
     let body_len = streams.combined_len();
     let sep_len = usize::from(body_len > 0 && !streams.ends_with_newline());
@@ -1222,9 +1823,15 @@ pub fn format_capped_run_measured(
     let body_budget = max_bytes.saturating_sub(reserved_footer.len());
 
     let digested_body = if body_budget >= 32 {
-        digest_for_run(out, &streams, body_budget)
+        digest_for_run_with_codec(out, &streams, &codec, body_budget)
     } else {
         String::new()
+    };
+
+    let cut_mode = if codec.is_exact() {
+        CutMode::Head
+    } else {
+        CutMode::HeadTail
     };
 
     let text = if !digested_body.is_empty() {
@@ -1239,7 +1846,7 @@ pub fn format_capped_run_measured(
             body: body_trimmed,
             footer: frame_footer,
         }
-        .render(max_bytes, CutMode::HeadTail)
+        .render(max_bytes, cut_mode)
     } else {
         let full_body = streams.render_combined();
         let body_trimmed = full_body.trim_end_matches('\n');
@@ -1253,7 +1860,7 @@ pub fn format_capped_run_measured(
             body: body_trimmed,
             footer: frame_footer,
         }
-        .render(max_bytes, CutMode::HeadTail)
+        .render(max_bytes, cut_mode)
     };
 
     let sent_bytes = text.len();
@@ -1265,8 +1872,628 @@ pub fn format_capped_run_measured(
     }
 }
 
-fn digest_local_output(
+fn spill_footer_for_hint(hint: &JumpHint) -> String {
+    match hint {
+        JumpHint::SpillFile {
+            path,
+            is_batch: false,
+        } => format!("\n[full output saved to: {path}]"),
+        _ => String::new(),
+    }
+}
+
+fn shell_quote_slice_target(file: &str, start: usize, end: usize) -> String {
+    let needs_quote = file.is_empty()
+        || file.bytes().any(|b| {
+            b.is_ascii_whitespace()
+                || matches!(
+                    b,
+                    b'\'' | b'"' | b'$' | b'`' | b'&' | b'|' | b';' | b'(' | b')' | b'<' | b'>'
+                )
+        });
+    if needs_quote {
+        let escaped = file.replace('\'', "'\"'\"'");
+        format!("'{escaped}:{start}-{end}'")
+    } else {
+        format!("{file}:{start}-{end}")
+    }
+}
+
+#[derive(Debug, Clone)]
+struct SliceSection<'a> {
+    file: &'a str,
+    start_line: usize,
+    end_line: usize,
+    past_eof: bool,
+    header_idx: usize,
+    body_start_idx: usize,
+    body_end_idx: usize,
+}
+
+fn parse_slice_header_line(line: &str) -> Option<(&str, usize, usize, bool)> {
+    let inner = line.strip_prefix("==> ")?.strip_suffix(" <==")?;
+    let (spec_part, meta_part) = inner.rsplit_once(" (of ")?;
+    let past_eof = meta_part.contains("past EOF");
+    let colon = spec_part.rfind(':')?;
+    let file = &spec_part[..colon];
+    let range = &spec_part[colon + 1..];
+    if file.is_empty() {
+        return None;
+    }
+    let (s_str, e_str) = range.split_once('-')?;
+    let start = s_str.trim().parse::<usize>().ok()?;
+    let end = e_str.trim().parse::<usize>().ok()?;
+    Some((file, start, end, past_eof))
+}
+
+fn parse_slice_sections<'a>(lines: &[&'a str]) -> Vec<SliceSection<'a>> {
+    let mut raw: Vec<(usize, &'a str, usize, usize, bool)> = Vec::new();
+    for (idx, line) in lines.iter().enumerate() {
+        if let Some((file, s, e, past_eof)) = parse_slice_header_line(line) {
+            raw.push((idx, file, s, e, past_eof));
+        }
+    }
+    let mut sections = Vec::with_capacity(raw.len());
+    for i in 0..raw.len() {
+        let (header_idx, file, start_line, end_line, past_eof) = raw[i];
+        let body_start_idx = header_idx + 1;
+        let next_hdr = raw.get(i + 1).map(|r| r.0).unwrap_or(lines.len());
+        let body_end_idx = if past_eof {
+            body_start_idx.min(next_hdr)
+        } else {
+            let expected = end_line.saturating_sub(start_line).saturating_add(1);
+            let capped = body_start_idx.saturating_add(expected).min(next_hdr);
+            // Exclude the single blank separator line between multi-target sections if present.
+            if next_hdr < lines.len() && capped == next_hdr && next_hdr > body_start_idx && lines[next_hdr - 1].is_empty() {
+                next_hdr - 1
+            } else {
+                capped
+            }
+        };
+        sections.push(SliceSection {
+            file,
+            start_line,
+            end_line,
+            past_eof,
+            header_idx,
+            body_start_idx,
+            body_end_idx,
+        });
+    }
+    sections
+}
+
+fn take_lossless_line_prefix(lines: &[&str], byte_cap: usize) -> (usize, String) {
+    if byte_cap == 0 || lines.is_empty() {
+        return (0, String::new());
+    }
+    let mut out = String::new();
+    let mut kept = 0usize;
+    for line in lines {
+        let add = line.len() + usize::from(kept > 0);
+        if out.len() + add > byte_cap {
+            break;
+        }
+        if kept > 0 {
+            out.push('\n');
+        }
+        out.push_str(line);
+        kept += 1;
+    }
+    if kept == 0 {
+        let head = fit_head_utf8_fence_safe(lines[0], byte_cap);
+        return (usize::from(!head.is_empty()), head);
+    }
+    // Close any open markdown code fence without exceeding `byte_cap`.
+    if (out.contains("```") || out.contains("~~~")) && scan_unclosed_fence(&out).is_some() {
+        while kept > 0 {
+            match scan_unclosed_fence(&out) {
+                None => break,
+                Some((_, close)) => {
+                    if out.len() + 1 + close.len() <= byte_cap {
+                        out.push('\n');
+                        out.push_str(&close);
+                        break;
+                    }
+                    kept -= 1;
+                    if let Some(nl) = out.rfind('\n') {
+                        out.truncate(nl);
+                    } else {
+                        out.clear();
+                    }
+                }
+            }
+        }
+        if out.is_empty() {
+            let head = fit_head_utf8_fence_safe(lines[0], byte_cap);
+            return (usize::from(!head.is_empty()), head);
+        }
+    }
+    (kept, out)
+}
+
+fn build_slice_cursor(
+    sections: &[SliceSection<'_>],
+    kept_lines: usize,
+    max_cursor_bytes: usize,
+) -> (usize, String) {
+    // Avoid leaving an orphan `==> file:s-e <==` header with 0 body lines beneath it.
+    let mut eff_kept = kept_lines;
+    for sec in sections {
+        if eff_kept == sec.body_start_idx && !sec.past_eof && sec.body_end_idx > sec.body_start_idx {
+            eff_kept = sec.header_idx;
+            break;
+        }
+    }
+
+    let mut cut_label: Option<String> = None;
+    let mut rem_targets: Vec<String> = Vec::new();
+    let mut last_completed: Option<(&str, usize)> = None;
+
+    for sec in sections {
+        if sec.past_eof {
+            continue;
+        }
+        if eff_kept >= sec.body_end_idx {
+            last_completed = Some((sec.file, sec.end_line));
+            continue;
+        }
+        if eff_kept > sec.body_start_idx {
+            let shown = eff_kept - sec.body_start_idx;
+            let last_src = sec.start_line + shown - 1;
+            let next_src = last_src + 1;
+            cut_label = Some(format!("truncated at L{last_src}/{}", sec.end_line));
+            if next_src <= sec.end_line {
+                rem_targets.push(shell_quote_slice_target(sec.file, next_src, sec.end_line));
+            }
+        } else {
+            if cut_label.is_none() {
+                if let Some((prev_f, prev_e)) = last_completed {
+                    cut_label = Some(format!("truncated after {prev_f}:L{prev_e}"));
+                } else {
+                    cut_label = Some(format!("truncated before {}:L{}", sec.file, sec.start_line));
+                }
+            }
+            rem_targets.push(shell_quote_slice_target(sec.file, sec.start_line, sec.end_line));
+        }
+    }
+
+    if rem_targets.is_empty() {
+        return (eff_kept, String::new());
+    }
+    let prefix = format!(
+        "[{} — continue: slice ",
+        cut_label.unwrap_or_else(|| "truncated".to_string())
+    );
+    let mut targets_str = String::new();
+    let mut included = 0usize;
+    let avail = max_cursor_bytes.saturating_sub(prefix.len() + 24);
+    for t in &rem_targets {
+        let sep = usize::from(!targets_str.is_empty());
+        if included > 0 && targets_str.len() + sep + t.len() > avail {
+            break;
+        }
+        if sep > 0 {
+            targets_str.push(' ');
+        }
+        targets_str.push_str(t);
+        included += 1;
+    }
+    let omitted_targets = rem_targets.len().saturating_sub(included);
+    let cursor = if omitted_targets > 0 {
+        format!("{prefix}{targets_str} (+{omitted_targets} more target(s))]")
+    } else {
+        format!("{prefix}{targets_str}]")
+    };
+    (eff_kept, cursor)
+}
+
+fn format_slice_overflow(text: &str, budget: usize, hint: &JumpHint) -> String {
+    if budget == 0 || text.len() <= budget {
+        return text.to_string();
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let sections = parse_slice_sections(&lines);
+    if sections.is_empty() {
+        return format_exact_read_overflow(text, &ExactReadKind::Lines, None, budget, hint);
+    }
+
+    let spill_footer = spill_footer_for_hint(hint);
+    let cursor_cap = (budget / 4).clamp(96, 360);
+    let mut reserve = spill_footer.len() + cursor_cap.min(180) + 8;
+
+    for _ in 0..3 {
+        let body_cap = budget.saturating_sub(reserve);
+        if body_cap < 24 {
+            break;
+        }
+        let (kept_raw, mut body) = take_lossless_line_prefix(&lines, body_cap);
+        let (eff_kept, cursor) = build_slice_cursor(&sections, kept_raw, cursor_cap);
+        if eff_kept < kept_raw {
+            // Trim orphan trailing header & preceding blank separator line.
+            let mut trimmed_kept = eff_kept;
+            while trimmed_kept > 0 && lines[trimmed_kept - 1].is_empty() {
+                trimmed_kept -= 1;
+            }
+            let (_, rebuilt) = take_lossless_line_prefix(&lines[..trimmed_kept], body_cap);
+            body = rebuilt;
+        }
+        let mut footer = String::new();
+        if !cursor.is_empty() {
+            footer.push('\n');
+            footer.push_str(&cursor);
+        }
+        footer.push_str(&spill_footer);
+        let candidate = if body.is_empty() {
+            footer.trim_start_matches('\n').to_string()
+        } else {
+            format!("{body}{footer}")
+        };
+        if candidate.len() <= budget {
+            // If we left noticeable slack because initial reserve was conservative, tighten once.
+            let slack = budget - candidate.len();
+            if slack > 128 && reserve > footer.len() + 6 {
+                reserve = footer.len() + 6;
+                continue;
+            }
+            return candidate;
+        }
+        reserve = footer.len() + 12;
+    }
+
+    let footer = if spill_footer.is_empty() {
+        "[slice output truncated]".to_string()
+    } else {
+        format!("[slice output truncated]{spill_footer}")
+    };
+    BudgetFrame {
+        header: "",
+        body: text.trim_end_matches('\n'),
+        footer: &format!("\n{footer}"),
+    }
+    .render(budget, CutMode::Head)
+}
+
+fn extract_grep_file_prefix(line: &str) -> Option<&str> {
+    if line.is_empty() || line == "--" || line.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let bytes = line.as_bytes();
+    let scan_start = if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+    {
+        3
+    } else {
+        0
+    };
+    let rel_colon = line[scan_start..].find(':')?;
+    let colon = scan_start + rel_colon;
+    let cand = &line[..colon];
+    let rest = &line[colon + 1..];
+    if cand.is_empty()
+        || cand.len() > 260
+        || cand.bytes().all(|b| b.is_ascii_digit())
+        || cand.contains(['\t', '"', '\''])
+    {
+        return None;
+    }
+    // Check `file:123:match` (strongest signal, works even for extensionless files like `Makefile`)
+    let has_line_num_after = rest.split_once(':').is_some_and(|(num, _)| {
+        !num.is_empty() && num.len() <= 8 && num.bytes().all(|b| b.is_ascii_digit())
+    });
+    if has_line_num_after {
+        return Some(cand);
+    }
+    // Otherwise accept path-shaped prefixes (`dir/file`, `file.rs`) without spaces (unless path has separator)
+    let has_sep = cand.contains('/') || cand.contains('\\');
+    let has_ext = cand
+        .rsplit_once('.')
+        .is_some_and(|(stem, ext)| !stem.is_empty() && !ext.is_empty() && ext.len() <= 12 && ext.bytes().all(|b| b.is_ascii_alphanumeric()));
+    if (has_sep || (has_ext && !cand.contains(' '))) && !rest.is_empty() {
+        return Some(cand);
+    }
+    None
+}
+
+fn is_grep_file_prefixed(lines: &[&str]) -> bool {
+    let mut checked = 0usize;
+    let mut hits = 0usize;
+    for l in lines {
+        if l.is_empty() || *l == "--" {
+            continue;
+        }
+        checked += 1;
+        if extract_grep_file_prefix(l).is_some() {
+            hits += 1;
+        }
+        if checked >= 24 {
+            break;
+        }
+    }
+    checked > 0 && hits * 100 / checked >= 60
+}
+
+fn format_search_remaining_summary(
+    rem_lines: &[&str],
+    kept: usize,
+    total_lines: usize,
+    file_prefixed: bool,
+    max_bytes: usize,
+) -> String {
+    if rem_lines.is_empty() {
+        return String::new();
+    }
+    if !file_prefixed {
+        return format!(
+            "... [truncated at line {kept}/{total_lines} — +{} more line(s)]",
+            rem_lines.len()
+        );
+    }
+    let mut counts: std::collections::HashMap<&str, (usize, usize)> = std::collections::HashMap::new();
+    let mut total_matches = 0usize;
+    for (ord, l) in rem_lines.iter().enumerate() {
+        if l.is_empty() || *l == "--" {
+            continue;
+        }
+        total_matches += 1;
+        let key = extract_grep_file_prefix(l).unwrap_or("(other)");
+        counts
+            .entry(key)
+            .and_modify(|(c, _)| *c += 1)
+            .or_insert((1, ord));
+    }
+    if total_matches == 0 || counts.is_empty() {
+        return format!(
+            "... [truncated at line {kept}/{total_lines} — +{} more line(s)]",
+            rem_lines.len()
+        );
+    }
+    let mut ranked: Vec<(&str, usize, usize)> = counts
+        .into_iter()
+        .map(|(f, (c, ord))| (f, c, ord))
+        .collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.2.cmp(&b.2)));
+
+    let file_count = ranked.len();
+    let header = format!("... +{total_matches} more match(es) across {file_count} file(s): ");
+    if max_bytes <= header.len() + 12 {
+        return format!("... +{total_matches} more match(es) across {file_count} file(s)");
+    }
+    let mut out = header;
+    let mut shown = 0usize;
+    let tail_reserve = 26usize;
+    for (file, cnt, _) in &ranked {
+        let entry = format!("{file} ({cnt})");
+        let sep = if shown > 0 { ", " } else { "" };
+        if shown > 0 && out.len() + sep.len() + entry.len() + tail_reserve > max_bytes {
+            break;
+        }
+        if shown == 0 && out.len() + entry.len() > max_bytes {
+            return format!("... +{total_matches} more match(es) across {file_count} file(s)");
+        }
+        out.push_str(sep);
+        out.push_str(&entry);
+        shown += 1;
+    }
+    let omitted = file_count.saturating_sub(shown);
+    if omitted > 0 {
+        out.push_str(&format!(", +{omitted} more file(s)"));
+    }
+    out
+}
+
+fn format_search_overflow(text: &str, budget: usize, hint: &JumpHint) -> String {
+    if budget == 0 || text.len() <= budget {
+        return text.to_string();
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let total_lines = lines.len();
+    let file_prefixed = is_grep_file_prefixed(&lines);
+    let spill_footer = spill_footer_for_hint(hint);
+    let usable = budget.saturating_sub(spill_footer.len());
+    if usable < 48 {
+        return fit_head_utf8_fence_safe(text, budget);
+    }
+
+    let hist_cap = if usable >= 600 {
+        (usable / 4).clamp(160, 1_800)
+    } else {
+        (usable / 3).max(64)
+    };
+    let initial_prefix_cap = usable.saturating_sub(hist_cap + 2);
+    let (mut kept, mut body) = take_lossless_line_prefix(&lines, initial_prefix_cap);
+    let mut summary = format_search_remaining_summary(
+        &lines[kept.min(total_lines)..],
+        kept,
+        total_lines,
+        file_prefixed,
+        hist_cap,
+    );
+
+    // Reclaim unused histogram space when remaining files fit in a short summary.
+    let used = body.len() + usize::from(!summary.is_empty()) + summary.len();
+    if used + 128 < usable && kept < total_lines {
+        let expanded_cap = usable.saturating_sub(summary.len() + 32);
+        let (k2, b2) = take_lossless_line_prefix(&lines, expanded_cap);
+        if k2 > kept {
+            let s2 = format_search_remaining_summary(
+                &lines[k2.min(total_lines)..],
+                k2,
+                total_lines,
+                file_prefixed,
+                usable.saturating_sub(b2.len() + 2),
+            );
+            let cand_len = b2.len() + usize::from(!s2.is_empty()) + s2.len();
+            if cand_len <= usable {
+                kept = k2;
+                body = b2;
+                summary = s2;
+            }
+        }
+    }
+
+    let mut out = body;
+    if !summary.is_empty() && kept < total_lines {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&summary);
+    }
+    if !spill_footer.is_empty() && out.len() + spill_footer.len() <= budget {
+        out.push_str(&spill_footer);
+    }
+    if out.len() > budget {
+        fit_head_utf8_fence_safe(&out, budget)
+    } else {
+        out
+    }
+}
+
+fn format_exact_read_overflow(
+    text: &str,
+    kind: &ExactReadKind,
+    single_file: Option<&str>,
+    budget: usize,
+    hint: &JumpHint,
+) -> String {
+    if budget == 0 || text.len() <= budget {
+        return text.to_string();
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let total_lines = lines.len();
+    let spill_footer = spill_footer_for_hint(hint);
+    let mut reserve = spill_footer.len() + 140;
+
+    for _ in 0..2 {
+        let body_cap = budget.saturating_sub(reserve);
+        if body_cap < 24 {
+            break;
+        }
+        let (kept, body) = take_lossless_line_prefix(&lines, body_cap);
+        let rem = total_lines.saturating_sub(kept);
+        let marker = if rem == 0 {
+            String::new()
+        } else {
+            match (kind, single_file) {
+                (ExactReadKind::Cat, Some(file)) if kept > 0 => {
+                    let target = shell_quote_slice_target(file, kept + 1, total_lines);
+                    format!("[truncated at L{kept}/{total_lines} — continue: slice {target}]")
+                }
+                (ExactReadKind::Diff, _) => {
+                    let mut rem_files: Vec<&str> = Vec::new();
+                    for l in &lines[kept..] {
+                        if let Some(rest) = l.strip_prefix("diff --git ") {
+                            let f = rest
+                                .split_whitespace()
+                                .nth(1)
+                                .unwrap_or(rest)
+                                .trim_start_matches("b/");
+                            if !rem_files.contains(&f) {
+                                rem_files.push(f);
+                            }
+                        } else if let Some(f) = l.strip_prefix("+++ b/") {
+                            if !rem_files.contains(&f) {
+                                rem_files.push(f);
+                            }
+                        }
+                    }
+                    if rem_files.is_empty() {
+                        format!("[truncated at line {kept}/{total_lines} (+{rem} more lines)]")
+                    } else {
+                        let shown: Vec<&str> = rem_files.iter().copied().take(6).collect();
+                        let extra = rem_files.len().saturating_sub(shown.len());
+                        if extra > 0 {
+                            format!(
+                                "[truncated at line {kept}/{total_lines} (+{rem} more lines); +{} more file(s) in diff: {}, +{extra} more]",
+                                rem_files.len(),
+                                shown.join(", ")
+                            )
+                        } else {
+                            format!(
+                                "[truncated at line {kept}/{total_lines} (+{rem} more lines); +{} more file(s) in diff: {}]",
+                                rem_files.len(),
+                                shown.join(", ")
+                            )
+                        }
+                    }
+                }
+                _ => format!("[truncated at line {kept}/{total_lines} (+{rem} more lines)]"),
+            }
+        };
+
+        let mut footer = String::new();
+        if !marker.is_empty() {
+            footer.push('\n');
+            footer.push_str(&marker);
+        }
+        footer.push_str(&spill_footer);
+        let cand = if body.is_empty() {
+            footer.trim_start_matches('\n').to_string()
+        } else {
+            format!("{body}{footer}")
+        };
+        if cand.len() <= budget {
+            let slack = budget - cand.len();
+            if slack > 128 && reserve > footer.len() + 6 {
+                reserve = footer.len() + 6;
+                continue;
+            }
+            return cand;
+        }
+        reserve = footer.len() + 12;
+    }
+
+    BudgetFrame {
+        header: "",
+        body: text.trim_end_matches('\n'),
+        footer: &format!("\n[truncated]{spill_footer}"),
+    }
+    .render(budget, CutMode::Head)
+}
+
+fn count_stream_diagnostics(text: &str) -> (usize, usize) {
+    let mut errs = 0usize;
+    let mut warns = 0usize;
+    let mut lower_buf = String::with_capacity(256);
+    for line in text.lines() {
+        let tr = line.trim();
+        if tr.is_empty() {
+            continue;
+        }
+        let sig = analyze_signal_line_with_buf(tr, &mut lower_buf);
+        if sig.is_chatter_or_pass {
+            continue;
+        }
+        match sig.level {
+            SignalLevel::Error => errs += 1,
+            SignalLevel::Warning => warns += 1,
+            SignalLevel::None => {}
+        }
+    }
+    (errs, warns)
+}
+
+fn render_exact_stdout_body(
+    stdout_part: &str,
+    codec: &OutputCodec,
+    budget: usize,
+    hint: &JumpHint,
+) -> String {
+    match codec {
+        OutputCodec::Slice => format_slice_overflow(stdout_part, budget, hint),
+        OutputCodec::Search => format_search_overflow(stdout_part, budget, hint),
+        OutputCodec::ExactRead { kind, single_file } => {
+            format_exact_read_overflow(stdout_part, kind, single_file.as_deref(), budget, hint)
+        }
+        _ => fit_head_utf8_fence_safe(stdout_part, budget),
+    }
+}
+
+fn digest_local_output_with_codec(
     streams: &StreamBody,
+    codec: &OutputCodec,
     exit_failed: bool,
     budget: usize,
     line_offset: usize,
@@ -1275,7 +2502,65 @@ fn digest_local_output(
     if budget == 0 {
         return String::new();
     }
-    let kind_hint = if exit_failed { Some("log") } else { None };
+    let log_policy = digest::BuildLogPolicy {
+        exit_failed,
+        preserve_warnings: codec.preserve_warnings(),
+        force_fold_warnings: false,
+    };
+
+    // Exact-read / search / slice commands NEVER pass stdout through `BuildLog` or middle-folding.
+    if codec.is_exact() {
+        let mut rendered = if streams.has_both_streams() && budget >= 240 {
+            let stdout_part = streams.stdout.as_str();
+            let stderr_part = streams.stderr.as_str();
+            let marker = "\n[stderr]\n";
+            let stderr_cap = (budget / 4).min(stderr_part.len() + 24).max(80).min(budget / 3);
+            let stderr_rendered = if stderr_part.len() <= stderr_cap {
+                stderr_part.trim_end_matches('\n').to_string()
+            } else {
+                fit_head_utf8_fence_safe(stderr_part, stderr_cap)
+            };
+            let spill_footer = spill_footer_for_hint(hint);
+            let stdout_budget = budget.saturating_sub(
+                stderr_rendered.len() + marker.len() + spill_footer.len() + 2,
+            );
+            let stdout_rendered = if stdout_part.len() <= stdout_budget {
+                stdout_part.trim_end_matches('\n').to_string()
+            } else {
+                render_exact_stdout_body(stdout_part, codec, stdout_budget, &JumpHint::None)
+            };
+            format!(
+                "{}{}{}{}",
+                stdout_rendered.trim_end_matches('\n'),
+                marker,
+                stderr_rendered,
+                spill_footer
+            )
+        } else if !streams.stdout.is_empty() {
+            render_exact_stdout_body(&streams.stdout, codec, budget, hint)
+        } else {
+            // Empty stdout, non-empty stderr (e.g. slice/rg CLI error)
+            format_exact_read_overflow(
+                &streams.stderr,
+                &ExactReadKind::Lines,
+                None,
+                budget,
+                hint,
+            )
+        };
+        if rendered.len() > budget {
+            rendered = fit_head_utf8_fence_safe(&rendered, budget);
+        }
+        return rendered;
+    }
+
+    let is_build_log_cmd = matches!(codec, OutputCodec::BuildLog { .. });
+    let kind_hint = if exit_failed || is_build_log_cmd {
+        Some("log")
+    } else {
+        None
+    };
+
     let mut rendered = if streams.has_both_streams() && budget >= 240 {
         let stdout_part = streams.stdout.as_str();
         let stderr_part = streams.stderr.as_str();
@@ -1283,43 +2568,44 @@ fn digest_local_output(
         let stdout_newlines = stdout_part.bytes().filter(|&b| b == b'\n').count()
             + usize::from(!stdout_part.ends_with('\n'));
         let stderr_line_offset = line_offset + stdout_newlines + 1;
-        let stderr_budget = (budget / 2)
-            .min(stderr_part.len() + 24)
-            .max(120)
-            .min(budget.saturating_sub(80));
-        let min_stdout_budget = budget.saturating_sub(stderr_budget + marker.len() + 2);
-        let stdout_will_omit_or_digest =
-            min_stdout_budget < 64 || stdout_part.len() > min_stdout_budget;
-        let stderr_hint = if stderr_part.len() > stderr_budget && !stdout_will_omit_or_digest {
-            hint
-        } else {
-            &JumpHint::None
-        };
-        let stderr_rendered = if stderr_part.len() <= stderr_budget {
-            stderr_part.trim_end_matches('\n').to_string()
-        } else {
-            digest::smart_digest(
-                stderr_part,
-                stderr_budget,
-                Some("log"),
-                stderr_line_offset,
-                stderr_hint,
-            )
-        };
-        let stdout_budget = budget.saturating_sub(stderr_rendered.len() + marker.len() + 2);
-        if stdout_budget >= 64 {
-            let stdout_hint = if matches!(stderr_hint, JumpHint::None) {
-                hint
-            } else {
-                &JumpHint::None
-            };
-            let stdout_rendered = digest::smart_digest(
-                stdout_part,
-                stdout_budget,
-                kind_hint,
-                line_offset,
-                stdout_hint,
+
+        let (stdout_errs, _) = count_stream_diagnostics(stdout_part);
+        let (stderr_errs, stderr_warns) = count_stream_diagnostics(stderr_part);
+
+        // Cross-stream failure-first policy:
+        // If stderr only has warnings (0 errors) while stdout has errors (or a passing build log
+        // overflowed on stderr warnings without warning-audit intent), collapse stderr to a 1-line
+        // counter so stdout (e.g. `cargo test` FAILED panic/assertion diff) gets ~95% of the MTU.
+        let collapse_warning_only_stderr = stderr_errs == 0
+            && stderr_warns > 0
+            && !log_policy.preserve_warnings
+            && (stdout_errs > 0 || (is_build_log_cmd && !exit_failed));
+
+        if collapse_warning_only_stderr {
+            let stderr_rendered = format!(
+                "[{stderr_warns} warning(s) on stderr folded — re-run with clippy/--warnings or inspect spill file]"
             );
+            let stdout_budget = budget.saturating_sub(stderr_rendered.len() + marker.len() + 2);
+            let stdout_rendered = if stdout_part.len() <= stdout_budget {
+                stdout_part.trim_end_matches('\n').to_string()
+            } else if is_build_log_cmd || stdout_errs > 0 {
+                digest::digest_build_log_strict(
+                    stdout_part,
+                    stdout_budget,
+                    line_offset,
+                    hint,
+                    log_policy,
+                )
+            } else {
+                digest::smart_digest_with_policy(
+                    stdout_part,
+                    stdout_budget,
+                    kind_hint,
+                    line_offset,
+                    hint,
+                    log_policy,
+                )
+            };
             format!(
                 "{}{}{}",
                 stdout_rendered.trim_end_matches('\n'),
@@ -1327,22 +2613,122 @@ fn digest_local_output(
                 stderr_rendered
             )
         } else {
-            let stderr_only = if stderr_part.len() > budget.saturating_sub(10) {
-                digest::smart_digest(
+            // Prioritize whichever stream carries errors; when stdout has errors and stderr is
+            // warning-heavy (e.g. cargo test's 90 warnings + trailing `error: test failed`),
+            // give stderr a compact log cap so warnings fold and stdout gets ~85%+ of budget.
+            let stderr_max_share = if stdout_errs > 0 && stderr_warns > stderr_errs * 2 {
+                (budget * 30 / 100).max(240)
+            } else if stdout_errs == 0
+                && (stderr_errs > 0 || ((exit_failed || log_policy.preserve_warnings) && stderr_warns > 0))
+            {
+                (budget * 78 / 100).max(240)
+            } else {
+                budget / 2
+            };
+            let stderr_budget = stderr_max_share
+                .min(stderr_part.len() + 24)
+                .max(120)
+                .min(budget.saturating_sub(80));
+            let min_stdout_budget = budget.saturating_sub(stderr_budget + marker.len() + 2);
+            let stdout_will_omit_or_digest =
+                min_stdout_budget < 64 || stdout_part.len() > min_stdout_budget;
+            let stderr_hint = if stderr_part.len() > stderr_budget && !stdout_will_omit_or_digest {
+                hint
+            } else {
+                &JumpHint::None
+            };
+            let fold_stderr_warns = is_build_log_cmd
+                && stderr_warns >= 5
+                && !log_policy.preserve_warnings
+                && (stdout_errs > 0 || stderr_errs > 0);
+            let stderr_policy = digest::BuildLogPolicy {
+                exit_failed: exit_failed && stdout_errs == 0,
+                preserve_warnings: log_policy.preserve_warnings,
+                force_fold_warnings: fold_stderr_warns,
+            };
+            let stderr_rendered = if stderr_part.len() <= stderr_budget && !fold_stderr_warns {
+                stderr_part.trim_end_matches('\n').to_string()
+            } else if is_build_log_cmd || exit_failed {
+                digest::digest_build_log_strict(
                     stderr_part,
-                    budget.saturating_sub(10),
-                    Some("log"),
+                    stderr_budget,
                     stderr_line_offset,
-                    hint,
+                    stderr_hint,
+                    stderr_policy,
                 )
             } else {
-                stderr_rendered
+                digest::smart_digest_with_policy(
+                    stderr_part,
+                    stderr_budget,
+                    Some("log"),
+                    stderr_line_offset,
+                    stderr_hint,
+                    stderr_policy,
+                )
             };
-            format!("[stderr]\n{stderr_only}")
+            let stdout_budget = budget.saturating_sub(stderr_rendered.len() + marker.len() + 2);
+            if stdout_budget >= 64 {
+                let stdout_hint = if matches!(stderr_hint, JumpHint::None) {
+                    hint
+                } else {
+                    &JumpHint::None
+                };
+                let stdout_rendered = if stdout_part.len() <= stdout_budget {
+                    stdout_part.trim_end_matches('\n').to_string()
+                } else if is_build_log_cmd {
+                    digest::digest_build_log_strict(
+                        stdout_part,
+                        stdout_budget,
+                        line_offset,
+                        stdout_hint,
+                        log_policy,
+                    )
+                } else {
+                    digest::smart_digest_with_policy(
+                        stdout_part,
+                        stdout_budget,
+                        kind_hint,
+                        line_offset,
+                        stdout_hint,
+                        log_policy,
+                    )
+                };
+                format!(
+                    "{}{}{}",
+                    stdout_rendered.trim_end_matches('\n'),
+                    marker,
+                    stderr_rendered
+                )
+            } else {
+                let stderr_only = if stderr_part.len() > budget.saturating_sub(10) {
+                    digest::smart_digest_with_policy(
+                        stderr_part,
+                        budget.saturating_sub(10),
+                        Some("log"),
+                        stderr_line_offset,
+                        hint,
+                        log_policy,
+                    )
+                } else {
+                    stderr_rendered
+                };
+                format!("[stderr]\n{stderr_only}")
+            }
         }
     } else {
         let combined = streams.render_combined();
-        digest::smart_digest(&combined, budget, kind_hint, line_offset, hint)
+        if is_build_log_cmd {
+            digest::digest_build_log_strict(&combined, budget, line_offset, hint, log_policy)
+        } else {
+            digest::smart_digest_with_policy(
+                &combined,
+                budget,
+                kind_hint,
+                line_offset,
+                hint,
+                log_policy,
+            )
+        }
     };
 
     if let JumpHint::SpillFile {
@@ -1372,7 +2758,12 @@ fn digest_local_output(
     }
 }
 
-fn digest_for_run(out: &RunOutput, streams: &StreamBody, body_budget: usize) -> String {
+fn digest_for_run_with_codec(
+    out: &RunOutput,
+    streams: &StreamBody,
+    codec: &OutputCodec,
+    body_budget: usize,
+) -> String {
     if body_budget == 0 {
         return String::new();
     }
@@ -1389,10 +2780,15 @@ fn digest_for_run(out: &RunOutput, streams: &StreamBody, body_budget: usize) -> 
             Err(_) => JumpHint::None,
         };
         let exit_failed = out.exit_code != 0 || out.timed_out;
-        digest_local_output(streams, exit_failed, body_budget, 0, &hint)
+        digest_local_output_with_codec(streams, codec, exit_failed, body_budget, 0, &hint)
+    };
+    let mode = if codec.is_exact() {
+        CutMode::Head
+    } else {
+        CutMode::HeadTail
     };
     if rendered.len() > body_budget {
-        fit_utf8_fence_safe(&rendered, body_budget, CutMode::HeadTail)
+        fit_utf8_fence_safe(&rendered, body_budget, mode)
     } else {
         rendered
     }
@@ -1416,6 +2812,10 @@ pub fn format_budgeted_batch_measured(
     total_budget: usize,
     compact: bool,
 ) -> FormattedOutput {
+    let codecs: Vec<OutputCodec> = jobs
+        .iter()
+        .map(|j| classify_command_codec(&j.cmd))
+        .collect();
     let mut headers = Vec::with_capacity(jobs.len());
     let mut streams_list: Vec<StreamBody> = Vec::with_capacity(jobs.len());
     let mut footers = Vec::with_capacity(jobs.len());
@@ -1441,7 +2841,8 @@ pub fn format_budgeted_batch_measured(
     };
     headers.extend(build_headers(MAX_CMD_HEADER_CHARS));
 
-    for res in &batch.results {
+    for (idx, res) in batch.results.iter().enumerate() {
+        let codec = codecs.get(idx).unwrap_or(&OutputCodec::Auto);
         match res {
             Ok(run) => {
                 if run.used_external {
@@ -1454,7 +2855,7 @@ pub fn format_budgeted_batch_measured(
                     error_count += 1;
                 }
                 exit_failed_flags.push(failed);
-                streams_list.push(StreamBody::from_run(run, compact));
+                streams_list.push(StreamBody::from_run_for_codec(run, compact, codec));
                 footers.push(run.timing_footer());
                 src_refs.push(run.source_ref.as_ref());
             }
@@ -1626,8 +3027,9 @@ pub fn format_budgeted_batch_measured(
                         },
                         None => JumpHint::None,
                     };
-                    digest_local_output(
+                    digest_local_output_with_codec(
                         s,
+                        codecs.get(i).unwrap_or(&OutputCodec::Auto),
                         exit_failed_flags[i],
                         share,
                         job_line_offsets[i],
@@ -1870,7 +3272,7 @@ mod tests {
         }
         jobs.push(BatchJob {
             id: Some("md".into()),
-            cmd: "cat spec.md".into(),
+            cmd: "render-spec spec.md".into(),
             cwd: None,
             timeout_ms: None,
             after: vec![],
@@ -2482,5 +3884,487 @@ mod tests {
         assert!(fresh_spill.exists(), "fresh overflow file should be kept");
 
         let _ = std::fs::remove_dir_all(&gc_dir);
+    }
+
+    fn cleanup_test_spill(text: &str) {
+        for marker in ["full output saved to: ", "full batch saved to: "] {
+            let mut search = text;
+            while let Some(pos) = search.find(marker) {
+                let rest = &search[pos + marker.len()..];
+                let end = rest.find([']', '\n']).unwrap_or(rest.len());
+                let raw = rest[..end].trim();
+                let path_part = raw.split(" — ").next().unwrap_or(raw).trim();
+                let _ = std::fs::remove_file(path_part);
+                search = &rest[end..];
+            }
+        }
+    }
+
+    fn make_multiline_rustc_warnings(count: usize) -> String {
+        let mut s = String::new();
+        for i in 1..=count {
+            s.push_str(&format!(
+                "warning: unused variable: `tmp_{i:03}`\n \
+                 --> src/mod_{i:03}.rs:{i}:9\n  \
+                  |\n\
+                {i} |     let tmp_{i:03} = compute_value({i});\n  \
+                  |         ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_tmp_{i:03}`\n  \
+                  |\n  \
+                  = note: `#[warn(unused_variables)]` on by default\n\n"
+            ));
+        }
+        s
+    }
+
+    #[test]
+    fn host_default_run_mtu_negotiates_conservative_8800_vs_16384_large_hosts() {
+        assert_eq!(host_default_run_mtu("antigravity"), 8_800);
+        assert_eq!(host_default_run_mtu("other"), 8_800);
+        assert_eq!(host_default_run_mtu(""), 8_800);
+        assert_eq!(host_default_run_mtu("windsurf"), 8_800);
+        assert_eq!(host_default_run_mtu("claude-code"), 16_384);
+        assert_eq!(host_default_run_mtu("claude-desktop"), 16_384);
+        assert_eq!(host_default_run_mtu("codex"), 16_384);
+        assert_eq!(host_default_run_mtu("cursor"), 16_384);
+    }
+
+    #[test]
+    fn classify_command_codec_uses_final_pipeline_stage_and_warning_flags() {
+        assert_eq!(classify_command_codec("slice a.rs:1-80 b.rs:20-90"), OutputCodec::Slice);
+        assert_eq!(classify_command_codec("cd src && slice a.rs:1-50 2>&1"), OutputCodec::Slice);
+        assert_eq!(classify_command_codec("slice a.rs:1-300 | rg -n warning:"), OutputCodec::Search);
+        assert_eq!(classify_command_codec("cargo test 2>&1 | rg FAILED"), OutputCodec::Search);
+        assert_eq!(
+            classify_command_codec("rg -n foo src/ | head -n 50"),
+            OutputCodec::ExactRead {
+                kind: ExactReadKind::Lines,
+                single_file: None,
+            }
+        );
+        assert_eq!(
+            classify_command_codec("git -C repo diff HEAD~1"),
+            OutputCodec::ExactRead {
+                kind: ExactReadKind::Diff,
+                single_file: None,
+            }
+        );
+        assert_eq!(classify_command_codec("git grep warning"), OutputCodec::Search);
+        assert_eq!(
+            classify_command_codec("cat src/main.rs"),
+            OutputCodec::ExactRead {
+                kind: ExactReadKind::Cat,
+                single_file: Some("src/main.rs".into()),
+            }
+        );
+        assert_eq!(
+            classify_command_codec("outline --match 'fn ' src/"),
+            OutputCodec::ExactRead {
+                kind: ExactReadKind::Lines,
+                single_file: None,
+            }
+        );
+        assert_eq!(
+            classify_command_codec("fd -t f src/"),
+            OutputCodec::ExactRead {
+                kind: ExactReadKind::Lines,
+                single_file: None,
+            }
+        );
+        assert_eq!(
+            classify_command_codec("cargo test --locked"),
+            OutputCodec::BuildLog {
+                preserve_warnings: false,
+            }
+        );
+        assert_eq!(
+            classify_command_codec("cargo clippy --all-targets"),
+            OutputCodec::BuildLog {
+                preserve_warnings: true,
+            }
+        );
+        assert_eq!(
+            classify_command_codec("RUSTFLAGS=\"-D warnings\" cargo check"),
+            OutputCodec::BuildLog {
+                preserve_warnings: true,
+            }
+        );
+        assert_eq!(classify_command_codec("cargo metadata --format-version 1"), OutputCodec::Auto);
+        assert_eq!(
+            classify_command_codec("timeout 30 env CI=1 pytest tests/"),
+            OutputCodec::BuildLog {
+                preserve_warnings: false,
+            }
+        );
+        assert_eq!(
+            classify_command_codec("eslint --max-warnings=0 src/"),
+            OutputCodec::BuildLog {
+                preserve_warnings: true,
+            }
+        );
+    }
+
+    #[test]
+    fn slice_20kb_overflow_is_lossless_with_multi_target_continuation_cursor() {
+        // 1. Single-target 20 KB slice with both compact=false and compact=true
+        let mut body = String::from("==> src/matcher.rs:1-400 (of 500) <==\n");
+        for i in 1..=400 {
+            body.push_str(&format!(
+                "{i}:     let line_{i:03} = \"error: warning: test payload padding for lossless slice check\";\n"
+            ));
+        }
+        assert!(body.len() > 20_000, "fixture too small: {}", body.len());
+        let run = mk_run(&body);
+
+        for compact in [false, true] {
+            let out = format_capped_run_for_cmd(
+                &run,
+                "slice src/matcher.rs:1-400",
+                DEFAULT_CONSERVATIVE_MCP_MTU_BYTES,
+                compact,
+            );
+            cleanup_test_spill(&out);
+            assert!(
+                out.len() <= DEFAULT_CONSERVATIVE_MCP_MTU_BYTES,
+                "compact={compact} exceeded 8800B: {}",
+                out.len()
+            );
+            assert!(!out.contains("middle anchors"), "middle-folded slice:\n{out}");
+            assert!(!out.contains("middle diagnostics"), "diag-folded slice:\n{out}");
+            assert!(!out.contains("[build/test log"), "misclassified slice:\n{out}");
+            assert!(out.contains("==> src/matcher.rs:1-400 (of 500) <=="));
+            assert!(out.contains("1:     let line_001 ="));
+            assert!(out.contains("full output saved to:"), "missing spill path:\n{out}");
+
+            // Verify contiguous lines 1..=last with zero gaps and exact cursor `next = last + 1`
+            let mut last_seen = 0usize;
+            for line in out.lines() {
+                if let Some((num_s, _)) = line.split_once(": ") {
+                    if let Ok(n) = num_s.parse::<usize>() {
+                        assert_eq!(n, last_seen + 1, "gap or reorder in slice output at {n}:\n{out}");
+                        last_seen = n;
+                    }
+                }
+            }
+            assert!(last_seen > 50, "expected >50 contiguous lines, got {last_seen}");
+            let expected_cursor = format!(
+                "[truncated at L{last_seen}/400 — continue: slice src/matcher.rs:{}-400]",
+                last_seen + 1
+            );
+            assert!(
+                out.contains(&expected_cursor),
+                "expected cursor `{expected_cursor}` in:\n{out}"
+            );
+        }
+
+        // 2. Multi-target slice overflowing mid-first-target preserves ALL remaining targets
+        let mut multi = String::from("==> src/a.rs:1-200 (of 300) <==\n");
+        for i in 1..=200 {
+            multi.push_str(&format!("{i}: fn alpha_{i:03}() {{ let x = \"padding_payload_text_here\"; }}\n"));
+        }
+        multi.push_str("\n==> my dir/b.rs:10-90 (of 120) <==\n");
+        for i in 10..=90 {
+            multi.push_str(&format!("{i}: fn beta_{i:03}() {{}}\n"));
+        }
+        let multi_run = mk_run(&multi);
+        let multi_out = format_capped_run_for_cmd(
+            &multi_run,
+            "slice src/a.rs:1-200 'my dir/b.rs:10-90'",
+            DEFAULT_CONSERVATIVE_MCP_MTU_BYTES,
+            false,
+        );
+        cleanup_test_spill(&multi_out);
+        assert!(multi_out.len() <= DEFAULT_CONSERVATIVE_MCP_MTU_BYTES);
+        assert!(
+            multi_out.contains("continue: slice src/a.rs:")
+                && multi_out.contains("'my dir/b.rs:10-90'"),
+            "multi-target cursor lost second target:\n{multi_out}"
+        );
+
+        // 3. Multi-target cut right at boundary trims orphan second header cleanly
+        let mut boundary = String::from("==> src/first.rs:1-12 (of 12) <==\n");
+        for i in 1..=12 {
+            boundary.push_str(&format!("{i}: let a = \"{}\";\n", "x".repeat(48)));
+        }
+        boundary.push_str("\n==> src/second.rs:10-200 (of 200) <==\n");
+        for i in 10..=200 {
+            boundary.push_str(&format!("{i}: let b = \"{}\";\n", "y".repeat(48)));
+        }
+        let b_run = mk_run(&boundary);
+        // Tight budget big enough for all of first.rs (~750B) + header of second.rs, not body of second.rs
+        let b_out = format_capped_run_for_cmd(&b_run, "slice src/first.rs:1-12 src/second.rs:10-200", 1_000, false);
+        cleanup_test_spill(&b_out);
+        assert!(b_out.len() <= 1_000, "got {}", b_out.len());
+        assert!(
+            b_out.contains("12: let a ="),
+            "first target lost:\n{b_out}"
+        );
+        assert!(
+            !b_out.contains("==> src/second.rs:10-200"),
+            "orphan second header should be trimmed:\n{b_out}"
+        );
+        assert!(
+            b_out.contains("continue: slice src/second.rs:10-200"),
+            "expected clean second-target continuation:\n{b_out}"
+        );
+    }
+
+    #[test]
+    fn rg_with_warning_and_error_lines_and_outline_never_trigger_build_log() {
+        let mut rg_out = String::new();
+        let files = [
+            ("src/alpha.rs", 80),
+            ("src/beta.rs", 120),
+            ("src/gamma.rs", 65),
+            ("src/delta.rs", 40),
+        ];
+        for (f, n) in files {
+            for i in 1..=n {
+                rg_out.push_str(&format!(
+                    "{f}:{i}:    // warning: deprecated error: FAILED check item {i} padding payload\n"
+                ));
+            }
+        }
+        assert!(rg_out.len() > 22_000);
+        let run = mk_run(&rg_out);
+        let formatted = format_capped_run_for_cmd(
+            &run,
+            "rg -n \"warning:|error:\" src/",
+            DEFAULT_CONSERVATIVE_MCP_MTU_BYTES,
+            false,
+        );
+        cleanup_test_spill(&formatted);
+        assert!(formatted.len() <= DEFAULT_CONSERVATIVE_MCP_MTU_BYTES);
+        assert!(!formatted.contains("[build/test log"), "rg misclassified as BuildLog:\n{formatted}");
+        assert!(!formatted.contains("middle diagnostics"), "rg middle-folded:\n{formatted}");
+        assert!(!formatted.contains("middle anchors"), "rg middle-folded:\n{formatted}");
+        assert!(formatted.contains("src/alpha.rs:1:"));
+        assert!(
+            formatted.contains("more match(es) across") && formatted.contains("src/beta.rs ("),
+            "expected remaining-file histogram:\n{formatted}"
+        );
+
+        // Single-file `rg -n` (line numbers only, no file prefix) falls back cleanly to line count
+        let single_rg: String = (1..=400)
+            .map(|i| format!("{i}: warning: matched line number {i} with padding content here\n"))
+            .collect();
+        let single_fmt = format_capped_run_for_cmd(
+            &mk_run(&single_rg),
+            "rg -n warning src/alpha.rs",
+            DEFAULT_CONSERVATIVE_MCP_MTU_BYTES,
+            false,
+        );
+        cleanup_test_spill(&single_fmt);
+        assert!(single_fmt.len() <= DEFAULT_CONSERVATIVE_MCP_MTU_BYTES);
+        assert!(!single_fmt.contains("[build/test log"));
+        assert!(single_fmt.contains("1: warning: matched line number 1"));
+        assert!(single_fmt.contains("truncated at line"), "{single_fmt}");
+
+        // `outline` containing `Error` / `Failure` symbols never triggers middle diagnostics
+        let outline_out: String = (1..=350)
+            .map(|i| format!("src/mod.rs:{i}: pub fn handle_error_{i:03}() -> Result<(), Error>\n"))
+            .collect();
+        let outline_fmt = format_capped_run_for_cmd(
+            &mk_run(&outline_out),
+            "outline src/mod.rs",
+            DEFAULT_CONSERVATIVE_MCP_MTU_BYTES,
+            false,
+        );
+        cleanup_test_spill(&outline_fmt);
+        assert!(outline_fmt.len() <= DEFAULT_CONSERVATIVE_MCP_MTU_BYTES);
+        assert!(!outline_fmt.contains("middle diagnostics"), "{outline_fmt}");
+        assert!(!outline_fmt.contains("[build/test log"), "{outline_fmt}");
+        assert!(outline_fmt.contains("src/mod.rs:1: pub fn handle_error_001"));
+    }
+
+    #[test]
+    fn failing_cargo_test_with_90_warnings_surfaces_failed_panic_and_respects_clippy_and_d_warnings() {
+        let warnings_90 = make_multiline_rustc_warnings(90);
+        assert!(warnings_90.len() > 20_000, "fixture too small: {}", warnings_90.len());
+
+        let failed_stdout = "\
+running 12 tests
+test parser::ok_1 ... ok
+test parser::ok_2 ... ok
+test parser::rejects_bad_escape ... FAILED
+
+failures:
+
+---- parser::rejects_bad_escape stdout ----
+
+thread 'parser::rejects_bad_escape' panicked at src/parser.rs:142:9:
+custom panic reason: unexpected escaped quote
+assertion `left == right` failed
+  left: \"escaped_bad\"
+ right: \"escaped_ok\"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    parser::rejects_bad_escape
+
+test result: FAILED. 11 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+";
+
+        // 1. Two-stream `cargo test` (90 warnings + `error: test failed` on stderr, FAILED panic on stdout)
+        let mut two_stream = mk_run(failed_stdout);
+        two_stream.stderr = format!("{warnings_90}error: test failed, to rerun pass `--lib`\n");
+        two_stream.exit_code = 101;
+        two_stream.used_builtin = false;
+        two_stream.used_external = true;
+
+        let out_two = format_capped_run_for_cmd(
+            &two_stream,
+            "cargo test --locked",
+            DEFAULT_CONSERVATIVE_MCP_MTU_BYTES,
+            false,
+        );
+        cleanup_test_spill(&out_two);
+        assert!(out_two.len() <= DEFAULT_CONSERVATIVE_MCP_MTU_BYTES, "got {}B", out_two.len());
+        assert!(out_two.contains("parser::rejects_bad_escape"), "{out_two}");
+        assert!(out_two.contains("custom panic reason: unexpected escaped quote"), "{out_two}");
+        assert!(out_two.contains("left: \"escaped_bad\""), "{out_two}");
+        assert!(out_two.contains("right: \"escaped_ok\""), "{out_two}");
+        assert!(out_two.contains("warning(s) folded"), "expected folded warning counter:\n{out_two}");
+        assert!(
+            !out_two.contains("#[warn(unused_variables)]"),
+            "rustc warning body leaked into failing cargo test output:\n{out_two}"
+        );
+
+        // 2. Single combined stream (`cargo test 2>&1`) with 90 multi-line warnings + FAILED panic
+        let mut merged = mk_run(&format!("{warnings_90}{failed_stdout}"));
+        merged.exit_code = 101;
+        merged.used_builtin = false;
+        merged.used_external = true;
+
+        let out_merged = format_capped_run_for_cmd(
+            &merged,
+            "cargo test 2>&1",
+            DEFAULT_CONSERVATIVE_MCP_MTU_BYTES,
+            false,
+        );
+        cleanup_test_spill(&out_merged);
+        assert!(out_merged.len() <= DEFAULT_CONSERVATIVE_MCP_MTU_BYTES, "got {}B", out_merged.len());
+        assert!(out_merged.contains("thread 'parser::rejects_bad_escape' panicked at"), "{out_merged}");
+        assert!(out_merged.contains("custom panic reason: unexpected escaped quote"), "{out_merged}");
+        assert!(out_merged.contains("left: \"escaped_bad\""), "{out_merged}");
+        assert!(out_merged.contains("90 warning(s) folded"), "{out_merged}");
+        assert!(
+            !out_merged.contains("#[warn(unused_variables)]"),
+            "warning continuation leaked:\n{out_merged}"
+        );
+
+        // 3. `cargo clippy` (exit 0, 90 warnings): MUST preserve warnings inline
+        let mut clippy_run = mk_run("");
+        clippy_run.stderr = warnings_90.clone();
+        clippy_run.exit_code = 0;
+        let out_clippy = format_capped_run_for_cmd(
+            &clippy_run,
+            "cargo clippy --all-targets",
+            DEFAULT_CONSERVATIVE_MCP_MTU_BYTES,
+            false,
+        );
+        cleanup_test_spill(&out_clippy);
+        assert!(out_clippy.len() <= DEFAULT_CONSERVATIVE_MCP_MTU_BYTES);
+        assert!(out_clippy.contains("warning: unused variable: `tmp_001`"), "{out_clippy}");
+        assert!(out_clippy.contains("#[warn(unused_variables)]"), "{out_clippy}");
+        assert!(!out_clippy.contains("warning(s) folded"), "{out_clippy}");
+
+        // 4. Anti-collapse guard: exit != 0 with 0 error blocks and ONLY warnings (e.g. -D warnings / --max-warnings=0)
+        let mut warn_only_fail = mk_run("");
+        warn_only_fail.stderr = warnings_90.clone();
+        warn_only_fail.exit_code = 1;
+        let out_wfail = format_capped_run_for_cmd(
+            &warn_only_fail,
+            "cargo check",
+            DEFAULT_CONSERVATIVE_MCP_MTU_BYTES,
+            false,
+        );
+        cleanup_test_spill(&out_wfail);
+        assert!(out_wfail.len() <= DEFAULT_CONSERVATIVE_MCP_MTU_BYTES);
+        assert!(
+            out_wfail.contains("warning: unused variable: `tmp_001`"),
+            "exit!=0 with 0 errors must never hide warnings:\n{out_wfail}"
+        );
+        assert!(!out_wfail.contains("warning(s) folded"), "{out_wfail}");
+
+        // 5. Passing `cargo test` (exit 0) with 90 stderr warnings + passing stdout folds warnings cleanly
+        let mut pass_run = mk_run("running 12 tests\ntest result: ok. 12 passed; 0 failed; 0 ignored\n");
+        pass_run.stderr = warnings_90;
+        pass_run.exit_code = 0;
+        let out_pass = format_capped_run_for_cmd(
+            &pass_run,
+            "cargo test",
+            DEFAULT_CONSERVATIVE_MCP_MTU_BYTES,
+            false,
+        );
+        cleanup_test_spill(&out_pass);
+        assert!(out_pass.len() <= DEFAULT_CONSERVATIVE_MCP_MTU_BYTES);
+        assert!(out_pass.contains("test result: ok. 12 passed; 0 failed"), "{out_pass}");
+        assert!(out_pass.contains("warning(s) on stderr folded"), "{out_pass}");
+    }
+
+    #[test]
+    fn mixed_run_batch_applies_exact_codec_to_slice_and_log_codec_to_cargo_test() {
+        let mut slice_body = String::from("==> src/core.rs:1-300 (of 400) <==\n");
+        for i in 1..=300 {
+            slice_body.push_str(&format!("{i}: pub fn item_{i:03}() {{ /* padding line content */ }}\n"));
+        }
+        let mut cargo_run = mk_run(
+            "running 5 tests\ntest core::boom ... FAILED\n\nfailures:\n---- core::boom stdout ----\nthread 'core::boom' panicked at src/core.rs:99:5:\nassertion failed: expected 42\n\ntest result: FAILED. 4 passed; 1 failed\n",
+        );
+        cargo_run.stderr = format!(
+            "{}error: test failed, to rerun pass `--lib`\n",
+            make_multiline_rustc_warnings(60)
+        );
+        cargo_run.exit_code = 101;
+        cargo_run.used_builtin = false;
+        cargo_run.used_external = true;
+
+        let jobs = vec![
+            BatchJob {
+                id: Some("code".into()),
+                cmd: "slice src/core.rs:1-300".into(),
+                cwd: None,
+                timeout_ms: None,
+                after: vec![],
+                after_any: vec![],
+            },
+            BatchJob {
+                id: Some("test".into()),
+                cmd: "cargo test".into(),
+                cwd: None,
+                timeout_ms: None,
+                after: vec![],
+                after_any: vec![],
+            },
+        ];
+        let batch = BatchOutput {
+            results: vec![Ok(mk_run(&slice_body)), Ok(cargo_run)],
+            total_elapsed_ms: 95,
+        };
+
+        for compact in [false, true] {
+            let rendered = format_budgeted_batch(&batch, &jobs, DEFAULT_BATCH_MAX_OUTPUT_BYTES, compact);
+            cleanup_test_spill(&rendered);
+            assert!(
+                rendered.len() <= DEFAULT_BATCH_MAX_OUTPUT_BYTES,
+                "compact={compact} exceeded 8800B: {}",
+                rendered.len()
+            );
+            assert!(!rendered.contains("middle anchors"), "{rendered}");
+            assert!(!rendered.contains("middle diagnostics"), "{rendered}");
+            assert!(
+                rendered.contains("continue: slice src/core.rs:"),
+                "slice job missing continuation cursor:\n{rendered}"
+            );
+            assert!(
+                rendered.contains("assertion failed: expected 42"),
+                "cargo test job lost FAILED panic:\n{rendered}"
+            );
+            assert!(
+                rendered.contains("warning(s) folded"),
+                "cargo test job did not fold warnings:\n{rendered}"
+            );
+        }
     }
 }

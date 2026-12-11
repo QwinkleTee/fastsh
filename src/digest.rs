@@ -1767,6 +1767,7 @@ fn is_error_pre_context(raw_line: &str) -> bool {
     tr.starts_with(">   ")
         || tr.starts_with("● ")
         || (tr.starts_with("____") && tr.ends_with("____"))
+        || (tr.starts_with("---- ") && tr.ends_with(" stdout ----"))
 }
 
 fn is_error_continuation(raw_line: &str) -> bool {
@@ -1875,11 +1876,19 @@ fn extract_diagnostic_blocks_with_signals(
                     && is_error_pre_context(lines[i - 1])
                 {
                     start = i - 1;
+                } else if i >= 2
+                    && lines[i - 1].trim().is_empty()
+                    && raw_errors.last().is_none_or(|prev| i - 2 > prev.end_idx)
+                    && is_error_pre_context(lines[i - 2])
+                {
+                    start = i - 2;
                 }
                 lower_buf.clear();
                 lower_buf.push_str(tr);
                 lower_buf.make_ascii_lowercase();
-                let is_trace_header = lower_buf.contains("traceback")
+                let is_panic_header = lower_buf.contains("panicked at");
+                let is_trace_header = is_panic_header
+                    || lower_buf.contains("traceback")
                     || lower_buf.contains("stack trace")
                     || lower_buf.contains("thread '")
                     || lower_buf.starts_with("panic:")
@@ -1887,7 +1896,7 @@ fn extract_diagnostic_blocks_with_signals(
                     || lower_buf.contains("exception in thread");
                 let mut end = i;
                 let mut saw_indented = false;
-                let max_cont = if is_trace_header { 64 } else { 9 };
+                let max_cont = if is_trace_header { 64 } else { 14 };
                 let limit = (i + max_cont).min(lines.len());
                 let mut next = i + 1;
                 while next < limit {
@@ -1904,6 +1913,18 @@ fn extract_diagnostic_blocks_with_signals(
                         if nline.starts_with([' ', '\t']) {
                             saw_indented = true;
                         }
+                        end = next;
+                        next += 1;
+                        continue;
+                    }
+                    // Rust 1.73+ prints panic messages and assertion diffs on unindented lines
+                    // immediately following `thread '...' panicked at ...:` until the next blank line.
+                    if is_panic_header
+                        && !ntr.starts_with("---- ")
+                        && !ntr.starts_with("test result:")
+                        && ntr != "failures:"
+                        && n_level != output::SignalLevel::Warning
+                    {
                         end = next;
                         next += 1;
                         continue;
@@ -1945,13 +1966,30 @@ fn extract_diagnostic_blocks_with_signals(
             continue;
         }
         let mut end = wi;
-        if wi + 1 < lines.len()
-            && !error_blocks
+        let limit = (wi + 20).min(lines.len());
+        let mut next = wi + 1;
+        while next < limit {
+            if error_blocks
                 .iter()
-                .any(|b| wi + 1 >= b.start_idx && wi < b.end_idx)
-            && lines[wi + 1].trim().starts_with("-->")
-        {
-            end = wi + 1;
+                .any(|b| next >= b.start_idx && next <= b.end_idx)
+            {
+                break;
+            }
+            let nline = lines[next];
+            let ntr = nline.trim();
+            if ntr.is_empty() {
+                break;
+            }
+            let (n_chatter, n_level) = signal_for(next, ntr, &mut lower_buf);
+            if n_chatter || n_level != output::SignalLevel::None {
+                break;
+            }
+            if is_error_continuation(nline) {
+                end = next;
+                next += 1;
+            } else {
+                break;
+            }
         }
         raw_warnings.push(DiagBlock {
             start_idx: wi,
@@ -2122,12 +2160,26 @@ fn format_diagnostic_blocks_budgeted(
     (out, omitted, max_emitted_end)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct BuildLogPolicy {
+    pub exit_failed: bool,
+    pub preserve_warnings: bool,
+    pub force_fold_warnings: bool,
+}
+
+fn is_in_blocks(idx: usize, blocks: &[DiagBlock]) -> bool {
+    blocks
+        .iter()
+        .any(|b| idx >= b.start_idx && idx <= b.end_idx)
+}
+
 fn digest_build_log_with_profile(
     profile: &DocProfile<'_>,
     text: &str,
     budget_bytes: usize,
     line_offset: usize,
     jump_hint: &JumpHint,
+    policy: BuildLogPolicy,
 ) -> String {
     let folded = output::fold_compact(text);
     let total_lines = profile.total_lines.max(1);
@@ -2138,7 +2190,7 @@ fn digest_build_log_with_profile(
         None,
         false,
     );
-    if folded.len() + jump.len() + 2 <= budget_bytes {
+    if !policy.force_fold_warnings && folded.len() + jump.len() + 2 <= budget_bytes {
         return if jump.is_empty() {
             folded
         } else if folded.ends_with('\n') {
@@ -2160,8 +2212,27 @@ fn digest_build_log_with_profile(
         warning_blocks.len()
     );
 
+    let show_warnings_inline = if error_blocks.is_empty() {
+        // Anti-collapse guard: never hide warnings on warning-audit commands (clippy/--warnings)
+        // or when exit != 0 failed with 0 error blocks (e.g. `-D warnings`, `--max-warnings=0`).
+        policy.preserve_warnings || policy.exit_failed
+    } else {
+        // When errors/failures exist, errors come first (~85% of budget); only show warnings
+        // inline if explicitly auditing warnings AND all errors fit with spare room.
+        policy.preserve_warnings
+    };
+
+    let folded_warn_note = if !warning_blocks.is_empty() && !show_warnings_inline {
+        format!(
+            "[{} warning(s) folded — re-run with clippy/--warnings or inspect spill file]\n",
+            warning_blocks.len()
+        )
+    } else {
+        String::new()
+    };
+
     let diag_start_len = out.len();
-    let avail = budget_bytes.saturating_sub(out.len() + jump.len() + 16);
+    let avail = budget_bytes.saturating_sub(out.len() + folded_warn_note.len() + jump.len() + 16);
     let errors_reach_eof = error_blocks
         .last()
         .is_some_and(|b| b.end_idx + 1 >= lines.len());
@@ -2169,12 +2240,14 @@ fn digest_build_log_with_profile(
         if errors_reach_eof {
             0
         } else if budget_bytes < 900 {
-            (avail / 5).min(120)
+            (avail * 15 / 100).min(100)
         } else {
-            (avail / 4).clamp(100, 480)
+            (avail * 15 / 100).clamp(100, 420)
         }
+    } else if show_warnings_inline && !warning_blocks.is_empty() {
+        (avail * 15 / 100).clamp(80, 320)
     } else {
-        (avail / 3).max(140).min(avail / 2)
+        (avail / 2).max(140).min(avail)
     };
     let diag_budget = avail.saturating_sub(tail_budget);
 
@@ -2193,27 +2266,51 @@ fn digest_build_log_with_profile(
         max_emitted_err_end_idx = max_end;
     }
 
-    if err_omitted == 0 && !warning_blocks.is_empty() {
-        let warn_rem = (diag_start_len + diag_budget).saturating_sub(out.len());
-        if warn_rem >= 48 {
-            let (warn_str, _, _) = format_diagnostic_blocks_budgeted(
-                &warning_blocks,
-                &lines,
-                line_offset,
-                warn_rem,
-                "warning",
-            );
-            out.push_str(&warn_str);
+    let mut warnings_folded = false;
+    if !warning_blocks.is_empty() {
+        if show_warnings_inline && (error_blocks.is_empty() || err_omitted == 0) {
+            let warn_rem = (diag_start_len + diag_budget).saturating_sub(out.len());
+            if warn_rem >= 48 {
+                let (warn_str, _, _) = format_diagnostic_blocks_budgeted(
+                    &warning_blocks,
+                    &lines,
+                    line_offset,
+                    warn_rem,
+                    "warning",
+                );
+                out.push_str(&warn_str);
+            } else {
+                warnings_folded = true;
+            }
+        } else {
+            warnings_folded = true;
+        }
+    }
+
+    if warnings_folded && !warning_blocks.is_empty() {
+        let note = if !folded_warn_note.is_empty() {
+            folded_warn_note
+        } else {
+            format!(
+                "[{} warning(s) folded — re-run with clippy/--warnings or inspect spill file]\n",
+                warning_blocks.len()
+            )
+        };
+        if out.len() + note.len() + jump.len() + 2 <= budget_bytes {
+            out.push_str(&note);
         }
     }
 
     let tail_start = if !error_blocks.is_empty() {
         lines.len().saturating_sub(12).max(max_emitted_err_end_idx + 1)
     } else {
-        lines.len().saturating_sub(12)
+        lines.len().saturating_sub(16)
     };
     let mut tail_str = String::new();
-    for l in &lines[tail_start.min(lines.len())..] {
+    for (idx, l) in lines.iter().enumerate().skip(tail_start.min(lines.len())) {
+        if warnings_folded && is_in_blocks(idx, &warning_blocks) {
+            continue;
+        }
         tail_str.push_str(l);
         tail_str.push('\n');
     }
@@ -2229,6 +2326,23 @@ fn digest_build_log_with_profile(
         out.push_str(&jump);
     }
     truncate_utf8_fence_safe(&out, budget_bytes)
+}
+
+pub(crate) fn digest_build_log_strict(
+    text: &str,
+    budget_bytes: usize,
+    line_offset: usize,
+    jump_hint: &JumpHint,
+    policy: BuildLogPolicy,
+) -> String {
+    if budget_bytes == 0 || (!policy.force_fold_warnings && text.len() <= budget_bytes) {
+        return text.to_string();
+    }
+    let profile = DocProfile::analyze(text, Some("log"), false);
+    if budget_bytes < 300 {
+        return smart_digest_with_policy(text, budget_bytes, Some("log"), line_offset, jump_hint, policy);
+    }
+    digest_build_log_with_profile(&profile, text, budget_bytes, line_offset, jump_hint, policy)
 }
 
 fn sibling_prefix_key(heading: &str) -> Option<String> {
@@ -2750,6 +2864,28 @@ pub fn smart_digest(
     line_offset: usize,
     jump_hint: &JumpHint,
 ) -> String {
+    smart_digest_with_policy(
+        text,
+        budget_bytes,
+        kind_hint,
+        line_offset,
+        jump_hint,
+        BuildLogPolicy {
+            exit_failed: kind_hint == Some("log"),
+            preserve_warnings: false,
+            force_fold_warnings: false,
+        },
+    )
+}
+
+pub(crate) fn smart_digest_with_policy(
+    text: &str,
+    budget_bytes: usize,
+    kind_hint: Option<&str>,
+    line_offset: usize,
+    jump_hint: &JumpHint,
+    log_policy: BuildLogPolicy,
+) -> String {
     if budget_bytes == 0 || text.len() <= budget_bytes {
         return text.to_string();
     }
@@ -2834,7 +2970,14 @@ pub fn smart_digest(
             && (kind == DocKind::BuildLog
                 || (kind == DocKind::Flat && profile.has_any_error()))
         {
-            return digest_build_log_with_profile(&profile, text, budget_bytes, line_offset, jump_hint);
+            return digest_build_log_with_profile(
+                &profile,
+                text,
+                budget_bytes,
+                line_offset,
+                jump_hint,
+                log_policy,
+            );
         }
         let landmarks = if kind == DocKind::Json {
             digest_json(
@@ -2879,9 +3022,14 @@ pub fn smart_digest(
             profile.json_parse_attempted,
         ),
         DocKind::Table => digest_table(text, budget_bytes, line_offset, jump_hint),
-        DocKind::BuildLog => {
-            digest_build_log_with_profile(&profile, text, budget_bytes, line_offset, jump_hint)
-        }
+        DocKind::BuildLog => digest_build_log_with_profile(
+            &profile,
+            text,
+            budget_bytes,
+            line_offset,
+            jump_hint,
+            log_policy,
+        ),
         DocKind::Markdown | DocKind::Code | DocKind::Diff => {
             let lead_budget = ((budget_bytes * 36) / 100).min(5_500);
             let mut lead_source_end = text.len();

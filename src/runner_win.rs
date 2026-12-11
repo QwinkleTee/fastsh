@@ -370,6 +370,46 @@ fn resolve_candidate_in_dir(candidate: &Path, exts: &[String]) -> Option<PathBuf
     }
 }
 
+const PS_APPROVED_VERBS: &[&str] = &[
+    "get", "set", "new", "remove", "copy", "move", "rename", "test", "resolve", "join", "split",
+    "select", "where", "foreach", "measure", "sort", "group", "compare", "format", "out", "write",
+    "read", "clear", "add", "invoke", "start", "stop", "restart", "convertto", "convertfrom",
+    "export", "import", "expand", "compress", "enable", "disable",
+];
+
+const PS_COMMON_NOUNS: &[&str] = &[
+    "childitem", "content", "item", "itemproperty", "location", "process", "service",
+    "ciminstance", "wmiobject", "filehash", "command", "help", "date", "member", "object",
+    "string", "table", "list", "file", "null", "host", "output", "path", "webrequest",
+    "restmethod", "expression", "json", "csv",
+];
+
+fn looks_like_powershell_cmdlet(raw: &str) -> bool {
+    let Some((verb, noun)) = raw.split_once('-') else {
+        return false;
+    };
+    if noun.is_empty() || !noun.bytes().all(|b| b.is_ascii_alphabetic()) {
+        return false;
+    }
+    if !PS_APPROVED_VERBS.iter().any(|v| verb.eq_ignore_ascii_case(v)) {
+        return false;
+    }
+    // Match PascalCase `<Verb>-<UpperNoun>` (e.g. `Expand-Archive`, `Test-NetConnection`) OR
+    // common lowercase cmdlets (`get-childitem`) without false positives on Unix tools (`test-runner`).
+    (verb.as_bytes()[0].is_ascii_uppercase() && noun.as_bytes()[0].is_ascii_uppercase())
+        || PS_COMMON_NOUNS.iter().any(|n| noun.eq_ignore_ascii_case(n))
+}
+
+fn format_command_not_found(raw: &str) -> String {
+    if looks_like_powershell_cmdlet(raw) {
+        format!(
+            "{raw}: command not found (PowerShell cmdlet — fastsh executes POSIX commands like ls, fd, rg, cat, jq; use POSIX built-ins or fall back to pwsh)"
+        )
+    } else {
+        format!("{raw}: command not found")
+    }
+}
+
 /// Resolves an external executable name (respecting `PATH`, `PATHEXT`, and `cwd`) with caching.
 pub fn resolve_executable(
     cmd_name: &OsStr,
@@ -477,7 +517,7 @@ pub fn resolve_executable(
         }
     }
 
-    let resolved = found.ok_or_else(|| format!("{}: command not found", raw))?;
+    let resolved = found.ok_or_else(|| format_command_not_found(&raw))?;
 
     {
         let mut guard = cache.write();

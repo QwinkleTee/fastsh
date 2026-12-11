@@ -1139,7 +1139,7 @@
             <span class="est-title" data-i18n="est.title">Estimator assumptions</span>
             <button type="button" class="est-reset" id="estResetBtn" data-i18n="est.reset">Reset</button>
           </div>
-          <p class="est-note" data-i18n="est.note">Estimated from local counts · adjust assumptions below</p>
+          <p class="est-note" data-i18n="est.note">Measured counts above · assumptions below are editable guesses, not measurements</p>
           <div class="est-measured">
             <div class="est-sec-title" data-i18n="est.measured">Measured (from your local ledger)</div>
             <div class="est-meas-row"><span data-i18n="est.measShell">Shell trimmed</span><span id="estMeasShell">—</span></div>
@@ -1154,8 +1154,14 @@
               <label for="inpCustomRate" data-i18n="est.rate">Rate ($/M tok)</label>
               <input id="inpCustomRate" type="number" step="0.1" min="0.01">
             </div>
-            <div class="est-field"><label for="inpShellBpt" data-i18n="est.shellBpt">Shell bytes / tok</label><input id="inpShellBpt" type="number" step="0.1" min="1"></div>
-            <div class="est-field"><label for="inpWebBpt" data-i18n="est.webBpt">Web bytes / tok</label><input id="inpWebBpt" type="number" step="0.1" min="1"></div>
+            <div class="est-field">
+              <label for="inpShellBpt" data-i18n="est.shellBpt">Shell bytes / tok</label>
+              <input id="inpShellBpt" type="number" step="0.1" min="1">
+            </div>
+            <div class="est-field">
+              <label for="inpWebBpt" data-i18n="est.webBpt">Web bytes / tok</label>
+              <input id="inpWebBpt" type="number" step="0.1" min="1">
+            </div>
             <div class="est-field">
               <label for="inpTurnKTok" data-i18n="est.turnKTok">K tok / turn</label>
               <input id="inpTurnKTok" type="number" step="1" min="0">
@@ -1321,7 +1327,6 @@
       "hero.moneyPrefix": "~{tok} tok · ",
       "hero.moneyTipTurns": "Est. @ ${rate}/M · {trimmed} trimmed + {turnTok} turn tok ({turnKTok}K/turn)",
       "hero.moneyTipTrim": "Est. @ ${rate}/M · {trimmed} trimmed tok",
-      "hero.moneyRange": " · Range ${low}-${high} (unmapped hosts at preset min/max)",
       "hero.contextSaved": "Context saved",
       "hero.compBreakdown": "Context compression breakdown",
       "hero.ctxSub": "{bytes} trimmed",
@@ -1336,6 +1341,7 @@
       "est.spawnMs": "Spawn ms",
       "est.turnS": "Turn sec",
       "est.custom": "Custom",
+      "est.mixed": "Mixed",
       "est.measured": "Measured (from your local ledger)",
       "est.measShell": "Shell trimmed",
       "est.measWeb": "Web trimmed",
@@ -1348,6 +1354,7 @@
       "est.shellBptTip": "Assumed bytes per token for shell output (code, logs and JSON fragment into more tokens). Fastsh stores bytes, not tokens, so this is a guess.",
       "est.webBptTip": "Assumed bytes per token for web text (mostly prose, fewer tokens per byte). Fastsh stores bytes, not tokens, so this is a guess.",
       "est.turnKTokTip": "Assumed context resent per avoided turn. The host's real context size is not visible to fastsh.",
+      "est.rangeTip": " · Range ${low}-${high} (unmapped hosts at preset min/max)",
       "tab.hosts": "Hosts",
       "tab.activity": "Activity",
       "tab.projects": "Projects",
@@ -1496,7 +1503,6 @@
       "hero.moneyPrefix": "約 {tok} tok · ",
       "hero.moneyTipTurns": "推定 @ ${rate}/M · 圧縮 {trimmed} + ターン削減 {turnTok} tok ({turnKTok}K/ターン)",
       "hero.moneyTipTrim": "推定 @ ${rate}/M · 圧縮 {trimmed} tok",
-      "hero.moneyRange": " · 範囲 ${low}-${high} (未マップのホストはプリセット最小/最大単価で計算)",
       "hero.contextSaved": "コンテキスト削減",
       "hero.compBreakdown": "コンテキスト圧縮の内訳",
       "hero.ctxSub": "{bytes} 削減",
@@ -1505,17 +1511,26 @@
       "hero.turnsTip": "ネイティブ {pct}% · 中央値 {med}ms",
       "est.title": "推定パラメータ",
       "est.reset": "リセット",
-      "est.note": "ローカル集計からの推定値 · 下の前提値を調整できます",
+      "est.note": "上は実測値 · 下の前提値は編集可能な仮定であり実測ではありません",
       "est.rate": "単価 ($/M tok)",
       "est.turnKTok": "K tok / ターン",
       "est.spawnMs": "起動時間 (ms)",
       "est.turnS": "ターン時間 (秒)",
       "est.custom": "カスタム",
-      "est.measShell": "Shell 削減量",
-      "est.measWeb": "Web 削減量",
-      "est.measTurns": "削減ターン数",
-      "est.measBuiltin": "ビルトイン実行数",
-      "est.measMapped": "プリセット単価で評価したトークン",
+      "est.mixed": "混合",
+      "est.measured": "実測値 (ローカル記録)",
+      "est.measShell": "シェル圧縮",
+      "est.measWeb": "Web圧縮",
+      "est.measTurns": "削減ターン",
+      "est.measBuiltin": "内蔵ジョブ",
+      "est.measMapped": "プリセット単価適用率",
+      "est.shellBpt": "シェル B / tok",
+      "est.webBpt": "Web B / tok",
+      "est.rateTip": "入力100万トークンあたりの仮定単価。プリセット価格は目安であり契約単価ではありません。",
+      "est.shellBptTip": "シェル出力の1トークンあたり仮定バイト数（コードやログは細かく分割されます）。バイト数のみ記録するため推定値です。",
+      "est.webBptTip": "Web本文の1トークンあたり仮定バイト数（文章中心のためバイト/トークンが大きめです）。推定値です。",
+      "est.turnKTokTip": "削減1ターンあたり再送される仮定コンテキスト量。実際のコンテキスト長はfastshから見えません。",
+      "est.rangeTip": " · 範囲 ${low}-${high} (未割当ホストをプリセット最小/最大で試算)",
       "tab.hosts": "ホスト",
       "tab.activity": "アクティビティ",
       "tab.projects": "プロジェクト",
@@ -1658,7 +1673,6 @@
       "hero.moneyPrefix": "约 {tok} tok · ",
       "hero.moneyTipTurns": "估算 @ ${rate}/M · 压缩 {trimmed} + 省轮 {turnTok} tok ({turnKTok}K/轮)",
       "hero.moneyTipTrim": "估算 @ ${rate}/M · 压缩 {trimmed} tok",
-      "hero.moneyRange": " · 区间 ${low}-${high} (未映射主机按预设最低/最高费率计)",
       "hero.contextSaved": "上下文压缩",
       "hero.compBreakdown": "上下文压缩占比",
       "hero.ctxSub": "已压缩 {bytes}",
@@ -1667,17 +1681,26 @@
       "hero.turnsTip": "{pct}% 内置 · 中位 {med}ms",
       "est.title": "估算参数",
       "est.reset": "重置",
-      "est.note": "基于本地计数估算 · 可在下方调整参数",
+      "est.note": "上方为本地实测 · 下方参数为可编辑假设，并非真实计费",
       "est.rate": "费率 ($/M tok)",
       "est.turnKTok": "K tok / 轮",
       "est.spawnMs": "启动耗时 (ms)",
       "est.turnS": "单轮耗时 (秒)",
       "est.custom": "自定义",
-      "est.measShell": "Shell 压缩量",
-      "est.measWeb": "Web 压缩量",
+      "est.mixed": "混合",
+      "est.measured": "实测数据（本地记录）",
+      "est.measShell": "Shell 压缩",
+      "est.measWeb": "网页压缩",
       "est.measTurns": "减少轮次",
-      "est.measBuiltin": "内置执行数",
-      "est.measMapped": "按预设费率计价的 tok",
+      "est.measBuiltin": "内置任务",
+      "est.measMapped": "按预设费率计价占比",
+      "est.shellBpt": "Shell 字节 / tok",
+      "est.webBpt": "网页字节 / tok",
+      "est.rateTip": "每百万输入 token 的假设单价。预设价格仅为参考，并非您的实际账单费率。",
+      "est.shellBptTip": "Shell 输出的假设每 token 字节数（代码、日志与 JSON 切分更细）。fastsh 仅记录字节数，因此为估算值。",
+      "est.webBptTip": "网页正文的假设每 token 字节数（以自然语言为主，每 token 字节数更高）。此项为估算值。",
+      "est.turnKTokTip": "每减少一轮假设少重发的上下文量。fastsh 无法读取宿主真实的上下文长度。",
+      "est.rangeTip": " · 区间 ${low}-${high}（未映射宿主按预设最低/最高费率估算）",
       "tab.hosts": "主机",
       "tab.activity": "活动",
       "tab.projects": "项目",
@@ -2124,18 +2147,30 @@
     return p ? p.label : "Gemini";
   }
 
-  function overrideFlags() { // [tokenOverrides, timeOverrides]; ls keys or in-memory deviation
+  function overrideFlags() {
     const lsHas = keys => keys.some(k => lsGet(k, "") !== "");
-    return [lsHas(["fastsh_turn_ktok", "fastsh_shell_bpt", "fastsh_web_bpt", "fastsh_bpt"]) || st.turnKTok !== DEFAULTS.turnKTok || st.shellBpt !== DEFAULTS.shellBpt || st.webBpt !== DEFAULTS.webBpt,
-      lsHas(["fastsh_spawn_ms", "fastsh_turn_s"]) || st.spawnMs !== DEFAULTS.spawnMs || st.turnS !== DEFAULTS.turnS];
+    return [
+      lsHas(["fastsh_turn_ktok", "fastsh_shell_bpt", "fastsh_web_bpt", "fastsh_bpt"])
+        || st.turnKTok !== DEFAULTS.turnKTok
+        || st.shellBpt !== DEFAULTS.shellBpt
+        || st.webBpt !== DEFAULTS.webBpt,
+      lsHas(["fastsh_spawn_ms", "fastsh_turn_s"])
+        || st.spawnMs !== DEFAULTS.spawnMs
+        || st.turnS !== DEFAULTS.turnS
+    ];
   }
 
   function defaultPresetLabel() {
     return (PRESETS.find(x => x.id === DEFAULTS.preset) || {}).label || "Gemini";
   }
 
+  function localizeEstLabel(raw) {
+    if (raw === "Mixed") return tr("est.mixed");
+    if (raw === "Custom") return tr("est.custom");
+    return raw || activePresetLabel();
+  }
+
   function clientPreset(row, snap) {
-    // Server-resolved preset_id first (mirrors Rust registry fallback); snap.agents for old snapshots.
     let pid = normalizePresetId(row?.preset_id);
     if (!pid) pid = normalizePresetId((Array.isArray(snap?.agents) ? snap.agents : []).find(x => x.id === row?.id)?.default_preset);
     if (!pid || pid === "custom") return null;
@@ -2146,16 +2181,24 @@
     const snap = st.snap;
     const serverEst = snap?.savings_estimate;
     const [tokOv, timeOv] = overrideFlags();
-    // Default: render the server estimate verbatim; time-only overrides recompute just the time.
     if (serverEst && !st.presetExplicit && !tokOv) {
       const timeSec = timeOv
         ? (Number(totals?.turns_avoided) || 0) * st.turnS + (Number(totals?.builtin_jobs) || 0) * (st.spawnMs / 1000)
         : (Number(serverEst.time_sec) || 0);
       return {
-        shellTokens: Number(serverEst.shell_tokens) || 0, webTokens: Number(serverEst.web_tokens) || 0, trimmedTokens: Number(serverEst.trimmed_tokens) || 0,
-        turnTokens: Number(serverEst.turn_tokens) || 0, tokens: Number(serverEst.total_tokens) || 0, rate: Number(serverEst.rate_per_m) || 0,
-        moneyUsd: Number(serverEst.money_usd) || 0, timeSec, label: serverEst.preset_label || activePresetLabel(),
-        blended: !!serverEst.blended, mappedShare: Number(serverEst.mapped_share) || 0, lowUsd: Number(serverEst.low_usd) || 0, highUsd: Number(serverEst.high_usd) || 0
+        shellTokens: Number(serverEst.shell_tokens) || 0,
+        webTokens: Number(serverEst.web_tokens) || 0,
+        trimmedTokens: Number(serverEst.trimmed_tokens) || 0,
+        turnTokens: Number(serverEst.turn_tokens) || 0,
+        tokens: Number(serverEst.total_tokens) || 0,
+        rate: Number(serverEst.rate_per_m) || 0,
+        moneyUsd: Number(serverEst.money_usd) || 0,
+        timeSec,
+        label: localizeEstLabel(serverEst.preset_label),
+        blended: !!serverEst.blended,
+        mappedShare: Number(serverEst.mapped_share) || 0,
+        lowUsd: Number(serverEst.low_usd) || 0,
+        highUsd: Number(serverEst.high_usd) || 0
       };
     }
 
@@ -2187,7 +2230,9 @@
       const distinct = new Set();
       for (const row of Array.isArray(snap?.by_client) ? snap.by_client : []) {
         const shellB = row.shell_trimmed_b !== undefined ? (Number(row.shell_trimmed_b) || 0) : (Number(row.bytes_saved) || 0);
-        const tok = shellB / Math.max(1, st.shellBpt) + (Number(row.web_trimmed_b) || 0) / Math.max(1, st.webBpt) + (Number(row.turns_avoided) || 0) * st.turnKTok * 1000;
+        const tok = shellB / Math.max(1, st.shellBpt)
+          + (Number(row.web_trimmed_b) || 0) / Math.max(1, st.webBpt)
+          + (Number(row.turns_avoided) || 0) * st.turnKTok * 1000;
         if (tok <= 0) continue;
         denom += tok;
         const p = clientPreset(row, snap);
@@ -2202,7 +2247,7 @@
         const single = mappedShare >= 1 - 1e-9 && distinct.size === 1;
         blended = !single;
         const only = PRESETS.find(x => x.id === [...distinct][0]);
-        label = single && only ? only.label : "Mixed";
+        label = single && only ? only.label : tr("est.mixed");
         lowUsd = (totalF / 1_000_000) * (weightedLow / denom);
         highUsd = (totalF / 1_000_000) * (weightedHigh / denom);
       } else {
@@ -2214,8 +2259,19 @@
     if (lowUsd === undefined) { lowUsd = moneyUsd; highUsd = moneyUsd; }
     const timeSec = turnsSaved * st.turnS + builtinJobs * (st.spawnMs / 1000);
     return {
-      shellTokens: Math.round(shellF), webTokens: Math.round(webF), trimmedTokens, turnTokens, tokens,
-      rate, moneyUsd, timeSec, label, blended, mappedShare, lowUsd, highUsd
+      shellTokens: Math.round(shellF),
+      webTokens: Math.round(webF),
+      trimmedTokens,
+      turnTokens,
+      tokens,
+      rate,
+      moneyUsd,
+      timeSec,
+      label,
+      blended,
+      mappedShare,
+      lowUsd,
+      highUsd
     };
   }
 
@@ -2445,7 +2501,9 @@
           rate: est.rate.toFixed(2),
           trimmed: fmtTok(est.trimmedTokens)
         });
-    if (est.highUsd > est.lowUsd) moneyTip += tr("hero.moneyRange", { low: est.lowUsd.toFixed(2), high: est.highUsd.toFixed(2) });
+    if (est.highUsd > est.lowUsd) {
+      moneyTip += tr("est.rangeTip", { low: est.lowUsd.toFixed(2), high: est.highUsd.toFixed(2) });
+    }
     $("heroMoney").title = moneyTip;
 
     // 3. CONTEXT SAVED
@@ -3042,21 +3100,40 @@
       });
     });
 
-    for (const [id, v] of [["inpCustomRate", activeRate()], ["inpShellBpt", st.shellBpt], ["inpWebBpt", st.webBpt], ["inpTurnKTok", st.turnKTok], ["inpSpawnMs", st.spawnMs], ["inpTurnS", st.turnS]]) $(id).value = v;
-    for (const [id, key] of [["inpCustomRate", "est.rateTip"], ["inpShellBpt", "est.shellBptTip"], ["inpWebBpt", "est.webBptTip"], ["inpTurnKTok", "est.turnKTokTip"]]) $(id).title = tr(key);
-
+    for (const [id, v] of [
+      ["inpCustomRate", activeRate()],
+      ["inpShellBpt", st.shellBpt],
+      ["inpWebBpt", st.webBpt],
+      ["inpTurnKTok", st.turnKTok],
+      ["inpSpawnMs", st.spawnMs],
+      ["inpTurnS", st.turnS]
+    ]) {
+      $(id).value = v;
+    }
+    for (const [id, key] of [
+      ["inpCustomRate", "est.rateTip"],
+      ["inpShellBpt", "est.shellBptTip"],
+      ["inpWebBpt", "est.webBptTip"],
+      ["inpTurnKTok", "est.turnKTokTip"]
+    ]) {
+      $(id).title = tr(key);
+    }
     updateMeasuredSection();
   }
 
   function updateMeasuredSection() {
     const t = st.snap?.totals || {};
     const liveEst = st.snap ? calcEstimates(t) : null;
-    $("estMeasShell").textContent = fmtBytes(t.shell_trimmed_b); $("estMeasWeb").textContent = fmtBytes(t.web_trimmed_b);
-    $("estMeasTurns").textContent = fmtInt(t.turns_avoided); $("estMeasBuiltin").textContent = fmtInt(t.builtin_jobs);
+    $("estMeasShell").textContent = fmtBytes(t.shell_trimmed_b);
+    $("estMeasWeb").textContent = fmtBytes(t.web_trimmed_b);
+    $("estMeasTurns").textContent = fmtInt(t.turns_avoided);
+    $("estMeasBuiltin").textContent = fmtInt(t.builtin_jobs);
     $("estMeasMapped").textContent = liveEst ? `${Math.round((Number(liveEst.mappedShare) || 0) * 100)}%` : "—";
   }
 
-  function refreshMeasuredIfOpen() { if ($("estPopover").classList.contains("open")) updateMeasuredSection(); }
+  function refreshMeasuredIfOpen() {
+    if ($("estPopover").classList.contains("open")) updateMeasuredSection();
+  }
 
   function fitText(ctx, text, maxWidth, startPx, weight = 600) {
     let px = startPx;
@@ -3293,8 +3370,18 @@
     $("estPopover").addEventListener("click", e => e.stopPropagation());
 
     $("estResetBtn").addEventListener("click", () => {
-      // Remove override keys (not write defaults) so the server estimate path reactivates.
-      for (const k of ["fastsh_rate_preset", "fastsh_bpt", "fastsh_custom_rate", "fastsh_spawn_ms", "fastsh_turn_s", "fastsh_shell_bpt", "fastsh_web_bpt", "fastsh_turn_ktok"]) lsRemove(k);
+      for (const k of [
+        "fastsh_rate_preset",
+        "fastsh_bpt",
+        "fastsh_custom_rate",
+        "fastsh_spawn_ms",
+        "fastsh_turn_s",
+        "fastsh_shell_bpt",
+        "fastsh_web_bpt",
+        "fastsh_turn_ktok"
+      ]) {
+        lsRemove(k);
+      }
       st.presetExplicit = false;
       st.preset = st.snap ? inferHostPreset(st.snap) : DEFAULTS.preset;
       st.customRate = DEFAULTS.customRate;
@@ -3323,7 +3410,13 @@
       }
     });
 
-    for (const [id, key, field, min] of [["inpTurnKTok", "fastsh_turn_ktok", "turnKTok", 0], ["inpSpawnMs", "fastsh_spawn_ms", "spawnMs", 0], ["inpTurnS", "fastsh_turn_s", "turnS", 0], ["inpShellBpt", "fastsh_shell_bpt", "shellBpt", 1], ["inpWebBpt", "fastsh_web_bpt", "webBpt", 1]]) {
+    for (const [id, key, field, min] of [
+      ["inpTurnKTok", "fastsh_turn_ktok", "turnKTok", 0],
+      ["inpSpawnMs", "fastsh_spawn_ms", "spawnMs", 0],
+      ["inpTurnS", "fastsh_turn_s", "turnS", 0],
+      ["inpShellBpt", "fastsh_shell_bpt", "shellBpt", 1],
+      ["inpWebBpt", "fastsh_web_bpt", "webBpt", 1]
+    ]) {
       $(id).addEventListener("input", e => {
         const v = parseFloat(e.target.value);
         if (Number.isFinite(v) && v >= min) {

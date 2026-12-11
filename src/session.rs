@@ -350,6 +350,7 @@ impl SessionManager {
         self.start_with_root_opts_cancel(cmd, cwd, root, wait_for, timeout_ms, None)
     }
 
+    #[cfg(test)]
     pub fn start_with_root_opts_cancel(
         &self,
         cmd: &str,
@@ -358,6 +359,20 @@ impl SessionManager {
         wait_for: Option<&str>,
         timeout_ms: Option<u64>,
         cancel: Option<&AtomicBool>,
+    ) -> Result<String, String> {
+        self.start_with_root_opts_cancel_cap(cmd, cwd, root, wait_for, timeout_ms, cancel, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_root_opts_cancel_cap(
+        &self,
+        cmd: &str,
+        cwd: Option<&str>,
+        root: Option<&Path>,
+        wait_for: Option<&str>,
+        timeout_ms: Option<u64>,
+        cancel: Option<&AtomicBool>,
+        max_output_bytes: Option<usize>,
     ) -> Result<String, String> {
         if is_cancelled(cancel) {
             return Err("session request cancelled".to_string());
@@ -566,15 +581,11 @@ impl SessionManager {
         );
         let header = format!("session {id} started (pid {pid})\n");
         let footer = format!("[{ms}ms · session {id} · {status}]");
-        let max_bytes = output::configured_max_output_bytes(output::DEFAULT_RUN_MAX_OUTPUT_BYTES);
-        let clean = if max_bytes == 0 {
-            initial_output
-        } else {
-            output::cap_mcp_output(
-                initial_output,
-                max_bytes.saturating_sub(header.len() + footer.len() + 2).max(256),
-            )
-        };
+        let clean = cap_session_body(
+            initial_output,
+            max_output_bytes,
+            header.len() + footer.len() + 2,
+        );
         let mut out = header;
         if !clean.is_empty() {
             out.push_str(&clean);
@@ -597,6 +608,7 @@ impl SessionManager {
         self.read_opts_cancel(id, wait_ms, wait_for, timeout_ms, None)
     }
 
+    #[cfg(test)]
     pub fn read_opts_cancel(
         &self,
         id: &str,
@@ -604,6 +616,18 @@ impl SessionManager {
         wait_for: Option<&str>,
         timeout_ms: Option<u64>,
         cancel: Option<&AtomicBool>,
+    ) -> Result<String, String> {
+        self.read_opts_cancel_cap(id, wait_ms, wait_for, timeout_ms, cancel, None)
+    }
+
+    pub fn read_opts_cancel_cap(
+        &self,
+        id: &str,
+        wait_ms: Option<u64>,
+        wait_for: Option<&str>,
+        timeout_ms: Option<u64>,
+        cancel: Option<&AtomicBool>,
+        max_output_bytes: Option<usize>,
     ) -> Result<String, String> {
         let t0 = Instant::now();
         let wait_spec = match wait_for {
@@ -638,15 +662,7 @@ impl SessionManager {
             wait_for.is_some() && !matched,
         );
         let footer = format!("[{ms}ms · session {id} · {status}]");
-        let max_bytes = output::configured_max_output_bytes(output::DEFAULT_RUN_MAX_OUTPUT_BYTES);
-        let clean = if max_bytes == 0 {
-            text
-        } else {
-            output::cap_mcp_output(
-                text,
-                max_bytes.saturating_sub(footer.len() + 2).max(256),
-            )
-        };
+        let clean = cap_session_body(text, max_output_bytes, footer.len() + 2);
         let mut out = String::new();
         if !clean.is_empty() {
             out.push_str(&clean);
@@ -675,6 +691,7 @@ impl SessionManager {
         self.write_opts_cancel(id, input, wait_ms, wait_for, timeout_ms, None)
     }
 
+    #[cfg(test)]
     pub fn write_opts_cancel(
         &self,
         id: &str,
@@ -683,6 +700,20 @@ impl SessionManager {
         wait_for: Option<&str>,
         timeout_ms: Option<u64>,
         cancel: Option<&AtomicBool>,
+    ) -> Result<String, String> {
+        self.write_opts_cancel_cap(id, input, wait_ms, wait_for, timeout_ms, cancel, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_opts_cancel_cap(
+        &self,
+        id: &str,
+        input: &str,
+        wait_ms: Option<u64>,
+        wait_for: Option<&str>,
+        timeout_ms: Option<u64>,
+        cancel: Option<&AtomicBool>,
+        max_output_bytes: Option<usize>,
     ) -> Result<String, String> {
         let t0 = Instant::now();
         let wait_spec = match wait_for {
@@ -734,15 +765,7 @@ impl SessionManager {
             wait_for.is_some() && !matched,
         );
         let footer = format!("[{ms}ms · session {id} · {status}]");
-        let max_bytes = output::configured_max_output_bytes(output::DEFAULT_RUN_MAX_OUTPUT_BYTES);
-        let clean = if max_bytes == 0 {
-            text
-        } else {
-            output::cap_mcp_output(
-                text,
-                max_bytes.saturating_sub(footer.len() + 2).max(256),
-            )
-        };
+        let clean = cap_session_body(text, max_output_bytes, footer.len() + 2);
         let mut out = String::new();
         if !clean.is_empty() {
             out.push_str(&clean);
@@ -755,6 +778,10 @@ impl SessionManager {
     }
 
     pub fn kill(&self, id: &str) -> Result<String, String> {
+        self.kill_cap(id, None)
+    }
+
+    pub fn kill_cap(&self, id: &str, max_output_bytes: Option<usize>) -> Result<String, String> {
         let t0 = Instant::now();
         let sess = {
             let mut guard = lock_unpoisoned(&self.sessions);
@@ -774,15 +801,7 @@ impl SessionManager {
         };
         let ms = t0.elapsed().as_millis();
         let footer = format!("session {id} (pid {pid}) killed\n[{ms}ms · session {id} killed]");
-        let max_bytes = output::configured_max_output_bytes(output::DEFAULT_RUN_MAX_OUTPUT_BYTES);
-        let clean_tail = if max_bytes == 0 {
-            tail
-        } else {
-            output::cap_mcp_output(
-                tail,
-                max_bytes.saturating_sub(footer.len() + 2).max(256),
-            )
-        };
+        let clean_tail = cap_session_body(tail, max_output_bytes, footer.len() + 2);
 
         let mut out = String::new();
         if !clean_tail.is_empty() {
@@ -794,6 +813,19 @@ impl SessionManager {
         out.push_str(&footer);
         Ok(out)
     }
+}
+
+fn cap_session_body(text: String, max_output_bytes: Option<usize>, overhead: usize) -> String {
+    let max_bytes = max_output_bytes
+        .unwrap_or_else(|| output::configured_max_output_bytes(output::DEFAULT_RUN_MAX_OUTPUT_BYTES));
+    if max_bytes == 0 {
+        return text;
+    }
+    let body_budget = max_bytes.saturating_sub(overhead);
+    if body_budget == 0 {
+        return String::new();
+    }
+    output::cap_mcp_output(text, body_budget)
 }
 
 fn format_session_status(

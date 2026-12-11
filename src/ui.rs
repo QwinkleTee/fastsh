@@ -1678,6 +1678,7 @@ mod tests {
         assert!(UI_HTML_TEMPLATE.contains("overrideFlags"));
         assert!(UI_HTML_TEMPLATE.contains("href=\"/favicon.svg\""));
         assert!(UI_HTML_TEMPLATE.contains("preset_id"));
+        assert!(UI_HTML_TEMPLATE.contains("\"est.mixed\""));
         assert!(!UI_HTML_TEMPLATE.contains("/api/reset"));
         assert!(!UI_HTML_TEMPLATE.contains("Reset ledger"));
         assert!(!UI_HTML_TEMPLATE.contains("Telemetry Ledger"));

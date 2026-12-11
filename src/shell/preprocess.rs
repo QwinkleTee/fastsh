@@ -20,6 +20,7 @@ pub(super) const ARITH_EXEC_INTERNAL: &str = "__fastsh_arith";
 pub(super) const PARAM_EXEC_INTERNAL: &str = "__fastsh_param";
 pub(super) const WORD_EXEC_INTERNAL: &str = "__fastsh_word_exec";
 pub(super) const WORD_SETVAR_INTERNAL: &str = "__fastsh_setvar";
+pub(super) const MULTI_REDIR_INTERNAL: &str = "__fastsh_multiredir";
 
 const HEAD_PIPE_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("quiet", Some('q'), Some("quiet")).with_aliases(&["silent"]),
@@ -996,6 +997,797 @@ pub(super) fn unescape_backtick_body(raw: &str, in_dq: bool) -> String {
         }
     }
     out
+}
+
+// ============================================================================
+// Multi-Redirect Preprocessor (`>out 2>&1`, `>out 2>err`, `<in >out 2>&1`, …)
+// ============================================================================
+//
+// `deno_task_shell` 0.33 stores a single `Option<Redirect>` per command and
+// rejects commands with >= 2 redirects. For simple commands carrying 2..=8
+// redirects, we parse each file target into a real `parser::Word`, store the
+// left-to-right spec list in `RewriteTable` (`RewriteEntry::MultiRedir`), and
+// emit `<prefix>__fastsh_multiredir <idx> <cmd...>` so redirect targets are
+// never flattened into shell argv (zero command/arg injection, full shell state
+// preservation for `cd`/`export`/`exit`/`${x:=v}`, shared `--root` AST walk).
+// Subshell groups `(...) >a 2>b` are already subshells and wrap cleanly as
+// nested single-redirect subshells `(((...)) 2>b) >a`. Commands with 0 or 1
+// redirect (and heredoc segments) stay byte-for-byte unchanged.
+
+const MAX_MULTI_REDIRECTS: usize = 8;
+
+#[derive(Clone, Debug)]
+pub(super) enum MultiRedirOp {
+    Input,
+    Output { fd: u8, append: bool },
+    Dup { from: u8, to: u8 },
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct MultiRedirSpec {
+    pub op: MultiRedirOp,
+    pub target: Option<parser::Word>,
+}
+
+struct RawMultiRedir {
+    start: usize,
+    end: usize,
+    canonical: String,
+    op: MultiRedirOp,
+    raw_target: Option<String>,
+    unsupported: Option<String>,
+}
+
+fn mr_next_len(s: &str, i: usize) -> usize {
+    s[i..]
+        .chars()
+        .next()
+        .map_or(1, char::len_utf8)
+        .min(s.len().saturating_sub(i))
+        .max(1)
+}
+
+fn mr_skip_sq(s: &str, start: usize) -> usize {
+    let bytes = s.as_bytes();
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            return i + 1;
+        }
+        i += 1;
+    }
+    s.len()
+}
+
+fn mr_skip_backtick(s: &str, start: usize) -> usize {
+    let bytes = s.as_bytes();
+    let mut i = start + 1;
+    let mut esc = false;
+    while i < bytes.len() {
+        if bytes[i] == b'`' && !esc {
+            return i + 1;
+        }
+        esc = !esc && bytes[i] == b'\\';
+        i += 1;
+    }
+    s.len()
+}
+
+fn mr_skip_dq(s: &str, start: usize) -> usize {
+    let bytes = s.as_bytes();
+    let mut i = start + 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            return i + 1;
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
+            i += 1 + mr_next_len(s, i + 1);
+            continue;
+        }
+        if matches!(b, b'$' | b'`') {
+            if let Some(end) = mr_atom_end(s, i) {
+                i = end;
+                continue;
+            }
+        }
+        i += mr_next_len(s, i);
+    }
+    s.len()
+}
+
+fn mr_atom_end(s: &str, i: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    match bytes[i] {
+        b'\'' => Some(mr_skip_sq(s, i)),
+        b'"' => Some(mr_skip_dq(s, i)),
+        b'`' => Some(mr_skip_backtick(s, i)),
+        b'$' => {
+            if bytes[i..].starts_with(b"$((") {
+                Some(find_arith_close(s, i).unwrap_or(s.len()))
+            } else if bytes[i..].starts_with(b"${") {
+                Some(find_param_close(s, i, false).unwrap_or(s.len()))
+            } else if bytes[i..].starts_with(b"$(") {
+                Some(find_cmd_subst_close(s, i + 1).unwrap_or(s.len()))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn mr_matching_paren(s: &str, open: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut i = open + 1;
+    let mut depth = 1usize;
+    while i < bytes.len() {
+        if let Some(end) = mr_atom_end(s, i) {
+            i = end;
+            continue;
+        }
+        match bytes[i] {
+            b'\\' => {
+                i += 1;
+                if i < bytes.len() {
+                    i += mr_next_len(s, i);
+                }
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+                i += 1;
+            }
+            _ => i += mr_next_len(s, i),
+        }
+    }
+    None
+}
+
+fn mr_word_end(s: &str, start: usize) -> usize {
+    let bytes = s.as_bytes();
+    let mut i = start;
+    while i < bytes.len() {
+        if let Some(end) = mr_atom_end(s, i) {
+            i = end;
+            continue;
+        }
+        let b = bytes[i];
+        if is_shell_op_byte(b) {
+            break;
+        }
+        if b == b'\\' {
+            i += 1;
+            if i < bytes.len() {
+                i += mr_next_len(s, i);
+            }
+            continue;
+        }
+        i += mr_next_len(s, i);
+    }
+    i
+}
+
+fn mr_skip_ws(s: &str, mut i: usize) -> usize {
+    let bytes = s.as_bytes();
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    i
+}
+
+fn mr_cmd_subst_wrap(inner: &str) -> String {
+    if inner.trim_start().starts_with('(') {
+        format!("$( {inner})")
+    } else {
+        format!("$({inner})")
+    }
+}
+
+fn mr_try_transform_subst(
+    s: &str,
+    i: usize,
+    in_dq: bool,
+    out: &mut String,
+    table: &RewriteTable,
+) -> Result<Option<usize>, String> {
+    let bytes = s.as_bytes();
+    let b = bytes[i];
+    if b == b'\\' {
+        let mut e = i + 1;
+        if e < bytes.len() {
+            e += mr_next_len(s, e);
+        }
+        out.push_str(&s[i..e.min(s.len())]);
+        return Ok(Some(e));
+    }
+    if bytes[i..].starts_with(b"$((") {
+        let e = find_arith_close(s, i).unwrap_or(s.len());
+        out.push_str(&s[i..e]);
+        return Ok(Some(e));
+    }
+    if bytes[i..].starts_with(b"${") {
+        if let Some(e) = find_param_close(s, i, in_dq) {
+            out.push_str("${");
+            out.push_str(&mr_transform_substs_only(&s[i + 2..e - 1], table)?);
+            out.push('}');
+            return Ok(Some(e));
+        }
+    }
+    if bytes[i..].starts_with(b"$(") {
+        if let Some(e) = find_cmd_subst_close(s, i + 1) {
+            let inner = mr_transform_list(&s[i + 2..e - 1], table)?;
+            out.push_str(&mr_cmd_subst_wrap(&inner));
+            return Ok(Some(e));
+        }
+    }
+    if b == b'`' {
+        let e = mr_skip_backtick(s, i);
+        if e > i + 1 && bytes[e - 1] == b'`' {
+            out.push('`');
+            out.push_str(&mr_transform_list(&s[i + 1..e - 1], table)?);
+            out.push('`');
+        } else {
+            out.push_str(&s[i..e]);
+        }
+        return Ok(Some(e));
+    }
+    Ok(None)
+}
+
+fn mr_transform_dq(s: &str, start: usize, table: &RewriteTable) -> Result<(String, usize), String> {
+    let bytes = s.as_bytes();
+    let mut out = String::from("\"");
+    let mut i = start + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            out.push('"');
+            return Ok((out, i + 1));
+        }
+        if let Some(e) = mr_try_transform_subst(s, i, true, &mut out, table)? {
+            i = e;
+            continue;
+        }
+        let ch_len = mr_next_len(s, i);
+        out.push_str(&s[i..i + ch_len]);
+        i += ch_len;
+    }
+    Ok((out, i))
+}
+
+fn mr_transform_substs_only(s: &str, table: &RewriteTable) -> Result<String, String> {
+    let bytes = s.as_bytes();
+    let mut out = String::with_capacity(s.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' => {
+                let e = mr_skip_sq(s, i);
+                out.push_str(&s[i..e]);
+                i = e;
+            }
+            b'"' => {
+                let (t, e) = mr_transform_dq(s, i, table)?;
+                out.push_str(&t);
+                i = e;
+            }
+            _ => {
+                if let Some(e) = mr_try_transform_subst(s, i, false, &mut out, table)? {
+                    i = e;
+                } else {
+                    let ch_len = mr_next_len(s, i);
+                    out.push_str(&s[i..i + ch_len]);
+                    i += ch_len;
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn mr_unsupported(start: usize, end: usize, seg: &str) -> RawMultiRedir {
+    RawMultiRedir {
+        start,
+        end,
+        canonical: String::new(),
+        op: MultiRedirOp::Input,
+        raw_target: None,
+        unsupported: Some(format!(
+            "shell parse error: unsupported redirection `{}` with multiple redirects; supported forms are >file, >>file, <file, 2>file, 2>>file, >file 2>&1, 1>&2, &>file and &>>file",
+            &seg[start..end]
+        )),
+    }
+}
+
+fn mr_parse_redirect(
+    seg: &str,
+    op_idx: usize,
+    fd: Option<u32>,
+    span_start: usize,
+) -> Option<(RawMultiRedir, usize)> {
+    let bytes = seg.as_bytes();
+    let is_output = bytes[op_idx] == b'>';
+    let mut j = op_idx + 1;
+    let mut append = false;
+    if is_output {
+        if bytes.get(j) == Some(&b'>') {
+            append = true;
+            j += 1;
+        } else if bytes.get(j) == Some(&b'|') {
+            j += 1;
+        }
+    } else {
+        if bytes.get(j) == Some(&b'<') {
+            return None;
+        }
+        if bytes.get(j) == Some(&b'>') {
+            let tstart = mr_skip_ws(seg, j + 1);
+            let tend = mr_word_end(seg, tstart);
+            let end = if tend == tstart { j + 1 } else { tend };
+            return Some((mr_unsupported(span_start, end, seg), end));
+        }
+    }
+
+    if bytes.get(j) == Some(&b'&') {
+        let after = j + 1;
+        match bytes.get(after) {
+            Some(d) if d.is_ascii_digit() => {
+                let mut e = after;
+                while e < bytes.len() && bytes[e].is_ascii_digit() {
+                    e += 1;
+                }
+                let to: Option<u32> = seg[after..e].parse().ok();
+                if !is_output {
+                    return Some((mr_unsupported(span_start, e, seg), e));
+                }
+                let from = fd.unwrap_or(1);
+                return Some((
+                    match to {
+                        Some(to) if matches!(from, 1 | 2) && matches!(to, 1 | 2) => RawMultiRedir {
+                            start: span_start,
+                            end: e,
+                            canonical: format!("{from}>&{to}"),
+                            op: MultiRedirOp::Dup {
+                                from: from as u8,
+                                to: to as u8,
+                            },
+                            raw_target: None,
+                            unsupported: None,
+                        },
+                        _ => mr_unsupported(span_start, e, seg),
+                    },
+                    e,
+                ));
+            }
+            Some(b'-') => return Some((mr_unsupported(span_start, after + 1, seg), after + 1)),
+            _ => {
+                let tend = mr_word_end(seg, after);
+                if tend == after {
+                    return None;
+                }
+                return Some((mr_unsupported(span_start, tend, seg), tend));
+            }
+        }
+    }
+
+    let tstart = mr_skip_ws(seg, j);
+    let tend = mr_word_end(seg, tstart);
+    if tend == tstart {
+        return None;
+    }
+    let target = &seg[tstart..tend];
+    let redir = if is_output {
+        match fd {
+            None | Some(1) => RawMultiRedir {
+                start: span_start,
+                end: tend,
+                canonical: if append {
+                    format!(">>{target}")
+                } else {
+                    format!(">{target}")
+                },
+                op: MultiRedirOp::Output { fd: 1, append },
+                raw_target: Some(target.to_string()),
+                unsupported: None,
+            },
+            Some(2) => RawMultiRedir {
+                start: span_start,
+                end: tend,
+                canonical: if append {
+                    format!("2>>{target}")
+                } else {
+                    format!("2>{target}")
+                },
+                op: MultiRedirOp::Output { fd: 2, append },
+                raw_target: Some(target.to_string()),
+                unsupported: None,
+            },
+            Some(_) => mr_unsupported(span_start, tend, seg),
+        }
+    } else {
+        match fd {
+            None | Some(0) => RawMultiRedir {
+                start: span_start,
+                end: tend,
+                canonical: format!("<{target}"),
+                op: MultiRedirOp::Input,
+                raw_target: Some(target.to_string()),
+                unsupported: None,
+            },
+            Some(_) => mr_unsupported(span_start, tend, seg),
+        }
+    };
+    Some((redir, tend))
+}
+
+struct MrSegScan {
+    redirs: Vec<RawMultiRedir>,
+    comment_start: Option<usize>,
+}
+
+fn mr_scan_segment(seg: &str) -> Option<MrSegScan> {
+    let bytes = seg.as_bytes();
+    let mut redirs = Vec::new();
+    let mut comment_start = None;
+    let mut i = 0usize;
+    let mut token_start: Option<usize> = None;
+    let mut token_digits = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'#' && token_start.is_none() {
+            comment_start = Some(i);
+            break;
+        }
+        if b == b'(' {
+            if token_start.is_none() {
+                token_start = Some(i);
+            }
+            token_digits = false;
+            i = mr_matching_paren(seg, i).map_or(bytes.len(), |c| c + 1);
+            continue;
+        }
+        if let Some(end) = mr_atom_end(seg, i) {
+            if token_start.is_none() {
+                token_start = Some(i);
+            }
+            token_digits = false;
+            i = end;
+            continue;
+        }
+        if b == b'\\' {
+            if token_start.is_none() {
+                token_start = Some(i);
+            }
+            token_digits = false;
+            i += 1;
+            if i < bytes.len() {
+                i += mr_next_len(seg, i);
+            }
+            continue;
+        }
+        if b == b' ' || b == b'\t' {
+            token_start = None;
+            token_digits = false;
+            i += 1;
+            continue;
+        }
+        if b == b'&' && bytes.get(i + 1) == Some(&b'>') {
+            let mut j = i + 2;
+            let append = bytes.get(j) == Some(&b'>');
+            if append {
+                j += 1;
+            }
+            let tstart = mr_skip_ws(seg, j);
+            let tend = mr_word_end(seg, tstart);
+            if tend == tstart {
+                return None;
+            }
+            let target = &seg[tstart..tend];
+            redirs.push(RawMultiRedir {
+                start: i,
+                end: tend,
+                canonical: if append {
+                    format!("&>>{target}")
+                } else {
+                    format!("&>{target}")
+                },
+                op: MultiRedirOp::Output { fd: 12, append },
+                raw_target: Some(target.to_string()),
+                unsupported: None,
+            });
+            token_start = None;
+            token_digits = false;
+            i = tend;
+            continue;
+        }
+        if b == b'>' || b == b'<' {
+            let fd = if token_start.is_some() && token_digits {
+                token_start.and_then(|ts| seg[ts..i].parse::<u32>().ok())
+            } else {
+                None
+            };
+            let span_start = if fd.is_some() {
+                token_start.unwrap_or(i)
+            } else {
+                i
+            };
+            let (redir, end) = mr_parse_redirect(seg, i, fd, span_start)?;
+            redirs.push(redir);
+            token_start = None;
+            token_digits = false;
+            i = end;
+            continue;
+        }
+        if token_start.is_none() {
+            token_start = Some(i);
+            token_digits = b.is_ascii_digit();
+        } else if !b.is_ascii_digit() {
+            token_digits = false;
+        }
+        i += mr_next_len(seg, i);
+    }
+    Some(MrSegScan {
+        redirs,
+        comment_start,
+    })
+}
+
+enum MrHeadKind {
+    None,
+    Subshell,
+    Command,
+}
+
+fn mr_prefix_walk(body: &str) -> (usize, MrHeadKind) {
+    let mut i = 0usize;
+    let mut prefix_end = 0usize;
+    loop {
+        i = mr_skip_ws(body, i);
+        if i >= body.len() {
+            return (prefix_end, MrHeadKind::None);
+        }
+        if body.as_bytes()[i] == b'(' {
+            return (prefix_end, MrHeadKind::Subshell);
+        }
+        let e = mr_word_end(body, i);
+        if e == i {
+            return (prefix_end, MrHeadKind::Command);
+        }
+        let tok = &body[i..e];
+        if tok == "!"
+            || (!tok.starts_with('\'')
+                && !tok.starts_with('"')
+                && is_valid_var_assign_prefix(tok))
+        {
+            i = e;
+            prefix_end = e;
+            continue;
+        }
+        return (prefix_end, MrHeadKind::Command);
+    }
+}
+
+fn parse_redirect_target_word(raw_target: &str) -> Result<parser::Word, String> {
+    let p = preprocess_param_expansions(raw_target)?;
+    let a = preprocess_arithmetic(&p)?;
+    let dummy = format!("__r >{a}");
+    let mut parsed = parser::parse(&dummy).map_err(|e| format!("shell parse error: {e}"))?;
+    uppercase_var_names(&mut parsed);
+    let Some(item) = parsed.items.pop() else {
+        return Err("shell parse error: invalid redirect target".to_string());
+    };
+    let Sequence::Pipeline(pipe) = item.sequence else {
+        return Err("shell parse error: invalid redirect target".to_string());
+    };
+    let PipelineInner::Command(cmd) = pipe.inner else {
+        return Err("shell parse error: invalid redirect target".to_string());
+    };
+    match cmd.redirect.map(|r| r.io_file) {
+        Some(IoFile::Word(w)) => Ok(w),
+        _ => Err("shell parse error: invalid redirect target".to_string()),
+    }
+}
+
+fn mr_process_segment(seg: &str, table: &RewriteTable) -> Result<String, String> {
+    let Some(scan) = mr_scan_segment(seg) else {
+        return Ok(seg.to_string());
+    };
+    if scan.redirs.len() <= 1 || scan.redirs.len() > MAX_MULTI_REDIRECTS {
+        return Ok(seg.to_string());
+    }
+    if let Some(err) = scan.redirs.iter().find_map(|r| r.unsupported.clone()) {
+        return Err(err);
+    }
+    let code_end = scan.comment_start.unwrap_or(seg.len());
+    let comment = &seg[code_end..];
+    let code_part = &seg[..code_end];
+    let lead_ws = &code_part[..code_part.len() - code_part.trim_start().len()];
+    let trail_ws = if comment.is_empty() {
+        &code_part[code_part.trim_end().len()..]
+    } else {
+        ""
+    };
+
+    let mut body = String::with_capacity(code_part.len());
+    let mut last = 0usize;
+    for r in &scan.redirs {
+        body.push_str(&code_part[last..r.start]);
+        body.push(' ');
+        last = r.end;
+    }
+    body.push_str(&code_part[last..]);
+    if body.trim().is_empty() {
+        return Ok(seg.to_string());
+    }
+
+    let (prefix_end, head_kind) = mr_prefix_walk(&body);
+    match head_kind {
+        MrHeadKind::None => Ok(seg.to_string()),
+        MrHeadKind::Subshell => {
+            let mut wrapped = body.trim().to_string();
+            for r in scan.redirs.iter().rev() {
+                wrapped = format!("({wrapped}) {}", r.canonical);
+            }
+            let mut out = String::with_capacity(seg.len() + 32);
+            out.push_str(lead_ws);
+            out.push_str(&wrapped);
+            if !comment.is_empty() {
+                out.push(' ');
+                out.push_str(comment);
+            } else {
+                out.push_str(trail_ws);
+            }
+            Ok(out)
+        }
+        MrHeadKind::Command => {
+            let mut specs = Vec::with_capacity(scan.redirs.len());
+            for r in &scan.redirs {
+                let target = match &r.raw_target {
+                    Some(raw) => Some(parse_redirect_target_word(raw)?),
+                    None => None,
+                };
+                specs.push(MultiRedirSpec {
+                    op: r.op.clone(),
+                    target,
+                });
+            }
+            let idx = table.push(RewriteEntry::MultiRedir(specs));
+            let prefix = body[..prefix_end].trim();
+            let rest = body[prefix_end..].trim();
+            let mut out = String::with_capacity(seg.len() + 32);
+            out.push_str(lead_ws);
+            if !prefix.is_empty() {
+                out.push_str(prefix);
+                out.push(' ');
+            }
+            out.push_str(MULTI_REDIR_INTERNAL);
+            out.push(' ');
+            out.push_str(&idx.to_string());
+            out.push(' ');
+            out.push_str(rest);
+            if !comment.is_empty() {
+                out.push(' ');
+                out.push_str(comment);
+            } else {
+                out.push_str(trail_ws);
+            }
+            Ok(out)
+        }
+    }
+}
+
+fn mr_at_comment_boundary(seg: &str) -> bool {
+    seg.is_empty() || seg.ends_with(|c: char| c.is_whitespace() || matches!(c, '(' | ')'))
+}
+
+fn mr_flush_segment(out: &mut String, seg: &mut String, table: &RewriteTable) -> Result<(), String> {
+    if !seg.is_empty() {
+        out.push_str(&mr_process_segment(seg, table)?);
+        seg.clear();
+    }
+    Ok(())
+}
+
+pub(super) fn preprocess_multiple_redirects(
+    cmd: &str,
+    table: &RewriteTable,
+) -> Result<String, String> {
+    mr_transform_list(cmd, table)
+}
+
+fn mr_transform_list(input: &str, table: &RewriteTable) -> Result<String, String> {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len() + 16);
+    let mut seg = String::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' {
+            let e = mr_skip_sq(input, i);
+            seg.push_str(&input[i..e]);
+            i = e;
+            continue;
+        }
+        if b == b'"' {
+            let (t, e) = mr_transform_dq(input, i, table)?;
+            seg.push_str(&t);
+            i = e;
+            continue;
+        }
+        if let Some(e) = mr_try_transform_subst(input, i, false, &mut seg, table)? {
+            i = e;
+            continue;
+        }
+        if b == b'(' {
+            if let Some(close) = mr_matching_paren(input, i) {
+                seg.push('(');
+                seg.push_str(&mr_transform_list(&input[i + 1..close], table)?);
+                seg.push(')');
+                i = close + 1;
+            } else {
+                seg.push('(');
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'<' && bytes.get(i + 1) == Some(&b'<') {
+            return Ok(input.to_string());
+        }
+        if b == b';' || b == b'\n' {
+            mr_flush_segment(&mut out, &mut seg, table)?;
+            out.push(b as char);
+            i += 1;
+            continue;
+        }
+        if b == b'&' {
+            if seg.ends_with('>') || bytes.get(i + 1) == Some(&b'>') {
+                seg.push('&');
+                i += 1;
+            } else if bytes.get(i + 1) == Some(&b'&') {
+                mr_flush_segment(&mut out, &mut seg, table)?;
+                out.push_str("&&");
+                i += 2;
+            } else {
+                mr_flush_segment(&mut out, &mut seg, table)?;
+                out.push('&');
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'|' {
+            mr_flush_segment(&mut out, &mut seg, table)?;
+            if bytes.get(i + 1) == Some(&b'|') {
+                out.push_str("||");
+                i += 2;
+            } else if bytes.get(i + 1) == Some(&b'&') {
+                out.push_str("|&");
+                i += 2;
+            } else {
+                out.push('|');
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'#' && mr_at_comment_boundary(&seg) {
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += mr_next_len(input, i);
+            }
+            seg.push_str(&input[start..i]);
+            continue;
+        }
+        let ch_len = mr_next_len(input, i);
+        seg.push_str(&input[i..i + ch_len]);
+        i += ch_len;
+    }
+    mr_flush_segment(&mut out, &mut seg, table)?;
+    Ok(out)
 }
 
 /// Linear, quote-aware pre-parse guard that rejects deeply nested subshells /
@@ -2373,6 +3165,11 @@ pub(super) fn parse_param_spec(body: &str) -> Result<ParamSpec<'_>, String> {
     } else {
         let bytes = body.as_bytes();
         if !bytes[0].is_ascii_alphabetic() && bytes[0] != b'_' {
+            if bytes[0].is_ascii_digit() {
+                return Err(format!(
+                    "shell parse error: unsupported parameter expansion `${{{body}}}` (positional parameters and shell functions are not supported; use named variables, `run_batch`, or fall back to the native shell)"
+                ));
+            }
             return Err(format!(
                 "shell parse error: unsupported parameter expansion `${{{body}}}`"
             ));
@@ -2873,6 +3670,27 @@ pub(super) struct AstWalkInfo {
     pub has_dynamic_output_redirect: bool,
 }
 
+fn record_output_redirect_word(w: &parser::Word, info: &mut AstWalkInfo) {
+    if let Some(raw) = literal_argv_word(w) {
+        if raw.is_empty() || raw.eq_ignore_ascii_case("NUL") || raw == "/dev/null" {
+            return;
+        }
+        let p = normalize_windows_path(&raw);
+        let has_prefix = matches!(p.components().next(), Some(std::path::Component::Prefix(_)));
+        if has_prefix && !p.has_root() {
+            info.has_dynamic_output_redirect = true;
+        } else if p.is_absolute() || has_prefix {
+            info.output_redirects.push(p);
+        } else if let Some(ref cur) = info.sim_cwd {
+            info.output_redirects.push(resolve_arg_path(cur, &raw));
+        } else {
+            info.has_dynamic_output_redirect = true;
+        }
+    } else {
+        info.has_dynamic_output_redirect = true;
+    }
+}
+
 fn record_output_redirect(redirect: &Option<parser::Redirect>, info: &mut AstWalkInfo) {
     let Some(redir) = redirect.as_ref() else {
         return;
@@ -2881,24 +3699,7 @@ fn record_output_redirect(redirect: &Option<parser::Redirect>, info: &mut AstWal
         return;
     }
     if let IoFile::Word(w) = &redir.io_file {
-        if let Some(raw) = literal_argv_word(w) {
-            if raw.is_empty() || raw.eq_ignore_ascii_case("NUL") || raw == "/dev/null" {
-                return;
-            }
-            let p = normalize_windows_path(&raw);
-            let has_prefix = matches!(p.components().next(), Some(std::path::Component::Prefix(_)));
-            if has_prefix && !p.has_root() {
-                info.has_dynamic_output_redirect = true;
-            } else if p.is_absolute() || has_prefix {
-                info.output_redirects.push(p);
-            } else if let Some(ref cur) = info.sim_cwd {
-                info.output_redirects.push(resolve_arg_path(cur, &raw));
-            } else {
-                info.has_dynamic_output_redirect = true;
-            }
-        } else {
-            info.has_dynamic_output_redirect = true;
-        }
+        record_output_redirect_word(w, info);
     }
 }
 
@@ -2912,60 +3713,69 @@ fn check_redirect_within_root(
     };
     match &redir.io_file {
         IoFile::Fd(_) => Ok(()),
-        IoFile::Word(w) => {
-            let Some(raw) = literal_word_text(w) else {
-                return Err(
-                    "[blocked by --root: dynamic shell redirection is not allowed under --root]"
-                        .to_string(),
-                );
-            };
-            if literal_argv_word(w).is_none() {
-                return Err(
-                    "[blocked by --root: glob shell redirection is not allowed under --root]"
-                        .to_string(),
-                );
-            }
-            if raw.is_empty() {
-                return Err(
-                    "[blocked by --root: empty shell redirection is not allowed under --root]"
-                        .to_string(),
-                );
-            }
-            if raw.eq_ignore_ascii_case("NUL") || raw == "/dev/null" {
-                return Ok(());
-            }
-            let p = normalize_windows_path(&raw);
-            let is_abs = p.is_absolute()
-                || matches!(p.components().next(), Some(std::path::Component::Prefix(_)));
-            let cand = if is_abs {
-                p
-            } else if let Some(cur) = sim_cwd {
-                cur.join(p)
-            } else {
-                return Err(
-                    "[blocked by --root: relative redirection after dynamic/conditional cd is not allowed under --root]"
-                        .to_string(),
-                );
-            };
-            check_path_within_root_access(r, &cand, PathAccess::Write)?;
-
-            let p_raw = Path::new(&raw);
-            let cand_raw = if p_raw.is_absolute() {
-                p_raw.to_path_buf()
-            } else if let Some(cur) = sim_cwd {
-                cur.join(p_raw)
-            } else {
-                return Err(
-                    "[blocked by --root: relative redirection after dynamic/conditional cd is not allowed under --root]"
-                        .to_string(),
-                );
-            };
-            if cand_raw != cand {
-                check_path_within_root_access(r, &cand_raw, PathAccess::Write)?;
-            }
-            Ok(())
-        }
+        IoFile::Word(w) => check_redirect_word_within_root(w, sim_cwd, Some(r)),
     }
+}
+
+fn check_redirect_word_within_root(
+    w: &parser::Word,
+    sim_cwd: Option<&Path>,
+    root: Option<&Path>,
+) -> Result<(), String> {
+    let Some(r) = root else {
+        return Ok(());
+    };
+    let Some(raw) = literal_word_text(w) else {
+        return Err(
+            "[blocked by --root: dynamic shell redirection is not allowed under --root]"
+                .to_string(),
+        );
+    };
+    if literal_argv_word(w).is_none() {
+        return Err(
+            "[blocked by --root: glob shell redirection is not allowed under --root]"
+                .to_string(),
+        );
+    }
+    if raw.is_empty() {
+        return Err(
+            "[blocked by --root: empty shell redirection is not allowed under --root]"
+                .to_string(),
+        );
+    }
+    if raw.eq_ignore_ascii_case("NUL") || raw == "/dev/null" {
+        return Ok(());
+    }
+    let p = normalize_windows_path(&raw);
+    let is_abs = p.is_absolute()
+        || matches!(p.components().next(), Some(std::path::Component::Prefix(_)));
+    let cand = if is_abs {
+        p
+    } else if let Some(cur) = sim_cwd {
+        cur.join(p)
+    } else {
+        return Err(
+            "[blocked by --root: relative redirection after dynamic/conditional cd is not allowed under --root]"
+                .to_string(),
+        );
+    };
+    check_path_within_root_access(r, &cand, PathAccess::Write)?;
+
+    let p_raw = Path::new(&raw);
+    let cand_raw = if p_raw.is_absolute() {
+        p_raw.to_path_buf()
+    } else if let Some(cur) = sim_cwd {
+        cur.join(p_raw)
+    } else {
+        return Err(
+            "[blocked by --root: relative redirection after dynamic/conditional cd is not allowed under --root]"
+                .to_string(),
+        );
+    };
+    if cand_raw != cand {
+        check_path_within_root_access(r, &cand_raw, PathAccess::Write)?;
+    }
+    Ok(())
 }
 
 fn expand_word_parts_for_root_glob(parts: &[WordPart]) -> Result<Vec<Vec<WordPart>>, String> {
@@ -3142,6 +3952,7 @@ pub(super) fn collect_ast_commands(
     list: &SequentialList,
     cwd: &Path,
     root: Option<&Path>,
+    table: &RewriteTable,
     info: &mut AstWalkInfo,
 ) -> Result<(), String> {
     if info.sim_cwd.is_none() {
@@ -3165,19 +3976,20 @@ pub(super) fn collect_ast_commands(
             }
         }
     }
-    collect_ast_commands_inner(list, cwd, root, info, false)
+    collect_ast_commands_inner(list, cwd, root, table, info, false)
 }
 
 fn collect_ast_commands_inner(
     list: &SequentialList,
     cwd: &Path,
     root: Option<&Path>,
+    table: &RewriteTable,
     info: &mut AstWalkInfo,
     may_continue_on_fail: bool,
 ) -> Result<(), String> {
     for (idx, item) in list.items.iter().enumerate() {
         let item_may_continue = may_continue_on_fail || (idx + 1 < list.items.len());
-        collect_sequence_inner(&item.sequence, cwd, root, info, item_may_continue)?;
+        collect_sequence_inner(&item.sequence, cwd, root, table, info, item_may_continue)?;
     }
     Ok(())
 }
@@ -3186,6 +3998,7 @@ fn collect_sequence_inner(
     seq: &Sequence,
     cwd: &Path,
     root: Option<&Path>,
+    table: &RewriteTable,
     info: &mut AstWalkInfo,
     may_continue_on_fail: bool,
 ) -> Result<(), String> {
@@ -3213,25 +4026,25 @@ fn collect_sequence_inner(
             if let Some(r) = root {
                 check_word_globs_within_root(&ev.value, info.sim_cwd.as_deref(), r, false)?;
             }
-            collect_word_subcommands(&ev.value, cwd, root, info)?;
+            collect_word_subcommands(&ev.value, cwd, root, table, info)?;
         }
-        Sequence::Pipeline(p) => collect_pipeline_inner(&p.inner, cwd, root, info)?,
+        Sequence::Pipeline(p) => collect_pipeline_inner(&p.inner, cwd, root, table, info)?,
         Sequence::BooleanList(b) => {
             let before = info.sim_cwd.clone();
             match b.op {
                 parser::BooleanListOperator::And => {
-                    collect_sequence_inner(&b.current, cwd, root, info, false)?;
-                    collect_sequence_inner(&b.next, cwd, root, info, may_continue_on_fail)?;
+                    collect_sequence_inner(&b.current, cwd, root, table, info, false)?;
+                    collect_sequence_inner(&b.next, cwd, root, table, info, may_continue_on_fail)?;
                     if may_continue_on_fail && info.sim_cwd != before {
                         info.sim_cwd = None;
                     }
                 }
                 parser::BooleanListOperator::Or => {
-                    collect_sequence_inner(&b.current, cwd, root, info, true)?;
+                    collect_sequence_inner(&b.current, cwd, root, table, info, true)?;
                     if info.sim_cwd != before {
                         info.sim_cwd = None;
                     }
-                    collect_sequence_inner(&b.next, cwd, root, info, may_continue_on_fail)?;
+                    collect_sequence_inner(&b.next, cwd, root, table, info, may_continue_on_fail)?;
                     if info.sim_cwd != before {
                         info.sim_cwd = None;
                     }
@@ -3246,6 +4059,7 @@ fn collect_pipeline_inner(
     inner: &PipelineInner,
     cwd: &Path,
     root: Option<&Path>,
+    table: &RewriteTable,
     info: &mut AstWalkInfo,
 ) -> Result<(), String> {
     match inner {
@@ -3262,7 +4076,7 @@ fn collect_pipeline_inner(
                     info.has_unpiped_fetch = true;
                 }
             }
-            collect_command(&c.inner, cwd, root, info)?;
+            collect_command(&c.inner, cwd, root, table, info)?;
         }
         PipelineInner::PipeSequence(ps) => {
             let saved_cwd = info.sim_cwd.clone();
@@ -3285,11 +4099,166 @@ fn collect_pipeline_inner(
                     info.fetch_pipes.push((arg_key, true, head_limit));
                 }
             }
-            collect_command(&ps.current.inner, cwd, root, info)?;
+            collect_command(&ps.current.inner, cwd, root, table, info)?;
             info.sim_cwd = saved_cwd.clone();
-            collect_pipeline_inner(&ps.next, cwd, root, info)?;
+            collect_pipeline_inner(&ps.next, cwd, root, table, info)?;
             info.sim_cwd = saved_cwd;
         }
+    }
+    Ok(())
+}
+
+fn simulate_cd_arg(info: &mut AstWalkInfo, root: Option<&Path>, args: &[parser::Word]) {
+    if args.len() == 1 {
+        info.sim_cwd = root.map(|r| r.to_path_buf());
+    } else if args.len() == 2 {
+        if let Some(raw) = literal_argv_word(&args[1]) {
+            let p = normalize_windows_path(&raw);
+            let is_drive_relative = matches!(
+                p.components().next(),
+                Some(std::path::Component::Prefix(_))
+            ) && !p.has_root();
+            if raw == "-" || is_drive_relative {
+                info.sim_cwd = None;
+            } else if let Some(ref cur) = info.sim_cwd {
+                let cand = resolve_arg_path(cur, &raw);
+                if let Some(r) = root {
+                    if let Ok(ok_dir) = check_path_within_root_access(r, &cand, PathAccess::Read) {
+                        if ok_dir.is_dir() {
+                            info.sim_cwd = canonicalize_clean(&ok_dir).ok();
+                        } else {
+                            info.sim_cwd = None;
+                        }
+                    } else {
+                        info.sim_cwd = None;
+                    }
+                } else {
+                    let next = if cand.is_dir() {
+                        canonicalize_clean(&cand).unwrap_or_else(|_| {
+                            std::path::absolute(&cand)
+                                .map(|abs| normalize_lexical_components(&abs))
+                                .unwrap_or_else(|_| normalize_lexical_components(&cand))
+                        })
+                    } else {
+                        std::path::absolute(&cand)
+                            .map(|abs| normalize_lexical_components(&abs))
+                            .unwrap_or_else(|_| normalize_lexical_components(&cand))
+                    };
+                    info.sim_cwd = Some(next);
+                }
+            }
+        } else {
+            info.sim_cwd = None;
+        }
+    } else {
+        info.sim_cwd = None;
+    }
+}
+
+fn check_export_pwd_under_root(
+    info: &mut AstWalkInfo,
+    args: &[parser::Word],
+) -> Result<(), String> {
+    for arg_w in args.iter().skip(1) {
+        if let Some(raw) = literal_word_text(arg_w) {
+            let var_name = raw.split('=').next().unwrap_or("");
+            if var_name.eq_ignore_ascii_case("PWD") {
+                return Err("[blocked by --root: cannot export PWD under --root]".to_string());
+            }
+        } else {
+            info.sim_cwd = None;
+        }
+    }
+    Ok(())
+}
+
+fn multiredir_target_openable(raw: &str, is_input: bool, sim_cwd: Option<&Path>) -> bool {
+    if raw.eq_ignore_ascii_case("NUL") || raw == "/dev/null" {
+        return true;
+    }
+    let p = normalize_windows_path(raw);
+    let is_abs = p.is_absolute()
+        || matches!(p.components().next(), Some(std::path::Component::Prefix(_)));
+    let cand = if is_abs {
+        p
+    } else if let Some(cur) = sim_cwd {
+        cur.join(p)
+    } else {
+        return false;
+    };
+    if is_input {
+        cand.is_file()
+    } else {
+        !cand.is_dir() && cand.parent().is_some_and(Path::is_dir)
+    }
+}
+
+fn collect_multiredir_inner(
+    cwd: &Path,
+    root: Option<&Path>,
+    table: &RewriteTable,
+    info: &mut AstWalkInfo,
+    args: &[parser::Word],
+) -> Result<(), String> {
+    let entry = args
+        .get(1)
+        .and_then(literal_word_text)
+        .and_then(|s| s.parse::<usize>().ok())
+        .and_then(|idx| table.get(idx));
+    let Some(RewriteEntry::MultiRedir(specs)) = entry else {
+        info.has_dynamic_command = true;
+        info.sim_cwd = None;
+        return Ok(());
+    };
+    for spec in &specs {
+        if let Some(ref w) = spec.target {
+            check_redirect_word_within_root(w, info.sim_cwd.as_deref(), root)?;
+            collect_word_subcommands(w, cwd, root, table, info)?;
+            if matches!(spec.op, MultiRedirOp::Output { .. }) {
+                record_output_redirect_word(w, info);
+            }
+        }
+    }
+    let inner = args.get(2..).unwrap_or(&[]);
+    let Some(first) = inner.first() else {
+        return Ok(());
+    };
+    let Some(inner_name) = literal_word_text(first) else {
+        info.has_dynamic_command = true;
+        info.sim_cwd = None;
+        return Ok(());
+    };
+    if inner_name == MULTI_REDIR_INTERNAL || inner_name == PARAM_EXEC_INTERNAL {
+        info.has_dynamic_command = true;
+        info.sim_cwd = None;
+        return Ok(());
+    }
+    if is_builtin_name(&inner_name) {
+        let lower = inner_name.to_ascii_lowercase();
+        info.used_builtins.insert(lower.clone());
+        if inner_name != lower {
+            info.builtin_aliases.insert(inner_name);
+        }
+        if root.is_some() && lower == "export" {
+            check_export_pwd_under_root(info, inner)?;
+        } else if lower == "cd" {
+            let dispatch_plausible = specs.iter().all(|s| match (&s.op, &s.target) {
+                (MultiRedirOp::Input, Some(w)) => literal_word_text(w)
+                    .is_some_and(|raw| multiredir_target_openable(&raw, true, info.sim_cwd.as_deref())),
+                (MultiRedirOp::Output { .. }, Some(w)) => literal_word_text(w)
+                    .is_some_and(|raw| multiredir_target_openable(&raw, false, info.sim_cwd.as_deref())),
+                _ => true,
+            });
+            if dispatch_plausible {
+                simulate_cd_arg(info, root, inner);
+            } else {
+                // Fail closed: an earlier command in the chain may create the target so cd
+                // runs at runtime, so clearing sim_cwd keeps follow-on relative redirects safe.
+                info.sim_cwd = None;
+            }
+        }
+    } else if inner_name != ARITH_EXEC_INTERNAL && !info.externals.contains(&inner_name) {
+        info.externals.push(inner_name);
     }
     Ok(())
 }
@@ -3298,6 +4267,7 @@ fn collect_command(
     inner: &CommandInner,
     cwd: &Path,
     root: Option<&Path>,
+    table: &RewriteTable,
     info: &mut AstWalkInfo,
 ) -> Result<(), String> {
     match inner {
@@ -3312,17 +4282,31 @@ fn collect_command(
                 if let Some(r) = root {
                     check_word_globs_within_root(&ev.value, info.sim_cwd.as_deref(), r, false)?;
                 }
-                collect_word_subcommands(&ev.value, cwd, root, info)?;
+                collect_word_subcommands(&ev.value, cwd, root, table, info)?;
             }
+            let is_multiredir = simple
+                .args
+                .first()
+                .and_then(literal_word_text)
+                .as_deref()
+                == Some(MULTI_REDIR_INTERNAL);
             for (idx, w) in simple.args.iter().enumerate() {
                 if let Some(r) = root {
-                    check_word_globs_within_root(w, info.sim_cwd.as_deref(), r, idx == 0)?;
+                    check_word_globs_within_root(
+                        w,
+                        info.sim_cwd.as_deref(),
+                        r,
+                        idx == 0 || (is_multiredir && idx == 2),
+                    )?;
                 }
-                collect_word_subcommands(w, cwd, root, info)?;
+                collect_word_subcommands(w, cwd, root, table, info)?;
             }
             if let Some(first) = simple.args.first() {
                 if let Some(name) = literal_word_text(first) {
-                    if is_builtin_name(&name) {
+                    if name == MULTI_REDIR_INTERNAL {
+                        info.has_builtin = true;
+                        collect_multiredir_inner(cwd, root, table, info, &simple.args)?;
+                    } else if is_builtin_name(&name) {
                         let lower = name.to_ascii_lowercase();
                         info.used_builtins.insert(lower.clone());
                         if is_control_flow_builtin(&lower, root.is_some()) {
@@ -3332,74 +4316,9 @@ fn collect_command(
                             info.builtin_aliases.insert(name.clone());
                         }
                         if root.is_some() && lower == "export" {
-                            for arg_w in simple.args.iter().skip(1) {
-                                if let Some(raw) = literal_word_text(arg_w) {
-                                    let var_name = raw.split('=').next().unwrap_or("");
-                                    if var_name.eq_ignore_ascii_case("PWD") {
-                                        return Err(
-                                            "[blocked by --root: cannot export PWD under --root]"
-                                                .to_string(),
-                                        );
-                                    }
-                                } else {
-                                    info.sim_cwd = None;
-                                }
-                            }
+                            check_export_pwd_under_root(info, &simple.args)?;
                         } else if lower == "cd" {
-                            if simple.args.len() == 1 {
-                                info.sim_cwd = root.map(|r| r.to_path_buf());
-                            } else if simple.args.len() == 2 {
-                                if let Some(raw) = literal_argv_word(&simple.args[1]) {
-                                    let p = normalize_windows_path(&raw);
-                                    let is_drive_relative = matches!(
-                                        p.components().next(),
-                                        Some(std::path::Component::Prefix(_))
-                                    ) && !p.has_root();
-                                    if raw == "-" || is_drive_relative {
-                                        info.sim_cwd = None;
-                                    } else if let Some(ref cur) = info.sim_cwd {
-                                        let cand = resolve_arg_path(cur, &raw);
-                                        if let Some(r) = root {
-                                            if let Ok(ok_dir) = check_path_within_root_access(
-                                                r,
-                                                &cand,
-                                                PathAccess::Read,
-                                            ) {
-                                                if ok_dir.is_dir() {
-                                                    info.sim_cwd = canonicalize_clean(&ok_dir).ok();
-                                                } else {
-                                                    info.sim_cwd = None;
-                                                }
-                                            } else {
-                                                info.sim_cwd = None;
-                                            }
-                                        } else {
-                                            let next = if cand.is_dir() {
-                                                canonicalize_clean(&cand).unwrap_or_else(|_| {
-                                                    std::path::absolute(&cand)
-                                                        .map(|abs| {
-                                                            normalize_lexical_components(&abs)
-                                                        })
-                                                        .unwrap_or_else(|_| {
-                                                            normalize_lexical_components(&cand)
-                                                        })
-                                                })
-                                            } else {
-                                                std::path::absolute(&cand)
-                                                    .map(|abs| normalize_lexical_components(&abs))
-                                                    .unwrap_or_else(|_| {
-                                                        normalize_lexical_components(&cand)
-                                                    })
-                                            };
-                                            info.sim_cwd = Some(next);
-                                        }
-                                    }
-                                } else {
-                                    info.sim_cwd = None;
-                                }
-                            } else {
-                                info.sim_cwd = None;
-                            }
+                            simulate_cd_arg(info, root, &simple.args);
                         }
                     } else if name == PARAM_EXEC_INTERNAL {
                         info.has_dynamic_command = true;
@@ -3416,7 +4335,7 @@ fn collect_command(
         }
         CommandInner::Subshell(sub) => {
             let saved_cwd = info.sim_cwd.clone();
-            collect_ast_commands_inner(sub, cwd, root, info, false)?;
+            collect_ast_commands_inner(sub, cwd, root, table, info, false)?;
             info.sim_cwd = saved_cwd;
         }
     }
@@ -3427,6 +4346,7 @@ fn collect_word_parts_subcommands(
     parts: &[WordPart],
     cwd: &Path,
     root: Option<&Path>,
+    table: &RewriteTable,
     info: &mut AstWalkInfo,
 ) -> Result<(), String> {
     for part in parts {
@@ -3434,17 +4354,17 @@ fn collect_word_parts_subcommands(
             WordPart::Command(sub) => {
                 let saved_cwd = info.sim_cwd.clone();
                 info.subst_depth += 1;
-                let res = collect_ast_commands_inner(sub, cwd, root, info, false);
+                let res = collect_ast_commands_inner(sub, cwd, root, table, info, false);
                 info.subst_depth -= 1;
                 info.sim_cwd = saved_cwd;
                 res?;
             }
             WordPart::Quoted(inner) => {
-                collect_word_parts_subcommands(inner, cwd, root, info)?;
+                collect_word_parts_subcommands(inner, cwd, root, table, info)?;
             }
             WordPart::Brace(words) => {
                 for w in words {
-                    collect_word_subcommands(w, cwd, root, info)?;
+                    collect_word_subcommands(w, cwd, root, table, info)?;
                 }
             }
             _ => {}
@@ -3457,9 +4377,10 @@ fn collect_word_subcommands(
     word: &parser::Word,
     cwd: &Path,
     root: Option<&Path>,
+    table: &RewriteTable,
     info: &mut AstWalkInfo,
 ) -> Result<(), String> {
-    collect_word_parts_subcommands(word.parts(), cwd, root, info)
+    collect_word_parts_subcommands(word.parts(), cwd, root, table, info)
 }
 
 /// `deno_task_shell` uppercases variable names on read (`get_var`) and `export`,
@@ -3535,6 +4456,7 @@ pub(super) enum RewriteEntry {
         command: parser::SimpleCommand,
         redirect: Option<parser::Redirect>,
     },
+    MultiRedir(Vec<MultiRedirSpec>),
 }
 
 #[derive(Clone, Default)]
@@ -3591,6 +4513,36 @@ pub(super) fn is_param_subst_list(list: &SequentialList) -> Option<&str> {
         return None;
     };
     Some(hex.as_str())
+}
+
+pub(super) fn is_arith_subst_list(list: &SequentialList) -> bool {
+    let [item] = list.items.as_slice() else {
+        return false;
+    };
+    if item.is_async {
+        return false;
+    }
+    let Sequence::Pipeline(p) = &item.sequence else {
+        return false;
+    };
+    if p.negated {
+        return false;
+    }
+    let PipelineInner::Command(c) = &p.inner else {
+        return false;
+    };
+    if c.redirect.is_some() {
+        return false;
+    }
+    let CommandInner::Simple(s) = &c.inner else {
+        return false;
+    };
+    s.env_vars.is_empty()
+        && s.args
+            .first()
+            .and_then(literal_word_text)
+            .as_deref()
+            == Some(ARITH_EXEC_INTERNAL)
 }
 
 fn parts_contain_expansion(parts: &[WordPart]) -> bool {
@@ -3689,12 +4641,6 @@ fn cmd_needs_bash_rewrite(cmd: &parser::Command) -> bool {
         }
         CommandInner::Subshell(sub) => list_needs_bash_rewrite(sub),
     }
-}
-
-pub(super) fn rewrite_shell_words(list: &mut SequentialList) -> RewriteTable {
-    let table = RewriteTable::default();
-    rewrite_shell_words_into(list, &table);
-    table
 }
 
 pub(super) fn rewrite_shell_words_into(list: &mut SequentialList, table: &RewriteTable) {

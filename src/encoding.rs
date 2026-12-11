@@ -460,10 +460,10 @@ pub(crate) fn decode_bytes_with_system_fallback(
                         sys_enc,
                         false,
                     ) {
-                        let (cow, _) = sys_enc.decode_without_bom_handling(bytes);
+                        let (cow, had_errors) = sys_enc.decode_without_bom_handling(bytes);
                         return DecodedText {
                             text: cow.into_owned(),
-                            invalid_sequences: 0,
+                            invalid_sequences: usize::from(had_errors),
                             is_binary: false,
                         };
                     }
@@ -619,11 +619,11 @@ fn decode_bytes_with_system_fallback_and_encoding(
                         sys_enc,
                         false,
                     ) {
-                        let (cow, _) = sys_enc.decode_without_bom_handling(bytes);
+                        let (cow, had_errors) = sys_enc.decode_without_bom_handling(bytes);
                         return (
                             DecodedText {
                                 text: cow.into_owned(),
-                                invalid_sequences: 0,
+                                invalid_sequences: usize::from(had_errors),
                                 is_binary: false,
                             },
                             SourceEncoding::Codepage(sys_enc),
@@ -674,6 +674,31 @@ pub(crate) fn encode_text_for_source(text: &str, enc: SourceEncoding) -> Result<
             Ok(cow.into_owned())
         }
     }
+}
+
+/// Proves that `decoded` + `src_enc` form a lossless byte-exact round-trip of `raw_bytes`
+/// before any in-place text editor (`sed -i`) mutates a file on disk.
+pub(crate) fn verify_lossless_source_roundtrip(
+    raw_bytes: &[u8],
+    decoded: &DecodedText,
+    src_enc: SourceEncoding,
+) -> Result<(), String> {
+    if decoded.is_binary {
+        return Err("refusing to edit binary file in-place".to_string());
+    }
+    let roundtrip_exact = decoded.invalid_sequences == 0
+        && match src_enc {
+            SourceEncoding::Utf8 => decoded.text.as_bytes() == raw_bytes,
+            _ => encode_text_for_source(&decoded.text, src_enc)
+                .is_ok_and(|reencoded| reencoded == raw_bytes),
+        };
+    if !roundtrip_exact {
+        return Err(
+            "refusing to edit non-UTF-8 file in-place without lossless encoding (set FASTSH_FALLBACK_ENCODING=<enc>)"
+                .to_string(),
+        );
+    }
+    Ok(())
 }
 
 /// Decodes raw bytes with `pref` and optional live Windows console/OEM/CJK-ACP fallback.

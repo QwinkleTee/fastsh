@@ -1732,72 +1732,110 @@ pub(super) struct GuardedCdCommand {
     pub root: Option<PathBuf>,
 }
 
+type FsMutSyncFn = fn(&[String], &Path, &ExecCtx) -> (i32, String, String);
+
+fn exec_blocking_fs_mut(
+    context: ShellCommandContext,
+    ctx: &ExecCtx,
+    run: FsMutSyncFn,
+) -> LocalBoxFuture<'static, ExecuteResult> {
+    ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+    let ctx = ctx.clone();
+    let args = arg_strings(&context.args);
+    let cwd = context.state.cwd().clone();
+    let mut stderr = context.stderr;
+    async move {
+        let code = tokio::task::spawn_blocking(move || {
+            let (c, _, err) = run(&args, &cwd, &ctx);
+            if !err.is_empty() {
+                let _ = stderr.write_all(err.as_bytes());
+            }
+            c
+        })
+        .await
+        .unwrap_or(1);
+        ExecuteResult::from_exit_code(code)
+    }
+    .boxed_local()
+}
+
 impl ShellCommand for GuardedCdCommand {
-    fn execute(&self, mut context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
         self.stats.used_builtin.store(true, Ordering::Relaxed);
+        let root = self.root.clone();
         let args = arg_strings(&context.args);
-        if args.len() > 1 {
-            let _ = context.stderr.write_line("cd: too many arguments");
-            return Box::pin(futures::future::ready(ExecuteResult::from_exit_code(1)));
-        }
         let cwd = context.state.cwd().clone();
-        let mut print_dir = false;
-        let target = if args.is_empty() {
-            if let Some(ref root) = self.root {
-                root.clone()
-            } else if let Some(home) = context
-                .state
-                .get_var(OsStr::new("HOME"))
-                .or_else(|| context.state.get_var(OsStr::new("USERPROFILE")))
-            {
-                PathBuf::from(home)
-            } else {
-                let _ = context.stderr.write_line("cd: HOME not set");
-                return Box::pin(futures::future::ready(ExecuteResult::from_exit_code(1)));
-            }
-        } else if args[0] == "-" {
-            match context.state.get_var(OsStr::new("OLDPWD")) {
-                Some(old) if !old.is_empty() => {
-                    print_dir = true;
-                    PathBuf::from(old)
+        let home = context
+            .state
+            .get_var(OsStr::new("HOME"))
+            .or_else(|| context.state.get_var(OsStr::new("USERPROFILE")))
+            .cloned();
+        let oldpwd = context.state.get_var(OsStr::new("OLDPWD")).cloned();
+        let mut stdout = context.stdout;
+        let mut stderr = context.stderr;
+        async move {
+            tokio::task::spawn_blocking(move || {
+                if args.len() > 1 {
+                    let _ = stderr.write_line("cd: too many arguments");
+                    return ExecuteResult::from_exit_code(1);
                 }
-                _ => {
-                    let _ = context.stderr.write_line("cd: OLDPWD not set");
-                    return Box::pin(futures::future::ready(ExecuteResult::from_exit_code(1)));
-                }
-            }
-        } else {
-            resolve_arg_path(&cwd, &args[0])
-        };
+                let mut print_dir = false;
+                let target = if args.is_empty() {
+                    if let Some(ref r) = root {
+                        r.clone()
+                    } else if let Some(h) = home {
+                        PathBuf::from(h)
+                    } else {
+                        let _ = stderr.write_line("cd: HOME not set");
+                        return ExecuteResult::from_exit_code(1);
+                    }
+                } else if args[0] == "-" {
+                    match oldpwd {
+                        Some(old) if !old.is_empty() => {
+                            print_dir = true;
+                            PathBuf::from(old)
+                        }
+                        _ => {
+                            let _ = stderr.write_line("cd: OLDPWD not set");
+                            return ExecuteResult::from_exit_code(1);
+                        }
+                    }
+                } else {
+                    resolve_arg_path(&cwd, &args[0])
+                };
 
-        let clean = match self.root {
-            Some(ref root) => match check_path_within_root(root, &target) {
-                Ok(c) => c,
-                Err(msg) => {
-                    let _ = context.stderr.write_line(&msg);
-                    return Box::pin(futures::future::ready(ExecuteResult::from_exit_code(1)));
-                }
-            },
-            None => canonicalize_clean(&target).unwrap_or_else(|_| normalize_lexical_components(&target)),
-        };
+                let clean = match root {
+                    Some(ref r) => match check_path_within_root(r, &target) {
+                        Ok(c) => c,
+                        Err(msg) => {
+                            let _ = stderr.write_line(&msg);
+                            return ExecuteResult::from_exit_code(1);
+                        }
+                    },
+                    None => canonicalize_clean(&target)
+                        .unwrap_or_else(|_| normalize_lexical_components(&target)),
+                };
 
-        if !clean.is_dir() {
-            let _ = context
-                .stderr
-                .write_line(&format!("cd: {}: Not a directory", target.display()));
-            return Box::pin(futures::future::ready(ExecuteResult::from_exit_code(1)));
+                if !clean.is_dir() {
+                    let _ = stderr.write_line(&format!("cd: {}: Not a directory", target.display()));
+                    return ExecuteResult::from_exit_code(1);
+                }
+                if print_dir {
+                    let _ = stdout.write_line(&clean.to_string_lossy());
+                }
+                ExecuteResult::Continue(
+                    0,
+                    vec![
+                        EnvChange::SetEnvVar(OsString::from("OLDPWD"), cwd.into_os_string()),
+                        EnvChange::Cd(clean),
+                    ],
+                    Vec::new(),
+                )
+            })
+            .await
+            .unwrap_or_else(|_| ExecuteResult::from_exit_code(1))
         }
-        if print_dir {
-            let _ = context.stdout.write_line(&clean.to_string_lossy());
-        }
-        Box::pin(futures::future::ready(ExecuteResult::Continue(
-            0,
-            vec![
-                EnvChange::SetEnvVar(OsString::from("OLDPWD"), cwd.into_os_string()),
-                EnvChange::Cd(clean),
-            ],
-            Vec::new(),
-        )))
+        .boxed_local()
     }
 }
 
@@ -1867,15 +1905,8 @@ pub(super) fn run_mkdir_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32
 }
 
 impl ShellCommand for GuardedMkdirCommand {
-    fn execute(&self, mut context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
-        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
-        let args = arg_strings(&context.args);
-        let cwd = context.state.cwd().clone();
-        let (code, _, err) = run_mkdir_sync(&args, &cwd, &self.ctx);
-        if !err.is_empty() {
-            let _ = context.stderr.write_all(err.as_bytes());
-        }
-        Box::pin(futures::future::ready(ExecuteResult::from_exit_code(code)))
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        exec_blocking_fs_mut(context, &self.ctx, run_mkdir_sync)
     }
 }
 
@@ -2010,15 +2041,8 @@ pub(super) fn run_rm_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
 }
 
 impl ShellCommand for GuardedRmCommand {
-    fn execute(&self, mut context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
-        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
-        let args = arg_strings(&context.args);
-        let cwd = context.state.cwd().clone();
-        let (code, _, err) = run_rm_sync(&args, &cwd, &self.ctx);
-        if !err.is_empty() {
-            let _ = context.stderr.write_all(err.as_bytes());
-        }
-        Box::pin(futures::future::ready(ExecuteResult::from_exit_code(code)))
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        exec_blocking_fs_mut(context, &self.ctx, run_rm_sync)
     }
 }
 
@@ -2239,15 +2263,8 @@ fn copy_file_with_force(src: &Path, target: &Path, force: bool) -> io::Result<()
 }
 
 impl ShellCommand for GuardedCpCommand {
-    fn execute(&self, mut context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
-        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
-        let args = arg_strings(&context.args);
-        let cwd = context.state.cwd().clone();
-        let (code, _, err) = run_cp_sync(&args, &cwd, &self.ctx);
-        if !err.is_empty() {
-            let _ = context.stderr.write_all(err.as_bytes());
-        }
-        Box::pin(futures::future::ready(ExecuteResult::from_exit_code(code)))
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        exec_blocking_fs_mut(context, &self.ctx, run_cp_sync)
     }
 }
 
@@ -2505,14 +2522,7 @@ pub(super) fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
 }
 
 impl ShellCommand for GuardedMvCommand {
-    fn execute(&self, mut context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
-        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
-        let args = arg_strings(&context.args);
-        let cwd = context.state.cwd().clone();
-        let (code, _, err) = run_mv_sync(&args, &cwd, &self.ctx);
-        if !err.is_empty() {
-            let _ = context.stderr.write_all(err.as_bytes());
-        }
-        Box::pin(futures::future::ready(ExecuteResult::from_exit_code(code)))
+    fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        exec_blocking_fs_mut(context, &self.ctx, run_mv_sync)
     }
 }
