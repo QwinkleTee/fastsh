@@ -1,0 +1,47 @@
+name: Validate native macOS port
+on:
+  push:
+    branches: [codex/validate-native-macos]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  macos:
+    uses: ./.github/workflows/macos.yml
+  windows-ci:
+    name: Windows ${{ matrix.name }} Test, Clippy & Verification
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            arch: amd64
+          - name: ARM64
+            os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            arch: arm64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          targets: ${{ matrix.target }}
+          components: clippy
+
+      - name: Run unit & integration tests
+        run: cargo test --locked
+
+      - name: Run Clippy (zero warnings)
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Build standalone release binary
+        run: cargo build --release --locked
+
+      - name: Verify release binary, PE metadata, doctor & live MCP
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/verify-release.ps1 -ExePath .\target\release\fastsh.exe -ExpectedArch ${{ matrix.arch }}
