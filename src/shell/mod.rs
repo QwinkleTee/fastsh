@@ -3342,6 +3342,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn jq_unsupported_feature_fallback_whitelist() {
+        // External-jq cases only run when a real jq is resolvable on PATH;
+        // the whitelist decision itself is covered by unit tests.
+        let path_var = std::env::var_os("PATH").unwrap_or_default();
+        let has_jq = std::env::split_paths(&path_var).any(|d| {
+            d.join("jq.exe").exists() || d.join("jq.cmd").exists() || d.join("jq").exists()
+        });
+        if !has_jq {
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("fastsh_jq_fb_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+        fs::write(base.join("data.json"), "[1,2,3]").unwrap();
+
+        // 1. Unsupported-but-legal feature falls back to external jq.
+        let r_direct = run_command(
+            "jq 'reduce .[] as $x (0; . + $x)' data.json",
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_direct.exit_code, 0, "stderr: {}", r_direct.stderr);
+        assert_eq!(r_direct.stdout.trim(), "6");
+        assert!(r_direct.used_external);
+        assert!(
+            r_direct.stderr.contains("falling back to external 'jq'"),
+            "stderr: {}",
+            r_direct.stderr
+        );
+
+        // 2. Piped stdin is preserved for the external fallback.
+        let r_pipe = run_command(
+            "echo '[1,2,3]' | jq 'reduce .[] as $x (0; . + $x)'",
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_pipe.exit_code, 0, "stderr: {}", r_pipe.stderr);
+        assert_eq!(r_pipe.stdout.trim(), "6");
+        assert!(r_pipe.used_external);
+
+        // 3. Ordinary syntax error stays builtin: no fallback.
+        let r_bad = run_command("echo '{\"a\":1}' | jq '.a +'", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_ne!(r_bad.exit_code, 0);
+        assert!(!r_bad.used_external);
+        assert!(
+            !r_bad.stderr.contains("falling back"),
+            "stderr: {}",
+            r_bad.stderr
+        );
+
+        // 4. `--root` fence: unsupported feature must not bypass to external.
+        let r_fenced = run_command_with_root(
+            "jq 'reduce .[] as $x (0; . + $x)' data.json",
+            Some(&cwd),
+            None,
+            Some(&base),
+        )
+        .await
+        .unwrap();
+        assert_ne!(r_fenced.exit_code, 0, "stdout: {}", r_fenced.stdout);
+        assert!(!r_fenced.used_external);
+        assert!(
+            !r_fenced.stderr.contains("falling back"),
+            "stderr: {}",
+            r_fenced.stderr
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
     async fn param_expansion_and_quoted_whitespace_match_bash_semantics() {
         let base = std::env::temp_dir().join(format!("fastsh_param_ws_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
