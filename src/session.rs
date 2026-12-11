@@ -36,8 +36,11 @@ fn wait_timeout_unpoisoned<'a, T>(
 
 enum WaitForSpec {
     Port(u16),
-    Regex(RegexMatcher),
+    Regex(Arc<RegexMatcher>),
 }
+
+const WAIT_FOR_CACHE_MAX: usize = 32;
+const WAIT_FOR_CACHE_MAX_PATTERN_BYTES: usize = 1024;
 
 enum SessionLaunch {
     Direct(PathBuf, Vec<OsString>, HashMap<OsString, OsString>),
@@ -210,6 +213,7 @@ pub struct SessionManager {
     sessions: Mutex<HashMap<String, Session>>,
     next_id: AtomicU64,
     max_sessions: usize,
+    wait_for_cache: Mutex<HashMap<String, Arc<RegexMatcher>>>,
 }
 
 impl Default for SessionManager {
@@ -243,6 +247,7 @@ impl SessionManager {
             sessions: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
             max_sessions: MAX_SESSIONS,
+            wait_for_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -252,7 +257,29 @@ impl SessionManager {
             sessions: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
             max_sessions: max_sessions.max(1),
+            wait_for_cache: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn parse_wait_for_cached(&self, wait_for: &str) -> Result<WaitForSpec, String> {
+        if wait_for.starts_with("port:") || wait_for.len() > WAIT_FOR_CACHE_MAX_PATTERN_BYTES {
+            return parse_wait_for(wait_for);
+        }
+        {
+            let cache = lock_unpoisoned(&self.wait_for_cache);
+            if let Some(matcher) = cache.get(wait_for) {
+                return Ok(WaitForSpec::Regex(Arc::clone(matcher)));
+            }
+        }
+        let matcher = Arc::new(build_regex_matcher(wait_for)?);
+        {
+            let mut cache = lock_unpoisoned(&self.wait_for_cache);
+            if cache.len() >= WAIT_FOR_CACHE_MAX {
+                cache.clear();
+            }
+            cache.insert(wait_for.to_string(), Arc::clone(&matcher));
+        }
+        Ok(WaitForSpec::Regex(matcher))
     }
 
     fn reap_exited_locked(guard: &mut HashMap<String, Session>) -> Vec<Session> {
@@ -399,7 +426,7 @@ impl SessionManager {
 
         // Validate wait_for BEFORE spawning so an invalid regex or port:0 never leaks a child.
         let wait_spec = match wait_for {
-            Some(pattern) => Some(parse_wait_for(pattern)?),
+            Some(pattern) => Some(self.parse_wait_for_cached(pattern)?),
             None => None,
         };
 
@@ -631,7 +658,7 @@ impl SessionManager {
     ) -> Result<String, String> {
         let t0 = Instant::now();
         let wait_spec = match wait_for {
-            Some(pattern) => Some(parse_wait_for(pattern)?),
+            Some(pattern) => Some(self.parse_wait_for_cached(pattern)?),
             None => None,
         };
         let shared = {
@@ -717,7 +744,7 @@ impl SessionManager {
     ) -> Result<String, String> {
         let t0 = Instant::now();
         let wait_spec = match wait_for {
-            Some(pattern) => Some(parse_wait_for(pattern)?),
+            Some(pattern) => Some(self.parse_wait_for_cached(pattern)?),
             None => None,
         };
         let (stdin_arc, shared) = {
@@ -859,14 +886,17 @@ fn parse_wait_for(wait_for: &str) -> Result<WaitForSpec, String> {
         }
         return Ok(WaitForSpec::Port(port));
     }
-    let matcher = RegexMatcherBuilder::new()
+    Ok(WaitForSpec::Regex(Arc::new(build_regex_matcher(wait_for)?)))
+}
+
+fn build_regex_matcher(wait_for: &str) -> Result<RegexMatcher, String> {
+    RegexMatcherBuilder::new()
         .multi_line(true)
         .crlf(true)
         .size_limit(2 * 1024 * 1024)
         .dfa_size_limit(2 * 1024 * 1024)
         .build(wait_for)
-        .map_err(|e| format!("invalid wait_for regex '{wait_for}': {e}"))?;
-    Ok(WaitForSpec::Regex(matcher))
+        .map_err(|e| format!("invalid wait_for regex '{wait_for}': {e}"))
 }
 
 fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
@@ -2016,6 +2046,22 @@ mod tests {
             leftover.is_empty(),
             "doctor left behind temp fixture(s): {leftover:?}"
         );
+    }
+
+    #[test]
+    fn wait_for_cache_reuses_matchers_and_still_rejects_invalid_patterns() {
+        let mgr = SessionManager::new();
+        let a = mgr.parse_wait_for_cached("READY[0-9]+").unwrap();
+        let b = mgr.parse_wait_for_cached("READY[0-9]+").unwrap();
+        match (&a, &b) {
+            (WaitForSpec::Regex(ma), WaitForSpec::Regex(mb)) => {
+                assert!(Arc::ptr_eq(ma, mb), "compiled matcher should be cached");
+            }
+            _ => panic!("expected regex wait_for spec"),
+        }
+        assert!(mgr.parse_wait_for_cached("port:0").is_err());
+        assert!(mgr.parse_wait_for_cached("(unclosed").is_err());
+        assert!(mgr.parse_wait_for_cached("READY[0-9]+").is_ok());
     }
 
     #[test]

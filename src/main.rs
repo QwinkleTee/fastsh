@@ -252,6 +252,7 @@ struct FastshMcp {
     root: Option<PathBuf>,
     env_max_output_bytes: Option<usize>,
     client_name: Arc<OnceLock<String>>,
+    client_from_info: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl FastshMcp {
@@ -284,6 +285,7 @@ impl FastshMcp {
             root,
             env_max_output_bytes: output::env_max_output_bytes(),
             client_name: Arc::new(OnceLock::new()),
+            client_from_info: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -310,17 +312,29 @@ impl FastshMcp {
             .as_ref()
             .map(resolve_client_info)?;
         let _ = self.client_name.set(resolved.clone());
+        self.client_from_info
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         Some(resolved)
     }
 
     fn client_for(&self, ctx: &rmcp::service::RequestContext<rmcp::RoleServer>) -> String {
+        // Fast path only for calls with no inline clientInfo: a per-call
+        // inline clientInfo must win (attribution can switch mid-session).
+        if self.client_from_info.load(std::sync::atomic::Ordering::Relaxed)
+            && ctx.client_info().is_none()
+        {
+            if let Some(cached) = self.client_name.get() {
+                return cached.clone();
+            }
+        }
         if let Some(resolved) = self.record_client_from_ctx(ctx) {
             return resolved;
         }
-        self.client_name
-            .get()
-            .cloned()
-            .unwrap_or_else(|| metrics::resolve_mcp_client(""))
+        self.client_name.get().cloned().unwrap_or_else(|| {
+            let resolved = metrics::resolve_mcp_client("");
+            let _ = self.client_name.set(resolved.clone());
+            resolved
+        })
     }
 }
 
@@ -694,6 +708,8 @@ impl ServerHandler for FastshMcp {
         let _ = self
             .client_name
             .set(resolve_client_info(&request.client_info));
+        self.client_from_info
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         context.peer.set_peer_info(request.clone());
         self.negotiate_initialize(&request)
     }
@@ -1088,17 +1104,30 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             let date_range = metrics::DateRange::parse(from.as_deref(), to.as_deref())
                 .map_err(anyhow::Error::msg)?;
             let path = metrics::metrics_path();
-            let events = metrics::read_events_from_path(&path);
+            let parsed_window = metrics::TimeWindow::parse(&window);
+            let now_ms = metrics::now_unix_ms();
+            let min_ts = if !date_range.is_empty() {
+                date_range.bounds_ms().0.unwrap_or(0)
+            } else {
+                match parsed_window {
+                    metrics::TimeWindow::H24 => now_ms.saturating_sub(24 * 60 * 60 * 1_000),
+                    metrics::TimeWindow::D7 => now_ms.saturating_sub(7 * 24 * 60 * 60 * 1_000),
+                    metrics::TimeWindow::All => 0,
+                }
+            };
+            let ledger = metrics::read_events_from_path_window(&path, min_ts);
             let alerts_since_ms = metrics::read_alerts_cleared_ms(&path);
             let agents = install::inspect_agent_status();
-            let snap = metrics::aggregate_with_date_range(
-                &events,
-                metrics::TimeWindow::parse(&window),
+            let snap = metrics::aggregate_with_date_range_and_ledger(
+                &ledger.events,
+                ledger.total_events,
+                &ledger.all_clients,
+                parsed_window,
                 date_range,
                 None,
                 None,
                 agents,
-                metrics::now_unix_ms(),
+                now_ms,
                 alerts_since_ms,
             );
             if json {

@@ -16,7 +16,8 @@ use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, HANDLE};
 #[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::{
-    LockFileEx, UnlockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
+    GetFileInformationByHandle, LockFileEx, UnlockFileEx, BY_HANDLE_FILE_INFORMATION,
+    LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
 };
 #[cfg(windows)]
 use windows_sys::Win32::System::IO::OVERLAPPED;
@@ -617,11 +618,17 @@ pub fn metrics_enabled() -> bool {
     }
     #[cfg(not(test))]
     {
-        !crate::install::env_flag_enabled("FASTSH_NO_METRICS")
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| !crate::install::env_flag_enabled("FASTSH_NO_METRICS"))
     }
 }
 
 pub fn metrics_path() -> PathBuf {
+    static PATH_CACHE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    PATH_CACHE.get_or_init(metrics_path_uncached).clone()
+}
+
+fn metrics_path_uncached() -> PathBuf {
     if let Ok(p) = std::env::var("FASTSH_METRICS_PATH") {
         let trimmed = p.trim();
         if !trimmed.is_empty() {
@@ -861,6 +868,14 @@ fn acquire_ledger_lock_with_timeout(
         .truncate(false)
         .open(&lock_path)
         .ok()?;
+    if lock_handle(&file, exclusive, timeout) {
+        Some(LedgerLockGuard { file })
+    } else {
+        None
+    }
+}
+
+fn lock_handle(file: &File, exclusive: bool, timeout: Duration) -> bool {
     #[cfg(windows)]
     {
         let flags =
@@ -880,15 +895,15 @@ fn acquire_ledger_lock_with_timeout(
                 )
             };
             if ok != 0 {
-                return Some(LedgerLockGuard { file });
+                return true;
             }
             let err = std::io::Error::last_os_error();
             if err.raw_os_error() != Some(ERROR_LOCK_VIOLATION as i32) {
-                return None;
+                return false;
             }
             let now = Instant::now();
             if now >= deadline {
-                return None;
+                return false;
             }
             let sleep_dur =
                 Duration::from_millis(backoff_ms).min(deadline.saturating_duration_since(now));
@@ -898,8 +913,28 @@ fn acquire_ledger_lock_with_timeout(
     }
     #[cfg(not(windows))]
     {
-        let _ = (exclusive, timeout);
-        Some(LedgerLockGuard { file })
+        let _ = (file, exclusive, timeout);
+        true
+    }
+}
+
+fn unlock_handle(file: &File) {
+    #[cfg(windows)]
+    {
+        let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+        let _ = unsafe {
+            UnlockFileEx(
+                file.as_raw_handle() as HANDLE,
+                0,
+                u32::MAX,
+                u32::MAX,
+                &mut ov,
+            )
+        };
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = file;
     }
 }
 
@@ -943,9 +978,195 @@ fn append_bytes_and_maybe_rotate(path: &Path, bytes: &[u8], count: u64) {
     }
 }
 
-fn flush_pending_batch(pending_path: &mut Option<PathBuf>, buf: &mut Vec<u8>, count: &mut u64) {
+enum FlushOutcome {
+    Written,
+    /// Some bytes landed but the write failed partway. The caller must not
+    /// replay the buffer through the fallback path or lines would duplicate.
+    PartialLanded,
+    /// Nothing landed (open or lock failure, or error before the first byte).
+    /// The caller may retry through the fallback append path.
+    NotWritten,
+}
+
+/// Writes until `bytes` is exhausted or an error occurs, returning how many
+/// bytes were accepted and whether an error stopped the write.
+fn write_counted<W: Write + ?Sized>(w: &mut W, bytes: &[u8]) -> (usize, bool) {
+    let mut landed = 0usize;
+    let mut err = false;
+    while landed < bytes.len() {
+        match w.write(&bytes[landed..]) {
+            Ok(0) => {
+                err = true;
+                break;
+            }
+            Ok(n) => landed += n,
+            Err(_) => {
+                err = true;
+                break;
+            }
+        }
+    }
+    (landed, err)
+}
+
+#[cfg(windows)]
+fn windows_file_identity(f: &File) -> Option<(u32, u32, u32)> {
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(f.as_raw_handle() as HANDLE, &mut info) };
+    if ok != 0 {
+        Some((
+            info.dwVolumeSerialNumber,
+            info.nFileIndexHigh,
+            info.nFileIndexLow,
+        ))
+    } else {
+        None
+    }
+}
+
+fn ledger_path_identity_matches(ledger: &File, path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        match OpenOptions::new().read(true).open(path) {
+            Ok(path_file) => {
+                if let (Some(a), Some(b)) = (
+                    windows_file_identity(ledger),
+                    windows_file_identity(&path_file),
+                ) {
+                    return a == b;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    // Fallback: live metadata from both handles must agree.
+    match (ledger.metadata(), fs::metadata(path)) {
+        (Ok(a), Ok(b)) => {
+            a.len() == b.len()
+                && a.modified().ok() == b.modified().ok()
+                && a.created().ok() == b.created().ok()
+        }
+        _ => false,
+    }
+}
+
+struct WriterHandles {
+    path: PathBuf,
+    lock_file: File,
+    ledger: Option<File>,
+}
+
+impl WriterHandles {
+    fn open(path: &Path) -> Option<Self> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = fs::create_dir_all(parent);
+            }
+        }
+        let lock_file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(ledger_lock_path(path))
+            .ok()?;
+        let ledger = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .ok();
+        Some(Self {
+            path: path.to_path_buf(),
+            lock_file,
+            ledger,
+        })
+    }
+
+    fn flush(&mut self, bytes: &[u8], count: u64) -> FlushOutcome {
+        if bytes.is_empty() || count == 0 {
+            return FlushOutcome::Written;
+        }
+        if self.ledger.is_none() {
+            self.ledger = OpenOptions::new().create(true).append(true).open(&self.path).ok();
+        }
+        let Some(_) = self.ledger.as_mut() else {
+            return FlushOutcome::NotWritten;
+        };
+        if !lock_handle(&self.lock_file, true, LEDGER_LOCK_TIMEOUT) {
+            return FlushOutcome::NotWritten;
+        }
+        // Revalidate the held handle against the path under the lock: another
+        // process may have rotated by rename-replace, detaching our handle
+        // onto the old file. Drop and reopen on mismatch or missing path.
+        if !ledger_path_identity_matches(self.ledger.as_ref().expect("checked above"), &self.path)
+        {
+            self.ledger = OpenOptions::new().create(true).append(true).open(&self.path).ok();
+            if self.ledger.is_none() {
+                unlock_handle(&self.lock_file);
+                return FlushOutcome::NotWritten;
+            }
+        }
+        let ledger = self.ledger.as_mut().expect("checked above");
+        let (landed, write_err) = write_counted(ledger, bytes);
+        let fully_written = !write_err && landed == bytes.len();
+        let prev = ROTATE_TICK.fetch_add(count, Ordering::Relaxed);
+        let needs_rotate_check = fully_written
+            && crosses_rotate_boundary(prev, count)
+            && ledger
+                .metadata()
+                .map(|m| m.len() > MAX_LEDGER_BYTES)
+                .unwrap_or(true);
+        if needs_rotate_check {
+            // Close the ledger handle so rotation can replace the file,
+            // while the lock stays held on the lock file throughout.
+            self.ledger = None;
+            maybe_rotate_ledger(&self.path.clone());
+            self.ledger = OpenOptions::new().create(true).append(true).open(&self.path).ok();
+        }
+        unlock_handle(&self.lock_file);
+        if write_err {
+            if landed > 0 {
+                // Partial bytes landed: caller must not replay the buffer.
+                self.ledger = None;
+                FlushOutcome::PartialLanded
+            } else {
+                FlushOutcome::NotWritten
+            }
+        } else {
+            FlushOutcome::Written
+        }
+    }
+}
+
+fn flush_pending_batch(
+    pending_path: &mut Option<PathBuf>,
+    buf: &mut Vec<u8>,
+    count: &mut u64,
+    handles: &mut Option<WriterHandles>,
+) {
     if let Some(path) = pending_path.take() {
-        append_bytes_and_maybe_rotate(&path, buf, *count);
+        let outcome = match handles.as_mut() {
+            Some(h) if h.path == path => h.flush(buf, *count),
+            _ => {
+                *handles = WriterHandles::open(&path);
+                match handles.as_mut() {
+                    Some(h) => h.flush(buf, *count),
+                    None => FlushOutcome::NotWritten,
+                }
+            }
+        };
+        match outcome {
+            FlushOutcome::Written => {}
+            FlushOutcome::PartialLanded => {
+                // Bytes already landed in the ledger: replaying the full
+                // buffer through the fallback would duplicate them.
+                *handles = None;
+            }
+            FlushOutcome::NotWritten => {
+                *handles = None;
+                append_bytes_and_maybe_rotate(&path, buf, *count);
+            }
+        }
     }
     buf.clear();
     *count = 0;
@@ -953,6 +1174,7 @@ fn flush_pending_batch(pending_path: &mut Option<PathBuf>, buf: &mut Vec<u8>, co
 
 fn run_writer_loop(mut rx: tokio::sync::mpsc::Receiver<WriterCommand>) {
     let mut pending_path: Option<PathBuf> = None;
+    let mut handles: Option<WriterHandles> = None;
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
     let mut count: u64 = 0;
 
@@ -964,7 +1186,7 @@ fn run_writer_loop(mut rx: tokio::sync::mpsc::Receiver<WriterCommand>) {
                 WriterCommand::Record { path, event } => {
                     if let Ok(line) = serde_json::to_string(&event) {
                         if pending_path.as_ref().is_some_and(|p| p != &path) {
-                            flush_pending_batch(&mut pending_path, &mut buf, &mut count);
+                            flush_pending_batch(&mut pending_path, &mut buf, &mut count, &mut handles);
                         }
                         if pending_path.is_none() {
                             pending_path = Some(path);
@@ -976,7 +1198,7 @@ fn run_writer_loop(mut rx: tokio::sync::mpsc::Receiver<WriterCommand>) {
                 }
                 #[cfg(test)]
                 WriterCommand::Flush(ack) => {
-                    flush_pending_batch(&mut pending_path, &mut buf, &mut count);
+                    flush_pending_batch(&mut pending_path, &mut buf, &mut count, &mut handles);
                     let _ = ack.send(());
                 }
             }
@@ -986,7 +1208,7 @@ fn run_writer_loop(mut rx: tokio::sync::mpsc::Receiver<WriterCommand>) {
             }
             current = rx.try_recv().ok();
         }
-        flush_pending_batch(&mut pending_path, &mut buf, &mut count);
+        flush_pending_batch(&mut pending_path, &mut buf, &mut count, &mut handles);
     }
 }
 
@@ -1061,6 +1283,130 @@ fn maybe_rotate_ledger(path: &Path) {
         trimmed_out.push(b'\n');
     }
     let _ = crate::atomic_fs::write_atomic_safe(path, &trimmed_out, None, false);
+}
+
+pub struct LedgerWindowRead {
+    pub events: Vec<MetricEvent>,
+    pub total_events: u64,
+    pub all_clients: HashSet<String>,
+}
+
+fn extract_ts_ms(line: &[u8]) -> Option<u64> {
+    let key = b"\"ts\"";
+    let start = line.windows(key.len()).position(|w| w == key)? + key.len();
+    let mut i = start;
+    while i < line.len() && matches!(line[i], b':' | b' ' | b'\t') {
+        i += 1;
+    }
+    let mut value: u64 = 0;
+    let mut any = false;
+    while i < line.len() && line[i].is_ascii_digit() {
+        value = value.checked_mul(10)?.checked_add((line[i] - b'0') as u64)?;
+        any = true;
+        i += 1;
+    }
+    if any { Some(value) } else { None }
+}
+
+fn extract_client_str(line: &[u8]) -> Option<String> {
+    let key = b"\"client\"";
+    let start = line.windows(key.len()).position(|w| w == key)? + key.len();
+    let mut i = start;
+    while i < line.len() && matches!(line[i], b':' | b' ' | b'\t') {
+        i += 1;
+    }
+    if line.get(i) != Some(&b'"') {
+        return None;
+    }
+    i += 1;
+    let begin = i;
+    while i < line.len() {
+        match line[i] {
+            b'"' => return std::str::from_utf8(&line[begin..i]).ok().map(ToOwned::to_owned),
+            b'\\' => return None,
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Streams the ledger once, fully deserializing only lines with `ts >= min_ts`.
+/// Older lines contribute just the total count and client name (cheap field
+/// scans), which is everything the snapshot needs from the full ledger.
+pub fn read_events_from_path_window(path: &Path, min_ts: u64) -> LedgerWindowRead {
+    use std::io::{BufRead, BufReader};
+    let mut out = LedgerWindowRead {
+        events: Vec::new(),
+        total_events: 0,
+        all_clients: HashSet::new(),
+    };
+    if !path.exists() && !ledger_lock_path(path).exists() {
+        return out;
+    }
+    let _lock = acquire_ledger_lock(path, false);
+    let Ok(file) = File::open(path) else {
+        return out;
+    };
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut raw: Vec<u8> = Vec::with_capacity(512);
+    loop {
+        raw.clear();
+        match reader.read_until(b'\n', &mut raw) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => continue,
+        }
+        let line = trim_ascii_slice(&raw);
+        if line.is_empty() {
+            continue;
+        }
+        let ts = extract_ts_ms(line);
+        let client = extract_client_str(line);
+        if let Some(t) = ts {
+            if t < min_ts {
+                out.total_events += 1;
+                match client {
+                    Some(c) => {
+                        out.all_clients.insert(c);
+                    }
+                    None => {
+                        if let Ok(s) = std::str::from_utf8(line) {
+                            if let Ok(ev) = serde_json::from_str::<MetricEvent>(s) {
+                                out.all_clients.insert(ev.client);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+        match std::str::from_utf8(line) {
+            Ok(s) => match serde_json::from_str::<MetricEvent>(s) {
+                Ok(ev) => {
+                    out.total_events += 1;
+                    out.all_clients.insert(ev.client.clone());
+                    out.events.push(ev);
+                }
+                Err(_) => {
+                    if ts.is_some() {
+                        out.total_events += 1;
+                        if let Some(c) = client {
+                            out.all_clients.insert(c);
+                        }
+                    }
+                }
+            },
+            Err(_) => {
+                if ts.is_some() {
+                    out.total_events += 1;
+                    if let Some(c) = client {
+                        out.all_clients.insert(c);
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 pub fn read_events_from_path(path: &Path) -> Vec<MetricEvent> {
@@ -1244,10 +1590,13 @@ fn sanitize_project_with_home(cwd: Option<&str>, user_home: Option<&str>) -> Str
 }
 
 pub fn sanitize_project(cwd: Option<&str>) -> String {
-    let home = std::env::var("USERPROFILE")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| std::env::var("HOME").ok().filter(|s| !s.trim().is_empty()));
+    static USER_HOME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let home = USER_HOME.get_or_init(|| {
+        std::env::var("USERPROFILE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| std::env::var("HOME").ok().filter(|s| !s.trim().is_empty()))
+    });
     sanitize_project_with_home(cwd, home.as_deref())
 }
 
@@ -1908,6 +2257,7 @@ pub fn hash_op_sig(project: &str, cmd: &str) -> String {
 
 /// Returns the command verb of the final non-empty command segment in `cmd`, looking through
 /// wrappers and skipping comment-only / keyword-only trailing segments (`[` and `[[` report as `test`).
+#[allow(dead_code)]
 fn last_command_verb(cmd: &str) -> Option<String> {
     split_unquoted_commands(cmd)
         .iter()
@@ -1919,6 +2269,7 @@ fn last_command_verb(cmd: &str) -> Option<String> {
 ///
 /// For POSIX search/compare/predicate commands (`rg`, `grep`, `diff`, `test`, `[`), exit code `1`
 /// with empty stderr is a normal non-match/differ/false result (exit `>= 2` or stderr is an error).
+#[allow(dead_code)]
 pub(crate) fn is_command_failure(cmd: &str, out: &RunOutput) -> bool {
     if out.timed_out {
         return true;
@@ -1932,6 +2283,25 @@ pub(crate) fn is_command_failure(cmd: &str, out: &RunOutput) -> bool {
             last_command_verb(cmd).as_deref(),
             Some("rg" | "grep" | "diff" | "test" | "[")
         )
+    {
+        return false;
+    }
+    true
+}
+
+/// Ops-derived variant of `is_command_failure` for callers that already ran the
+/// tokenizer via `extract_primary_ops`: avoids a second full command rescan on
+/// the exit-1 path. Uses the last extracted primary op as the final verb.
+fn is_command_failure_from_ops(out: &RunOutput, ops: &[String]) -> bool {
+    if out.timed_out {
+        return true;
+    }
+    if out.exit_code == 0 {
+        return false;
+    }
+    if out.exit_code == 1
+        && out.stderr.trim().is_empty()
+        && matches!(ops.last().map(String::as_str), Some("rg" | "grep" | "diff" | "test"))
     {
         return false;
     }
@@ -1954,6 +2324,7 @@ pub fn build_run_event(
     let effective_raw_b = (formatted.raw_bytes as u64).max(web_raw_b).max(sent_b);
     let web_hits = out.web_hits.max(usize::from(out.web_tag.is_some())) as u32;
     let slowest_op = select_primary_op(&ops, out.used_external);
+    let failed = is_command_failure_from_ops(out, &ops);
     MetricEvent {
         v: SCHEMA_VERSION,
         ts: now_unix_ms(),
@@ -1965,7 +2336,7 @@ pub fn build_run_event(
         jobs: 1,
         builtin: u32::from(!out.used_external),
         external: u32::from(out.used_external),
-        failed: u32::from(is_command_failure(cmd, out)),
+        failed: u32::from(failed),
         timed_out: u32::from(out.timed_out),
         reaped: out.reaped_helpers as u32,
         dag: false,
@@ -2024,7 +2395,7 @@ pub fn build_batch_event(
                 } else {
                     builtin += 1;
                 }
-                let is_fail = is_command_failure(&job.cmd, o);
+                let is_fail = is_command_failure_from_ops(o, &job_ops);
                 if is_fail {
                     failed += 1;
                     if first_fail_sig_src.is_none() {
@@ -2206,6 +2577,63 @@ pub fn aggregate_with_date_range(
     now_ms: u64,
     alerts_since_ms: u64,
 ) -> DashboardSnapshot {
+    aggregate_with_date_range_inner(
+        events,
+        None,
+        None,
+        window,
+        date_range,
+        client_filter,
+        project_filter,
+        agents,
+        now_ms,
+        alerts_since_ms,
+    )
+}
+
+/// Like `aggregate_with_date_range`, but the caller streamed only in-window
+/// events and supplies the full-ledger count and client set separately
+/// (see `read_events_from_path_window`).
+#[allow(clippy::too_many_arguments)]
+pub fn aggregate_with_date_range_and_ledger(
+    events: &[MetricEvent],
+    total_ledger_events: u64,
+    all_clients: &HashSet<String>,
+    window: TimeWindow,
+    date_range: DateRange,
+    client_filter: Option<&str>,
+    project_filter: Option<&str>,
+    agents: Vec<AgentStatus>,
+    now_ms: u64,
+    alerts_since_ms: u64,
+) -> DashboardSnapshot {
+    aggregate_with_date_range_inner(
+        events,
+        Some(total_ledger_events),
+        Some(all_clients),
+        window,
+        date_range,
+        client_filter,
+        project_filter,
+        agents,
+        now_ms,
+        alerts_since_ms,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn aggregate_with_date_range_inner(
+    events: &[MetricEvent],
+    ledger_total_override: Option<u64>,
+    all_clients_override: Option<&HashSet<String>>,
+    window: TimeWindow,
+    date_range: DateRange,
+    client_filter: Option<&str>,
+    project_filter: Option<&str>,
+    agents: Vec<AgentStatus>,
+    now_ms: u64,
+    alerts_since_ms: u64,
+) -> DashboardSnapshot {
     let cutoff = match window {
         TimeWindow::H24 => now_ms.saturating_sub(24 * 60 * 60 * 1_000),
         TimeWindow::D7 => now_ms.saturating_sub(7 * 24 * 60 * 60 * 1_000),
@@ -2243,8 +2671,12 @@ pub fn aggregate_with_date_range(
     }
     let mut project_set: HashSet<String> = HashSet::new();
     for e in &in_window {
-        client_set.insert(e.client.clone());
-        project_set.insert(e.project.clone());
+        if !client_set.contains(e.client.as_str()) {
+            client_set.insert(e.client.clone());
+        }
+        if !project_set.contains(e.project.as_str()) {
+            project_set.insert(e.project.clone());
+        }
     }
     let mut available_clients: Vec<String> = client_set.into_iter().collect();
     available_clients.sort();
@@ -2348,7 +2780,10 @@ pub fn aggregate_with_date_range(
     }
     let mut client_map: HashMap<String, ClientAcc> = HashMap::new();
     for e in &filtered {
-        let ent = client_map.entry(e.client.clone()).or_default();
+        if !client_map.contains_key(e.client.as_str()) {
+            client_map.insert(e.client.clone(), ClientAcc::default());
+        }
+        let ent = client_map.get_mut(e.client.as_str()).expect("just inserted");
         ent.events += 1;
         ent.commands += e.jobs as u64;
         if e.jobs > 1 {
@@ -2421,7 +2856,10 @@ pub fn aggregate_with_date_range(
     }
     let mut proj_map: HashMap<String, ProjAcc> = HashMap::new();
     for e in &filtered {
-        let ent = proj_map.entry(e.project.clone()).or_default();
+        if !proj_map.contains_key(e.project.as_str()) {
+            proj_map.insert(e.project.clone(), ProjAcc::default());
+        }
+        let ent = proj_map.get_mut(e.project.as_str()).expect("just inserted");
         ent.events += 1;
         ent.commands += e.jobs as u64;
         ent.bytes_saved += e.effective_raw_b.saturating_sub(e.sent_b);
@@ -2480,11 +2918,13 @@ pub fn aggregate_with_date_range(
         &agents,
         c_filter.is_some() || p_filter.is_some() || !date_range.is_empty(),
         alerts_since_ms > 0,
+        all_clients_override,
     );
 
-    let mut recent: Vec<MetricEvent> = filtered.iter().copied().cloned().collect();
-    recent.sort_by_key(|a| std::cmp::Reverse(a.ts));
-    recent.truncate(50);
+    let mut recent_refs: Vec<&MetricEvent> = filtered.to_vec();
+    recent_refs.sort_by_key(|a| std::cmp::Reverse(a.ts));
+    recent_refs.truncate(50);
+    let recent: Vec<MetricEvent> = recent_refs.into_iter().cloned().collect();
 
     let savings_estimate =
         DEFAULT_SAVINGS_CONFIG.estimate_for(&totals, &agents, &by_client, None);
@@ -2500,7 +2940,7 @@ pub fn aggregate_with_date_range(
         now_ms,
         client_filter: c_filter,
         project_filter: p_filter,
-        total_ledger_events: events.len() as u64,
+        total_ledger_events: ledger_total_override.unwrap_or(events.len() as u64),
         filtered_events: filtered.len() as u64,
         latest_ts,
         available_clients,
@@ -2678,6 +3118,7 @@ fn build_buckets(
     buckets
 }
 
+#[allow(clippy::too_many_arguments)]
 fn detect_alerts(
     all_events: &[MetricEvent],
     filtered: &[&MetricEvent],
@@ -2686,6 +3127,7 @@ fn detect_alerts(
     agents: &[AgentStatus],
     has_active_filter: bool,
     alerts_cleared: bool,
+    all_clients_override: Option<&HashSet<String>>,
 ) -> Vec<DiagnosticAlert> {
     let mut alerts = Vec::new();
 
@@ -2849,7 +3291,10 @@ fn detect_alerts(
 
     // 4. Configured-but-idle agents (never observed in history, unless user cleared alerts)
     if !has_active_filter && !alerts_cleared {
-        let seen_clients: HashSet<&str> = all_events.iter().map(|e| e.client.as_str()).collect();
+        let seen_clients: HashSet<&str> = match all_clients_override {
+            Some(set) => set.iter().map(String::as_str).collect(),
+            None => all_events.iter().map(|e| e.client.as_str()).collect(),
+        };
         for a in agents {
             if a.configured && !seen_clients.contains(a.id) {
                 let mut params = serde_json::Map::new();
@@ -3136,6 +3581,76 @@ mod tests {
             web_hits: usize::from(web_raw > 0),
             web_cached_hits: cached,
         }
+    }
+
+    #[test]
+    fn window_read_aggregate_matches_full_read_aggregate() {
+        let now = 2_000_000_000_000u64;
+        let mut events = Vec::new();
+        for i in 0..30u64 {
+            let out = mk_run_out("ok\n", false, 0, 0, 0);
+            let fmt = FormattedOutput {
+                text: "ok\n".into(),
+                raw_bytes: 100,
+                sent_bytes: 40,
+                spilled: false,
+            };
+            let mut ev = build_run_event(
+                if i % 3 == 0 { "cursor" } else { "claude-code" },
+                "run",
+                "echo hi",
+                Some("F:\\r\\alpha"),
+                &out,
+                &fmt,
+            );
+            ev.ts = if i < 20 { now - 90_000_000 } else { now - 1_000 * (i + 1) };
+            events.push(ev);
+        }
+        let tmp = std::env::temp_dir().join(format!(
+            "fastsh-window-read-{}.jsonl",
+            std::process::id()
+        ));
+        let mut content = String::new();
+        for ev in &events {
+            content.push_str(&serde_json::to_string(ev).unwrap());
+            content.push('\n');
+        }
+        content.push_str("\nnot json\n");
+        fs::write(&tmp, &content).unwrap();
+
+        let cutoff = now - 24 * 60 * 60 * 1_000;
+        let win = read_events_from_path_window(&tmp, cutoff);
+        assert_eq!(win.total_events, 30);
+        assert_eq!(win.events.len(), 10);
+        let full = read_events_from_path(&tmp);
+        assert_eq!(full.len(), 30);
+        let snap_full = aggregate_with_date_range(
+            &full,
+            TimeWindow::H24,
+            DateRange::default(),
+            None,
+            None,
+            vec![],
+            now,
+            0,
+        );
+        let snap_win = aggregate_with_date_range_and_ledger(
+            &win.events,
+            win.total_events,
+            &win.all_clients,
+            TimeWindow::H24,
+            DateRange::default(),
+            None,
+            None,
+            vec![],
+            now,
+            0,
+        );
+        assert_eq!(
+            serde_json::to_string_pretty(&snap_full).unwrap(),
+            serde_json::to_string_pretty(&snap_win).unwrap()
+        );
+        let _ = fs::remove_file(&tmp);
     }
 
     #[test]
@@ -3792,6 +4307,97 @@ mod tests {
             assert_eq!(ev.ts, 1_700_000_000_000 + idx as u64);
         }
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn metrics_writer_reopens_ledger_after_external_rename_replace() {
+        let tmp = std::env::temp_dir().join(format!(
+            "fastsh-metrics-writer-replace-{}.jsonl",
+            std::process::id()
+        ));
+        let bak = std::env::temp_dir().join(format!(
+            "fastsh-metrics-writer-replace-{}.jsonl.bak",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(&bak);
+
+        let out = mk_run_out("ok\n", false, 0, 0, 0);
+        let fmt = FormattedOutput {
+            text: "ok\n".into(),
+            raw_bytes: 3,
+            sent_bytes: 3,
+            spilled: false,
+        };
+        let base_ev = build_run_event("cli", "run", "echo ok", Some(r"C:\r\demo"), &out, &fmt);
+
+        let writer = MetricsWriter::new();
+        let mut ev1 = base_ev.clone();
+        ev1.ts = 1_700_000_000_001;
+        assert!(writer.enqueue_to_path(tmp.clone(), ev1));
+        assert!(writer.flush(std::time::Duration::from_secs(5)));
+        assert_eq!(read_events_from_path(&tmp).len(), 1);
+
+        // Simulate another process rotating by rename-replace: the writer
+        // thread still holds a handle to the renamed (old) file at this point.
+        fs::rename(&tmp, &bak).unwrap();
+        fs::write(&tmp, b"").unwrap();
+
+        let mut ev2 = base_ev.clone();
+        ev2.ts = 1_700_000_000_002;
+        assert!(writer.enqueue_to_path(tmp.clone(), ev2));
+        assert!(writer.flush(std::time::Duration::from_secs(5)));
+        writer.shutdown();
+
+        let at_path = read_events_from_path(&tmp);
+        assert_eq!(at_path.len(), 1, "batch2 must land at the ledger path");
+        assert_eq!(at_path[0].ts, 1_700_000_000_002);
+        let detached = read_events_from_path(&bak);
+        assert_eq!(detached.len(), 1, "detached old file must not receive batch2");
+        assert_eq!(detached[0].ts, 1_700_000_000_001);
+
+        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(&bak);
+        let _ = fs::remove_file(ledger_lock_path(&tmp));
+    }
+
+    #[test]
+    fn write_counted_tracks_partial_landing() {
+        struct PartialWriter {
+            remaining: usize,
+            captured: Vec<u8>,
+        }
+        impl std::io::Write for PartialWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.remaining == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::StorageFull,
+                        "simulated full disk",
+                    ));
+                }
+                let n = self.remaining.min(buf.len());
+                self.captured.extend_from_slice(&buf[..n]);
+                self.remaining -= n;
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut pw = PartialWriter {
+            remaining: 3,
+            captured: Vec::new(),
+        };
+        let (landed, err) = write_counted(&mut pw, b"0123456789");
+        assert_eq!(landed, 3);
+        assert!(err, "error after partial landing must be reported");
+        assert_eq!(pw.captured, b"012");
+
+        let mut sink: Vec<u8> = Vec::new();
+        let (landed, err) = write_counted(&mut sink, b"hello");
+        assert_eq!((landed, err), (5, false));
+        assert_eq!(sink, b"hello");
     }
 
     #[test]

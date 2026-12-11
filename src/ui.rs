@@ -97,6 +97,45 @@ struct AgentStatusCache {
     agents: Vec<install::AgentStatus>,
 }
 
+#[derive(PartialEq)]
+struct SnapshotCacheKey {
+    events_ptr: usize,
+    events_len: usize,
+    ledger_len: u64,
+    ledger_mtime: Option<SystemTime>,
+    window: TimeWindow,
+    date_range: metrics::DateRange,
+    client: Option<String>,
+    project: Option<String>,
+    alerts_since_ms: u64,
+    agents_hash: u64,
+    now_bucket: u64,
+}
+
+struct SnapshotCacheEntry {
+    key: SnapshotCacheKey,
+    json: Vec<u8>,
+}
+
+fn agents_status_hash(agents: &[install::AgentStatus]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    for a in agents {
+        mix(a.id.as_bytes());
+        mix(&[0]);
+        mix(a.name.as_bytes());
+        mix(&[u8::from(a.detected), u8::from(a.configured), 0]);
+        mix(a.default_preset.unwrap_or("").as_bytes());
+        mix(&[0xff]);
+    }
+    h
+}
+
 struct UiServerState {
     bound_port: u16,
     csrf_token: String,
@@ -104,6 +143,7 @@ struct UiServerState {
     ledger_path: PathBuf,
     ledger_cache: Mutex<LedgerCache>,
     agent_cache: Mutex<Option<AgentStatusCache>>,
+    snapshot_cache: Mutex<Option<SnapshotCacheEntry>>,
     active: Arc<AtomicUsize>,
     stop: Arc<AtomicBool>,
     last_activity_ms: Arc<AtomicU64>,
@@ -496,6 +536,7 @@ pub fn start_ui_server_background(
         ledger_path,
         ledger_cache: Mutex::new(LedgerCache::default()),
         agent_cache: Mutex::new(None),
+        snapshot_cache: Mutex::new(None),
         active: Arc::new(AtomicUsize::new(0)),
         stop: stop.clone(),
         last_activity_ms: last_activity_ms.clone(),
@@ -1054,6 +1095,35 @@ fn handle_connection(stream: &mut TcpStream, state: &UiServerState) {
             let events = read_events_cached(&state.ledger_path, &state.ledger_cache);
             let alerts_since_ms = metrics::read_alerts_cleared_ms(&state.ledger_path);
             let agents = inspect_agent_status_cached(&state.agent_cache, AGENT_STATUS_TTL);
+            let now_ms = metrics::now_unix_ms();
+            let (ledger_len, ledger_mtime) = match fs::metadata(&state.ledger_path) {
+                Ok(m) => (m.len(), m.modified().ok()),
+                Err(_) => (0, None),
+            };
+            let key = SnapshotCacheKey {
+                events_ptr: Arc::as_ptr(&events) as usize,
+                events_len: events.len(),
+                ledger_len,
+                ledger_mtime,
+                window,
+                date_range,
+                client: client.map(ToOwned::to_owned),
+                project: project.map(ToOwned::to_owned),
+                alerts_since_ms,
+                agents_hash: agents_status_hash(&agents),
+                now_bucket: now_ms / 10_000,
+            };
+            let cached_json = match state.snapshot_cache.lock() {
+                Ok(guard) => match guard.as_ref() {
+                    Some(entry) if entry.key == key => Some(entry.json.clone()),
+                    _ => None,
+                },
+                Err(_) => None,
+            };
+            if let Some(json) = cached_json {
+                write_response(stream, 200, "OK", "application/json", &json);
+                return;
+            }
             let snap = metrics::aggregate_with_date_range(
                 &events,
                 window,
@@ -1061,11 +1131,19 @@ fn handle_connection(stream: &mut TcpStream, state: &UiServerState) {
                 client,
                 project,
                 agents,
-                metrics::now_unix_ms(),
+                now_ms,
                 alerts_since_ms,
             );
             match serde_json::to_vec(&snap) {
-                Ok(json) => write_response(stream, 200, "OK", "application/json", &json),
+                Ok(json) => {
+                    if let Ok(mut guard) = state.snapshot_cache.lock() {
+                        *guard = Some(SnapshotCacheEntry {
+                            key,
+                            json: json.clone(),
+                        });
+                    }
+                    write_response(stream, 200, "OK", "application/json", &json)
+                }
                 Err(e) => {
                     let msg = format!("{{\"error\":\"{}\"}}", e);
                     write_response(stream, 500, "Internal Server Error", "application/json", msg.as_bytes());
