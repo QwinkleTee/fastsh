@@ -1132,6 +1132,9 @@ fn check_unsupported_flag_for_fallback(name: &str, args: &[String]) -> Option<St
     if name == "find" {
         return super::search::check_find_unsupported_expr(args);
     }
+    if name == "jq" {
+        return crate::builtins_code::check_jq_unsupported_expr(args);
+    }
     let (specs, opts): (&[FlagSpec], ParseOptions) = match name {
         "rg" => (super::search::RG_FLAGS, ParseOptions::default()),
         "grep" => (super::search::GREP_FLAGS, ParseOptions::default()),
@@ -4756,6 +4759,15 @@ async fn try_direct_builtin(
     };
     let live_fallback_pref = crate::encoding::fallback_preference_from_env_map(None);
     ctx.set_fallback_pref(live_fallback_pref);
+    // Pre-dispatch whitelist check: known-unsupported features (e.g. jq
+    // `reduce`) must reach the shared external-fallback block below before
+    // the builtin runs. The direct env may lack PATH, so resolution there
+    // (cached_process_env) is what makes external jq findable.
+    let pre_fallback_reason = if is_unsupported_flag_fallback_allowed(&lower, &ctx) {
+        check_unsupported_flag_for_fallback(&lower, &args)
+    } else {
+        None
+    };
     let mut direct_env = if spec.needs_process_env {
         runner_win::cached_process_env()
     } else {
@@ -4763,7 +4775,9 @@ async fn try_direct_builtin(
     };
     sync_live_env_var(&mut direct_env, "FASTSH_FALLBACK_ENCODING");
     let (mut exit_code, mut stdout, mut stderr, mut used_external) =
-        if spec.direct_tier == DirectTier::Instant {
+        if let Some(reason) = &pre_fallback_reason {
+            (2, String::new(), format!("{reason}\n"), false)
+        } else if spec.direct_tier == DirectTier::Instant {
             dispatch_subcommand(&lower, &args, cwd, &direct_env, &ctx, None)
         } else {
             let cwd_owned = cwd.to_path_buf();
@@ -4832,12 +4846,19 @@ async fn try_direct_builtin(
         };
     if !used_external
         && (exit_code == 1 || exit_code == 2)
-        && stderr.contains("unsupported flag")
+        && (pre_fallback_reason.is_some() || stderr.contains("unsupported flag"))
         && is_unsupported_flag_fallback_allowed(&lower, &ctx)
     {
         let proc_env = runner_win::cached_process_env();
         if let Some(exe) = resolve_safe_external_fallback(&lower, cwd, &proc_env, &ctx) {
-            let reason = stderr.lines().next().unwrap_or("unsupported flag").trim().to_string();
+            let reason = pre_fallback_reason.clone().unwrap_or_else(|| {
+                stderr
+                    .lines()
+                    .next()
+                    .unwrap_or("unsupported flag")
+                    .trim()
+                    .to_string()
+            });
             let os_args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
             let readonly_ext = is_readonly_external(&lower, &os_args);
             let invalidate_root = ctx.root.as_deref().unwrap_or(cwd).to_path_buf();
@@ -4996,7 +5017,8 @@ async fn run_command_with_root_env_and_files_cancel_opts(
     }
 
     validate_shell_complexity(cmd).map_err(anyhow::Error::msg)?;
-    let normalized_cmd = preprocess_command(cmd);
+    let here_str_cmd = super::preprocess::lower_here_strings(cmd);
+    let normalized_cmd = preprocess_command(&here_str_cmd);
     let rewrite_table = RewriteTable::default();
     let multi_cmd =
         preprocess_multiple_redirects(&normalized_cmd, &rewrite_table).map_err(anyhow::Error::msg)?;

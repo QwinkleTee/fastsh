@@ -173,7 +173,7 @@ struct RunArgs {
     cwd: Option<String>,
     /// Optional timeout in milliseconds
     timeout_ms: Option<u64>,
-    /// Fold repetitive build/test chatter and duplicate lines (default false)
+    /// Fold repetitive build/test chatter and duplicate lines (default: auto — enabled for build-log commands such as cargo/dotnet builds, disabled otherwise; set explicitly to override)
     compact: Option<bool>,
     /// Max response bytes before content-typed framing + %TEMP% spill (default 8800 on Antigravity/unknown, 16384 on Claude/Codex/Cursor; >9500 spills in Antigravity; 0 disables)
     max_output_bytes: Option<usize>,
@@ -209,7 +209,7 @@ struct RunBatchArgs {
     max_concurrency: Option<usize>,
     /// Total batch response byte cap (default 8800; >9500 spills in Antigravity; 0 disables)
     max_output_bytes: Option<usize>,
-    /// Fold repetitive build/test chatter and duplicate lines (default false)
+    /// Fold repetitive build/test chatter and duplicate lines (default: auto — enabled for build-log commands such as cargo/dotnet builds, disabled otherwise; set explicitly to override)
     compact: Option<bool>,
     /// Cancel unstarted jobs on first failure (default false)
     fail_fast: Option<bool>,
@@ -390,7 +390,6 @@ impl FastshMcp {
         Parameters(args): Parameters<RunArgs>,
     ) -> Result<CallToolResult, McpError> {
         let t0 = Instant::now();
-        let compact = args.compact.unwrap_or(false);
         let client = self.client_for(&ctx);
         let cap = args
             .max_output_bytes
@@ -406,8 +405,12 @@ impl FastshMcp {
         .await
         {
             Ok(out) => {
-                let measured =
-                    output::format_capped_run_measured_for_cmd(&out, Some(&args.cmd), cap, compact);
+                let measured = output::format_capped_run_measured_for_cmd_opt(
+                    &out,
+                    Some(&args.cmd),
+                    cap,
+                    args.compact,
+                );
                 let ev = metrics::build_run_event(
                     &client,
                     "run",
@@ -503,7 +506,6 @@ impl FastshMcp {
         let budget = args
             .max_output_bytes
             .unwrap_or_else(|| self.default_batch_cap());
-        let compact = args.compact.unwrap_or(false);
         let fail_fast = args.fail_fast.unwrap_or(false);
         let client = self.client_for(&ctx);
         let (cancel, _guard) = link_mcp_cancel(&ctx);
@@ -515,7 +517,8 @@ impl FastshMcp {
             Some(cancel),
         )
         .await;
-        let measured = output::format_budgeted_batch_measured(&batch_out, &jobs, budget, compact);
+        let measured =
+            output::format_budgeted_batch_measured_opt(&batch_out, &jobs, budget, args.compact);
         let ev = metrics::build_batch_event(&client, "batch", &jobs, &batch_out, &measured);
         self.metrics_writer.record(ev);
         let all_failed = !batch_out.results.is_empty()

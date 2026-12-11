@@ -3218,6 +3218,87 @@ pub(crate) fn websearch_per_page_budget(n_fetch: usize, override_max_chars: Opti
     override_max_chars.unwrap_or_else(|| (12_000 / n_fetch.max(1)).clamp(800, 4_000))
 }
 
+fn assemble_websearch_outcome(
+    provider_name: &str,
+    hits: &[SearchHit],
+    fetched: &[FetchResult],
+) -> SearchOutcome {
+    let n_fetch = hits.len().min(fetched.len());
+    let mut ok_count = 0usize;
+    let mut cached_hits = 0usize;
+    let mut snippet_fallback_count = 0usize;
+    let mut total_original_bytes = 0usize;
+    let mut out = String::new();
+    for (idx, (hit, res)) in hits
+        .iter()
+        .take(n_fetch)
+        .zip(fetched.iter().take(n_fetch))
+        .enumerate()
+    {
+        if idx > 0 {
+            out.push_str("\n---\n\n");
+        }
+        let title = collapse_whitespace_single_line(&hit.title);
+        out.push_str(&format!("## [{}] {}\n", idx + 1, title));
+        out.push_str(&format!("URL: {}\n", hit.url));
+        out.push_str(&format!("Source: [{}ms · {}]\n\n", res.elapsed_ms, res.web_tag));
+        total_original_bytes += res.original_bytes;
+        if res.from_cache {
+            cached_hits += 1;
+        }
+        if res.exit_code == 0 {
+            ok_count += 1;
+            out.push_str(res.stdout.trim_end());
+            out.push('\n');
+        } else {
+            if !res.stdout.trim().is_empty() {
+                out.push_str(res.stdout.trim());
+                out.push('\n');
+            } else if !res.stderr.trim().is_empty() {
+                out.push_str(&format!("[skipped: {}]\n", res.stderr.trim()));
+            } else {
+                out.push_str(&format!("[skipped: exit {}]\n", res.exit_code));
+            }
+            let snippet = collapse_whitespace_single_line(&hit.snippet);
+            if !snippet.is_empty() && !res.stdout.contains(&snippet) {
+                out.push_str(&format!("Snippet: {snippet}\n"));
+                snippet_fallback_count += 1;
+            }
+        }
+    }
+
+    let (stderr, exit_code, web_tag) = if ok_count == 0 && snippet_fallback_count > 0 {
+        (
+            String::new(),
+            0,
+            format!(
+                "web · {provider_name} · fetched 0/{n_fetch} pages · {snippet_fallback_count} snippets"
+            ),
+        )
+    } else if ok_count == 0 {
+        (
+            format!("websearch: all {n_fetch} page fetches failed or were blocked\n"),
+            1,
+            format!("web · {provider_name} · fetched {ok_count}/{n_fetch} pages"),
+        )
+    } else {
+        (
+            String::new(),
+            0,
+            format!("web · {provider_name} · fetched {ok_count}/{n_fetch} pages"),
+        )
+    };
+    SearchOutcome {
+        stdout: out,
+        stderr,
+        exit_code,
+        web_tag,
+        original_bytes: total_original_bytes,
+        fetched_pages: ok_count,
+        cached_hits,
+    }
+}
+
 pub async fn run_websearch_with_env(
     opts: SearchOptions,
     env: &HashMap<OsString, OsString>,
@@ -3322,52 +3403,7 @@ pub async fn run_websearch_with_env(
     });
     let fetched = join_all(futs).await;
 
-    let mut ok_count = 0usize;
-    let mut cached_hits = 0usize;
-    let mut total_original_bytes = 0usize;
-    let mut out = String::new();
-    for (idx, (hit, res)) in hits.iter().take(n_fetch).zip(fetched).enumerate() {
-        if idx > 0 {
-            out.push_str("\n---\n\n");
-        }
-        let title = collapse_whitespace_single_line(&hit.title);
-        out.push_str(&format!("## [{}] {}\n", idx + 1, title));
-        out.push_str(&format!("URL: {}\n", hit.url));
-        out.push_str(&format!("Source: [{}ms · {}]\n\n", res.elapsed_ms, res.web_tag));
-        total_original_bytes += res.original_bytes;
-        if res.from_cache {
-            cached_hits += 1;
-        }
-        if res.exit_code == 0 {
-            ok_count += 1;
-            out.push_str(res.stdout.trim_end());
-            out.push('\n');
-        } else if !res.stdout.trim().is_empty() {
-            out.push_str(res.stdout.trim());
-            out.push('\n');
-        } else if !res.stderr.trim().is_empty() {
-            out.push_str(&format!("[skipped: {}]\n", res.stderr.trim()));
-        } else {
-            out.push_str(&format!("[skipped: exit {}]\n", res.exit_code));
-        }
-    }
-
-    SearchOutcome {
-        stdout: out,
-        stderr: if ok_count == 0 {
-            format!("websearch: all {n_fetch} page fetches failed or were blocked\n")
-        } else {
-            String::new()
-        },
-        exit_code: if ok_count == 0 { 1 } else { 0 },
-        web_tag: format!(
-            "web · {} · fetched {ok_count}/{n_fetch} pages",
-            provider.name()
-        ),
-        original_bytes: total_original_bytes,
-        fetched_pages: ok_count,
-        cached_hits,
-    }
+    assemble_websearch_outcome(provider.name(), &hits[..n_fetch], &fetched)
 }
 
 async fn query_provider(
@@ -3588,6 +3624,78 @@ mod tests {
         let no_h1 = r#"<html><head><title>Title Fallback</title></head><body><main><p>Body paragraph with enough characters to clear the 80 char threshold cleanly.</p></main></body></html>"#;
         let md2 = distill_html(no_h1).unwrap();
         assert!(md2.starts_with("# Title Fallback"));
+    }
+
+    #[test]
+    fn websearch_snippet_fallback_outcomes() {
+        let hit = |title: &str, snippet: &str| SearchHit {
+            title: title.into(),
+            url: format!("https://example.test/{title}"),
+            snippet: snippet.into(),
+        };
+        let fetched = |exit_code: i32, stdout: &str, stderr: &str| FetchResult {
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+            exit_code,
+            web_tag: "web · test".into(),
+            elapsed_ms: 7,
+            source_ref: None,
+            original_bytes: 0,
+            from_cache: false,
+        };
+
+        // Partial failure: failed page keeps its notice and gains the snippet.
+        let out = assemble_websearch_outcome(
+            "test",
+            &[
+                hit("one", "first   snippet text"),
+                hit("two", "second snippet"),
+            ],
+            &[
+                fetched(1, "", "blocked 403"),
+                fetched(0, "page two body", ""),
+            ],
+        );
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(out.stderr, "");
+        assert_eq!(out.web_tag, "web · test · fetched 1/2 pages");
+        assert_eq!(out.fetched_pages, 1);
+        assert!(out.stdout.contains("[skipped: blocked 403]"), "{}", out.stdout);
+        assert!(out.stdout.contains("Snippet: first snippet text"), "{}", out.stdout);
+        assert!(out.stdout.contains("page two body"), "{}", out.stdout);
+
+        // All failed but snippets exist: degraded success instead of hard error.
+        let out = assemble_websearch_outcome(
+            "test",
+            &[hit("one", "alpha snippet"), hit("two", "beta snippet")],
+            &[fetched(1, "", "boom"), fetched(2, "", "")],
+        );
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(out.stderr, "");
+        assert_eq!(out.web_tag, "web · test · fetched 0/2 pages · 2 snippets");
+        assert_eq!(out.fetched_pages, 0);
+        assert!(out.stdout.contains("Snippet: alpha snippet"), "{}", out.stdout);
+        assert!(out.stdout.contains("Snippet: beta snippet"), "{}", out.stdout);
+
+        // All failed without snippets: original hard failure preserved.
+        let out = assemble_websearch_outcome(
+            "test",
+            &[hit("one", "  "), hit("two", "")],
+            &[fetched(1, "", "boom"), fetched(1, "", "boom")],
+        );
+        assert_eq!(out.exit_code, 1);
+        assert!(out.stderr.contains("all 2 page fetches failed"), "{}", out.stderr);
+        assert_eq!(out.web_tag, "web · test · fetched 0/2 pages");
+
+        // Snippet already present in a failed fetch's stdout: no duplicate.
+        let out = assemble_websearch_outcome(
+            "test",
+            &[hit("one", "dup text")],
+            &[fetched(1, "prefix dup text suffix", "")],
+        );
+        assert_eq!(out.exit_code, 1);
+        assert!(!out.stdout.contains("Snippet:"), "{}", out.stdout);
+        assert!(out.stdout.contains("prefix dup text suffix"), "{}", out.stdout);
     }
 
     #[test]
