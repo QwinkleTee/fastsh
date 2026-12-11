@@ -1004,7 +1004,9 @@ pub fn default_preset(id: &str) -> Option<&'static str> {
 
 /// Stable privacy-safe id for unrecognized clients: slugified raw name (<=48 chars),
 /// rejecting path/email delimiters (`\`, `/`, `:`, `@`) so distinct unknown hosts stay
-/// separate rows without risking PII/path persistence in `metrics.jsonl`.
+/// separate rows without risking PII/path persistence in `metrics.jsonl`. Over-long
+/// slugs keep a 39-char prefix plus 8 hex digits of FNV-1a over the full name, so
+/// names sharing a 48-char prefix still land on distinct rows.
 fn client_slug(low: &str) -> String {
     if low.contains('\\') || low.contains('/') || low.contains(':') || low.contains('@') {
         return "other".to_string();
@@ -1016,16 +1018,20 @@ fn client_slug(low: &str) -> String {
         } else if !slug.is_empty() && !slug.ends_with('-') {
             slug.push('-');
         }
-        if slug.len() >= 48 {
-            break;
-        }
     }
-    let trimmed = slug.trim_end_matches('-');
-    if trimmed.is_empty() {
-        "other".to_string()
-    } else {
-        trimmed.to_string()
+    let slug = slug.trim_end_matches('-');
+    if slug.is_empty() {
+        return "other".to_string();
     }
+    if slug.len() <= 48 {
+        return slug.to_string();
+    }
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in low.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{}-{:08x}", slug[..39].trim_end_matches('-'), h as u32)
 }
 
 /// True when an id came from the canonical registry (or the `cli` pseudo-client).
@@ -1380,6 +1386,13 @@ mod tests {
         assert_eq!(normalize_client(r"C:\Users\Demo\agent"), "other");
         assert_eq!(normalize_client("/home/demo/bot"), "other");
         assert_eq!(normalize_client("dev@example.com"), "other");
+        // Long names sharing a 48-char prefix stay distinct via the hash suffix.
+        let (la, lb) = ("a".repeat(60) + "-one", "a".repeat(60) + "-two");
+        let (sa, sb) = (normalize_client(&la), normalize_client(&lb));
+        assert!(sa.len() <= 48 && sb.len() <= 48);
+        assert_ne!(sa, sb);
+        assert_eq!(normalize_client(&la), sa);
+        assert_eq!(normalize_client(&"a".repeat(48)), "a".repeat(48));
 
         assert_eq!(display_name("cli"), "CLI");
         assert_eq!(display_name("codex"), "Codex CLI");

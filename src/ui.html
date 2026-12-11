@@ -2220,7 +2220,7 @@
     if (st.presetExplicit) {
       rate = activeRate();
       label = activePresetLabel();
-      mappedShare = 1;
+      mappedShare = (st.preset === "custom" || totalF <= 0) ? 0 : 1;
     } else {
       const fallbackRate = DEFAULTS.customRate;
       const presetRates = PRESETS.map(p => p.rate);

@@ -3747,6 +3747,63 @@ mod tests {
     }
 
     #[test]
+    fn aggregate_splits_web_and_shell_per_client_and_computes_snapshot_estimate() {
+        let now = 2_000_000_000_000u64;
+        let out = mk_run_out("ok\n", false, 0, 0, 0);
+        let fmt = FormattedOutput {
+            text: "ok\n".into(),
+            raw_bytes: 4_200,
+            sent_bytes: 0,
+            spilled: false,
+        };
+        let mut ev = build_run_event("claude-code", "run", "rg foo", Some("F:\\r\\alpha"), &out, &fmt);
+        ev.ts = now - 10_000;
+        ev.web_raw_b = 4_200;
+        ev.effective_raw_b = 4_200;
+        let snap = aggregate(&[ev], TimeWindow::H24, None, None, vec![], now);
+        let row = snap.by_client.iter().find(|c| c.id == "claude-code").unwrap();
+        assert_eq!(row.web_trimmed_b, 4_200);
+        assert_eq!(row.shell_trimmed_b, 0);
+        assert_eq!(row.preset_id, Some("claude"));
+        assert_eq!(snap.savings_estimate.web_tokens, 1_000);
+        assert_eq!(snap.savings_estimate.shell_tokens, 0);
+        assert_eq!(snap.savings_estimate.preset_label, "Claude");
+        assert!(!snap.savings_estimate.blended);
+        assert!((snap.savings_estimate.mapped_share - 1.0).abs() < 1e-9);
+        // Fully mapped: the sensitivity band collapses onto the point estimate.
+        assert!((snap.savings_estimate.low_usd - snap.savings_estimate.money_usd).abs() < 1e-9);
+        assert!((snap.savings_estimate.high_usd - snap.savings_estimate.money_usd).abs() < 1e-9);
+    }
+
+    #[test]
+    fn estimate_for_edge_cases_zero_tokens_and_custom_override() {
+        let zero = DEFAULT_SAVINGS_CONFIG.estimate_for(&MeasuredTotals::default(), &[], &[], None);
+        assert_eq!(
+            (
+                zero.total_tokens,
+                zero.preset_label,
+                zero.blended,
+                zero.money_usd,
+                zero.low_usd,
+                zero.high_usd
+            ),
+            (0, "Gemini", false, 0.0, 0.0, 0.0)
+        );
+
+        let totals = MeasuredTotals {
+            shell_trimmed_b: 3_300,
+            ..Default::default()
+        };
+        let est = DEFAULT_SAVINGS_CONFIG.estimate_for(&totals, &[], &[], Some(2.0));
+        assert_eq!(est.preset_label, "Custom");
+        assert!(!est.blended);
+        assert!((est.rate_per_m - 2.0).abs() < 1e-9);
+        assert!((est.money_usd - 0.002).abs() < 1e-9);
+        assert!((est.low_usd - est.money_usd).abs() < 1e-9);
+        assert!((est.high_usd - est.money_usd).abs() < 1e-9);
+    }
+
+    #[test]
     fn metrics_writer_coalesces_and_persists_in_order_across_flush_and_shutdown() {
         let tmp = std::env::temp_dir().join(format!(
             "fastsh-metrics-writer-order-{}.jsonl",
