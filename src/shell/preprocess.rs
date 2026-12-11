@@ -886,6 +886,532 @@ impl ShellScanFrame {
     }
 }
 
+/// Lowers here-strings (`cmd <<< word`) into `( printf '%s\n' word | cmd )`
+/// so `deno_task_shell` (which rejects `<<<`) executes them natively,
+/// mirroring `lower_quoted_heredocs`. Segments that cannot be lowered safely
+/// (upstream pipe, a second `<<<`, other input redirects, a non-zero fd,
+/// empty/unterminated word, or a compound/state-changing command) are left
+/// untouched so the parser deterministically reports `Expected redirect path.`
+pub(super) fn lower_here_strings(cmd: &str) -> std::borrow::Cow<'_, str> {
+    if !cmd.contains("<<<") {
+        return std::borrow::Cow::Borrowed(cmd);
+    }
+    let segments = hs_split_segments(cmd);
+    let mut out: Option<String> = None;
+    let mut last = 0usize;
+    for (start, end, has_upstream_pipe) in segments {
+        let Some(rewritten) = hs_lower_segment(&cmd[start..end], has_upstream_pipe) else {
+            continue;
+        };
+        let buf = out.get_or_insert_with(String::new);
+        buf.push_str(&cmd[last..start]);
+        buf.push_str(&rewritten);
+        last = end;
+    }
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&cmd[last..]);
+            std::borrow::Cow::Owned(buf)
+        }
+        None => std::borrow::Cow::Borrowed(cmd),
+    }
+}
+
+fn hs_next_char_len(s: &str, i: usize) -> usize {
+    s[i..].chars().next().map_or(1, char::len_utf8)
+}
+
+/// Splits `cmd` into top-level segments at `;`, newline, `&&`, `||`, `&` and
+/// `|`, tracking quotes, escapes, comments, backticks and `()`/`{}` nesting.
+/// Returns `(start, end, has_upstream_pipe)` per segment.
+fn hs_split_segments(cmd: &str) -> Vec<(usize, usize, bool)> {
+    let bytes = cmd.as_bytes();
+    let mut segs = Vec::new();
+    let mut seg_start = 0usize;
+    let mut has_upstream_pipe = false;
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut in_bt = false;
+    let mut paren = 0usize;
+    let mut brace = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_sq {
+            if b == b'\'' {
+                in_sq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_dq {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 1 + hs_next_char_len(cmd, i + 1);
+                continue;
+            }
+            if b == b'"' {
+                in_dq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_bt {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 1 + hs_next_char_len(cmd, i + 1);
+                continue;
+            }
+            if b == b'`' {
+                in_bt = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
+            i += 1 + hs_next_char_len(cmd, i + 1);
+            continue;
+        }
+        if b == b'#'
+            && (i == 0
+                || matches!(
+                    bytes[i - 1],
+                    b' ' | b'\t' | b'\n' | b'\r' | b';' | b'&' | b'|' | b'('
+                ))
+        {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        match b {
+            b'\'' => {
+                in_sq = true;
+                i += 1;
+            }
+            b'"' => {
+                in_dq = true;
+                i += 1;
+            }
+            b'`' => {
+                in_bt = true;
+                i += 1;
+            }
+            b'(' => {
+                paren += 1;
+                i += 1;
+            }
+            b')' => {
+                paren = paren.saturating_sub(1);
+                i += 1;
+            }
+            b'{' => {
+                brace += 1;
+                i += 1;
+            }
+            b'}' => {
+                brace = brace.saturating_sub(1);
+                i += 1;
+            }
+            b';' | b'\n' if paren == 0 && brace == 0 => {
+                segs.push((seg_start, i, has_upstream_pipe));
+                i += 1;
+                seg_start = i;
+                has_upstream_pipe = false;
+            }
+            b'&' if paren == 0 && brace == 0 => {
+                // `>&` / `&>` are redirects, not separators.
+                let is_redirect = (i > 0 && bytes[i - 1] == b'>')
+                    || bytes.get(i + 1) == Some(&b'>');
+                if is_redirect {
+                    i += 1;
+                } else {
+                    segs.push((seg_start, i, has_upstream_pipe));
+                    i += usize::from(bytes.get(i + 1) == Some(&b'&')) + 1;
+                    seg_start = i;
+                    has_upstream_pipe = false;
+                }
+            }
+            b'|' if paren == 0 && brace == 0 => {
+                segs.push((seg_start, i, has_upstream_pipe));
+                if bytes.get(i + 1) == Some(&b'|') {
+                    i += 2;
+                    has_upstream_pipe = false;
+                } else {
+                    i += 1;
+                    has_upstream_pipe = true;
+                }
+                seg_start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    segs.push((seg_start, bytes.len(), has_upstream_pipe));
+    segs
+}
+
+/// Scans one shell word starting at or after `start` (leading blanks skipped).
+/// Returns `(word_start, word_end, terminated_ok)`.
+fn hs_scan_word(segment: &str, start: usize) -> (usize, usize, bool) {
+    let bytes = segment.as_bytes();
+    let mut i = start;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    let word_start = i;
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut in_bt = false;
+    let mut paren = 0usize;
+    let mut brace = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_sq {
+            if b == b'\'' {
+                in_sq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_dq {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 1 + hs_next_char_len(segment, i + 1);
+                continue;
+            }
+            if b == b'"' {
+                in_dq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_bt {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 1 + hs_next_char_len(segment, i + 1);
+                continue;
+            }
+            if b == b'`' {
+                in_bt = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => {
+                in_sq = true;
+                i += 1;
+            }
+            b'"' => {
+                in_dq = true;
+                i += 1;
+            }
+            b'`' => {
+                in_bt = true;
+                i += 1;
+            }
+            b'\\' => {
+                if i + 1 < bytes.len() {
+                    i += 1 + hs_next_char_len(segment, i + 1);
+                } else {
+                    i += 1;
+                }
+            }
+            b'(' => {
+                paren += 1;
+                i += 1;
+            }
+            b')' if paren > 0 => {
+                paren -= 1;
+                i += 1;
+            }
+            b'{' => {
+                brace += 1;
+                i += 1;
+            }
+            b'}' if brace > 0 => {
+                brace -= 1;
+                i += 1;
+            }
+            b'#' if i == word_start => break,
+            b' ' | b'\t' | b'\n' | b';' | b'&' | b'|' | b'<' | b'>' | b')'
+                if paren == 0 && brace == 0 =>
+            {
+                break;
+            }
+            _ => i += 1,
+        }
+    }
+    let ok = !in_sq && !in_dq && !in_bt && paren == 0 && brace == 0;
+    (word_start, i, ok)
+}
+
+fn hs_parens_balanced(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut in_bt = false;
+    let mut depth = 0i64;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_sq {
+            if b == b'\'' {
+                in_sq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_dq || in_bt {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 1 + hs_next_char_len(s, i + 1);
+                continue;
+            }
+            if in_dq && b == b'"' {
+                in_dq = false;
+            }
+            if in_bt && b == b'`' {
+                in_bt = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'\'' => in_sq = true,
+            b'"' => in_dq = true,
+            b'`' => in_bt = true,
+            b'\\' => {
+                if i + 1 < bytes.len() {
+                    i += 1 + hs_next_char_len(s, i + 1);
+                    continue;
+                }
+            }
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    depth == 0
+}
+
+fn hs_first_words(s: &str, max: usize) -> Vec<String> {
+    let bytes = s.as_bytes();
+    let mut toks = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() && toks.len() < max {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        let mut in_sq = false;
+        let mut in_dq = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_sq {
+                if b == b'\'' {
+                    in_sq = false;
+                }
+                i += 1;
+                continue;
+            }
+            if in_dq {
+                if b == b'\\' && i + 1 < bytes.len() {
+                    i += 1 + hs_next_char_len(s, i + 1);
+                    continue;
+                }
+                if b == b'"' {
+                    in_dq = false;
+                }
+                i += 1;
+                continue;
+            }
+            match b {
+                b'\'' => in_sq = true,
+                b'"' => in_dq = true,
+                b'\\' => {
+                    if i + 1 < bytes.len() {
+                        i += 1 + hs_next_char_len(s, i + 1);
+                        continue;
+                    }
+                }
+                b' ' | b'\t' | b'\n' | b'\r' => break,
+                _ => {}
+            }
+            i += 1;
+        }
+        toks.push(s[start..i].to_string());
+    }
+    toks
+}
+
+fn hs_bare_word(tok: &str) -> &str {
+    tok.trim_matches(|c| c == '"' || c == '\'')
+}
+
+fn hs_is_assignment(tok: &str) -> bool {
+    let Some(eq) = tok.find('=') else {
+        return false;
+    };
+    let name = &tok[..eq];
+    !name.is_empty()
+        && name.chars().enumerate().all(|(n, c)| {
+            c == '_' || (n > 0 && c.is_ascii_alphanumeric()) || (n == 0 && c.is_ascii_alphabetic())
+        })
+}
+
+fn hs_lower_segment(segment: &str, has_upstream_pipe: bool) -> Option<String> {
+    if has_upstream_pipe {
+        return None;
+    }
+    let bytes = segment.as_bytes();
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut in_bt = false;
+    let mut paren = 0usize;
+    let mut brace = 0usize;
+    let mut other_input = false;
+    let mut here: Option<(usize, usize, usize)> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_sq {
+            if b == b'\'' {
+                in_sq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_dq {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 1 + hs_next_char_len(segment, i + 1);
+                continue;
+            }
+            if b == b'"' {
+                in_dq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_bt {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 1 + hs_next_char_len(segment, i + 1);
+                continue;
+            }
+            if b == b'`' {
+                in_bt = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
+            i += 1 + hs_next_char_len(segment, i + 1);
+            continue;
+        }
+        if b == b'#'
+            && (i == 0
+                || matches!(
+                    bytes[i - 1],
+                    b' ' | b'\t' | b'\n' | b'\r' | b';' | b'&' | b'|' | b'('
+                ))
+        {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        match b {
+            b'\'' => {
+                in_sq = true;
+                i += 1;
+            }
+            b'"' => {
+                in_dq = true;
+                i += 1;
+            }
+            b'`' => {
+                in_bt = true;
+                i += 1;
+            }
+            b'(' => {
+                paren += 1;
+                i += 1;
+            }
+            b')' => {
+                paren = paren.saturating_sub(1);
+                i += 1;
+            }
+            b'{' => {
+                brace += 1;
+                i += 1;
+            }
+            b'}' => {
+                brace = brace.saturating_sub(1);
+                i += 1;
+            }
+            b'<' if paren == 0 && brace == 0 => {
+                if bytes[i..].starts_with(b"<<<") {
+                    if here.is_some() {
+                        return None;
+                    }
+                    // Optional fd digits immediately before `<<<`.
+                    let mut fd_start = i;
+                    while fd_start > 0 && bytes[fd_start - 1].is_ascii_digit() {
+                        fd_start -= 1;
+                    }
+                    if fd_start < i
+                        && segment[fd_start..i].bytes().any(|d| d != b'0')
+                    {
+                        return None;
+                    }
+                    let (word_start, word_end, ok) = hs_scan_word(segment, i + 3);
+                    if !ok || word_start == word_end {
+                        return None;
+                    }
+                    here = Some((fd_start, word_start, word_end));
+                    i = word_end;
+                } else {
+                    other_input = true;
+                    i += 1;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    if other_input {
+        return None;
+    }
+    let (rm_start, word_start, word_end) = here?;
+    let word = &segment[word_start..word_end];
+    let mut rest = String::with_capacity(segment.len());
+    rest.push_str(&segment[..rm_start]);
+    rest.push_str(&segment[word_end..]);
+    let rest = rest.trim();
+    if rest.is_empty() || rest.starts_with('(') || !hs_parens_balanced(rest) {
+        return None;
+    }
+    let toks = hs_first_words(rest, 8);
+    let first = toks.first()?;
+    if matches!(
+        hs_bare_word(first),
+        "if" | "for" | "while" | "until" | "case" | "function"
+    ) {
+        return None;
+    }
+    let verb = toks.iter().find(|t| !hs_is_assignment(t))?;
+    if matches!(
+        hs_bare_word(verb),
+        "cd" | "export" | "unset" | "set" | "exit" | "return" | "eval" | "source" | "."
+    ) {
+        return None;
+    }
+    Some(format!("( printf '%s\\n' {word} | {rest} )"))
+}
+
 /// Scans an unquoted heredoc body for shell expansions (`$((`, `$(`, `${`, backticks)
 /// so deeply nested expansions inside unquoted heredocs still honor depth limits, while
 /// literal pipes/booleans/braces inside the heredoc text do not cause false positives.

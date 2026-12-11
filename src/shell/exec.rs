@@ -5017,7 +5017,8 @@ async fn run_command_with_root_env_and_files_cancel_opts(
     }
 
     validate_shell_complexity(cmd).map_err(anyhow::Error::msg)?;
-    let normalized_cmd = preprocess_command(cmd);
+    let here_str_cmd = super::preprocess::lower_here_strings(cmd);
+    let normalized_cmd = preprocess_command(&here_str_cmd);
     let rewrite_table = RewriteTable::default();
     let multi_cmd =
         preprocess_multiple_redirects(&normalized_cmd, &rewrite_table).map_err(anyhow::Error::msg)?;

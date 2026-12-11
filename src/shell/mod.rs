@@ -3419,6 +3419,114 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[test]
+    fn here_string_lowering_rewrites_and_rejects() {
+        use super::preprocess::lower_here_strings;
+        assert_eq!(
+            lower_here_strings("cat <<< hello"),
+            "( printf '%s\\n' hello | cat )"
+        );
+        assert_eq!(
+            lower_here_strings("cat <<< 'literal $HOME'"),
+            "( printf '%s\\n' 'literal $HOME' | cat )"
+        );
+        assert_eq!(
+            lower_here_strings("cat <<< \"file-bytes\" > out.txt"),
+            "( printf '%s\\n' \"file-bytes\" | cat  > out.txt )"
+        );
+        assert_eq!(
+            lower_here_strings("cat > out.txt <<< \"file-bytes\""),
+            "( printf '%s\\n' \"file-bytes\" | cat > out.txt )"
+        );
+        // Everything unlowerable stays byte-identical for the parser to reject.
+        for cmd in [
+            "cat <<< a <<< b",
+            "echo a | cat <<< b",
+            "cat <<<",
+            "cd <<< /tmp",
+            "cat < in.txt <<< hi",
+            "cat <<< hi < in.txt",
+            "cat 2<<< hi",
+            "echo plain",
+        ] {
+            assert_eq!(lower_here_strings(cmd), cmd, "must stay unchanged: {cmd}");
+        }
+    }
+
+    #[tokio::test]
+    async fn here_string_lowering_end_to_end() {
+        let base = std::env::temp_dir().join(format!("fastsh_hs_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+        fs::write(base.join("in.txt"), "from-file\n").unwrap();
+
+        let cases: &[(&str, &str)] = &[
+            ("cat <<< hello", "hello\n"),
+            ("cat <<< 'literal $HOME'", "literal $HOME\n"),
+            ("FOO=bar; cat <<< \"val=$FOO\"", "val=bar\n"),
+            ("cat <<< \"$(echo hi)\"", "hi\n"),
+            ("cat <<< -n", "-n\n"),
+            ("cat <<< --help", "--help\n"),
+            ("jq -r '.a' <<< '{\"a\":\"ok\"}'", "ok\n"),
+        ];
+        for (cmd, expected) in cases {
+            let r = run_command(cmd, Some(&cwd), None).await.unwrap();
+            assert_eq!(r.exit_code, 0, "{cmd} stderr: {}", r.stderr);
+            assert_eq!(r.stdout, *expected, "{cmd}");
+        }
+
+        // Output redirects stay with the command: exact bytes land in the file.
+        for cmd in [
+            "cat <<< \"file-bytes\" > out.txt",
+            "cat > out.txt <<< \"file-bytes\"",
+        ] {
+            let _ = fs::remove_file(base.join("out.txt"));
+            let r = run_command(cmd, Some(&cwd), None).await.unwrap();
+            assert_eq!(r.exit_code, 0, "{cmd} stderr: {}", r.stderr);
+            assert_eq!(r.stdout, "", "{cmd} stdout must be empty");
+            assert_eq!(fs::read(base.join("out.txt")).unwrap(), b"file-bytes\n");
+        }
+
+        let r = run_command("cat <<< \"alpha beta\" | wc -w", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
+        assert_eq!(r.stdout.trim(), "2");
+
+        let r = run_command("grep ok <<< \"ok\" && echo yes", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
+        assert_eq!(r.stdout, "ok\nyes\n");
+
+        let r = run_command("grep nope <<< \"ok\" || echo fallback", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
+        assert_eq!(r.stdout, "fallback\n");
+
+        // Unlowerable forms deterministically fail in the parser.
+        for cmd in [
+            "cat < in.txt <<< hi",
+            "cat <<< hi < in.txt",
+            "cat <<< a <<< b",
+            "echo a | cat <<< b",
+            "cat <<<",
+            "cd <<< /tmp",
+        ] {
+            let err = run_command(cmd, Some(&cwd), None)
+                .await
+                .expect_err(&format!("{cmd} must fail to parse"));
+            assert!(
+                err.to_string().contains("Expected redirect path."),
+                "{cmd} error: {err}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
     #[tokio::test]
     async fn param_expansion_and_quoted_whitespace_match_bash_semantics() {
         let base = std::env::temp_dir().join(format!("fastsh_param_ws_test_{}", std::process::id()));
