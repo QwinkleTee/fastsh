@@ -1181,6 +1181,7 @@ fn check_unsupported_flag_for_fallback(name: &str, args: &[String]) -> Option<St
     };
     match PosixArgParser::parse(name, specs, args, opts) {
         Err(msg) if msg.contains("unsupported flag") => Some(msg),
+        Ok(_) if name == "jq" => crate::builtins_code::jq_unsupported_filter_reason(args),
         _ => None,
     }
 }

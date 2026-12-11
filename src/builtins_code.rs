@@ -14,7 +14,7 @@ use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Number;
 
-use crate::args::{FlagSpec, ParseOptions, PosixArgParser};
+use crate::args::{FlagSpec, ParseOptions, ParsedValue, PosixArgParser};
 use crate::shell::search::{WalkConfig, WorkspaceWalk};
 use crate::shell::{arg_strings, canonicalize_clean, format_path_display, ExecCtx, PathAccess};
 use crate::workspace_cache;
@@ -351,8 +351,48 @@ pub(crate) const JQ_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("exit_status", Some('e'), Some("exit-status")),
     FlagSpec::flag("monochrome", Some('M'), Some("monochrome-output")),
     FlagSpec::flag("sort_keys", Some('S'), Some("sort-keys")),
+    FlagSpec::pair("arg", None, Some("arg")),
+    FlagSpec::pair("argjson", None, Some("argjson")),
     FlagSpec::flag("help", Some('h'), Some("help")),
 ];
+
+fn is_valid_jq_var_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
+/// Pre-execution probe for the safe external fallback: a filter the built-in subset
+/// cannot compile (`. as $x`, `reduce`, `def`, `$ENV`, ...) is handed to a real `jq`
+/// on `PATH` instead of failing. Runs before any input is read, so piped stdin stays
+/// unconsumed. Depth-limit rejections stay fail-closed and never fall back.
+pub(crate) fn jq_unsupported_filter_reason(args: &[String]) -> Option<String> {
+    let parsed = PosixArgParser::parse("jq", JQ_SPECS, args, ParseOptions::default()).ok()?;
+    if parsed.has("help") {
+        return None;
+    }
+    let mut vars: HashMap<String, Value> = HashMap::new();
+    vars.insert("ARGS".to_string(), Value::Null);
+    for (_, val) in parsed.occurrences() {
+        if let ParsedValue::Pair(name, _) = val {
+            if is_valid_jq_var_name(name) {
+                vars.entry(name.clone()).or_insert(Value::Null);
+            }
+        }
+    }
+    let filter = parsed.positionals().first().map_or(".", String::as_str);
+    let err = match parse_jq_expr(filter) {
+        Ok(ast) => validate_jq_vars(&ast, &vars).err()?,
+        Err(e) => e,
+    };
+    if err.contains("maximum depth") {
+        return None;
+    }
+    Some(format!("unsupported jq filter ({})", err.trim_start_matches("jq: ")))
+}
 
 pub(crate) fn run_jq_sync(
     args: &[String],
@@ -387,6 +427,39 @@ pub(crate) fn run_jq_sync(
     let exit_status = parsed.has("exit_status");
     let sort_keys = parsed.has("sort_keys");
     let _monochrome = parsed.has("monochrome");
+
+    // jq 1.7 semantics: the first binding of a name wins (later duplicates are still
+    // JSON-validated but ignored); names that are not valid identifiers are only
+    // reachable via `$ARGS.named[...]`; `$ARGS` itself is always the built-in object.
+    let mut vars: HashMap<String, Value> = HashMap::new();
+    let mut named = JqMap::new();
+    for (id, val) in parsed.occurrences() {
+        let (name, v) = match (id, val) {
+            ("arg", ParsedValue::Pair(name, raw)) => (name, Value::String(raw.clone())),
+            ("argjson", ParsedValue::Pair(name, raw)) => match serde_json::from_str::<Value>(raw) {
+                Ok(v) => (name, v),
+                Err(e) => {
+                    let _ = stderr.write_line(&format!(
+                        "jq: invalid JSON text passed to --argjson for '{name}': {e}"
+                    ));
+                    return 2;
+                }
+            },
+            _ => continue,
+        };
+        if named.get(name).is_some() {
+            continue;
+        }
+        if is_valid_jq_var_name(name) && name != "ARGS" {
+            vars.insert(name.clone(), v.clone());
+        }
+        named.insert(name.clone(), v);
+    }
+    let mut args_obj = JqMap::new();
+    args_obj.insert("positional".to_string(), Value::Array(Vec::new()));
+    args_obj.insert("named".to_string(), Value::Object(Box::new(named)));
+    vars.insert("ARGS".to_string(), Value::Object(Box::new(args_obj)));
+
     let pos = parsed.into_positionals();
     let expr_str = pos.first().cloned().unwrap_or_else(|| ".".to_string());
     let files = if pos.len() > 1 { pos[1..].to_vec() } else { Vec::new() };
@@ -397,6 +470,10 @@ pub(crate) fn run_jq_sync(
             return 3;
         }
     };
+    if let Err(e) = validate_jq_vars(&ast, &vars) {
+        let _ = stderr.write_line(&e);
+        return 3;
+    }
 
     let roots = if null_input {
         vec![Value::Null]
@@ -479,7 +556,7 @@ pub(crate) fn run_jq_sync(
         if ctx.stats.abort_flag.load(Ordering::Relaxed) {
             return 124;
         }
-        match eval_jq(&ast, &root, &ctx.stats.abort_flag) {
+        match eval_jq_with_vars(&ast, &root, &vars, &ctx.stats.abort_flag) {
             Ok(mut vals) => results.append(&mut vals),
             Err(e) => {
                 if ctx.stats.abort_flag.load(Ordering::Relaxed) {
@@ -531,6 +608,7 @@ enum JqExpr {
     Identity,
     Empty,
     Literal(Value),
+    Var(String),
     Pipe(Box<JqExpr>, Box<JqExpr>),
     Comma(Box<JqExpr>, Box<JqExpr>),
     Field(String, bool),
@@ -558,6 +636,7 @@ impl Drop for JqExpr {
                 JqExpr::Identity
                 | JqExpr::Empty
                 | JqExpr::Literal(_)
+                | JqExpr::Var(_)
                 | JqExpr::Field(_, _)
                 | JqExpr::Iter(_) => {}
                 JqExpr::Pipe(a, b) | JqExpr::Comma(a, b) | JqExpr::BinOp(_, a, b) => {
@@ -607,6 +686,7 @@ impl Drop for JqExpr {
 enum JqTokKind {
     Dot,
     Ident(String),
+    Var(String),
     Int(i64),
     UInt(u64),
     Float(f64),
@@ -751,6 +831,23 @@ fn tokenize_jq(src: &str) -> Result<Vec<JqTok>, String> {
                 ws_before: cur_ws,
             });
             continue;
+        }
+
+        if ch == '$' {
+            i += 1;
+            let start = i;
+            if i < bytes.len() && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
+                i += 1;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                toks.push(JqTok {
+                    kind: JqTokKind::Var(src[start..i].to_string()),
+                    ws_before: cur_ws,
+                });
+                continue;
+            }
+            return Err("jq: expected variable name after '$'".into());
         }
 
         if ch.is_ascii_alphabetic() || ch == '_' {
@@ -990,6 +1087,17 @@ impl JqParser {
                             (JqKey::Static(name.clone()), JqExpr::Field(name, false))
                         }
                     }
+                    JqTokKind::Var(name) => {
+                        if self.eat(&JqTokKind::Colon) {
+                            // `{$k: v}`: the key is the value of `$k` (must be a string at runtime)
+                            let (v_expr, v_h) = self.parse_expr(0, false, depth + 1)?;
+                            max_child_h = max_child_h.max(v_h);
+                            (JqKey::Dynamic(JqExpr::Var(name)), v_expr)
+                        } else {
+                            max_child_h = max_child_h.max(1);
+                            (JqKey::Static(name.clone()), JqExpr::Var(name))
+                        }
+                    }
                     _ => return Err("jq: expected object key".into()),
                 };
                 entries.push(entry);
@@ -1154,6 +1262,11 @@ impl JqParser {
                 Ok((JqExpr::Literal(Value::Number(num)), 1))
             }
             JqTokKind::Str(s) => Ok((JqExpr::Literal(Value::String(s)), 1)),
+            JqTokKind::Var(name) => {
+                // `$x?`: a variable lookup cannot raise, so `?` is a no-op
+                self.eat(&JqTokKind::Question);
+                Ok((JqExpr::Var(name), 1))
+            }
             JqTokKind::Ident(name) if name == "if" => self.parse_if_expr(depth),
             JqTokKind::Ident(name) => self.parse_ident_expr(name, depth),
             _ => Err("jq: syntax error in filter".into()),
@@ -1545,14 +1658,75 @@ fn jq_eval_binop(op: &str, lv: &Value, rv: &Value) -> Result<Value, String> {
     }
 }
 
+fn validate_jq_vars(expr: &JqExpr, vars: &HashMap<String, Value>) -> Result<(), String> {
+    let mut stack = vec![expr];
+    while let Some(node) = stack.pop() {
+        match node {
+            JqExpr::Var(name) => {
+                if !vars.contains_key(name) {
+                    return Err(format!("jq: ${name} is not defined"));
+                }
+            }
+            JqExpr::Identity
+            | JqExpr::Empty
+            | JqExpr::Literal(_)
+            | JqExpr::Field(_, _)
+            | JqExpr::Iter(_) => {}
+            JqExpr::Pipe(a, b) | JqExpr::Comma(a, b) | JqExpr::BinOp(_, a, b) => {
+                stack.push(b);
+                stack.push(a);
+            }
+            JqExpr::Index(a, _) | JqExpr::Neg(a) => stack.push(a),
+            JqExpr::Slice(a, b, _) => {
+                if let Some(x) = b {
+                    stack.push(x);
+                }
+                if let Some(x) = a {
+                    stack.push(x);
+                }
+            }
+            JqExpr::Builtin(_, opt) | JqExpr::ArrayCtor(opt) => {
+                if let Some(x) = opt {
+                    stack.push(x);
+                }
+            }
+            JqExpr::ObjCtor(entries) => {
+                for (k, v) in entries.iter().rev() {
+                    stack.push(v);
+                    if let JqKey::Dynamic(ke) = k {
+                        stack.push(ke);
+                    }
+                }
+            }
+            JqExpr::IfElse(c, t, e) => {
+                stack.push(e);
+                stack.push(t);
+                stack.push(c);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 fn eval_jq(expr: &JqExpr, input: &Value, abort: &AtomicBool) -> Result<Vec<Value>, String> {
-    eval_jq_depth(expr, input, 0, abort)
+    eval_jq_with_vars(expr, input, &HashMap::new(), abort)
+}
+
+fn eval_jq_with_vars(
+    expr: &JqExpr,
+    input: &Value,
+    vars: &HashMap<String, Value>,
+    abort: &AtomicBool,
+) -> Result<Vec<Value>, String> {
+    eval_jq_depth(expr, input, 0, vars, abort)
 }
 
 fn eval_jq_depth(
     expr: &JqExpr,
     input: &Value,
     depth: usize,
+    vars: &HashMap<String, Value>,
     abort: &AtomicBool,
 ) -> Result<Vec<Value>, String> {
     if abort.load(Ordering::Relaxed) {
@@ -1565,8 +1739,13 @@ fn eval_jq_depth(
         JqExpr::Identity => Ok(vec![input.clone()]),
         JqExpr::Empty => Ok(Vec::new()),
         JqExpr::Literal(v) => Ok(vec![v.clone()]),
+        JqExpr::Var(name) => vars
+            .get(name)
+            .cloned()
+            .map(|v| vec![v])
+            .ok_or_else(|| format!("jq: ${name} is not defined")),
         JqExpr::Neg(sub) => {
-            let vals = eval_jq_depth(sub, input, depth + 1, abort)?;
+            let vals = eval_jq_depth(sub, input, depth + 1, vars, abort)?;
             let mut out = Vec::with_capacity(vals.len());
             for v in vals {
                 match v {
@@ -1589,19 +1768,19 @@ fn eval_jq_depth(
             Ok(out)
         }
         JqExpr::Pipe(l, r) => {
-            let mid = eval_jq_depth(l, input, depth + 1, abort)?;
+            let mid = eval_jq_depth(l, input, depth + 1, vars, abort)?;
             let mut out = Vec::new();
             for m in mid {
                 if abort.load(Ordering::Relaxed) {
                     return Err("jq: aborted".into());
                 }
-                out.append(&mut eval_jq_depth(r, &m, depth + 1, abort)?);
+                out.append(&mut eval_jq_depth(r, &m, depth + 1, vars, abort)?);
             }
             Ok(out)
         }
         JqExpr::Comma(l, r) => {
-            let mut out = eval_jq_depth(l, input, depth + 1, abort)?;
-            out.append(&mut eval_jq_depth(r, input, depth + 1, abort)?);
+            let mut out = eval_jq_depth(l, input, depth + 1, vars, abort)?;
+            out.append(&mut eval_jq_depth(r, input, depth + 1, vars, abort)?);
             Ok(out)
         }
         JqExpr::Field(name, opt) => match input {
@@ -1614,7 +1793,7 @@ fn eval_jq_depth(
             )),
         },
         JqExpr::Index(idx_expr, opt) => {
-            let idxs = eval_jq_depth(idx_expr, input, depth + 1, abort)?;
+            let idxs = eval_jq_depth(idx_expr, input, depth + 1, vars, abort)?;
             let mut out = Vec::with_capacity(idxs.len());
             for k in idxs {
                 match (input, &k) {
@@ -1652,7 +1831,7 @@ fn eval_jq_depth(
         JqExpr::Slice(s_expr, e_expr, opt) => {
             let s = match s_expr {
                 Some(se) => {
-                    let vals = eval_jq_depth(se, input, depth + 1, abort)?;
+                    let vals = eval_jq_depth(se, input, depth + 1, vars, abort)?;
                     let Some(v) = vals.into_iter().next() else {
                         return Ok(Vec::new());
                     };
@@ -1671,7 +1850,7 @@ fn eval_jq_depth(
             };
             let e = match e_expr {
                 Some(ee) => {
-                    let vals = eval_jq_depth(ee, input, depth + 1, abort)?;
+                    let vals = eval_jq_depth(ee, input, depth + 1, vars, abort)?;
                     let Some(v) = vals.into_iter().next() else {
                         return Ok(Vec::new());
                     };
@@ -1734,7 +1913,7 @@ fn eval_jq_depth(
             let Some(sub) = inner else {
                 return Ok(vec![Value::Array(Vec::new())]);
             };
-            Ok(vec![Value::Array(eval_jq_depth(sub, input, depth + 1, abort)?)])
+            Ok(vec![Value::Array(eval_jq_depth(sub, input, depth + 1, vars, abort)?)])
         }
         JqExpr::ObjCtor(fields) => {
             let mut objs: Vec<JqMap> = vec![JqMap::new()];
@@ -1742,7 +1921,7 @@ fn eval_jq_depth(
                 let key_strs: Vec<String> = match k {
                     JqKey::Static(s) => vec![s.clone()],
                     JqKey::Dynamic(ke) => {
-                        let kvals = eval_jq_depth(ke, input, depth + 1, abort)?;
+                        let kvals = eval_jq_depth(ke, input, depth + 1, vars, abort)?;
                         let mut ks = Vec::with_capacity(kvals.len());
                         for kv in kvals {
                             match kv {
@@ -1758,7 +1937,7 @@ fn eval_jq_depth(
                         ks
                     }
                 };
-                let vals = eval_jq_depth(v_expr, input, depth + 1, abort)?;
+                let vals = eval_jq_depth(v_expr, input, depth + 1, vars, abort)?;
                 let mut next_objs = Vec::with_capacity(objs.len() * key_strs.len() * vals.len());
                 for base in &objs {
                     for ks in &key_strs {
@@ -1775,21 +1954,21 @@ fn eval_jq_depth(
         }
         JqExpr::BinOp(op, l, r) => {
             if op == "//" {
-                let l_vals = eval_jq_depth(l, input, depth + 1, abort)?;
+                let l_vals = eval_jq_depth(l, input, depth + 1, vars, abort)?;
                 let truthy: Vec<Value> = l_vals.into_iter().filter(jq_truthy).collect();
                 if !truthy.is_empty() {
                     return Ok(truthy);
                 }
-                return eval_jq_depth(r, input, depth + 1, abort);
+                return eval_jq_depth(r, input, depth + 1, vars, abort);
             }
             if op == "and" {
-                let l_vals = eval_jq_depth(l, input, depth + 1, abort)?;
+                let l_vals = eval_jq_depth(l, input, depth + 1, vars, abort)?;
                 let mut out = Vec::new();
                 for lv in l_vals {
                     if !jq_truthy(&lv) {
                         out.push(Value::Bool(false));
                     } else {
-                        for rv in eval_jq_depth(r, input, depth + 1, abort)? {
+                        for rv in eval_jq_depth(r, input, depth + 1, vars, abort)? {
                             out.push(Value::Bool(jq_truthy(&rv)));
                         }
                     }
@@ -1797,21 +1976,21 @@ fn eval_jq_depth(
                 return Ok(out);
             }
             if op == "or" {
-                let l_vals = eval_jq_depth(l, input, depth + 1, abort)?;
+                let l_vals = eval_jq_depth(l, input, depth + 1, vars, abort)?;
                 let mut out = Vec::new();
                 for lv in l_vals {
                     if jq_truthy(&lv) {
                         out.push(Value::Bool(true));
                     } else {
-                        for rv in eval_jq_depth(r, input, depth + 1, abort)? {
+                        for rv in eval_jq_depth(r, input, depth + 1, vars, abort)? {
                             out.push(Value::Bool(jq_truthy(&rv)));
                         }
                     }
                 }
                 return Ok(out);
             }
-            let l_vals = eval_jq_depth(l, input, depth + 1, abort)?;
-            let r_vals = eval_jq_depth(r, input, depth + 1, abort)?;
+            let l_vals = eval_jq_depth(l, input, depth + 1, vars, abort)?;
+            let r_vals = eval_jq_depth(r, input, depth + 1, vars, abort)?;
             let mut out = Vec::with_capacity(l_vals.len() * r_vals.len());
             for lv in &l_vals {
                 for rv in &r_vals {
@@ -1907,7 +2086,7 @@ fn eval_jq_depth(
                     return Err(format!("jq: cannot flatten {}", jq_type_name(input)));
                 };
                 let depths: Vec<Option<usize>> = if let Some(sub) = arg {
-                    let dvals = eval_jq_depth(sub, input, depth + 1, abort)?;
+                    let dvals = eval_jq_depth(sub, input, depth + 1, vars, abort)?;
                     let mut parsed_depths = Vec::with_capacity(dvals.len());
                     for dv in dvals {
                         let Value::Number(n) = dv else {
@@ -2016,7 +2195,7 @@ fn eval_jq_depth(
                 let Some(cond) = arg else {
                     return Ok(vec![input.clone()]);
                 };
-                let conds = eval_jq_depth(cond, input, depth + 1, abort)?;
+                let conds = eval_jq_depth(cond, input, depth + 1, vars, abort)?;
                 let mut out = Vec::new();
                 for v in conds {
                     if jq_truthy(&v) {
@@ -2037,7 +2216,7 @@ fn eval_jq_depth(
                     if abort.load(Ordering::Relaxed) {
                         return Err("jq: aborted".into());
                     }
-                    out.append(&mut eval_jq_depth(sub, item, depth + 1, abort)?);
+                    out.append(&mut eval_jq_depth(sub, item, depth + 1, vars, abort)?);
                 }
                 Ok(vec![Value::Array(out)])
             }
@@ -2053,7 +2232,7 @@ fn eval_jq_depth(
                     if abort.load(Ordering::Relaxed) {
                         return Err("jq: aborted".into());
                     }
-                    let k = eval_jq_depth(sub, item, depth + 1, abort)?
+                    let k = eval_jq_depth(sub, item, depth + 1, vars, abort)?
                         .into_iter()
                         .next()
                         .unwrap_or(Value::Null);
@@ -2074,7 +2253,7 @@ fn eval_jq_depth(
                     if abort.load(Ordering::Relaxed) {
                         return Err("jq: aborted".into());
                     }
-                    let k = eval_jq_depth(sub, item, depth + 1, abort)?
+                    let k = eval_jq_depth(sub, item, depth + 1, vars, abort)?
                         .into_iter()
                         .next()
                         .unwrap_or(Value::Null);
@@ -2108,7 +2287,7 @@ fn eval_jq_depth(
                 let Some(sub) = arg else {
                     return Ok(vec![Value::Bool(false)]);
                 };
-                let ks = eval_jq_depth(sub, input, depth + 1, abort)?;
+                let ks = eval_jq_depth(sub, input, depth + 1, vars, abort)?;
                 let mut out = Vec::with_capacity(ks.len());
                 for k in ks {
                     let res = match (input, &k) {
@@ -2127,7 +2306,7 @@ fn eval_jq_depth(
                 let Some(sub) = arg else {
                     return Ok(vec![Value::Bool(false)]);
                 };
-                let needles = eval_jq_depth(sub, input, depth + 1, abort)?;
+                let needles = eval_jq_depth(sub, input, depth + 1, vars, abort)?;
                 let mut out = Vec::with_capacity(needles.len());
                 for needle in needles {
                     if name == "contains" {
@@ -2157,7 +2336,7 @@ fn eval_jq_depth(
             "first" | "last" => {
                 let is_first = name == "first";
                 if let Some(sub) = arg {
-                    let mut iter = eval_jq_depth(sub, input, depth + 1, abort)?.into_iter();
+                    let mut iter = eval_jq_depth(sub, input, depth + 1, vars, abort)?.into_iter();
                     let picked = if is_first { iter.next() } else { iter.last() };
                     Ok(picked.into_iter().collect())
                 } else if let Value::Array(arr) = input {
@@ -2171,7 +2350,7 @@ fn eval_jq_depth(
                 let Some(sub) = arg else {
                     return Err(format!("jq: {name} requires separator argument"));
                 };
-                let seps: Vec<String> = eval_jq_depth(sub, input, depth + 1, abort)?
+                let seps: Vec<String> = eval_jq_depth(sub, input, depth + 1, vars, abort)?
                     .into_iter()
                     .map(|v| match v {
                         Value::String(s) => Ok(s),
@@ -2224,7 +2403,7 @@ fn eval_jq_depth(
                 let mut result = !is_any;
                 if let Some(sub) = arg {
                     for item in arr {
-                        let vals = eval_jq_depth(sub, item, depth + 1, abort)?;
+                        let vals = eval_jq_depth(sub, item, depth + 1, vars, abort)?;
                         let truthy = vals.iter().any(jq_truthy);
                         if is_any && truthy {
                             result = true;
@@ -2247,11 +2426,11 @@ fn eval_jq_depth(
             _ => Err(format!("jq: unsupported function '{name}'")),
         },
         JqExpr::IfElse(cond, then_br, else_br) => {
-            let cond_vals = eval_jq_depth(cond, input, depth + 1, abort)?;
+            let cond_vals = eval_jq_depth(cond, input, depth + 1, vars, abort)?;
             let mut out = Vec::new();
             for cv in cond_vals {
                 let branch = if jq_truthy(&cv) { then_br } else { else_br };
-                out.extend(eval_jq_depth(branch, input, depth + 1, abort)?);
+                out.extend(eval_jq_depth(branch, input, depth + 1, vars, abort)?);
             }
             Ok(out)
         }
@@ -3758,6 +3937,224 @@ mod tests {
             "stderr={}",
             r_unsup.stderr
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn jq_arg_and_argjson_variable_bindings_issue104() {
+        let dir = std::env::temp_dir().join(format!("fastsh_jq_args104_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cwd_s = dir.to_string_lossy().to_string();
+
+        // 1. Exact Issue #104 repros (single-quoted, double-quoted escaped \$x, Codex CLI JSONL range)
+        let r1 = crate::shell::run_command(
+            r#"echo '{"a":1}' | jq --argjson x 1 '.a == $x'"#,
+            Some(&cwd_s),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r1.exit_code, 0, "stderr={}", r1.stderr);
+        assert!(r1.used_builtin);
+        assert_eq!(r1.stdout.trim(), "true");
+
+        let r2 = crate::shell::run_command(
+            r#"echo '{"a":"hi"}' | jq --arg x hi '.a == $x'"#,
+            Some(&cwd_s),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r2.exit_code, 0, "stderr={}", r2.stderr);
+        assert!(r2.used_builtin);
+        assert_eq!(r2.stdout.trim(), "true");
+
+        let r3 = crate::shell::run_command(
+            r#"echo "{\"a\":1}" | jq --argjson x 1 ".a == \$x""#,
+            Some(&cwd_s),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r3.exit_code, 0, "stderr={}", r3.stderr);
+        assert!(r3.used_builtin);
+        assert_eq!(r3.stdout.trim(), "true");
+
+        fs::write(
+            dir.join("data.jsonl"),
+            "{\"ts\":1796756000}\n{\"ts\":1796756273}\n{\"ts\":1796757000}\n{\"ts\":1796757481}\n{\"ts\":1796758000}\n",
+        )
+        .unwrap();
+        let r4 = crate::shell::run_command(
+            r#"jq -s --argjson start 1796756273 --argjson end 1796757481 '([.[] | select(.ts >= $start and .ts <= $end)]) | length' data.jsonl"#,
+            Some(&cwd_s),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r4.exit_code, 0, "stderr={}", r4.stderr);
+        assert!(r4.used_builtin);
+        assert_eq!(r4.stdout.trim(), "3");
+
+        // 2. Types, dash-prefixed values, dynamic keys, shorthand `{$a, $b}`, `$ARGS.named`, overrides, trailing flags
+        let cases = [
+            (r#"jq --argjson n -5 -n '$n + 10'"#, "5"),
+            (r#"jq --arg flag -v -nc '$flag'"#, "\"-v\""),
+            (
+                r#"jq --argjson obj '{"k":[10,20]}' -n '$obj.k[1]'"#,
+                "20",
+            ),
+            (
+                r#"jq --argjson b true --argjson nl null --argjson f 1.5 -nc '[$b, $nl, $f]'"#,
+                "[true,null,1.5]",
+            ),
+            (
+                r#"jq --arg k foo --argjson v 9 -nc '{($k): $v}'"#,
+                "{\"foo\":9}",
+            ),
+            (
+                r#"jq --arg a hi --argjson b 2 -nc '{$a, $b}'"#,
+                "{\"a\":\"hi\",\"b\":2}",
+            ),
+            (
+                r#"jq --arg a hi --argjson b 2 -nc '$ARGS.named'"#,
+                "{\"a\":\"hi\",\"b\":2}",
+            ),
+            // jq 1.7: the first binding of a duplicated name wins
+            (
+                r#"jq --arg x first --argjson x 99 -nc '$x, $ARGS.named'"#,
+                "\"first\"\n{\"x\":\"first\"}",
+            ),
+            (
+                r#"jq --argjson x 99 --arg x last -nc '$x'"#,
+                "99",
+            ),
+            // `$ARGS` stays built-in; a user `ARGS` binding only lands in `named`
+            (
+                r#"jq --arg ARGS foo -nc '$ARGS'"#,
+                "{\"positional\":[],\"named\":{\"ARGS\":\"foo\"}}",
+            ),
+            // Non-identifier names are accepted and reachable via `$ARGS.named`
+            (
+                r#"jq --arg 1bad foo --arg my-key v -nc '$ARGS.named'"#,
+                "{\"1bad\":\"foo\",\"my-key\":\"v\"}",
+            ),
+            // `{$k: v}` uses the value of `$k` as the key; `$x?` is a plain lookup
+            (r#"jq --arg a k -nc '{$a: 2}'"#, "{\"k\":2}"),
+            (r#"jq --argjson x '[1]' -nc '$x?, $x[0]?, -$x[0]'"#, "[1]\n1\n-1"),
+            (r#"jq --arg if 1 -nc '$if'"#, "\"1\""),
+            (r#"jq -nc '$x' --arg x after"#, "\"after\""),
+        ];
+        for (cmd, expected) in cases {
+            let res = crate::shell::run_command(cmd, Some(&cwd_s), None)
+                .await
+                .unwrap();
+            assert_eq!(res.exit_code, 0, "cmd={cmd} stderr={}", res.stderr);
+            assert!(res.used_builtin, "cmd={cmd} fell back to external");
+            assert_eq!(res.stdout.trim(), expected, "cmd={cmd}");
+        }
+
+        // 3. Invalid JSON, missing values, undefined vars, bare `$`, non-string `{$k: v}` key.
+        // `PATH=""` pins the built-in so a host `jq` on PATH cannot take the fallback.
+        let err_cases = [
+            (r#"jq -n --argjson x '{bad' '$x'"#, 2, "invalid JSON"),
+            (r#"jq -n --argjson x '1 2' '$x'"#, 2, "invalid JSON"),
+            (r#"jq -n --argjson x '' '$x'"#, 2, "invalid JSON"),
+            ("jq --arg x", 2, "requires 2 arguments"),
+            ("jq --argjson", 2, "requires 2 arguments"),
+            (r#"jq -n --arg 1bad foo '$1bad'"#, 3, "expected variable name"),
+            (r#"jq -n --arg ARGS foo '$ARGS == "foo"' -e"#, 1, ""),
+            (r#"jq -n '$nope'"#, 3, "$nope is not defined"),
+            (r#"printf '' | PATH="" jq '$nope'"#, 3, "$nope is not defined"),
+            ("jq -n '$'", 3, "expected variable name"),
+            (r#"jq -n --argjson a 1 '{$a: 2}'"#, 5, "cannot use number as object key"),
+        ];
+        for (cmd, code, needle) in err_cases {
+            let cmd = if cmd.starts_with("printf") {
+                cmd.to_string()
+            } else {
+                format!("PATH=\"\" {cmd}")
+            };
+            let res = crate::shell::run_command(&cmd, Some(&cwd_s), None)
+                .await
+                .unwrap();
+            assert_eq!(res.exit_code, code, "cmd={cmd} stderr={}", res.stderr);
+            assert!(
+                res.stderr.contains(needle),
+                "cmd={cmd} expected {needle:?} in stderr={:?}",
+                res.stderr
+            );
+        }
+
+        // 4. Help output lists `--arg` and `--argjson`
+        let r_help = crate::shell::run_command("jq --help", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(r_help.exit_code, 0);
+        assert!(r_help.stdout.contains("--arg <name> <val>"), "out={}", r_help.stdout);
+        assert!(r_help.stdout.contains("--argjson <name> <val>"), "out={}", r_help.stdout);
+
+        // 5. Filters beyond the built-in subset fall back to a host `jq` (with stdin intact);
+        //    compilable filters stay built-in and depth-limit rejections stay fail-closed.
+        let bin_dir = dir.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::write(
+            bin_dir.join("jq.cmd"),
+            "@echo off\r\nset /p LINE=\r\necho external_jq %* stdin=%LINE%\r\n",
+        )
+        .unwrap();
+        let path_prefix = format!(
+            "{};{}",
+            bin_dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let r_fb = crate::shell::run_command(
+            &format!(r#"echo piped_in | PATH="{path_prefix}" jq --arg x hi '. as $v | $x'"#),
+            Some(&cwd_s),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_fb.exit_code, 0, "stderr={}", r_fb.stderr);
+        assert!(r_fb.used_external, "stderr={}", r_fb.stderr);
+        assert!(r_fb.stdout.contains("external_jq"), "out={}", r_fb.stdout);
+        assert!(r_fb.stdout.contains("stdin=piped_in"), "out={}", r_fb.stdout);
+        assert!(r_fb.stderr.contains("unsupported jq filter"), "stderr={}", r_fb.stderr);
+
+        let r_env = crate::shell::run_command(
+            &format!(r#"PATH="{path_prefix}" jq -n '$ENV.PATH'"#),
+            Some(&cwd_s),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(r_env.used_external, "stderr={}", r_env.stderr);
+        assert!(r_env.stdout.contains("external_jq"), "out={}", r_env.stdout);
+
+        let r_native = crate::shell::run_command(
+            &format!(r#"PATH="{path_prefix}" jq --arg x hi -n '$x'"#),
+            Some(&cwd_s),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_native.exit_code, 0, "stderr={}", r_native.stderr);
+        assert!(!r_native.used_external);
+        assert_eq!(r_native.stdout.trim(), "\"hi\"");
+
+        let deep = vec!["1"; 13_001].join("+");
+        let r_deep = crate::shell::run_command(
+            &format!(r#"PATH="{path_prefix}" jq -n '{deep}'"#),
+            Some(&cwd_s),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_deep.exit_code, 3, "stderr={}", r_deep.stderr);
+        assert!(!r_deep.used_external);
+        assert!(r_deep.stderr.contains("maximum depth"), "stderr={}", r_deep.stderr);
 
         let _ = fs::remove_dir_all(&dir);
     }
