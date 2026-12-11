@@ -342,7 +342,14 @@ fn resolve_client_info(info: &rmcp::model::Implementation) -> String {
     if let Some(c) = explicit_client_from_info(info) {
         return metrics::resolve_mcp_client(&c);
     }
-    let by_env = metrics::resolve_mcp_client("");
+    // Issue #97: `agy.exe acp` matches no known name and carries only static
+    // AGY_CLI_* config env; after runtime-env attribution, fall back to the
+    // parent exe (one-time cached lookup, basename only).
+    let by_env = crate::agents::resolve_mcp_client_with_parent_fallback(
+        "",
+        std::env::vars(),
+        crate::agents::cached_parent_exe_basename().as_deref(),
+    );
     if by_env != "other" {
         return by_env;
     }
