@@ -1,0 +1,14 @@
+name: fastsh-terminal
+version: "1.0.0"
+description: "Runs Hermes terminal commands through fastsh's in-process shell when it can run them exactly as the native shell would, and through the native shell otherwise. Also adds parallel batch runs and fastsh's local ledger as tools."
+author: "Joe Williams (DrGekoz) <https://github.com/DrGekoz>"
+license: "MIT"
+homepage: "https://github.com/QwinkleTee/fastsh"
+tags:
+  - terminal
+  - fastsh
+  - windows
+  - performance
+provides_tools:
+  - fastsh_batch
+  - fastsh_stats

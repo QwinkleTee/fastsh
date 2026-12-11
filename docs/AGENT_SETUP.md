@@ -160,6 +160,16 @@ mcp_servers:
     args: ['mcp']
 ```
 
+**Hermes also has a native terminal backend** (`integrations/hermes/`), which is the stronger option because it replaces the shell Hermes' own `terminal` tool uses instead of adding a second tool the model has to choose. It needs no MCP entry:
+
+```powershell
+cmd /c mklink /J "%LOCALAPPDATA%\hermes\plugins\fastsh-terminal" "<repo>\integrations\hermes"
+hermes plugins enable fastsh-terminal
+hermes config set terminal.backend fastsh
+```
+
+Commands fastsh can run in-process stay in-process; reserved words, heredocs, stdin payloads, background jobs and `cd`/`export` fall through to the native shell, so behaviour does not change. See `integrations/hermes/README.md` for routing, configuration and the routing log.
+
 ZCode (`~/.zcode/cli/config.json`):
 
 ```json
