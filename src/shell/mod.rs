@@ -28,7 +28,8 @@ pub use fence::{
     resolve_root_dir,
 };
 pub(crate) use fs_ops::{
-    arg_strings, format_path_display, read_text_inputs, stdin_is_connected, utc_ymdhms_from_secs,
+    arg_strings, for_each_input_line, format_path_display, stdin_is_connected,
+    utc_ymdhms_from_secs, SegmentPump,
 };
 pub use preprocess::preprocess_command;
 pub(crate) use text_ops::RegexClassState;

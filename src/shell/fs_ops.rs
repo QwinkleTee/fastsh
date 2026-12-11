@@ -255,6 +255,219 @@ pub(crate) fn read_text_inputs(
     Ok(lines)
 }
 
+/// Per-target wrapper around the streaming line decoders. Preserves the UTF-8 BOM
+/// that `decode_bytes_smart` keeps in the first line, synthesizes it for BOM-only
+/// inputs, and counts invalid UTF-8 sequences so callers can record lossy
+/// replacements exactly like the collect-then-decode path did.
+pub(crate) struct SegmentPump<'a, F: FnMut(&[u8], bool)> {
+    on_line: &'a mut F,
+    preserve_bom: bool,
+    count_lossy: bool,
+    target_bom: bool,
+    target_first: bool,
+    target_emitted: usize,
+    invalid: usize,
+    seen_bytes: usize,
+    saw_nul_head: bool,
+}
+
+impl<'a, F: FnMut(&[u8], bool)> SegmentPump<'a, F> {
+    pub(crate) fn new(on_line: &'a mut F, preserve_bom: bool, count_lossy: bool) -> Self {
+        Self {
+            on_line,
+            preserve_bom,
+            count_lossy,
+            target_bom: false,
+            target_first: true,
+            target_emitted: 0,
+            invalid: 0,
+            seen_bytes: 0,
+            saw_nul_head: false,
+        }
+    }
+
+    pub(crate) fn begin_target(&mut self, bom: bool) {
+        self.target_bom = bom;
+        self.target_first = true;
+        self.target_emitted = 0;
+    }
+
+    pub(crate) fn segment(&mut self, seg: &[u8], terminated: bool) {
+        if self.count_lossy {
+            self.invalid += crate::encoding::count_invalid_utf8_sequences(seg);
+            if self.seen_bytes <= crate::encoding::FALLBACK_PROBE_BYTES
+                && memchr::memchr(0, seg).is_some()
+            {
+                self.saw_nul_head = true;
+            }
+            self.seen_bytes = self
+                .seen_bytes
+                .saturating_add(seg.len())
+                .saturating_add(terminated as usize);
+        }
+        self.target_emitted += 1;
+        if self.preserve_bom && self.target_bom && self.target_first {
+            self.target_first = false;
+            let mut owned = Vec::with_capacity(seg.len() + 3);
+            owned.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+            owned.extend_from_slice(seg);
+            (self.on_line)(&owned, terminated);
+        } else {
+            self.target_first = false;
+            (self.on_line)(seg, terminated);
+        }
+    }
+
+    pub(crate) fn finish_target(&mut self) {
+        if self.preserve_bom && self.target_bom && self.target_emitted == 0 {
+            (self.on_line)(&[0xEF, 0xBB, 0xBF], false);
+        }
+    }
+
+    pub(crate) fn finish_all(&mut self, ctx: &ExecCtx) {
+        if self.count_lossy && !self.saw_nul_head {
+            ctx.record_lossy_replacements(self.invalid);
+        }
+    }
+}
+
+struct BomPeekState {
+    first: std::cell::Cell<[u8; 3]>,
+    seen: std::cell::Cell<usize>,
+}
+
+struct PeekFirstBytes<R: Read> {
+    inner: R,
+    state: std::rc::Rc<BomPeekState>,
+}
+
+impl<R: Read> Read for PeekFirstBytes<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        let seen = self.state.seen.get();
+        if seen < 3 {
+            let take = (3 - seen).min(n);
+            if take > 0 {
+                let mut first = self.state.first.get();
+                first[seen..seen + take].copy_from_slice(&buf[..take]);
+                self.state.first.set(first);
+                self.state.seen.set(seen + take);
+            }
+        }
+        Ok(n)
+    }
+}
+
+fn peek_saw_utf8_bom(state: &BomPeekState) -> bool {
+    state.seen.get() == 3 && state.first.get() == [0xEF, 0xBB, 0xBF]
+}
+
+/// Streams decoded line segments (UTF-8 bytes without the `\n`, plus a terminated
+/// flag) from files or stdin without collecting lines. File targets are resolved
+/// and read from the workspace cache up front so resolve/read errors surface
+/// before any output, matching `read_text_inputs` error behavior.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn for_each_input_line<F>(
+    files: &[String],
+    cwd: &Path,
+    ctx: &ExecCtx,
+    stdin: &ShellPipeReader,
+    cmd_name: &str,
+    stderr: &mut ShellPipeWriter,
+    mode: crate::encoding::EncodingMode,
+    fallback_enc: Option<&'static encoding_rs::Encoding>,
+    preserve_bom: bool,
+    count_lossy: bool,
+    mut on_line: F,
+) -> Result<(), i32>
+where
+    F: FnMut(&[u8], bool),
+{
+    let targets = if files.is_empty() {
+        vec!["-".to_string()]
+    } else {
+        files.to_vec()
+    };
+    enum Target {
+        Stdin,
+        File(Arc<Vec<u8>>),
+    }
+    let mut planned: Vec<Target> = Vec::with_capacity(targets.len());
+    for f in &targets {
+        if f == "-" {
+            planned.push(Target::Stdin);
+            continue;
+        }
+        let full = match ctx.resolve_path(cwd, f, PathAccess::Read) {
+            Ok(p) => p,
+            Err(msg) => {
+                let _ = stderr.write_line(&msg);
+                return Err(1);
+            }
+        };
+        match workspace_cache::global().read_file_verified(&full) {
+            Ok(b) => planned.push(Target::File(b)),
+            Err(e) => {
+                let _ = stderr.write_line(&format!("{cmd_name}: {f}: {e}"));
+                return Err(2);
+            }
+        }
+    }
+
+    let mut pump = SegmentPump::new(&mut on_line, preserve_bom, count_lossy);
+    for target in planned {
+        match target {
+            Target::File(bytes) => {
+                let bom = preserve_bom && bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
+                pump.begin_target(bom);
+                crate::encoding::for_each_decoded_slice_line_terminated(
+                    &bytes,
+                    mode,
+                    fallback_enc,
+                    true,
+                    |seg, terminated| pump.segment(seg, terminated),
+                );
+                pump.finish_target();
+            }
+            Target::Stdin => {
+                let state = std::rc::Rc::new(BomPeekState {
+                    first: std::cell::Cell::new([0; 3]),
+                    seen: std::cell::Cell::new(0),
+                });
+                let reader = PeekFirstBytes {
+                    inner: PipeReadAdapter(stdin.clone()),
+                    state: state.clone(),
+                };
+                let mut begun = false;
+                let res = crate::encoding::for_each_decoded_line_terminated(
+                    reader,
+                    mode,
+                    fallback_enc,
+                    true,
+                    |seg, terminated| {
+                        if !begun {
+                            begun = true;
+                            pump.begin_target(preserve_bom && peek_saw_utf8_bom(&state));
+                        }
+                        pump.segment(seg, terminated);
+                    },
+                );
+                if !begun {
+                    pump.begin_target(preserve_bom && peek_saw_utf8_bom(&state));
+                }
+                pump.finish_target();
+                if let Err(e) = res {
+                    pump.finish_all(ctx);
+                    let _ = stderr.write_line(&format!("{cmd_name}: -: {e}"));
+                    return Err(2);
+                }
+            }
+        }
+    }
+    pump.finish_all(ctx);
+    Ok(())
+}
+
 // ============================================================================
 // Built-in: `ls`
 // ============================================================================

@@ -18,8 +18,8 @@ use crate::args::{FlagSpec, ParseOptions, PosixArgParser};
 use crate::output;
 use crate::runner_win;
 use crate::shell::{
-    arg_strings, dispatch_subcommand, format_path_display, lookup_env_ci, raw_implies_dir_target,
-    read_text_inputs, stdin_is_connected, utc_ymdhms_from_secs,
+    arg_strings, dispatch_subcommand, for_each_input_line, format_path_display, lookup_env_ci,
+    raw_implies_dir_target, stdin_is_connected, utc_ymdhms_from_secs,
     validate_safe_write_path_components, write_pipes_async, ExecCtx, ExecStats, PathAccess,
     RegexClassState,
 };
@@ -34,6 +34,62 @@ fn pipe_bytes(stdout: &mut ShellPipeWriter, stderr: &mut ShellPipeWriter, out: &
     if !err.is_empty() {
         let _ = stderr.write_all(err);
     }
+}
+
+/// Bounded stdout buffer for streaming line consumers. Flushes at 64 KiB so output
+/// never materializes the whole result the way the old collect-then-write path did.
+struct ChunkWriter<'a> {
+    out: &'a mut ShellPipeWriter,
+    buf: Vec<u8>,
+}
+
+impl<'a> ChunkWriter<'a> {
+    fn new(out: &'a mut ShellPipeWriter) -> Self {
+        Self {
+            out,
+            buf: Vec::with_capacity(64 * 1024),
+        }
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if bytes.len() > 64 * 1024 {
+            self.flush();
+            let _ = self.out.write_all(bytes);
+            return;
+        }
+        if self.buf.len() + bytes.len() > 64 * 1024 {
+            self.flush();
+        }
+        self.buf.extend_from_slice(bytes);
+    }
+
+    fn flush(&mut self) {
+        if !self.buf.is_empty() {
+            let _ = self.out.write_all(&self.buf);
+            self.buf.clear();
+        }
+    }
+}
+
+/// Streaming decode plan for text line consumers: the ctx fallback preference mapped
+/// through the streaming decoders, with UTF-8 BOM preservation and lossy counting
+/// only on the unset-preference path (explicit encodings decode to valid UTF-8).
+fn text_input_plan(
+    ctx: &ExecCtx,
+) -> (
+    crate::encoding::EncodingMode,
+    Option<&'static encoding_rs::Encoding>,
+    bool,
+    bool,
+) {
+    let pref = ctx.fallback_preference();
+    let (mode, fallback_enc) = crate::encoding::streaming_encoding_plan(pref);
+    let preserve_bom = matches!(pref, crate::encoding::FallbackPreference::Unset);
+    let count_lossy = matches!(pref, crate::encoding::FallbackPreference::Unset);
+    (mode, fallback_enc, preserve_bom, count_lossy)
 }
 
 // ============================================================================
@@ -130,49 +186,6 @@ impl RangeSpec {
     }
 }
 
-fn read_raw_inputs(
-    files: &[String],
-    cwd: &Path,
-    ctx: &ExecCtx,
-    stdin: &ShellPipeReader,
-    cmd_name: &str,
-    stderr: &mut ShellPipeWriter,
-) -> Result<Vec<Arc<Vec<u8>>>, i32> {
-    let targets = if files.is_empty() {
-        vec!["-".to_string()]
-    } else {
-        files.to_vec()
-    };
-    let mut out = Vec::with_capacity(targets.len());
-    for f in targets {
-        let data: Arc<Vec<u8>> = if f == "-" {
-            let mut buf = Vec::new();
-            if let Err(e) = stdin.clone().pipe_to(&mut buf) {
-                let _ = stderr.write_line(&format!("{cmd_name}: {f}: {e}"));
-                return Err(2);
-            }
-            Arc::new(buf)
-        } else {
-            let full = match ctx.resolve_path(cwd, &f, PathAccess::Read) {
-                Ok(p) => p,
-                Err(msg) => {
-                    let _ = stderr.write_line(&msg);
-                    return Err(1);
-                }
-            };
-            match workspace_cache::global().read_file_verified(&full) {
-                Ok(b) => b,
-                Err(e) => {
-                    let _ = stderr.write_line(&format!("{cmd_name}: {f}: {e}"));
-                    return Err(2);
-                }
-            }
-        };
-        out.push(data);
-    }
-    Ok(out)
-}
-
 pub(crate) const CUT_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("only_delimited", Some('s'), Some("only-delimited")),
     FlagSpec::flag("complement", None, Some("complement")),
@@ -252,82 +265,106 @@ pub(crate) fn run_cut_sync(
         return 1;
     };
 
-    let mut out_bytes = Vec::new();
+    let mut writer = ChunkWriter::new(stdout);
     if active_mode == "bytes" {
         if let Some(ref spec) = bytes_spec {
-            let raw_chunks = match read_raw_inputs(&files, cwd, ctx, &stdin, "cut", stderr) {
-                Ok(c) => c,
-                Err(c) => return c,
-            };
-            for buf in raw_chunks {
-                if buf.is_empty() {
-                    continue;
-                }
-                let mut start = 0usize;
-                while start < buf.len() {
-                    let end = memchr::memchr(b'\n', &buf[start..])
-                        .map(|off| start + off)
-                        .unwrap_or(buf.len());
-                    let line = &buf[start..end];
-                    for (idx, &b) in line.iter().enumerate() {
+            let res = {
+                let mut on_line = |seg: &[u8], _terminated: bool| {
+                    for (idx, &b) in seg.iter().enumerate() {
                         if spec.contains(idx + 1) ^ complement {
-                            out_bytes.push(b);
+                            writer.write(&[b]);
                         }
                     }
-                    out_bytes.push(b'\n');
-                    if end == buf.len() {
-                        break;
-                    }
-                    start = end + 1;
+                    writer.write(b"\n");
+                };
+                for_each_input_line(
+                    &files,
+                    cwd,
+                    ctx,
+                    &stdin,
+                    "cut",
+                    stderr,
+                    crate::encoding::EncodingMode::None,
+                    None,
+                    false,
+                    false,
+                    &mut on_line,
+                )
+            };
+            match res {
+                Ok(()) => {
+                    writer.flush();
+                    return 0;
                 }
+                Err(c) => return c,
             }
         }
-        pipe_bytes(stdout, stderr, &out_bytes, b"");
         return 0;
     }
 
-    let lines = match read_text_inputs(&files, cwd, ctx, &stdin, "cut", stderr) {
-        Ok(l) => l,
-        Err(c) => return c,
+    let (enc_mode, fallback_enc, preserve_bom, count_lossy) = text_input_plan(ctx);
+    let delim_s = delim.to_string();
+    let res = {
+        let mut on_line = |seg: &[u8], terminated: bool| {
+            let line_cow = crate::encoding::line_segment_lossy(seg, terminated);
+            let clean = line_cow.trim_end_matches('\r');
+            match active_mode {
+                "chars" => {
+                    if let Some(ref spec) = chars_spec {
+                        let mut tmp = [0u8; 4];
+                        for (idx, ch) in clean.chars().enumerate() {
+                            if spec.contains(idx + 1) ^ complement {
+                                writer.write(ch.encode_utf8(&mut tmp).as_bytes());
+                            }
+                        }
+                        writer.write(b"\n");
+                    }
+                }
+                _ => {
+                    if let Some(ref spec) = fields {
+                        if !clean.contains(delim) {
+                            if !only_delimited {
+                                writer.write(clean.as_bytes());
+                                writer.write(b"\n");
+                            }
+                            return;
+                        }
+                        let mut first_picked = true;
+                        for (idx, part) in clean.split(delim).enumerate() {
+                            if spec.contains(idx + 1) ^ complement {
+                                if !first_picked {
+                                    writer.write(delim_s.as_bytes());
+                                }
+                                first_picked = false;
+                                writer.write(part.as_bytes());
+                            }
+                        }
+                        writer.write(b"\n");
+                    }
+                }
+            }
+        };
+        for_each_input_line(
+            &files,
+            cwd,
+            ctx,
+            &stdin,
+            "cut",
+            stderr,
+            enc_mode,
+            fallback_enc,
+            preserve_bom,
+            count_lossy,
+            &mut on_line,
+        )
     };
-
-    for line in lines {
-        let clean = line.trim_end_matches('\r');
-        match active_mode {
-            "chars" => {
-                if let Some(ref spec) = chars_spec {
-                    let mut tmp = [0u8; 4];
-                    for (idx, ch) in clean.chars().enumerate() {
-                        if spec.contains(idx + 1) ^ complement {
-                            out_bytes.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
-                        }
-                    }
-                    out_bytes.push(b'\n');
-                }
-            }
-            _ => {
-                if let Some(ref spec) = fields {
-                    if !clean.contains(delim) {
-                        if !only_delimited {
-                            out_bytes.extend_from_slice(clean.as_bytes());
-                            out_bytes.push(b'\n');
-                        }
-                        continue;
-                    }
-                    let mut picked = Vec::new();
-                    for (idx, part) in clean.split(delim).enumerate() {
-                        if spec.contains(idx + 1) ^ complement {
-                            picked.push(part);
-                        }
-                    }
-                    out_bytes.extend_from_slice(picked.join(&delim.to_string()).as_bytes());
-                    out_bytes.push(b'\n');
-                }
-            }
+    match res {
+        Ok(()) => {
+            writer.flush();
+            0
         }
+        Err(c) => c,
     }
-    pipe_bytes(stdout, stderr, &out_bytes, b"");
-    0
 }
 
 // ============================================================================
@@ -1103,24 +1140,62 @@ pub(crate) fn run_nl_sync(
     let sep = parsed.last_str("sep").unwrap_or("\t").to_string();
     let start_num = parsed.last_usize("start").unwrap_or(1);
     let files = parsed.into_positionals();
-    let lines = match read_text_inputs(&files, cwd, ctx, &stdin, "nl", stderr) {
-        Ok(l) => l,
-        Err(c) => return c,
-    };
     let width = width.clamp(1, MAX_FMT_WIDTH);
-    let mut out = String::new();
+    let (enc_mode, fallback_enc, preserve_bom, count_lossy) = text_input_plan(ctx);
+    let spaces = " ".repeat(width);
+    let mut writer = ChunkWriter::new(stdout);
     let mut num = start_num;
-    for line in lines {
-        let clean = line.trim_end_matches('\r');
-        if !number_empty && clean.trim().is_empty() {
-            out.push_str(&format!("{:>width$}{sep}{clean}\n", ""));
-        } else {
-            out.push_str(&format!("{num:>width$}{sep}{clean}\n"));
-            num += 1;
+    let res = {
+        let mut on_line = |seg: &[u8], terminated: bool| {
+            let line_cow = crate::encoding::line_segment_lossy(seg, terminated);
+            let clean = line_cow.trim_end_matches('\r');
+            if !number_empty && clean.trim().is_empty() {
+                writer.write(spaces.as_bytes());
+            } else {
+                let mut digits = [0u8; 20];
+                let mut pos = digits.len();
+                let mut n = num;
+                if n == 0 {
+                    pos -= 1;
+                    digits[pos] = b'0';
+                }
+                while n > 0 {
+                    pos -= 1;
+                    digits[pos] = b'0' + (n % 10) as u8;
+                    n /= 10;
+                }
+                let num_digits = &digits[pos..];
+                if num_digits.len() < width {
+                    writer.write(&spaces.as_bytes()[..width - num_digits.len()]);
+                }
+                writer.write(num_digits);
+                num += 1;
+            }
+            writer.write(sep.as_bytes());
+            writer.write(clean.as_bytes());
+            writer.write(b"\n");
+        };
+        for_each_input_line(
+            &files,
+            cwd,
+            ctx,
+            &stdin,
+            "nl",
+            stderr,
+            enc_mode,
+            fallback_enc,
+            preserve_bom,
+            count_lossy,
+            &mut on_line,
+        )
+    };
+    match res {
+        Ok(()) => {
+            writer.flush();
+            0
         }
+        Err(c) => c,
     }
-    pipe_bytes(stdout, stderr, out.as_bytes(), b"");
-    0
 }
 
 pub struct StatCommand {
@@ -2858,9 +2933,9 @@ impl ShellCommand for FoldCommand {
     }
 }
 
-fn wrap_fold_line(line: &str, width: usize, break_spaces: bool, by_bytes: bool, out: &mut String) {
+fn wrap_fold_line(line: &str, width: usize, break_spaces: bool, by_bytes: bool, out: &mut ChunkWriter) {
     if line.is_empty() {
-        out.push('\n');
+        out.write(b"\n");
         return;
     }
     let mut rest = line;
@@ -2900,8 +2975,8 @@ fn wrap_fold_line(line: &str, width: usize, break_spaces: bool, by_bytes: bool, 
             }
             None => rest.len(),
         };
-        out.push_str(&rest[..cut]);
-        out.push('\n');
+        out.write(&rest.as_bytes()[..cut]);
+        out.write(b"\n");
         rest = &rest[cut..];
     }
 }
@@ -2943,16 +3018,35 @@ pub(crate) fn run_fold_sync(
     let by_bytes = parsed.has("bytes");
     let files = parsed.into_positionals();
 
-    let lines = match read_text_inputs(&files, cwd, ctx, &stdin, "fold", stderr) {
-        Ok(l) => l,
-        Err(c) => return c,
+    let (enc_mode, fallback_enc, preserve_bom, count_lossy) = text_input_plan(ctx);
+    let mut writer = ChunkWriter::new(stdout);
+    let res = {
+        let mut on_line = |seg: &[u8], terminated: bool| {
+            let line_cow = crate::encoding::line_segment_lossy(seg, terminated);
+            let clean = line_cow.trim_end_matches('\r');
+            wrap_fold_line(clean, width, break_spaces, by_bytes, &mut writer);
+        };
+        for_each_input_line(
+            &files,
+            cwd,
+            ctx,
+            &stdin,
+            "fold",
+            stderr,
+            enc_mode,
+            fallback_enc,
+            preserve_bom,
+            count_lossy,
+            &mut on_line,
+        )
     };
-    let mut out = String::new();
-    for line in lines {
-        wrap_fold_line(line.trim_end_matches('\r'), width, break_spaces, by_bytes, &mut out);
+    match res {
+        Ok(()) => {
+            writer.flush();
+            0
+        }
+        Err(c) => c,
     }
-    pipe_bytes(stdout, stderr, out.as_bytes(), b"");
-    0
 }
 
 pub struct CompactCommand {
@@ -3008,17 +3102,215 @@ pub(crate) fn run_compact_sync(
         return 0;
     }
     let files = parsed.into_positionals();
-    let lines = match read_text_inputs(&files, cwd, ctx, &stdin, "compact", stderr) {
-        Ok(l) => l,
-        Err(c) => return c,
+
+    let (enc_mode, fallback_enc, preserve_bom, count_lossy) = text_input_plan(ctx);
+    let mut fold = CompactFold::new(ChunkWriter::new(stdout));
+    // Hold one cleaned segment back: the old join-then-split pipeline dropped a
+    // trailing empty segment, so the last segment is fed only when non-empty.
+    let mut pending_seg: Option<String> = None;
+    let res = {
+        let mut on_line = |seg: &[u8], terminated: bool| {
+            let line_cow = crate::encoding::line_segment_lossy(seg, terminated);
+            let cleaned = if line_cow.as_bytes().contains(&0x1b) {
+                output::strip_ansi(&line_cow)
+            } else {
+                line_cow.into_owned()
+            };
+            if let Some(mut prev) = pending_seg.replace(cleaned) {
+                // The old join-then-split pipeline ran lines() twice, so every
+                // segment followed by a join newline lost one more trailing CR.
+                if prev.ends_with('\r') {
+                    prev.pop();
+                }
+                fold.feed(prev);
+            }
+        };
+        for_each_input_line(
+            &files,
+            cwd,
+            ctx,
+            &stdin,
+            "compact",
+            stderr,
+            enc_mode,
+            fallback_enc,
+            preserve_bom,
+            count_lossy,
+            &mut on_line,
+        )
     };
-    let clean = output::strip_ansi(&lines.join("\n"));
-    let folded = output::fold_compact(&clean);
-    pipe_bytes(stdout, stderr, folded.as_bytes(), b"");
-    if !folded.is_empty() && !folded.ends_with('\n') {
-        let _ = stdout.write_all(b"\n");
+    match res {
+        Ok(()) => {
+            if let Some(prev) = pending_seg.take() {
+                if !prev.is_empty() {
+                    fold.feed(prev);
+                }
+            }
+            fold.finish();
+            0
+        }
+        Err(c) => c,
     }
-    0
+}
+
+/// Streaming equivalent of `output::fold_compact`: folds build chatter runs,
+/// passing-test runs, and exact repeat runs with the same thresholds and marker
+/// text, emitting lines as runs resolve instead of collecting every line.
+struct CompactFold<'a> {
+    writer: ChunkWriter<'a>,
+    lower_buf: String,
+    run_kind: u8,
+    run_count: usize,
+    run_buf: Vec<String>,
+    run_line: String,
+    pending_out: Option<String>,
+    out_count: usize,
+}
+
+const CF_NONE: u8 = 0;
+const CF_CHATTER: u8 = 1;
+const CF_PASSING: u8 = 2;
+const CF_REPEAT: u8 = 3;
+
+impl<'a> CompactFold<'a> {
+    fn new(writer: ChunkWriter<'a>) -> Self {
+        Self {
+            writer,
+            lower_buf: String::with_capacity(128),
+            run_kind: CF_NONE,
+            run_count: 0,
+            run_buf: Vec::new(),
+            run_line: String::new(),
+            pending_out: None,
+            out_count: 0,
+        }
+    }
+
+    fn push_out(&mut self, line: String) {
+        if let Some(prev) = self.pending_out.take() {
+            self.writer.write(prev.as_bytes());
+            self.writer.write(b"\n");
+        }
+        self.pending_out = Some(line);
+        self.out_count += 1;
+    }
+
+    fn flush_run(&mut self) {
+        match self.run_kind {
+            CF_CHATTER => {
+                if self.run_count > 4 {
+                    self.push_out(format!(
+                        "[folded {} build/compile progress lines]",
+                        self.run_count
+                    ));
+                } else {
+                    for line in std::mem::take(&mut self.run_buf) {
+                        self.push_out(line);
+                    }
+                }
+            }
+            CF_PASSING => {
+                if self.run_count > 5 {
+                    self.push_out(format!(
+                        "[folded {} passing test lines]",
+                        self.run_count
+                    ));
+                } else {
+                    for line in std::mem::take(&mut self.run_buf) {
+                        self.push_out(line);
+                    }
+                }
+            }
+            CF_REPEAT => {
+                if self.run_count == 2 {
+                    let line = self.run_line.clone();
+                    self.push_out(line);
+                } else if self.run_count > 2 {
+                    self.push_out(format!(
+                        "... [repeated {} more times]",
+                        self.run_count - 1
+                    ));
+                }
+            }
+            _ => {}
+        }
+        self.run_kind = CF_NONE;
+        self.run_count = 0;
+        self.run_buf.clear();
+    }
+
+    fn feed(&mut self, line: String) {
+        // Mirror fold_compact run continuation: a chatter run continues on chatter
+        // lines, a passing run continues on passing lines (even when a line is
+        // both), and a fresh run checks chatter before passing before repeats.
+        let (chatter, passing) = {
+            let trimmed = line.trim();
+            let chatter = output::is_build_chatter_buf(trimmed, &mut self.lower_buf);
+            let passing = output::is_passing_test_line_buf(trimmed, &mut self.lower_buf);
+            (chatter, passing)
+        };
+        if self.run_kind == CF_CHATTER && chatter {
+            self.run_count += 1;
+            if self.run_count <= 4 {
+                self.run_buf.push(line);
+            } else {
+                self.run_buf.clear();
+            }
+            return;
+        }
+        if self.run_kind == CF_PASSING && passing {
+            self.run_count += 1;
+            if self.run_count <= 5 {
+                self.run_buf.push(line);
+            } else {
+                self.run_buf.clear();
+            }
+            return;
+        }
+        if self.run_kind == CF_REPEAT && !chatter && !passing && line == self.run_line {
+            self.run_count += 1;
+            return;
+        }
+        let kind = if chatter {
+            CF_CHATTER
+        } else if passing {
+            CF_PASSING
+        } else {
+            CF_REPEAT
+        };
+        self.flush_run();
+        match kind {
+            CF_CHATTER => {
+                self.run_kind = CF_CHATTER;
+                self.run_count = 1;
+                self.run_buf.push(line);
+            }
+            CF_PASSING => {
+                self.run_kind = CF_PASSING;
+                self.run_count = 1;
+                self.run_buf.push(line);
+            }
+            _ => {
+                self.run_kind = CF_REPEAT;
+                self.run_count = 1;
+                self.run_line.clone_from(&line);
+                self.push_out(line);
+            }
+        }
+    }
+
+    fn finish(mut self) {
+        self.flush_run();
+        if let Some(last) = self.pending_out.take() {
+            // A single empty output line joins to an empty string, which the old
+            // pipeline wrote as no output at all.
+            if !(self.out_count == 1 && last.is_empty()) {
+                self.writer.write(last.as_bytes());
+                self.writer.write(b"\n");
+            }
+        }
+        self.writer.flush();
+    }
 }
 
 // ============================================================================
@@ -3430,6 +3722,7 @@ struct AwkVm {
     pinned: u8,
     fields: Vec<AwkVal>,
     field_count: usize,
+    field_limit: Option<usize>,
     nr: usize,
     fnr: usize,
     fs: String,
@@ -3452,6 +3745,7 @@ impl Default for AwkVm {
             pinned: 0,
             fields: Vec::new(),
             field_count: 0,
+            field_limit: None,
             nr: 0,
             fnr: 0,
             fs: " ".to_string(),
@@ -3510,17 +3804,30 @@ impl AwkVm {
     }
 
     fn split_fields(&mut self, line: &str) {
+        // When the program only reads constant fields up to a small bound, fields
+        // past the bound are counted (so NF stays exact) but not materialized:
+        // no string copy and no numeric parse for slots nobody reads. Accessors
+        // reject indexes past the bound, and any field write disables the limit.
+        let limit = self.field_limit;
         let mut cursor = 0usize;
         Self::write_field_slot(&mut self.fields, &mut cursor, line);
         if self.fs == " " {
             for part in line.split_whitespace() {
-                Self::write_field_slot(&mut self.fields, &mut cursor, part);
+                if limit.is_none_or(|lim| cursor <= lim) {
+                    Self::write_field_slot(&mut self.fields, &mut cursor, part);
+                } else {
+                    cursor += 1;
+                }
             }
         } else if self.fs.chars().count() == 1 {
             if !line.is_empty() {
                 let delim = self.fs.chars().next().unwrap();
                 for part in line.split(delim) {
-                    Self::write_field_slot(&mut self.fields, &mut cursor, part);
+                    if limit.is_none_or(|lim| cursor <= lim) {
+                        Self::write_field_slot(&mut self.fields, &mut cursor, part);
+                    } else {
+                        cursor += 1;
+                    }
                 }
             }
         } else {
@@ -3530,22 +3837,34 @@ impl AwkVm {
                     let mut last = 0usize;
                     let _ = rm.find_iter(line.as_bytes(), |m| {
                         if let Some(seg) = line.get(last..m.start()) {
-                            Self::write_field_slot(&mut self.fields, &mut cursor, seg);
+                            if limit.is_none_or(|lim| cursor <= lim) {
+                                Self::write_field_slot(&mut self.fields, &mut cursor, seg);
+                            } else {
+                                cursor += 1;
+                            }
                             last = m.end();
                             true
                         } else {
                             false
                         }
                     });
-                    Self::write_field_slot(
-                        &mut self.fields,
-                        &mut cursor,
-                        line.get(last..).unwrap_or(""),
-                    );
+                    if limit.is_none_or(|lim| cursor <= lim) {
+                        Self::write_field_slot(
+                            &mut self.fields,
+                            &mut cursor,
+                            line.get(last..).unwrap_or(""),
+                        );
+                    } else {
+                        cursor += 1;
+                    }
                 }
             } else if !line.is_empty() {
                 for part in line.split(&fs_pat) {
-                    Self::write_field_slot(&mut self.fields, &mut cursor, part);
+                    if limit.is_none_or(|lim| cursor <= lim) {
+                        Self::write_field_slot(&mut self.fields, &mut cursor, part);
+                    } else {
+                        cursor += 1;
+                    }
                 }
             }
         }
@@ -3558,7 +3877,7 @@ impl AwkVm {
     }
 
     fn field_val(&self, idx: usize) -> AwkVal {
-        if idx < self.field_count {
+        if idx < self.field_count && self.field_limit.is_none_or(|lim| idx <= lim) {
             self.fields[idx].clone()
         } else {
             AwkVal::Uninit
@@ -3566,7 +3885,7 @@ impl AwkVm {
     }
 
     fn field_str(&self, idx: usize) -> Cow<'_, str> {
-        if idx < self.field_count {
+        if idx < self.field_count && self.field_limit.is_none_or(|lim| idx <= lim) {
             self.fields[idx].to_awk_str()
         } else {
             Cow::Borrowed("")
@@ -5423,6 +5742,183 @@ pub(crate) const AWK_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
+/// Decides whether per-record field splitting can stop materializing fields past
+/// a bound. Returns `Some(max)` only when every field read in the program uses a
+/// constant index at or under the cap and no statement writes a field (field
+/// assignment, `++`/`--` on a field, or `sub`/`gsub` targeting a field all need
+/// the full field list to rebuild `$0`). `NF` reads stay exact under a limit
+/// because `split_fields` still counts every field.
+fn awk_field_limit(rules: &[AwkRule]) -> Option<usize> {
+    const MAX_LIMITED_FIELD: usize = 1024;
+
+    struct Acc {
+        max_field: usize,
+        limited: bool,
+    }
+
+    fn walk_lvalue(lv: &AwkLValue, acc: &mut Acc, is_write: bool) {
+        match lv {
+            AwkLValue::Field(inner) => {
+                if is_write {
+                    acc.limited = false;
+                }
+                walk_expr(inner, acc);
+            }
+            AwkLValue::ArrElem { keys, .. } => {
+                for k in keys {
+                    walk_expr(k, acc);
+                }
+            }
+            AwkLValue::Var(_) => {}
+        }
+    }
+
+    fn walk_expr(expr: &AwkExpr, acc: &mut Acc) {
+        match expr {
+            AwkExpr::Num(_) | AwkExpr::Str(_) | AwkExpr::Regex(_) | AwkExpr::Var(_) => {}
+            AwkExpr::Field(inner) => {
+                match &**inner {
+                    AwkExpr::Num(n)
+                        if *n >= 0.0 && n.fract() == 0.0 && *n <= MAX_LIMITED_FIELD as f64 =>
+                    {
+                        acc.max_field = acc.max_field.max(*n as usize);
+                    }
+                    _ => {
+                        acc.limited = false;
+                    }
+                }
+                walk_expr(inner, acc);
+            }
+            AwkExpr::Index { keys, .. } | AwkExpr::In { keys, .. } => {
+                for k in keys {
+                    walk_expr(k, acc);
+                }
+            }
+            AwkExpr::Unary { expr, .. } => walk_expr(expr, acc),
+            AwkExpr::PreInc { target, .. } | AwkExpr::PostInc { target, .. } => {
+                walk_lvalue(target, acc, true);
+            }
+            AwkExpr::BinOp { lhs, rhs, .. } => {
+                walk_expr(lhs, acc);
+                walk_expr(rhs, acc);
+            }
+            AwkExpr::Ternary {
+                cond,
+                then_e,
+                else_e,
+            } => {
+                walk_expr(cond, acc);
+                walk_expr(then_e, acc);
+                walk_expr(else_e, acc);
+            }
+            AwkExpr::Assign { target, rhs, .. } => {
+                walk_lvalue(target, acc, true);
+                walk_expr(rhs, acc);
+            }
+            AwkExpr::Call { name, args } => {
+                if (name == "gsub" || name == "sub")
+                    && matches!(args.get(2), Some(AwkExpr::Field(_)))
+                {
+                    acc.limited = false;
+                }
+                for a in args {
+                    walk_expr(a, acc);
+                }
+            }
+        }
+    }
+
+    fn walk_stmt(stmt: &AwkStmt, acc: &mut Acc) {
+        match stmt {
+            AwkStmt::Print(exprs) | AwkStmt::Printf(exprs) => {
+                for e in exprs {
+                    walk_expr(e, acc);
+                }
+            }
+            AwkStmt::Delete { keys, .. } => {
+                if let Some(keys) = keys {
+                    for k in keys {
+                        walk_expr(k, acc);
+                    }
+                }
+            }
+            AwkStmt::If {
+                cond,
+                then_b,
+                else_b,
+            } => {
+                walk_expr(cond, acc);
+                for s in then_b {
+                    walk_stmt(s, acc);
+                }
+                for s in else_b {
+                    walk_stmt(s, acc);
+                }
+            }
+            AwkStmt::ForIn { body, .. } => {
+                for s in body {
+                    walk_stmt(s, acc);
+                }
+            }
+            AwkStmt::ForC {
+                init,
+                cond,
+                step,
+                body,
+            } => {
+                if let Some(init) = init {
+                    walk_stmt(init, acc);
+                }
+                if let Some(cond) = cond {
+                    walk_expr(cond, acc);
+                }
+                if let Some(step) = step {
+                    walk_stmt(step, acc);
+                }
+                for s in body {
+                    walk_stmt(s, acc);
+                }
+            }
+            AwkStmt::While { cond, body } => {
+                walk_expr(cond, acc);
+                for s in body {
+                    walk_stmt(s, acc);
+                }
+            }
+            AwkStmt::Exit(Some(e)) => walk_expr(e, acc),
+            AwkStmt::ExprStmt(e) => walk_expr(e, acc),
+            AwkStmt::Break
+            | AwkStmt::Continue
+            | AwkStmt::Next
+            | AwkStmt::Exit(None)
+            | AwkStmt::Noop => {}
+        }
+    }
+
+    let mut acc = Acc {
+        max_field: 0,
+        limited: true,
+    };
+    for rule in rules {
+        match &rule.pat {
+            AwkPat::Expr(e) => walk_expr(e, &mut acc),
+            AwkPat::Range(a, b) => {
+                walk_expr(a, &mut acc);
+                walk_expr(b, &mut acc);
+            }
+            AwkPat::Always | AwkPat::Begin | AwkPat::End | AwkPat::Regex(_) => {}
+        }
+        for stmt in &rule.body {
+            walk_stmt(stmt, &mut acc);
+        }
+    }
+    if acc.limited {
+        Some(acc.max_field)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn run_awk_sync(
     args: &[String],
     cwd: &Path,
@@ -5526,6 +6022,7 @@ pub(crate) fn run_awk_sync(
             return 2;
         }
     };
+    vm.field_limit = awk_field_limit(&rules);
 
     for r in &rules {
         if vm.exit_code.is_some() || vm.aborted() {
@@ -5722,13 +6219,326 @@ mod tests {
 
     #[test]
     fn fold_wraps_spaces_and_multibyte_utf8() {
-        let mut out = String::new();
-        wrap_fold_line("hello world again", 10, true, false, &mut out);
-        assert_eq!(out, "hello \nworld \nagain\n");
+        let wrap = |line: &str, width: usize, spaces: bool, bytes: bool| -> String {
+            let (r, mut w) = deno_task_shell::pipe();
+            {
+                let mut cw = ChunkWriter::new(&mut w);
+                wrap_fold_line(line, width, spaces, bytes, &mut cw);
+                cw.flush();
+            }
+            drop(w);
+            let mut out = Vec::new();
+            r.pipe_to(&mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        assert_eq!(
+            wrap("hello world again", 10, true, false),
+            "hello \nworld \nagain\n"
+        );
+        assert_eq!(wrap("αβγδεζ", 3, false, false), "αβγ\nδεζ\n");
+    }
 
-        let mut utf = String::new();
-        wrap_fold_line("αβγδεζ", 3, false, false, &mut utf);
-        assert_eq!(utf, "αβγ\nδεζ\n");
+    fn run_line_tool(
+        tool: &str,
+        args: &[&str],
+        stdin_bytes: &[u8],
+        cwd: &Path,
+        ctx: &ExecCtx,
+    ) -> (i32, Vec<u8>, Vec<u8>) {
+        let (in_r, mut in_w) = deno_task_shell::pipe();
+        in_w.write_all(stdin_bytes).unwrap();
+        drop(in_w);
+        let (out_r, mut out_w) = deno_task_shell::pipe();
+        let (err_r, mut err_w) = deno_task_shell::pipe();
+        let owned: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        let code = match tool {
+            "cut" => run_cut_sync(&owned, cwd, ctx, in_r, &mut out_w, &mut err_w),
+            "nl" => run_nl_sync(&owned, cwd, ctx, in_r, &mut out_w, &mut err_w),
+            "fold" => run_fold_sync(&owned, cwd, ctx, in_r, &mut out_w, &mut err_w),
+            _ => run_compact_sync(&owned, cwd, ctx, in_r, &mut out_w, &mut err_w),
+        };
+        drop(out_w);
+        drop(err_w);
+        let mut out = Vec::new();
+        out_r.pipe_to(&mut out).unwrap();
+        let mut err = Vec::new();
+        err_r.pipe_to(&mut err).unwrap();
+        (code, out, err)
+    }
+
+    #[test]
+    fn line_tools_streaming_parity_edges() {
+        let base = std::env::temp_dir().join(format!(
+            "fastsh_linetrunc_stream_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let ctx = ExecCtx {
+            stats: Arc::new(ExecStats::default()),
+            root: None,
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        };
+
+        // cut: CRLF input loses the CR in chars/fields modes, keeps it as a
+        // countable byte in bytes mode, and a missing trailing newline still
+        // gets one appended per line.
+        let (c, out, _) = run_line_tool("cut", &["-d", " ", "-f2"], b"a b\r\nc d\r\n", &base, &ctx);
+        assert_eq!((c, out.as_slice()), (0, b"b\nd\n".as_slice()));
+        let (c, out, _) = run_line_tool("cut", &["-c1-2"], b"ab\r\ncd", &base, &ctx);
+        assert_eq!((c, out.as_slice()), (0, b"ab\ncd\n".as_slice()));
+        let (c, out, _) = run_line_tool("cut", &["-b3-3"], b"ab\r\ncd\r\n", &base, &ctx);
+        assert_eq!((c, out.as_slice()), (0, b"\r\n\r\n".as_slice()));
+        let (c, out, _) = run_line_tool("cut", &["-b1-2"], b"", &base, &ctx);
+        assert_eq!((c, out.as_slice()), (0, b"".as_slice()));
+        // cut: a UTF-8 BOM counts as character 1, exactly like the decoded path.
+        let mut bom_in = vec![0xEF, 0xBB, 0xBF];
+        bom_in.extend_from_slice(b"a\nb\n");
+        let (c, out, _) = run_line_tool("cut", &["-c1-1"], &bom_in, &base, &ctx);
+        assert_eq!(
+            (c, out.as_slice()),
+            (0, b"\xEF\xBB\xBF\nb\n".as_slice())
+        );
+
+        // nl: blank lines unnumbered by default, numbered with -ba, and a final
+        // unterminated line is still numbered.
+        let (c, out, _) = run_line_tool("nl", &[], b"a\n\nb", &base, &ctx);
+        assert_eq!(
+            (c, out.as_slice()),
+            (0, b"     1\ta\n      \t\n     2\tb\n".as_slice())
+        );
+        let (c, out, _) = run_line_tool("nl", &["-ba"], b"a\n\nb", &base, &ctx);
+        assert_eq!(
+            (c, out.as_slice()),
+            (0, b"     1\ta\n     2\t\n     3\tb\n".as_slice())
+        );
+
+        // fold: CRLF CR is trimmed before wrapping, spaces mode breaks at spaces.
+        let (c, out, _) =
+            run_line_tool("fold", &["-w3"], b"ab cd\r\nef", &base, &ctx);
+        assert_eq!((c, out.as_slice()), (0, b"ab \ncd\nef\n".as_slice()));
+        let (c, out, _) = run_line_tool("fold", &["-s", "-w10"], b"hello world again", &base, &ctx);
+        assert_eq!(
+            (c, out.as_slice()),
+            (0, b"hello \nworld \nagain\n".as_slice())
+        );
+
+        // compact: exact repeats, chatter and passing folds, a both-class line
+        // inside a passing run, and the empty-line corner cases.
+        let (c, out, _) = run_line_tool("compact", &[], b"x\nx\nx\nx\n", &base, &ctx);
+        assert_eq!(
+            (c, out.as_slice()),
+            (0, b"x\n... [repeated 3 more times]\n".as_slice())
+        );
+        let (c, out, _) = run_line_tool("compact", &[], b"x\nx\n", &base, &ctx);
+        assert_eq!((c, out.as_slice()), (0, b"x\nx\n".as_slice()));
+        let chatter6 = "Compiling foo\n".repeat(6);
+        let (c, out, _) = run_line_tool("compact", &[], chatter6.as_bytes(), &base, &ctx);
+        assert_eq!(
+            (c, out.as_slice()),
+            (0, b"[folded 6 build/compile progress lines]\n".as_slice())
+        );
+        let chatter3 = "Compiling foo\n".repeat(3);
+        let (c, out, _) = run_line_tool("compact", &[], chatter3.as_bytes(), &base, &ctx);
+        assert_eq!((c, out.as_slice()), (0, chatter3.as_bytes()));
+        let passing7 = "test t ... ok\n".repeat(6) + "Compiling a PASSED\n";
+        let (c, out, _) = run_line_tool("compact", &[], passing7.as_bytes(), &base, &ctx);
+        assert_eq!(
+            (c, out.as_slice()),
+            (0, b"[folded 7 passing test lines]\n".as_slice())
+        );
+        let (c, out, _) = run_line_tool("compact", &[], b"\n\n\n", &base, &ctx);
+        assert_eq!((c, out.as_slice()), (0, b"\n\n".as_slice()));
+        let (c, out, _) = run_line_tool("compact", &[], b"\n", &base, &ctx);
+        assert_eq!((c, out.as_slice()), (0, b"".as_slice()));
+        let (c, out, _) = run_line_tool("compact", &[], b"a\r\nb\r\n", &base, &ctx);
+        assert_eq!((c, out.as_slice()), (0, b"a\nb\n".as_slice()));
+        let (c, out, _) = run_line_tool("compact", &[], b"a\r\r\nb\n", &base, &ctx);
+        assert_eq!((c, out.as_slice()), (0, b"a\nb\n".as_slice()));
+        let (c, out, _) =
+            run_line_tool("compact", &[], b"\x1b[31mred\x1b[0m\nplain\n", &base, &ctx);
+        assert_eq!((c, out.as_slice()), (0, b"red\nplain\n".as_slice()));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn line_tools_degenerate_utf16_bom_edges() {
+        // Stdin reader path. A lone UTF-16LE BOM and a BOM plus plain ASCII
+        // stay raw, matching the pre-streaming decode path. Real UTF-16LE
+        // text on stdin still decodes.
+        let base = std::env::temp_dir().join(format!(
+            "fastsh_linetrunc_bom16_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let ctx = ExecCtx {
+            stats: Arc::new(ExecStats::default()),
+            root: None,
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        };
+        ctx.set_fallback_pref(crate::encoding::FallbackPreference::Unset);
+
+        let (c, out, _) = run_line_tool("cut", &["-c1-10"], &[0xFF, 0xFE], &base, &ctx);
+        assert_eq!((c, out.as_slice()), (0, b"\xEF\xBF\xBD\xEF\xBF\xBD\n".as_slice()));
+        let (c, out, _) =
+            run_line_tool("cut", &["-c1-10"], &[0xFF, 0xFE, b'a', b'b', b'c'], &base, &ctx);
+        assert_eq!(
+            (c, out.as_slice()),
+            (0, b"\xEF\xBF\xBD\xEF\xBF\xBDabc\n".as_slice())
+        );
+        let (c, out, _) = run_line_tool("nl", &[], &[0xFF, 0xFE], &base, &ctx);
+        assert_eq!(
+            (c, out.as_slice()),
+            (0, b"     1\t\xEF\xBF\xBD\xEF\xBF\xBD\n".as_slice())
+        );
+
+        let mut real = vec![0xFF, 0xFE];
+        for u in "a\nb\nc\n".encode_utf16() {
+            real.extend_from_slice(&u.to_le_bytes());
+        }
+        let (c, out, _) = run_line_tool("cut", &["-c1-10"], &real, &base, &ctx);
+        assert_eq!((c, out.as_slice()), (0, b"a\nb\nc\n".as_slice()));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn line_tools_utf16_bom_decoded_nul_stays_raw() {
+        // Same decoded NUL divergence on the cut reader path. A UTF-16LE or
+        // BE BOM body with a clean decode that contains U+0000 failed the
+        // pre-streaming probe with text_mode false. It stayed raw. Expected
+        // output is pinned from the baseline binary bytes.
+        let base = std::env::temp_dir().join(format!(
+            "fastsh_linetrunc_bom16_nul_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let ctx = ExecCtx {
+            stats: Arc::new(ExecStats::default()),
+            root: None,
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        };
+        ctx.set_fallback_pref(crate::encoding::FallbackPreference::Unset);
+
+        // LE: FF FE 61 00 00 00 62 00 0A 00. Raw lines split on byte 0A.
+        let (c, out, _) = run_line_tool(
+            "cut",
+            &["-c1-10"],
+            &[0xFF, 0xFE, 0x61, 0x00, 0x00, 0x00, 0x62, 0x00, 0x0A, 0x00],
+            &base,
+            &ctx,
+        );
+        assert_eq!(
+            (c, out.as_slice()),
+            (0, b"\xEF\xBF\xBD\xEF\xBF\xBDa\x00\x00\x00b\x00\n\x00\n".as_slice())
+        );
+
+        // BE: FE FF 00 61 00 00 00 62 00 0A. Raw: one line before byte 0A.
+        let (c, out, _) = run_line_tool(
+            "cut",
+            &["-c1-10"],
+            &[0xFE, 0xFF, 0x00, 0x61, 0x00, 0x00, 0x00, 0x62, 0x00, 0x0A],
+            &base,
+            &ctx,
+        );
+        assert_eq!(
+            (c, out.as_slice()),
+            (0, b"\xEF\xBF\xBD\xEF\xBF\xBD\x00a\x00\x00\x00b\x00\n".as_slice())
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn awk_field_limit_parity() {
+        let base = std::env::temp_dir().join(format!("fastsh_linetrunc_awk_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(
+            base.join("data.txt"),
+            "a1 b2 c3 d4 e5\nf1 g2 h3 i4 j5\n",
+        )
+        .unwrap();
+        fs::write(base.join("nums.txt"), "h 10 z\nh 20 z\n").unwrap();
+        let ctx = ExecCtx {
+            stats: Arc::new(ExecStats::default()),
+            root: None,
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        };
+        let run = |prog: &str, file: &str| -> (i32, String) {
+            let (in_r, in_w) = deno_task_shell::pipe();
+            drop(in_w);
+            let (out_r, mut out_w) = deno_task_shell::pipe();
+            let (_err_r, mut err_w) = deno_task_shell::pipe();
+            let code = run_awk_sync(
+                &[prog.to_string(), file.to_string()],
+                &base,
+                &ctx,
+                in_r,
+                &mut out_w,
+                &mut err_w,
+            );
+            drop(out_w);
+            drop(err_w);
+            let mut out = Vec::new();
+            out_r.pipe_to(&mut out).unwrap();
+            (code, String::from_utf8(out).unwrap())
+        };
+
+        // Constant-field reads use the limited split; NF stays exact.
+        assert_eq!(run("{print $2}", "data.txt"), (0, "b2\ng2\n".to_string()));
+        assert_eq!(run("{print NF}", "data.txt"), (0, "5\n5\n".to_string()));
+        assert_eq!(
+            run("{s+=$2} END{print s}", "nums.txt"),
+            (0, "30\n".to_string())
+        );
+        assert_eq!(
+            run("{print $2} END {print $5}", "data.txt"),
+            (0, "b2\ng2\nj5\n".to_string())
+        );
+        // Dynamic indexes and field writes fall back to the full split.
+        assert_eq!(
+            run("{print $(NF)}", "data.txt"),
+            (0, "e5\nj5\n".to_string())
+        );
+        assert_eq!(
+            run("{i=2; print $i}", "data.txt"),
+            (0, "b2\ng2\n".to_string())
+        );
+        assert_eq!(
+            run("{$2=\"Z\"; print}", "data.txt"),
+            (0, "a1 Z c3 d4 e5\nf1 Z h3 i4 j5\n".to_string())
+        );
+        assert_eq!(
+            run("{$0=\"p q r\"; print $2, NF}", "data.txt"),
+            (0, "q 3\nq 3\n".to_string())
+        );
+        assert_eq!(
+            run("{sub(/b2/,\"B\",$2); print}", "data.txt"),
+            (0, "a1 B c3 d4 e5\nf1 g2 h3 i4 j5\n".to_string())
+        );
+        assert_eq!(
+            run("{for(i=1;i<=NF;i++) s=s$i; print s}", "data.txt"),
+            (0, "a1b2c3d4e5\na1b2c3d4e5f1g2h3i4j5\n".to_string())
+        );
+        // gsub on $0 resplits under the same limit; split() is unaffected.
+        assert_eq!(
+            run("{gsub(/a1/,\"A\"); print $1}", "data.txt"),
+            (0, "A\nf1\n".to_string())
+        );
+        assert_eq!(
+            run("{n=split($0,a,\" \"); print a[3], n}", "data.txt"),
+            (0, "c3 5\nh3 5\n".to_string())
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[tokio::test]

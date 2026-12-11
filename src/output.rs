@@ -605,7 +605,7 @@ pub(crate) fn is_passing_test_line(trimmed: &str) -> bool {
     is_passing_test_shape(trimmed, &lower)
 }
 
-fn is_build_chatter_buf(trimmed: &str, lower_buf: &mut String) -> bool {
+pub(crate) fn is_build_chatter_buf(trimmed: &str, lower_buf: &mut String) -> bool {
     if trimmed.is_empty() {
         return false;
     }
@@ -615,7 +615,7 @@ fn is_build_chatter_buf(trimmed: &str, lower_buf: &mut String) -> bool {
     is_build_chatter_shape(trimmed, lower_buf.as_str())
 }
 
-fn is_passing_test_line_buf(trimmed: &str, lower_buf: &mut String) -> bool {
+pub(crate) fn is_passing_test_line_buf(trimmed: &str, lower_buf: &mut String) -> bool {
     if trimmed.is_empty() {
         return false;
     }
