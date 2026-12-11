@@ -189,6 +189,7 @@ fn normalize_proxy_uri(raw: &str, default_scheme: &str) -> Option<String> {
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn parse_wininet_proxy_server(raw: &str) -> (Option<String>, Option<String>, Option<String>) {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -606,6 +607,10 @@ fn web_runtime() -> Result<&'static WebRuntime, String> {
 }
 
 fn default_cache_dir() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::home_dir() {
+        return home.join("Library/Caches/fastsh/web");
+    }
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         if !local.trim().is_empty() {
             return PathBuf::from(local).join("fastsh").join("cache").join("web");

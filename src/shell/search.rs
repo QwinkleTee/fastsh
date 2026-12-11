@@ -267,7 +267,7 @@ impl WorkspaceWalk {
         }
         let mut ob = OverrideBuilder::new(base);
         for raw in globs {
-            let norm = raw.replace('\\', "/");
+            let norm = crate::shell::display_separators(raw);
             ob.add(&norm)
                 .map_err(|e| format!("invalid glob '{raw}': {e}"))?;
         }
@@ -396,7 +396,7 @@ impl WorkspaceWalk {
 
         let cache = workspace_cache::global();
         let cache_active = !ctx.stats.ephemeral && cache.is_enabled();
-        let mut lead_guard: Option<TreeBuildGuard> = None;
+        let mut _lead_guard: Option<TreeBuildGuard> = None;
         if cache_active && cfg.standard_filters && cfg.roots.len() == 1 && cfg.roots[0].is_dir() {
             let hot_tree = if ov.is_none() {
                 match cache.get_or_lead_tree(
@@ -408,7 +408,7 @@ impl WorkspaceWalk {
                 ) {
                     TreeLookup::Hit(tree) => Some(tree),
                     TreeLookup::Lead(guard) => {
-                        lead_guard = Some(guard);
+                        _lead_guard = Some(guard);
                         None
                     }
                     TreeLookup::Bypass => None,
@@ -673,7 +673,7 @@ impl WorkspaceWalk {
                             let s = r.to_string_lossy();
                             if s.is_empty() {
                                 ".".to_string()
-                            } else if memchr::memchr(b'\\', s.as_bytes()).is_none() {
+                            } else if !cfg!(windows) || memchr::memchr(b'\\', s.as_bytes()).is_none() {
                                 s.into_owned()
                             } else {
                                 s.replace('\\', "/")
@@ -848,7 +848,6 @@ impl WorkspaceWalk {
                 }
             }
         }
-        drop(lead_guard);
 
         Ok(VisitOutcome {
             errors: errs,
@@ -1753,7 +1752,7 @@ pub(super) fn run_search_sync(
     Ok((code, out, err_out))
 }
 
-#[cfg(test)]
+#[cfg(all(test, windows))]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn search_cached_tree(
     is_rg: bool,
@@ -2304,7 +2303,7 @@ pub(super) fn run_fd_sync(
         .strs("exclude")
         .into_iter()
         .map(|v| {
-            let norm = v.replace('\\', "/");
+            let norm = crate::shell::display_separators(v);
             if norm.starts_with('!') {
                 norm
             } else {
@@ -2346,7 +2345,7 @@ pub(super) fn run_fd_sync(
     let glob_ov = if glob_mode {
         if let Some(p) = &pattern_opt {
             let mut ob = OverrideBuilder::new("");
-            ob.add(&p.replace('\\', "/"))
+            ob.add(&crate::shell::display_separators(p))
                 .map_err(|e| format!("invalid glob '{p}': {e}"))?;
             Some(ob.build().map_err(|e| format!("invalid glob '{p}': {e}"))?)
         } else {
@@ -2421,7 +2420,7 @@ pub(super) fn run_fd_sync(
             }
         }
         list.push(if absolute_path {
-            entry.abs_path.to_string_lossy().replace('\\', "/")
+            crate::shell::display_separators(&entry.abs_path.to_string_lossy())
         } else {
             entry.rel_path
         });

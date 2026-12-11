@@ -1,15 +1,32 @@
 # Contributing to `fastsh`
 
-Requires Windows 10/11 (`x86_64-pc-windows-msvc`) and stable Rust (`rustup`, `cargo`, `clippy`). No external C compiler or OpenSSL is needed (`+crt-static`, SChannel TLS).
+Build on Windows 10/11 or macOS with the Rust toolchain pinned in
+`rust-toolchain.toml`. Windows uses MSVC and SChannel. On macOS, install the
+Xcode Command Line Tools. Both platforms use the system TLS implementation.
 
-## Development Loop
+## Development checks
 
-```powershell
+```sh
 cargo test --locked
-cargo clippy --all-targets -- -D warnings
+cargo clippy --all-targets --locked -- -D warnings
 cargo build --release --locked
-.\target\release\fastsh.exe doctor
 ```
+
+On Windows, run `.\target\release\fastsh.exe doctor` in PowerShell. On macOS,
+run the following from the repository root:
+
+```sh
+./target/release/fastsh doctor
+python3 scripts/verify-macos.py ./target/release/fastsh
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+bash scripts/build-macos-universal.sh
+```
+
+The packaging script places the executable and ZIP in
+`universal-apple-darwin/release` under Cargo's target directory. It verifies
+both architectures and the ad-hoc signature. On an Apple Silicon Mac with
+Rosetta, run the smoke test with both `--arch arm64` and `--arch x86_64`
+against the extracted executable.
 
 ## Guidelines
 

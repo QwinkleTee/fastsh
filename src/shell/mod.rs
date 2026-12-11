@@ -28,8 +28,9 @@ pub use fence::{
     resolve_root_dir,
 };
 pub(crate) use fs_ops::{
-    arg_strings, format_path_display, read_text_inputs, stdin_is_connected, utc_ymdhms_from_secs,
+    arg_strings, display_separators, format_path_display, read_text_inputs, stdin_is_connected, utc_ymdhms_from_secs,
 };
+#[cfg(any(windows, test))]
 pub use preprocess::preprocess_command;
 pub(crate) use text_ops::RegexClassState;
 
@@ -250,36 +251,85 @@ impl BatchOutput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::workspace_cache;
     use std::fs;
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
     use std::time::{Duration, Instant};
 
-    use grep_regex::RegexMatcherBuilder;
+    #[track_caller]
+    fn assert_preprocessing(input: &str, windows: &str, macos: &str) {
+        assert_eq!(preprocess_command(input), if cfg!(windows) { windows } else { macos });
+    }
 
-    use crate::encoding::EncodingMode;
-    use crate::workspace_cache::{self, CachedFileEntry};
+    #[track_caller]
+    fn assert_path_preprocessing(input: &str, windows: &str) {
+        assert_preprocessing(input, windows, input);
+    }
+
+    fn write_external_fixture(bin: &Path, name: &str, body: &str) {
+        #[cfg(windows)]
+        fs::write(bin.join(format!("{name}.cmd")), format!("@echo off\r\n{body}\r\n")).unwrap();
+        #[cfg(unix)]
+        {
+            let path = bin.join(name);
+            fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+
+    fn make_file_link(target: &Path, link: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            std::os::windows::fs::symlink_file(target, link).is_ok()
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).unwrap();
+            true
+        }
+    }
+
+    fn make_directory_link(target: &Path, link: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .is_ok_and(|o| o.status.success())
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).unwrap();
+            true
+        }
+    }
 
     #[test]
     fn preprocess_double_quoted_spaces_and_special_dirs() {
-        assert_eq!(
-            preprocess_command(r#"ls "C:\Profiles\Jane Doe\.cargo\bin\fastsh.exe""#),
-            r#"ls "C:/Profiles/Jane Doe/.cargo/bin/fastsh.exe""#
+        assert_path_preprocessing(
+            r#"ls "C:\Profiles\Jane Doe\.cargo\bin\fastsh.exe""#,
+            r#"ls "C:/Profiles/Jane Doe/.cargo/bin/fastsh.exe""#,
         );
-        assert_eq!(
-            preprocess_command(r#"cat "C:\Program Files (x86)\Foo\$bar\baz.txt""#),
-            r#"cat "C:/Program Files (x86)/Foo/$bar/baz.txt""#
+        assert_path_preprocessing(
+            r#"cat "C:\Program Files (x86)\Foo\$bar\baz.txt""#,
+            r#"cat "C:/Program Files (x86)/Foo/$bar/baz.txt""#,
         );
     }
 
     #[test]
     fn preprocess_preserves_flags_and_quotes() {
         assert_eq!(preprocess_command("cmd /c echo ok"), "cmd /c echo ok");
-        assert_eq!(
-            preprocess_command("/f/work/repos/fastsh"),
-            "F:/work/repos/fastsh"
+        assert_path_preprocessing(
+            "/f/work/repos/fastsh",
+            "F:/work/repos/fastsh",
         );
-        assert_eq!(
-            preprocess_command(r#"echo "it's F:\a\b""#),
-            r#"echo "it's F:/a/b""#
+        assert_path_preprocessing(
+            r#"echo "it's F:\a\b""#,
+            r#"echo "it's F:/a/b""#,
         );
         assert_eq!(
             preprocess_command(r#"echo 'C:\keep\single\quotes'"#),
@@ -297,9 +347,9 @@ mod tests {
         fs::create_dir_all(&sibling).unwrap();
 
         let clean_root = canonicalize_clean(&root).unwrap();
-        assert!(check_path_within_root(&clean_root, &clean_root.join("sub\\new.txt")).is_ok());
-        assert!(check_path_within_root(&clean_root, &clean_root.join("sub\\..\\ok.txt")).is_ok());
-        assert!(check_path_within_root(&clean_root, &clean_root.join("..\\repo2\\secret.txt")).is_err());
+        assert!(check_path_within_root(&clean_root, &clean_root.join("sub").join("new.txt")).is_ok());
+        assert!(check_path_within_root(&clean_root, &clean_root.join("sub").join("..").join("ok.txt")).is_ok());
+        assert!(check_path_within_root(&clean_root, &clean_root.join("..").join("repo2").join("secret.txt")).is_err());
         assert!(check_path_within_root(&clean_root, &sibling).is_err());
 
         let _ = fs::remove_dir_all(&base);
@@ -762,64 +812,80 @@ mod tests {
 
     #[tokio::test]
     async fn rg_reports_unreadable_files_by_name() {
+        #[cfg(windows)]
         use std::os::windows::fs::OpenOptionsExt;
 
         let base = std::env::temp_dir().join(format!("fastsh_rg_locked_{}", std::process::id()));
         fs::create_dir_all(&base).unwrap();
         let path = base.join("locked.txt");
         fs::write(&path, "needle\n").unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+        #[cfg(windows)]
         let locked = fs::OpenOptions::new()
             .read(true)
             .share_mode(0)
             .open(&path)
             .unwrap();
 
-        let entries = [CachedFileEntry {
-            abs_path: path.clone(),
-            rel_path: "locked.txt".into(),
-            file_name: "locked.txt".into(),
-            ext_lower: "txt".into(),
-            is_dir: false,
-            is_file: true,
-            is_symlink: false,
-        }];
-        let matcher = RegexMatcherBuilder::new().build("needle").unwrap();
-        let ctx = ExecCtx {
-            stats: Arc::new(ExecStats::default()),
-            root: None,
-            abort_event: None,
-            allowed_read_files: Arc::new(Vec::new()),
-        };
-        for quiet in [false, true] {
-            let (code, stdout, stderr) = search::search_cached_tree(
-                true,
-                &entries,
-                &base,
-                &matcher,
-                &[],
-                &[],
-                false,
-                false,
-                quiet,
-                false,
-                false,
-                true,
-                true,
-                false,
-                EncodingMode::Auto,
-                None,
-                0,
-                0,
-                None,
-                &ctx,
-            )
-            .unwrap();
-            assert_eq!(code, 2, "quiet={quiet}: {stderr}");
-            assert!(stdout.is_empty());
-            assert!(stderr.contains("locked.txt"), "quiet={quiet}: {stderr}");
+        #[cfg(windows)]
+        {
+            use crate::{encoding::EncodingMode, workspace_cache::CachedFileEntry};
+            use grep_regex::RegexMatcherBuilder;
+
+            let entries = [CachedFileEntry {
+                abs_path: path.clone(),
+                rel_path: "locked.txt".into(),
+                file_name: "locked.txt".into(),
+                ext_lower: "txt".into(),
+                is_dir: false,
+                is_file: true,
+                is_symlink: false,
+            }];
+            let matcher = RegexMatcherBuilder::new().build("needle").unwrap();
+            let ctx = ExecCtx {
+                stats: Arc::new(ExecStats::default()),
+                root: None,
+                abort_event: None,
+                allowed_read_files: Arc::new(Vec::new()),
+            };
+            for quiet in [false, true] {
+                let (code, stdout, stderr) = search::search_cached_tree(
+                    true,
+                    &entries,
+                    &base,
+                    &matcher,
+                    &[],
+                    &[],
+                    false,
+                    false,
+                    quiet,
+                    false,
+                    false,
+                    true,
+                    true,
+                    false,
+                    EncodingMode::Auto,
+                    None,
+                    0,
+                    0,
+                    None,
+                    &ctx,
+                )
+                .unwrap();
+                assert_eq!(code, 2, "quiet={quiet}: {stderr}");
+                assert!(stdout.is_empty());
+                assert!(stderr.contains("locked.txt"), "quiet={quiet}: {stderr}");
+            }
         }
 
         let cwd = base.to_string_lossy();
+        for cmd in ["rg needle locked.txt", "rg -q needle locked.txt"] {
+            let r = run_command(cmd, Some(&cwd), None).await.unwrap();
+            assert_eq!(r.exit_code, 2, "{cmd}: {}", r.stderr);
+            assert!(r.stdout.is_empty());
+            assert!(r.stderr.contains("locked.txt"), "{cmd}: {}", r.stderr);
+        }
         let counts = run_command("rg --counts -F needle locked.txt", Some(&cwd), None)
             .await
             .unwrap();
@@ -827,6 +893,7 @@ mod tests {
         assert_eq!(counts.stdout, "needle\t0\n");
         assert!(counts.stderr.contains("rg: locked.txt:"), "{}", counts.stderr);
 
+        #[cfg(windows)]
         drop(locked);
         fs::remove_file(path).unwrap();
         fs::remove_dir(&base).unwrap();
@@ -892,36 +959,33 @@ mod tests {
         assert!(secret.is_file());
         assert!(!outside.join("pwn.txt").exists());
 
-        #[cfg(windows)]
-        {
-            let link_path = inside.join("escape_link.txt");
-            if std::os::windows::fs::symlink_file(&secret, &link_path).is_ok() {
-                let r_read =
-                    run_command_with_root("cat escape_link.txt", Some(&cwd_str), None, Some(&inside))
-                        .await
-                        .unwrap();
-                assert_ne!(r_read.exit_code, 0);
-                assert!(r_read.stderr.contains("[blocked by --root"));
+        let link_path = inside.join("escape_link.txt");
+        if make_file_link(&secret, &link_path) {
+            let r_read =
+                run_command_with_root("cat escape_link.txt", Some(&cwd_str), None, Some(&inside))
+                    .await
+                    .unwrap();
+            assert_ne!(r_read.exit_code, 0);
+            assert!(r_read.stderr.contains("[blocked by --root"));
 
-                let r_tail = run_command_with_root(
-                    "cat nonexistent/../escape_link.txt",
-                    Some(&cwd_str),
-                    None,
-                    Some(&inside),
-                )
-                .await
-                .unwrap();
-                assert_ne!(r_tail.exit_code, 0);
-                assert!(r_tail.stderr.contains("[blocked by --root"));
+            let r_tail = run_command_with_root(
+                "cat nonexistent/../escape_link.txt",
+                Some(&cwd_str),
+                None,
+                Some(&inside),
+            )
+            .await
+            .unwrap();
+            assert_ne!(r_tail.exit_code, 0);
+            assert!(r_tail.stderr.contains("[blocked by --root"));
 
-                let r_rm =
-                    run_command_with_root("rm escape_link.txt", Some(&cwd_str), None, Some(&inside))
-                        .await
-                        .unwrap();
-                assert_eq!(r_rm.exit_code, 0, "stderr: {}", r_rm.stderr);
-                assert!(!link_path.exists());
-                assert!(secret.is_file());
-            }
+            let r_rm =
+                run_command_with_root("rm escape_link.txt", Some(&cwd_str), None, Some(&inside))
+                    .await
+                    .unwrap();
+            assert_eq!(r_rm.exit_code, 0, "stderr: {}", r_rm.stderr);
+            assert!(!link_path.exists());
+            assert!(secret.is_file());
         }
 
         workspace_cache::global().unwatch_root(&base);
@@ -1324,13 +1388,15 @@ mod tests {
             preprocess_command(r#"awk "/a/ {print}" file.txt"#),
             r#"awk "/a/ {print}" file.txt"#
         );
-        assert_eq!(
-            preprocess_command(r#"echo "foo\\" > /dev/null"#),
-            r#"echo "foo\\" > NUL"#
+        assert_preprocessing(
+            r#"echo "foo\\" > /dev/null"#,
+            r#"echo "foo\\" > NUL"#,
+            r#"echo "foo"'\'"" > /dev/null"#,
         );
-        assert_eq!(
-            preprocess_command(r#"echo "foo\\"; ls /f/bar"#),
-            r#"echo "foo\\"; ls F:/bar"#
+        assert_preprocessing(
+            r#"echo "foo\\"; ls /f/bar"#,
+            r#"echo "foo\\"; ls F:/bar"#,
+            r#"echo "foo"'\'""; ls /f/bar"#,
         );
         let sed_out = run_command(r#"sed "/a/d" data.txt"#, Some(&cwd), None)
             .await
@@ -1430,7 +1496,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lowercase_shell_vars_and_unset_work_on_windows() {
+    async fn lowercase_shell_vars_and_unset_follow_platform_case_rules() {
         for (cmd, want) in [
             ("d=build; echo rm -rf $d/x", "rm -rf build/x"),
             ("x=$(echo hi); echo $x", "hi"),
@@ -1447,6 +1513,7 @@ mod tests {
             assert_eq!(out.stdout.trim_end(), want, "{cmd}: {}", out.stderr);
         }
 
+        #[cfg(windows)]
         for cmd in ["path=src; echo $path", "pwd=C:/Windows; pwd"] {
             let out = run_command(cmd, None, None).await.unwrap();
             assert_eq!(out.exit_code, 1, "{cmd}: {}", out.stdout);
@@ -1469,7 +1536,7 @@ mod tests {
                 },
                 BatchJob {
                     id: Some("b".into()),
-                    cmd: "out_a=bad; echo $out_a".into(),
+                    cmd: "out_a=bad; echo $out_a $OUT_a".into(),
                     cwd: None,
                     timeout_ms: None,
                     after: vec!["a".into()],
@@ -1480,8 +1547,13 @@ mod tests {
         )
         .await;
         let b_res = batch.results[1].as_ref().unwrap();
-        assert_eq!(b_res.exit_code, 1);
-        assert!(b_res.stderr.contains("collides with"), "{}", b_res.stderr);
+        if cfg!(windows) {
+            assert_eq!(b_res.exit_code, 1);
+            assert!(b_res.stderr.contains("collides with"), "{}", b_res.stderr);
+        } else {
+            assert_eq!(b_res.exit_code, 0, "{}", b_res.stderr);
+            assert_eq!(b_res.stdout.trim(), "bad ok");
+        }
     }
 
     #[tokio::test]
@@ -1826,56 +1898,34 @@ mod tests {
         assert_eq!(ok_test.exit_code, 0, "stderr: {}", ok_test.stderr);
         assert!(root.join("sub").join("ok.txt").is_file());
 
-        #[cfg(windows)]
-        {
-            let src_dir = root.join("src_tree");
-            fs::create_dir_all(&src_dir).unwrap();
-            let junc_path = src_dir.join("escape_junc");
-            let junc_out = std::process::Command::new("cmd")
-                .args([
-                    "/c",
-                    "mklink",
-                    "/J",
-                    &junc_path.to_string_lossy(),
-                    &outside.join("secret_dir").to_string_lossy(),
-                ])
-                .output();
-            if junc_out.is_ok_and(|o| o.status.success()) {
-                let cp_res = run_command_with_root(
-                    "cp -r src_tree dst_tree",
-                    Some(&root_str),
-                    None,
-                    Some(&root),
-                )
-                .await
-                .unwrap();
-                assert_ne!(cp_res.exit_code, 0, "cp -r must reject escaping junction");
-                assert!(cp_res.stderr.contains("blocked by --root"), "stderr: {}", cp_res.stderr);
-                assert!(!root.join("dst_tree").join("escape_junc").join("secret.txt").exists());
+        let src_dir = root.join("src_tree");
+        fs::create_dir_all(&src_dir).unwrap();
+        let junc_path = src_dir.join("escape_junc");
+        if make_directory_link(&outside.join("secret_dir"), &junc_path) {
+            let cp_res = run_command_with_root(
+                "cp -r src_tree dst_tree",
+                Some(&root_str),
+                None,
+                Some(&root),
+            )
+            .await
+            .unwrap();
+            assert_ne!(cp_res.exit_code, 0, "cp -r must reject escaping junction");
+            assert!(cp_res.stderr.contains("blocked by --root"), "stderr: {}", cp_res.stderr);
+            assert!(!root.join("dst_tree").join("escape_junc").join("secret.txt").exists());
 
-                let dst_junc = root.join("dst_junc");
-                let _ = std::process::Command::new("cmd")
-                    .args([
-                        "/c",
-                        "mklink",
-                        "/J",
-                        &dst_junc.to_string_lossy(),
-                        &outside.join("secret_dir").to_string_lossy(),
-                    ])
-                    .output();
-                let cp_dst = run_command_with_root(
-                    "cp -r sub dst_junc",
-                    Some(&root_str),
-                    None,
-                    Some(&root),
-                )
-                .await
-                .unwrap();
-                assert_ne!(cp_dst.exit_code, 0, "cp -r must reject escaping dst junction");
-                assert!(!outside.join("secret_dir").join("inside.txt").exists());
-                let _ = fs::remove_dir(&junc_path);
-                let _ = fs::remove_dir(&dst_junc);
-            }
+            let dst_junc = root.join("dst_junc");
+            assert!(make_directory_link(&outside.join("secret_dir"), &dst_junc));
+            let cp_dst = run_command_with_root(
+                "cp -r sub dst_junc",
+                Some(&root_str),
+                None,
+                Some(&root),
+            )
+            .await
+            .unwrap();
+            assert_ne!(cp_dst.exit_code, 0, "cp -r must reject escaping dst junction");
+            assert!(!outside.join("secret_dir").join("inside.txt").exists());
         }
 
         workspace_cache::global().unwatch_root(&base);
@@ -1883,13 +1933,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dynamic_cmd_routes_through_runner_win() {
-        let r = run_command("X=cmd; $X /c echo dyn_win_ok", None, None)
-            .await
-            .unwrap();
+    async fn dynamic_cmd_routes_through_external_runner() {
+        let cmd = if cfg!(windows) {
+            "X=cmd; $X /c echo dyn_ok"
+        } else {
+            "X=/bin/sh; $X -c 'echo dyn_ok'"
+        };
+        let r = run_command(cmd, None, None).await.unwrap();
         assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
-        assert!(r.used_external, "dynamic $cmd must route through ExternalWinCommand/runner_win");
-        assert!(r.stdout.contains("dyn_win_ok"), "stdout: {}", r.stdout);
+        assert!(r.used_external, "dynamic command must use the external runner");
+        assert_eq!(r.stdout.trim(), "dyn_ok");
     }
 
     #[tokio::test]
@@ -2229,6 +2282,7 @@ mod tests {
             "-onewdir/.",
             "--output newdir/.",
             "--output=newdir/",
+            #[cfg(windows)]
             r"-o newdir\.",
         ] {
             let cmd = format!("fetch {flag} http://{addr}/");
@@ -2310,19 +2364,15 @@ mod tests {
         let _ = cwd_sub;
 
         // 4. Symlink preservation in cache (`fd -t l` across cold and warm walks)
-        #[cfg(windows)]
-        {
-            let link_file = base.join("src").join("link_app.ts");
-            if std::os::windows::fs::symlink_file(base.join("src").join("app.ts"), &link_file).is_ok()
-            {
-                workspace_cache::global().unwatch_root(&base);
-                let cold_l = run_command("fd -t l", Some(&cwd_root), None).await.unwrap();
-                assert_eq!(cold_l.exit_code, 0, "stderr: {}", cold_l.stderr);
-                assert!(cold_l.stdout.contains("link_app.ts"), "cold: {}", cold_l.stdout);
-                let warm_l = run_command("fd -t l", Some(&cwd_root), None).await.unwrap();
-                assert_eq!(warm_l.exit_code, 0, "stderr: {}", warm_l.stderr);
-                assert!(warm_l.stdout.contains("link_app.ts"), "warm: {}", warm_l.stdout);
-            }
+        let link_file = base.join("src").join("link_app.ts");
+        if make_file_link(&base.join("src/app.ts"), &link_file) {
+            workspace_cache::global().unwatch_root(&base);
+            let cold_l = run_command("fd -t l", Some(&cwd_root), None).await.unwrap();
+            assert_eq!(cold_l.exit_code, 0, "stderr: {}", cold_l.stderr);
+            assert!(cold_l.stdout.contains("link_app.ts"), "cold: {}", cold_l.stdout);
+            let warm_l = run_command("fd -t l", Some(&cwd_root), None).await.unwrap();
+            assert_eq!(warm_l.exit_code, 0, "stderr: {}", warm_l.stderr);
+            assert!(warm_l.stdout.contains("link_app.ts"), "warm: {}", warm_l.stdout);
         }
 
         workspace_cache::global().unwatch_root(&base);
@@ -2375,60 +2425,64 @@ mod tests {
 
     #[tokio::test]
     async fn escape_aware_preprocess_handles_trailing_backslash_unc_regex_and_quoted_msys() {
-        assert_eq!(
-            preprocess_command(r#"ls "C:\dir\\""#),
-            r#"ls "C:/dir/""#
+        assert_preprocessing(
+            r#"ls "C:\dir\\""#,
+            r#"ls "C:/dir/""#,
+            r#"ls "C:\dir"'\'"""#,
         );
-        assert_eq!(
-            preprocess_command(r#"ls "C:\dir\\sub\\""#),
-            r#"ls "C:/dir/sub/""#
+        assert_preprocessing(
+            r#"ls "C:\dir\\sub\\""#,
+            r#"ls "C:/dir/sub/""#,
+            r#"ls "C:\dir"'\'"sub"'\'"""#,
         );
-        assert_eq!(
-            preprocess_command(r#"ls \\server\share\dir\file.txt"#),
-            r#"ls //server/share/dir/file.txt"#
+        assert_path_preprocessing(
+            r#"ls \\server\share\dir\file.txt"#,
+            r#"ls //server/share/dir/file.txt"#,
         );
-        assert_eq!(
-            preprocess_command(r#"ls "\\server\share\My Docs\file.txt""#),
-            r#"ls "//server/share/My Docs/file.txt""#
+        assert_preprocessing(
+            r#"ls "\\server\share\My Docs\file.txt""#,
+            r#"ls "//server/share/My Docs/file.txt""#,
+            r#"ls ""'\'"server\share\My Docs\file.txt""#,
         );
-        assert_eq!(
-            preprocess_command(r#"ls "\\server\share\\""#),
-            r#"ls "//server/share/""#
+        assert_preprocessing(
+            r#"ls "\\server\share\\""#,
+            r#"ls "//server/share/""#,
+            r#"ls ""'\'"server\share"'\'"""#,
         );
-        assert_eq!(preprocess_command(r#"echo "\\""#), r#"echo "\\""#);
+        assert_preprocessing(r#"echo "\\""#, r#"echo "\\""#, r#"echo ""'\'"""#);
         assert_eq!(preprocess_command(r#"cat \\?\C:\foo"#), r#"cat \\?\C:\foo"#);
         assert_eq!(preprocess_command("sed /a/d file.txt"), "sed /a/d file.txt");
-        assert_eq!(
-            preprocess_command("sed -ne /a/p /f/data.txt"),
-            "sed -ne /a/p F:/data.txt"
+        assert_path_preprocessing(
+            "sed -ne /a/p /f/data.txt",
+            "sed -ne /a/p F:/data.txt",
         );
-        assert_eq!(
-            preprocess_command(r#"sed -e "/a/d" "/f/My Dir/data.txt""#),
-            r#"sed -e "/a/d" "F:/My Dir/data.txt""#
+        assert_path_preprocessing(
+            r#"sed -e "/a/d" "/f/My Dir/data.txt""#,
+            r#"sed -e "/a/d" "F:/My Dir/data.txt""#,
         );
-        assert_eq!(
-            preprocess_command("awk /a/{print} /f/data.txt"),
-            "awk /a/{print} F:/data.txt"
+        assert_path_preprocessing(
+            "awk /a/{print} /f/data.txt",
+            "awk /a/{print} F:/data.txt",
         );
-        assert_eq!(
-            preprocess_command(r#"awk "/a/ {print}" "/f/data.txt""#),
-            r#"awk "/a/ {print}" "F:/data.txt""#
+        assert_path_preprocessing(
+            r#"awk "/a/ {print}" "/f/data.txt""#,
+            r#"awk "/a/ {print}" "F:/data.txt""#,
         );
-        assert_eq!(
-            preprocess_command(r#"rg "/a/d" "/f/data.txt""#),
-            r#"rg "/a/d" "F:/data.txt""#
+        assert_path_preprocessing(
+            r#"rg "/a/d" "/f/data.txt""#,
+            r#"rg "/a/d" "F:/data.txt""#,
         );
-        assert_eq!(
-            preprocess_command(r#"ls "/f/work/my dir/file.txt""#),
-            r#"ls "F:/work/my dir/file.txt""#
+        assert_path_preprocessing(
+            r#"ls "/f/work/my dir/file.txt""#,
+            r#"ls "F:/work/my dir/file.txt""#,
         );
-        assert_eq!(
-            preprocess_command(r#"DIR="/c/Users/test/a b""#),
-            r#"DIR="C:/Users/test/a b""#
+        assert_path_preprocessing(
+            r#"DIR="/c/Users/test/a b""#,
+            r#"DIR="C:/Users/test/a b""#,
         );
-        assert_eq!(
-            preprocess_command(r#"echo \"/f/not_a_quote\"; ls /f/ok"#),
-            r#"echo \"/f/not_a_quote\"; ls F:/ok"#
+        assert_path_preprocessing(
+            r#"echo \"/f/not_a_quote\"; ls /f/ok"#,
+            r#"echo \"/f/not_a_quote\"; ls F:/ok"#,
         );
 
         let base = std::env::temp_dir().join(format!("fastsh_pre_exec_{}", std::process::id()));
@@ -2447,7 +2501,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(dq_bs.exit_code, 0, "stderr: {}", dq_bs.stderr);
-        assert_eq!(dq_bs.stdout.trim(), "C:/dir/");
+        assert_eq!(dq_bs.stdout.trim(), if cfg!(windows) { "C:/dir/" } else { r"C:\dir\" });
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -2508,12 +2562,12 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
         let bin_dir = base.join("bin");
         fs::create_dir_all(&bin_dir).unwrap();
-        fs::write(bin_dir.join("awk.cmd"), "@echo off\r\necho external_awk_ok\r\n").unwrap();
-        fs::write(bin_dir.join("jq.cmd"), "@echo off\r\necho external_jq_ok\r\n").unwrap();
+        write_external_fixture(&bin_dir, "awk", "echo external_awk_ok");
+        write_external_fixture(&bin_dir, "jq", "echo external_jq_ok");
         fs::write(base.join("sample.txt"), "hello\n").unwrap();
 
         let cwd = base.to_string_lossy().into_owned();
-        let path_prefix = format!("{};{}", bin_dir.display(), std::env::var("PATH").unwrap_or_default());
+        let path_prefix = bin_dir.display();
 
         let r_awk = run_command(
             &format!("PATH=\"{path_prefix}\" FASTSH_NO_BUILTIN=awk,jq awk '{{print}}' sample.txt"),
@@ -2849,25 +2903,25 @@ mod tests {
     #[tokio::test]
     async fn track1_repairs_sed_i_arith_min_bracket_optout_and_wc_split_utf8() {
         // 1. `sed -i '' /a/d file` must not mangle `/a/d` into `A:/d`
-        assert_eq!(
-            preprocess_command("sed -i '' /a/d /f/file.txt"),
-            "sed -i '' /a/d F:/file.txt"
+        assert_path_preprocessing(
+            "sed -i '' /a/d /f/file.txt",
+            "sed -i '' /a/d F:/file.txt",
         );
-        assert_eq!(
-            preprocess_command("sed -i.bak /a/d /f/file.txt"),
-            "sed -i.bak /a/d F:/file.txt"
+        assert_path_preprocessing(
+            "sed -i.bak /a/d /f/file.txt",
+            "sed -i.bak /a/d F:/file.txt",
         );
-        assert_eq!(
-            preprocess_command("sed -i '' -e /a/d /f/file.txt"),
-            "sed -i '' -e /a/d F:/file.txt"
+        assert_path_preprocessing(
+            "sed -i '' -e /a/d /f/file.txt",
+            "sed -i '' -e /a/d F:/file.txt",
         );
-        assert_eq!(
-            preprocess_command("sed -i .bak /a/d /f/file.txt"),
-            "sed -i .bak /a/d F:/file.txt"
+        assert_path_preprocessing(
+            "sed -i .bak /a/d /f/file.txt",
+            "sed -i .bak /a/d F:/file.txt",
         );
-        assert_eq!(
-            preprocess_command("sed -i /a/d /f/file.txt"),
-            "sed -i /a/d F:/file.txt"
+        assert_path_preprocessing(
+            "sed -i /a/d /f/file.txt",
+            "sed -i /a/d F:/file.txt",
         );
 
         let base = std::env::temp_dir().join(format!("fastsh_t1_repairs_{}", std::process::id()));
@@ -3107,12 +3161,13 @@ mod tests {
         let data_clean = canonicalize_clean(&data).unwrap();
         let cwd_s = base_clean.to_string_lossy().into_owned();
 
-        // Prime cache and arm watcher via rg
-        let prime = run_command("rg initial_old .", Some(&cwd_s), None).await.unwrap();
+        // Windows caches the watched rg walk. macOS caches individual file reads.
+        let prime_cmd = if cfg!(windows) { "rg initial_old ." } else { "sort sub/data.txt" };
+        let prime = run_command(prime_cmd, Some(&cwd_s), None).await.unwrap();
         assert_eq!(prime.exit_code, 0, "stderr: {}", prime.stderr);
         assert!(
             workspace_cache::global().get_cached_bytes(&data_clean).is_some(),
-            "expected sub/data.txt to be cached after initial rg"
+            "expected sub/data.txt to be cached before mutation"
         );
 
         // Unrooted `cd sub && echo updated > data.txt` must track sim_cwd and evict sub/data.txt immediately
@@ -3144,19 +3199,26 @@ mod tests {
         let data_clean = canonicalize_clean(&data).unwrap();
         let cwd_s = base_clean.to_string_lossy().into_owned();
 
-        // Prime cache and arm watcher via rg
-        let prime = run_command("rg ext_old .", Some(&cwd_s), None).await.unwrap();
+        // Windows caches the watched rg walk. macOS caches individual file reads.
+        let prime_cmd = if cfg!(windows) { "rg ext_old ." } else { "sort data.txt" };
+        let prime = run_command(prime_cmd, Some(&cwd_s), None).await.unwrap();
         assert_eq!(prime.exit_code, 0, "stderr: {}", prime.stderr);
         assert!(
             workspace_cache::global().get_cached_bytes(&data_clean).is_some(),
-            "expected data.txt to be cached after initial rg"
+            "expected data.txt to be cached before mutation"
         );
 
         // External non-readonly command modifies data.txt -> must invalidate cache immediately
-        let ext = run_command(r#"cmd /c "echo ext_new > data.txt""#, Some(&cwd_s), None)
+        let cmd = if cfg!(windows) {
+            r#"cmd /c "echo ext_new > data.txt""#
+        } else {
+            "/bin/sh -c 'echo ext_new > data.txt'"
+        };
+        let ext = run_command(cmd, Some(&cwd_s), None)
             .await
             .unwrap();
         assert_eq!(ext.exit_code, 0, "stderr: {}", ext.stderr);
+        assert!(ext.used_external);
         assert!(
             workspace_cache::global().get_cached_bytes(&data_clean).is_none(),
             "cached data.txt should be invalidated immediately after external mutating command"
@@ -3242,23 +3304,17 @@ mod tests {
         let bin_dir = base.join("bin");
         fs::create_dir_all(&bin_dir).unwrap();
         fs::write(base.join("sample.txt"), "hello world\nhello again\n").unwrap();
-        fs::write(
-            bin_dir.join("rg.cmd"),
-            "@echo off\r\necho external_rg_fallback %*\r\n",
-        )
-        .unwrap();
-        fs::write(
-            bin_dir.join("sort.cmd"),
-            "@echo off\r\necho external_sort_fallback %*\r\n",
-        )
-        .unwrap();
+        let rg_body = if cfg!(windows) {
+            "echo external_rg_fallback %*"
+        } else {
+            "echo external_rg_fallback \"$@\"\n/bin/cat"
+        };
+        write_external_fixture(&bin_dir, "rg", rg_body);
+        #[cfg(windows)]
+        write_external_fixture(&bin_dir, "sort", "echo external_sort_fallback %*");
 
         let cwd = base.to_string_lossy().into_owned();
-        let path_prefix = format!(
-            "{};{}",
-            bin_dir.display(),
-            std::env::var("PATH").unwrap_or_default()
-        );
+        let path_prefix = bin_dir.display();
 
         // 1. `rg --no-messages` runs natively in-process, suppresses open/read errors on stderr, keeps exit code 2
         let r_nomsg = run_command(
@@ -3273,7 +3329,7 @@ mod tests {
         assert!(r_nomsg.stdout.contains("sample.txt:2"), "{}", r_nomsg.stdout);
         assert!(!r_nomsg.used_external);
 
-        // 2. Unsupported flag in pipeline falls back cleanly to external `rg.cmd` and notes fallback on stderr
+        // 2. Unsupported flag in pipeline falls back cleanly to external `rg` and notes fallback on stderr
         let r_pipe = run_command(
             &format!("PATH=\"{path_prefix}\" rg --pcre2 hello sample.txt | wc -l"),
             Some(&cwd),
@@ -3301,6 +3357,9 @@ mod tests {
         assert_eq!(r_stdin_fb.exit_code, 0, "stderr: {}", r_stdin_fb.stderr);
         assert!(r_stdin_fb.stdout.contains("external_rg_fallback --pcre2 hi"), "{}", r_stdin_fb.stdout);
 
+        #[cfg(unix)]
+        assert!(r_stdin_fb.stdout.lines().any(|line| line == "hi_there"), "{}", r_stdin_fb.stdout);
+
         // 4. With `--root` active, unsupported flag MUST NOT bypass `--root` fence to external binary
         let r_fenced = run_command_with_root(
             "rg --pcre2 hello sample.txt",
@@ -3322,13 +3381,16 @@ mod tests {
         assert!(r_no_path.stderr.contains("unsupported flag '--pcre2'"), "{}", r_no_path.stderr);
 
         // 6. Direct Windows System32 trap (`sort --gnu-only-flag` with no Git sort on PATH) never spawns System32\sort.exe
-        assert!(exec::is_windows_inbox_trap(std::path::Path::new(
-            r"C:\Windows\System32\sort.exe"
-        )));
-        assert!(exec::is_windows_inbox_trap(std::path::Path::new(
-            r"C:\Windows\SysWOW64\find.exe"
-        )));
-        assert!(!exec::is_windows_inbox_trap(&bin_dir.join("sort.cmd")));
+        #[cfg(windows)]
+        {
+            assert!(exec::is_windows_inbox_trap(std::path::Path::new(
+                r"C:\Windows\System32\sort.exe"
+            )));
+            assert!(exec::is_windows_inbox_trap(std::path::Path::new(
+                r"C:\Windows\SysWOW64\find.exe"
+            )));
+            assert!(!exec::is_windows_inbox_trap(&bin_dir.join("sort.cmd")));
+        }
 
         // 7. Ephemeral CLI runner (`run_cli_command_with_root`) succeeds cleanly on single-shot rg without leaving watched root
         workspace_cache::global().unwatch_root(&base);
@@ -3507,8 +3569,9 @@ mod tests {
         fs::create_dir_all(&base).unwrap();
         let cwd = base.to_string_lossy().to_string();
 
+        let cmd = if cfg!(windows) { "where.exe cmd.exe" } else { "/usr/bin/true" };
         exec::reset_direct_external_hits();
-        let ok = run_command("where.exe cmd.exe", Some(&cwd), None)
+        let ok = run_command(cmd, Some(&cwd), None)
             .await
             .unwrap();
         assert_eq!(ok.exit_code, 0, "stderr: {}", ok.stderr);
@@ -3526,7 +3589,7 @@ mod tests {
         let cancel = CancelHandle::new();
         cancel.cancel();
         let cancelled = run_command_with_root_cancel(
-            "where.exe cmd.exe",
+            cmd,
             Some(&cwd),
             Some(0),
             None,
@@ -3538,7 +3601,7 @@ mod tests {
         assert!(!cancelled.timed_out);
         assert_eq!(exec::direct_external_hits(), 3);
 
-        let zero_to = run_command("where.exe cmd.exe", Some(&cwd), Some(0))
+        let zero_to = run_command(cmd, Some(&cwd), Some(0))
             .await
             .unwrap();
         assert_eq!(zero_to.exit_code, 124);
@@ -3743,23 +3806,10 @@ mod tests {
         assert_eq!(r_test.exit_code, 0, "stderr={}", r_test.stderr);
         assert_eq!(r_test.stdout.trim(), "ok");
 
-        // NTFS junction detected by `[ -L ]` and `test -L` even under `--root` (must not dereference to target!)
+        // Directory link detected by `[ -L ]` and `test -L` even under `--root` (must not dereference to target!)
         let junc_path = base.join("junc_dir");
         let target_dir = base.join("target_dir");
-        let mk_ok = std::process::Command::new("cmd.exe")
-            .args([
-                "/c",
-                "mklink",
-                "/J",
-                &junc_path.to_string_lossy(),
-                &target_dir.to_string_lossy(),
-            ])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if mk_ok {
+        if make_directory_link(&target_dir, &junc_path) {
             let r_junc = run_command_with_root(
                 "[ -L junc_dir ] && test -L junc_dir && [ ! -L app.ts ] && echo junc_ok",
                 Some(&cwd),
@@ -3853,8 +3903,13 @@ mod tests {
         let r_sub_collide = run_command("echo $(path=1; echo $path)", Some(&cwd), None)
             .await
             .unwrap();
-        assert_eq!(r_sub_collide.exit_code, 1);
-        assert!(r_sub_collide.stderr.contains("collides with"), "{}", r_sub_collide.stderr);
+        if cfg!(windows) {
+            assert_eq!(r_sub_collide.exit_code, 1);
+            assert!(r_sub_collide.stderr.contains("collides with"), "{}", r_sub_collide.stderr);
+        } else {
+            assert_eq!(r_sub_collide.exit_code, 0, "{}", r_sub_collide.stderr);
+            assert_eq!(r_sub_collide.stdout.trim(), "1");
+        }
 
         // jq if/then/elif/else/end, split/join, ascii_downcase/upcase, 0-arg & 1-arg first/last/any/all, -R/-Rs
         let r_jq = run_command(
@@ -3949,8 +4004,9 @@ mod tests {
         let r_empty = run_command("rm ''", Some(&cwd_b), None).await.unwrap();
         assert_eq!(r_empty.exit_code, 1);
 
-        // Drive root refusal even without --root
-        let r_drive = run_command("rm -rf C:/", Some(&cwd_b), None).await.unwrap();
+        // Exercise the same root guard without requesting a recursive removal on POSIX.
+        let root_cmd = if cfg!(windows) { "rm -rf C:/" } else { "rm /" };
+        let r_drive = run_command(root_cmd, Some(&cwd_b), None).await.unwrap();
         assert_eq!(r_drive.exit_code, 1);
         assert!(r_drive.stderr.contains("refusing to remove root directory"));
 
@@ -3994,15 +4050,22 @@ mod tests {
     async fn background_async_jobs_reap_after_foreground_finishes() {
         let cwd = std::env::temp_dir().to_string_lossy().to_string();
 
+        let external_sleep = if cfg!(windows) {
+            r#"cmd /c "ping -n 30 127.0.0.1 >nul""#
+        } else {
+            "/bin/sleep 30"
+        };
+
         // 1. Issue #44: external background child (`cmd & echo started`) returns quickly after foreground finishes
         let r_ext = run_command(
-            r#"cmd /c "ping -n 30 127.0.0.1 >nul" & echo started"#,
+            &format!("{external_sleep} & echo started"),
             Some(&cwd),
             Some(5000),
         )
         .await
         .unwrap();
         assert_eq!(r_ext.exit_code, 0, "stderr={}", r_ext.stderr);
+        assert!(r_ext.used_external);
         assert!(!r_ext.timed_out);
         assert_eq!(r_ext.stdout.trim(), "started");
         assert!(r_ext.reaped_helpers >= 1, "reaped={}", r_ext.reaped_helpers);
@@ -4044,7 +4107,7 @@ mod tests {
         assert!(r_false.elapsed_ms < 2000, "elapsed={}ms", r_false.elapsed_ms);
 
         let r_exit_fast = run_command(
-            r#"cmd /c "ping -n 30 127.0.0.1 >nul" & exit 7"#,
+            &format!("{external_sleep} & exit 7"),
             Some(&cwd),
             Some(5000),
         )
@@ -4055,7 +4118,7 @@ mod tests {
         assert!(r_exit_fast.elapsed_ms < 2500, "elapsed={}ms", r_exit_fast.elapsed_ms);
 
         let r_exit = run_command(
-            r#"cmd /c "ping -n 30 127.0.0.1 >nul" & sleep 0.1; exit 7"#,
+            &format!("{external_sleep} & sleep 0.1; exit 7"),
             Some(&cwd),
             Some(5000),
         )
@@ -4067,7 +4130,7 @@ mod tests {
         assert!(r_exit.elapsed_ms < 2500, "elapsed={}ms", r_exit.elapsed_ms);
 
         let r_errexit = run_command(
-            r#"set -e; cmd /c "ping -n 30 127.0.0.1 >nul" & sleep 0.1; false; echo never"#,
+            &format!("set -e; {external_sleep} & sleep 0.1; false; echo never"),
             Some(&cwd),
             Some(5000),
         )
@@ -4255,6 +4318,7 @@ mod tests {
         // Trailing slash / backslash / trailing-space / dot into missing dir must fail with ZERO data loss.
         for cmd in [
             "mv a.txt missing/",
+            #[cfg(windows)]
             "mv a.txt 'missing\\'",
             "mv a.txt 'missing/ '",
             "mv a.txt missing/.",
@@ -4355,6 +4419,7 @@ mod tests {
         assert!(r_cwd.stdout.to_ascii_lowercase().contains("sub"));
 
         // Win32 trailing dot / space targets must NOT alias `real`.
+        #[cfg(windows)]
         for cmd in ["rm 'real.'", "rm 'real '", "mv ' lead.txt' 'real.'", "mkdir 'bad.'"] {
             let r = run_command_with_root(cmd, Some(&cwd_s), Some(5_000), Some(&dir))
                 .await
@@ -4363,22 +4428,44 @@ mod tests {
             assert_eq!(std::fs::read_to_string(dir.join("real")).unwrap(), "keep_real\n");
         }
 
+        #[cfg(unix)]
+        for name in ["real.", "real ", r"real\"] {
+            let cmd = format!("echo distinct > '{name}' && cat '{name}'");
+            let r = run_command_with_root(&cmd, Some(&cwd_s), Some(5_000), Some(&dir)).await.unwrap();
+            assert_eq!(r.exit_code, 0, "{cmd}: {}", r.stderr);
+            assert_eq!(r.stdout, "distinct\n");
+            assert_eq!(fs::read_to_string(dir.join(name)).unwrap(), "distinct\n");
+            assert_eq!(fs::read_to_string(dir.join("real")).unwrap(), "keep_real\n");
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
     async fn unicode_namespace_fence_and_display_prefix_parity() {
-        let p_plain = std::path::Path::new(r"C:\RÉPO\src\lib.rs");
-        let p_verb = std::path::Path::new(r"\\?\C:\répo\src\lib.rs");
-        let p_root = std::path::Path::new(r"C:\répo");
-        assert!(fence::paths_equal_ci(p_plain, p_verb));
-        assert!(fence::path_starts_with_ci(p_plain, p_root));
-        assert!(fence::path_starts_with_ci(p_verb, p_root));
+        #[cfg(windows)]
+        {
+            let p_plain = std::path::Path::new(r"C:\RÉPO\src\lib.rs");
+            let p_verb = std::path::Path::new(r"\\?\C:\répo\src\lib.rs");
+            let p_root = std::path::Path::new(r"C:\répo");
+            assert!(fence::paths_equal_ci(p_plain, p_verb));
+            assert!(fence::path_starts_with_ci(p_plain, p_root));
+            assert!(fence::path_starts_with_ci(p_verb, p_root));
 
-        let disp = format_path_display(p_root, p_plain);
-        assert_eq!(disp, "src/lib.rs");
-        let disp_v = format_path_display(p_root, p_verb);
-        assert_eq!(disp_v, "src/lib.rs");
+            let disp = format_path_display(p_root, p_plain);
+            assert_eq!(disp, "src/lib.rs");
+            let disp_v = format_path_display(p_root, p_verb);
+            assert_eq!(disp_v, "src/lib.rs");
+        }
+
+        #[cfg(unix)]
+        {
+            let root = Path::new("/répo");
+            let path = root.join("src/lib.rs");
+            assert!(fence::path_starts_with_ci(&path, root));
+            assert!(!fence::path_starts_with_ci(&path, Path::new("/RÉPO")));
+            assert_eq!(format_path_display(root, &path), "src/lib.rs");
+        }
 
         // External tree cold vs warm rg output parity.
         let dir = std::env::temp_dir().join(format!("fastsh_disp_parity_{}", std::process::id()));
@@ -4402,7 +4489,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn batch_fail_fast_after_any_and_case_insensitive_file_dep() {
+    async fn batch_fail_fast_after_any_and_file_dependency() {
         let batch = run_batch_with_opts(
             vec![
                 BatchJob {
@@ -4415,7 +4502,11 @@ mod tests {
                 },
                 BatchJob {
                     id: Some("b".into()),
-                    cmd: "cat \"$file_a\" && exit 1".into(),
+                    cmd: if cfg!(windows) {
+                        r#"cat "$file_a" && exit 1"#
+                    } else {
+                        r#"cat "$FILE_a" && exit 1"#
+                    }.into(),
                     cwd: None,
                     after: vec!["a".into()],
                     after_any: vec![],
@@ -4450,7 +4541,7 @@ mod tests {
         let r1 = res[1].as_ref().unwrap();
         assert!(
             r1.stdout.contains("payload_from_a"),
-            "case-insensitive $file_a failed: {r1:?}"
+            "reading the dependency file failed: {r1:?}"
         );
         assert_eq!(r1.exit_code, 1);
         let r2_err = res[2].as_ref().unwrap_err();
@@ -4475,8 +4566,9 @@ mod tests {
         assert_eq!(preprocess_command(r#"echo "/c/api/v1""#), r#"echo "/c/api/v1""#);
         assert_eq!(preprocess_command(r#"echo "/dev/null""#), r#"echo "/dev/null""#);
         assert_eq!(preprocess_command(r#"jq '/a/b'"#), r#"jq '/a/b'"#);
-        assert_eq!(preprocess_command(r#"echo hi > /dev/null"#), r#"echo hi > NUL"#);
+        assert_path_preprocessing("echo hi > /dev/null", "echo hi > NUL");
         assert_eq!(preprocess_command(r#"ls "${P:-/v/1}""#), r#"ls "${P:-/v/1}""#);
+        #[cfg(windows)]
         if let Some(unused) = (b'm'..=b'z').find(|&b| {
             !std::path::Path::new(&format!("{}:\\", (b as char).to_ascii_uppercase())).exists()
         }) {
@@ -5138,7 +5230,9 @@ mod tests {
         for cmdlet in ["Get-ChildItem .", "Expand-Archive a.zip"] {
             let ps = run_command(cmdlet, None, Some(5_000)).await.unwrap();
             assert_eq!(ps.exit_code, 127);
-            assert!(ps.stderr.contains("command not found") && ps.stderr.contains("PowerShell cmdlet"), "{}", ps.stderr);
+            assert!(ps.stderr.contains("command not found"), "{}", ps.stderr);
+            #[cfg(windows)]
+            assert!(ps.stderr.contains("PowerShell cmdlet"), "{}", ps.stderr);
         }
 
         for plain in ["fastsh-nonexistent-tool-xyz", "test-runner"] {

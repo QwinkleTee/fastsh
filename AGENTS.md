@@ -21,7 +21,7 @@ Strictly **3 tools** (zero `anyOf`/`oneOf`):
 
 ---
 
-## 2. Source Architecture (`x86_64-pc-windows-msvc`, `+crt-static`)
+## 2. Source Architecture (Windows MSVC and macOS Darwin)
 
 | Path | Responsibility |
 | --- | --- |
@@ -30,7 +30,8 @@ Strictly **3 tools** (zero `anyOf`/`oneOf`):
 | `src/shell/` | `deno_task_shell` POSIX execution (`exec`, `batch`, `fs_ops`, `search`, `text_ops`, `fence`, `preprocess`), Windows paths, `--root` fence, DAG `run_batch` |
 | `src/builtins_text.rs`, `src/builtins_code.rs`, `src/diff.rs`, `src/encoding.rs`, `src/hash_ops.rs` | `awk`, `xargs`, `jq`, `outline` (incl. C#/Java/Kotlin/Markdown), `slice`, Myers `diff`, `iconv` & `rg -E`/`sed -i` transcoding, native Windows CNG `md5sum`/`sha*sum`, `fold`, `compact` |
 | `src/runner_win.rs` | Isolated `CreateProcessW`, Job Objects, 150 ms orphan-pipe close, `NTFS`/`ReFS` check |
-| `src/workspace_cache.rs` | 64 MB LRU cache + overlapped `ReadDirectoryChangesW` watcher (`FASTSH_NO_CACHE=1` disables) |
+| `src/runner_macos.rs` | POSIX process groups, kqueue, byte-preserving pipes and PATH resolution |
+| `src/workspace_cache.rs`, `src/workspace_cache/` | Windows directory watcher and macOS verified file reads with fresh directory walks (`FASTSH_NO_CACHE=1` disables caching) |
 | `src/session.rs` | Background `SessionManager` + `fastsh doctor` |
 | `src/web.rs`, `src/digest.rs`, `src/output.rs`, `src/update.rs` | SChannel HTTPS `fetch` (route-first proxy/WinINET + SSRF guard), `websearch`, `smart_digest`, UTF-8 byte capping & spills, explicit SHA-256-verified `fastsh update [--check]` |
 | `src/atomic_fs.rs` | Shared fenced atomic file writer (`SafeAtomicFile` / `write_atomic_safe`) with transient Windows lock retry |
@@ -41,6 +42,10 @@ Strictly **3 tools** (zero `anyOf`/`oneOf`):
 ---
 
 ## 3. Checks & Engineering Invariants
+
+On macOS, run the Cargo checks below, then `./target/release/fastsh doctor` and
+`python3 scripts/verify-macos.py ./target/release/fastsh`. Use
+`bash scripts/build-macos-universal.sh` to package both architectures.
 
 ```powershell
 cargo test --locked

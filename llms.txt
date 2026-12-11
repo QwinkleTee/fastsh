@@ -4,7 +4,7 @@
 
 ## Docs
 
-- [README.md](README.md): Problem overview, showcase, benchmarks, utilities, and 5-second install
+- [README.md](README.md): Problem overview, showcase, benchmarks, utilities, and platform-specific installation
 - [docs/AGENT_SETUP.md](docs/AGENT_SETUP.md): Auto-install scope, drop-in rules, manual client configs, and env vars
 - [BENCHMARKS.md](BENCHMARKS.md): End-to-end agent, web distillation, and microbenchmark results + caveats
 - [SECURITY.md](SECURITY.md): Threat model, `--root` fence boundaries, SSRF guard, and binary verification
@@ -14,12 +14,12 @@
 
 - `fastsh run <cmd> [--cwd <dir>] [--timeout-ms <ms>]`: Run a single command in-process or externally
 - `fastsh batch [cmds...] [--cwd <dir>] [--max-concurrency <n>] [--timeout-ms <ms>] [--stdin]`: Run parallel commands
-- `fastsh doctor`: Benchmark built-ins, PS 5.1 baseline, `rg` cache, filesystem, and search config
-- `fastsh install [--dry-run] [--root <dir>] [--with-rules] [--no-hooks] [--only <id,...>]`: Install binary + Start Menu `fastsh.lnk`, patch MCP configs (`.fastsh.bak`), and optionally add `always_on` rules + `PreToolUse` hooks
+- `fastsh doctor`: Check the native command runner, built-ins, `rg` cache, filesystem, and search config
+- `fastsh install [--dry-run] [--root <dir>] [--with-rules] [--no-hooks] [--only <id,...>]`: Install the executable (macOS: `~/.local/bin/fastsh`; Windows: a Start Menu shortcut is also created), patch MCP configs (`.fastsh.bak`), and optionally add `always_on` rules + `PreToolUse` hooks
 - `fastsh uninstall [--dry-run]`: Remove MCP entries, rules, `fastsh` hooks, and `fastsh.lnk`
 - `fastsh update [--check]`: Explicitly check for and apply SHA-256-verified GitHub release updates (never runs automatically)
 - `fastsh hook <antigravity|claude-code|zcode>`: Evaluate `PreToolUse` JSON stdin (`# allow-shell` or `FASTSH_DISABLE_HOOK=1` bypasses)
-- `fastsh stats [--window 24h|7d|all] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--json]`: Print summary from `%LOCALAPPDATA%\fastsh\metrics.jsonl`
+- `fastsh stats [--window 24h|7d|all] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--json]`: Print summary from `~/Library/Application Support/fastsh/metrics.jsonl` on macOS or `%LOCALAPPDATA%\fastsh\metrics.jsonl` on Windows
 - `fastsh ui [--port <n>] [--no-open] [--browser] [--from YYYY-MM-DD] [--to YYYY-MM-DD]`: Serve `127.0.0.1` dashboard (also launched on 0-arg double-click)
 - `fastsh mcp [--root <dir>]`: Start stdio MCP server
 
@@ -39,7 +39,7 @@
 
 - `build.rs` + `assets/fastsh.ico`: Win32 `.res` icon embedding
 - `src/main.rs`: CLI + `rmcp` server (`_meta.anthropic/alwaysLoad`, `2026-07-28` `clientInfo`)
-- `src/shell/`, `src/builtins_text.rs`, `src/builtins_code.rs`, `src/diff.rs`, `src/encoding.rs`, `src/hash_ops.rs`: POSIX runtime, `--root` fence, built-ins, `iconv`/`sed -i` transcoding, native Windows CNG hashes
-- `src/runner_win.rs`, `src/workspace_cache.rs`, `src/session.rs`: Isolated `CreateProcessW`, 150 ms pipe close, 64 MB cache, `doctor`
+- `src/shell/`, `src/builtins_text.rs`, `src/builtins_code.rs`, `src/diff.rs`, `src/encoding.rs`, `src/hash_ops.rs`: POSIX runtime, `--root` fence, built-ins, `iconv`/`sed -i` transcoding, Windows CNG and macOS CommonCrypto hashes
+- `src/runner_win.rs`, `src/runner_macos.rs`, `src/workspace_cache/`, `src/session.rs`: Native child processes, cancellation, caching, and diagnostics
 - `src/web.rs`, `src/digest.rs`, `src/output.rs`, `src/update.rs`: HTTPS `fetch` (proxy/WinINET + SSRF guard), `websearch`, `smart_digest`, output budgets, SHA-256-verified self-updater
 - `src/atomic_fs.rs`, `src/agents.rs`, `src/install.rs`, `src/metrics.rs`, `src/ui.rs`, `src/ui.html`: Atomic file writes, 22-agent registry, span-preserving JSONC installer/hooks/shortcut, metrics ledger, loopback UI

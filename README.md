@@ -1,32 +1,110 @@
 # fastsh
 
-**Run AI coding agents on Windows at Linux speed — in one standalone `.exe`.**
+fastsh is a local command runner and stdio MCP server for Windows and macOS.
+
+## Quick start
+
+| Platform | Package | First check |
+| --- | --- | --- |
+| macOS on Apple Silicon or Intel | `fastsh-macos-universal.zip` | Extract the ZIP and run `./fastsh doctor` in the extracted folder. |
+| Windows 10/11 on x86_64 or ARM64 | `fastsh-windows-x86_64.exe` or `fastsh-windows-arm64.exe` | Follow the [Windows installation steps](#windows-installation). |
+
+### macOS installation
+
+If your [Releases page](../../releases) has no macOS ZIP yet, use the
+[source build instructions](CONTRIBUTING.md#development-checks). For a release
+that includes macOS assets, download the universal ZIP and
+`SHA256SUMS.txt` from the same [release](../../releases). No Rust installation
+or Homebrew packages are needed to run it. From the download directory:
+
+```sh
+awk '$2 == "fastsh-macos-universal.zip"' SHA256SUMS.txt | shasum -a 256 -c -
+```
+
+Continue only if the ZIP reports `OK`. Extract into an empty folder, then try
+a command and preview the installer before it changes any client settings.
+
+```sh
+unzip fastsh-macos-universal.zip -d "fastsh for Mac"
+cd "fastsh for Mac"
+./fastsh doctor
+./fastsh run -q "printf 'hello from macOS\n' | /usr/bin/tr a-z A-Z"
+./fastsh install --dry-run
+```
+
+To configure a detected client, for example Claude Code, run
+`./fastsh install --only claude-code` and restart the client. The installer
+copies the executable to `~/.local/bin/fastsh`. Preview removal with
+`./fastsh uninstall --dry-run`. Running `./fastsh uninstall` removes managed client
+entries. The installed binary and local usage data remain on disk.
+
+For manual setup, use the full installed path as the client's `command`.
+Running `printf '%s\n' "$HOME/.local/bin/fastsh"` gives the value to paste.
+Supply `mcp`, `--root`, and the absolute project directory as three separate
+arguments. This also works for paths containing spaces and for GUI clients with
+a different `PATH` from Terminal. If you move the executable, update the client
+configuration. See the [agent setup guide](docs/AGENT_SETUP.md).
+
+The universal executable has an ad-hoc signature with no signing identity.
+Gatekeeper rejected this build when assessed as an Internet download. To use
+it locally, follow the [source build instructions](CONTRIBUTING.md#development-checks).
+Anyone redistributing a trusted download is responsible for their own Developer ID
+signing and Apple notarization. This project does not submit builds to Apple.
+
+The port was tested locally on macOS 27.2.1, natively on Apple Silicon and with
+the Intel executable under Rosetta. The extracted universal ZIP also passed
+`doctor` and the MCP smoke tests on native Intel and Apple Silicon macOS 15
+runners. The [macOS workflow](.github/workflows/macos.yml) repeats those checks.
+Earlier macOS versions have not been verified.
+The optional `fastsh update` installs the release for the running architecture.
+Use a new universal ZIP to retain both architectures.
+
+For source builds and universal packaging, see [Contributing](CONTRIBUTING.md).
+
+### Windows installation
+
+Download the executable for your CPU and `SHA256SUMS.txt` from the same
+[release](../../releases). In PowerShell, select the file you downloaded:
+
+```powershell
+$exe = ".\fastsh-windows-x86_64.exe"  # Use fastsh-windows-arm64.exe on ARM64
+Get-FileHash $exe -Algorithm SHA256
+```
+
+Compare the hash with the matching entry in `SHA256SUMS.txt`. After it matches,
+run the diagnostics and preview which client settings the installer would change:
+
+```powershell
+& $exe doctor
+& $exe install --dry-run
+```
+
+To configure just Claude Code, run `& $exe install --only claude-code` and
+restart the client. The Windows installer also creates a Start Menu shortcut.
+Unsigned downloads may trigger SmartScreen.
 
 ---
 
-## Why AI Agents Are Slow on Windows
+## How fastsh runs commands
 
-AI coding agents are significantly slower on Windows than on Linux for two direct technical reasons:
+On both platforms, the client sends commands to one running MCP server.
+Built-ins such as `rg`, `fd`, `jq` and `outline` run inside that process.
+For example, `outline --match 'fn run_' src` lists matching Rust declarations
+with their paths and line numbers. External tools such as Git run as child
+processes with your account's permissions.
 
-1. **Every command starts a new shell process.** Each tool call launches a new PowerShell or Git Bash process from scratch. OS process creation, Windows Defender scanning, and shell startup add **~150 ms+** of delay before any command executes, repeated for every single command.
-2. **Agents keep waiting after a command finishes.** Even when a command completes in milliseconds, if a spawned background process leaves stdout or stderr open, the agent does not receive an EOF signal. It waits until the shell hits its maximum timeout and closes (`25–60 s`).
+Use `run_batch` for independent commands or ordered jobs, and `session` for
+a process that needs more input later. For web pages, `fetch` can return a
+section map so a client can request only the relevant lines.
 
-## How `fastsh` Fixes These Problems
+## Windows benchmarks
 
-Instead of spawning a new Windows shell for every tool call, your AI agent sends its commands to a single already-running program: **`fastsh`**. Because `fastsh` stays open from the start, per-command shell startup is eliminated completely, and the agent is notified the instant each command finishes with its output ready — eliminating `25–60 s` pipe-hang stalls and seconds of repeated startup delay per task.
-
-- **59 built-in commands provided:** Common developer tools (`rg`, `fd`, `awk`, `jq`, `sed`, `diff`, `outline`, `slice`, `date`, `hostname`, `whoami`, `printenv`, `time`, `fetch`, …) execute directly inside `fastsh` with a live-invalidated **64 MB RAM cache** — zero child processes spawned. For example, `outline --match 'fn run_' src` lists matching Rust function declarations with their paths and line numbers.
-- **Instant command/tool completion:** As soon as a command exits, `fastsh` returns its output to the agent immediately. If an external command leaves background child pipes open, `fastsh` closes those handles after **150 ms** instead of waiting out a `25–60 s` timeout.
-- **Parallel batch execution:** Agents can send **10–15 independent commands in a single `run_batch` call**, returning all results together instead of spawning a shell per command and avoiding extra LLM round-trips.
-- **Lower cost per task with `smart_digest`:** Suppose an agent only needs Chapter 6 of a research paper. Stock web fetches pull the entire page, exceed the inline cutoff (`10 KB` in Antigravity), write to a temp output file, and force the agent to read through it across multiple follow-up calls. `fastsh` returns a compact structural map under `8.8 KB` inline so the agent reads the exact section it needs directly.
+These measurements compare fastsh with PowerShell and agent workflows on
+Windows 11. For timings on your own Mac or PC, run `fastsh doctor`.
 
 ![Antigravity and Claude Code side-by-side comparison with fastsh](docs/showcase.gif)
 
 *Recorded side-by-side runs of the same 22-check Windows 11 benchmark, sped up to ~10 s: Antigravity drops from 61.5 s to 28.7 s wall time (38.0 s → 2.0 s tools), and the Claude Code app drops from 32.7 s to 19.6 s wall time (12.5 s → 0.72 s tools).*
-
----
-
-## It's.. Really Really Fast. Take a look at the benchmarks.
 
 ### 1. Command & Microprocess Speed (up to ~3,730× faster)
 
@@ -71,7 +149,7 @@ See [`BENCHMARKS.md`](BENCHMARKS.md) for reproducible commands, recorded video r
 | arXiv HTML paper | `132.5 KB` | **`8,375 B`** | **15.8×** | `1 ms` warm map; **4/4** buried facts vs `0/4` blind head+tail |
 
 - **Strictly 3 MCP tools (`run`, `run_batch`, `session`):** Zero `anyOf` / `oneOf` schema bloat across all 22 supported MCP clients (Antigravity, Claude Code, Claude Desktop, Cursor, Devin, Windsurf, Codex CLI, ZCode, DSH, Grok, Hermes, OpenCode, Muse, Oh-My-Pi, Pi, OpenClaw, MiniMax Code, Kimi Code, Copilot CLI, CodeBuddy (incl. WorkBuddy Code), Qoder CLI, and Strata), with `_meta: {"anthropic/alwaysLoad": true}` so Claude Code Tool Search keeps all 3 tools eagerly loaded. Batching commands into `run_batch` eliminates repeated multi-turn prompt replay overhead — where most of the **~48%** API cost reduction comes from.
-- **100% local savings dashboard (`fastsh ui` / `fastsh stats`):** Press `Win` and search `fastsh`, double-click `fastsh.exe`, or run `fastsh ui` to inspect time saved, estimated money saved (`Gemini` / `Claude` / `ChatGPT` + `K tok / turn`), context trimmed, and categorized command traces strictly on `127.0.0.1` — zero outbound telemetry, zero raw commands stored:
+- **100% local savings dashboard (`fastsh ui` / `fastsh stats`):** Run `fastsh ui` on either platform, or use the Windows Start Menu shortcut to inspect time saved, estimated money saved (`Gemini` / `Claude` / `ChatGPT` + `K tok / turn`), context trimmed, and categorized command traces strictly on `127.0.0.1` — zero outbound telemetry, zero raw commands stored:
 
 ![fastsh local dashboard — sample multi-week usage view](docs/dashboard.png)
 
@@ -79,37 +157,53 @@ See [`BENCHMARKS.md`](BENCHMARKS.md) for reproducible commands, recorded video r
 
 ---
 
-## 5-Second Install (Previewable & Reversible)
+## Using fastsh on Windows and macOS
 
-Download `fastsh-windows-x86_64.exe` (Intel/AMD) or `fastsh-windows-arm64.exe` (Snapdragon / Windows on ARM) from [GitHub Releases](../../releases), verify `SHA256SUMS.txt`, and run:
+Once installed, your MCP client starts `fastsh` using its full path. To run it
+yourself, use the commands below. They work even when the install directory is
+missing from your shell's `PATH`.
 
-```powershell
-Get-FileHash .\fastsh-windows-x86_64.exe -Algorithm SHA256
-.\fastsh-windows-x86_64.exe install --dry-run
-.\fastsh-windows-x86_64.exe install --with-rules
-```
+| Task | macOS (Terminal) | Windows (PowerShell) |
+| --- | --- | --- |
+| Check the installation | `"$HOME/.local/bin/fastsh" doctor` | `& "$env:LOCALAPPDATA\fastsh\fastsh.exe" doctor` |
+| Open the local dashboard | `"$HOME/.local/bin/fastsh" ui` | `& "$env:LOCALAPPDATA\fastsh\fastsh.exe" ui` |
+| Preview removal of managed client settings | `"$HOME/.local/bin/fastsh" uninstall --dry-run` | `& "$env:LOCALAPPDATA\fastsh\fastsh.exe" uninstall --dry-run` |
+| Default usage log | `~/Library/Application Support/fastsh/metrics.jsonl` | `%LOCALAPPDATA%\fastsh\metrics.jsonl` |
 
-Restart your agent (or reload MCP servers), then run `fastsh doctor` to benchmark your own PC in 1 second.
+### Client settings, updates and command output
 
-- **Works with 22 AI clients:** Antigravity, Claude Code, Claude Desktop, Cursor, Devin, Windsurf, Codex CLI, ZCode, DSH, Grok, Hermes, OpenCode, Muse, Oh-My-Pi, Pi, OpenClaw, MiniMax Code, Kimi Code, Copilot CLI, CodeBuddy (incl. WorkBuddy Code), Qoder CLI, and Strata (saves `.fastsh.bak` backups, preserves JSONC comments, leaves existing MCP servers untouched, resolves physical paths across MSIX virtualization, discovers all DSH profiles including `desktop`/`web`/`tui`/`headless` or targets one via `DSH_PROFILE` / `--profile <name>`, and adds a Windows Start Menu shortcut; pass `--only <id,...>` to configure a subset).
-- **Enforced by default (`--with-rules`):** Writes task-based usage and output-budget rules for Antigravity (`always_on`), Claude Code, Codex CLI, ZCode, DSH, Grok, Hermes, OpenCode, Oh-My-Pi, Pi, OpenClaw, MiniMax Code, Kimi Code, Copilot CLI, CodeBuddy (incl. WorkBuddy Code), Qoder CLI, and Strata — plus lightweight `PreToolUse` enforcement hooks/guards for Antigravity, Claude Code (`Bash|PowerShell`), ZCode, DSH, Oh-My-Pi, Pi, and Strata — gated strictly on `fastsh` MCP being detected and configured for that host (`--no-hooks` installs rules without hooks or `# allow-shell` guidance; add `# allow-shell` or set `FASTSH_DISABLE_HOOK=1` to bypass active hooks).
-- **Clean CLI piping & `fetch` parity (`fastsh run`):** Writes command stdout verbatim to stdout and stderr to stderr — the timing footnote prints only to stderr in interactive terminals (suppress with `-q` / `--quiet` or `FASTSH_QUIET=1`), so redirects (`> file`) and pipelines (`| wc -l`) stay uncorrupted. Unpiped `fastsh run "fetch <url>"` returns the same compact structural map as MCP `run` (pass `--max-chars 0` for full distilled markdown, or `--raw` for the raw response without HTML-to-markdown or smart digest).
-- **Non-UTF-8 Windows console & legacy-file safety:** Decodes valid UTF-8 zero-copy, automatically falls back to the active Windows console/OEM/CJK code page (CP936/CP932/CP949/CP950/IBM866/CP125x) for non-UTF-8 child stdout and built-in reads, honors `FASTSH_FALLBACK_ENCODING=<enc>` (or `none` to disable fallback and silence the encoding hint) across child processes, sessions, and built-ins (`cat`, `rg`, `slice`, `awk`, `sed`, `diff`, …), preserves raw bytes across pipes and redirects inside `fastsh` (e.g. `fastsh run "cat a > b"`) as well as binary stdout redirected from CLI `fastsh run` (while outer redirects of non-UTF-8 text emit decoded UTF-8), and prints a one-line stderr warning whenever non-binary text still requires lossy replacement.
-- **Reversible & zero-trust:** `fastsh update [--check]` lets you explicitly check for and apply SHA-256-verified GitHub releases in place (never runs automatically), and `fastsh uninstall` cleanly removes MCP entries, rules, `fastsh` hooks, and the Start Menu shortcut. Prebuilt binaries compile on GitHub Actions (not yet Authenticode-signed, so SmartScreen may prompt once) — verify `SHA256SUMS.txt` or build locally in 3 lines:
-
-```powershell
-cargo test --locked
-cargo build --release --locked
-.\target\release\fastsh.exe doctor
-```
+- **Client configuration.** Use `install --dry-run` to see which clients were
+  detected. Choose clients with `--only`, for example `--only claude-code,codex`.
+  The installer backs up modified configurations and preserves unrelated MCP
+  entries. Add `--with-rules` for supported clients' usage rules and hooks,
+  or combine it with `--no-hooks` to install rules alone.
+- **Updates and removal.** `update --check` checks the latest release. Running
+  `update` explicitly applies an available update after SHA-256 verification.
+  On macOS, use a fresh universal ZIP to retain both CPU architectures.
+  To apply the removal preview above, run the same command without `--dry-run`.
+- **Pipes and redirects.** `run -q` suppresses the timing message. Command
+  output goes to stdout and errors go to stderr, so a client can pipe the
+  output to another command or save it to a file. On Windows, legacy text
+  encodings also support the active console code page. See the
+  [agent setup guide](docs/AGENT_SETUP.md) for client options and environment variables.
 
 ---
 
-## Security Boundaries & Opt-Outs
+## Security on both platforms
 
-- **`--root` / `FASTSH_ROOT` scope (built-in FS fence + `cwd`, not an OS sandbox):** `--root` restricts `fastsh` built-in file reads, writes, unlinks, redirects, globs, recursive `cp`/`rm`, `fetch -o`, and `cwd` inside the target directory (with eager symlink and NTFS junction canonicalization). It is **not** an OS process or network sandbox — external binaries (`git`, `cargo`, `node`, `python`, `powershell`, etc.) run under your normal Windows user token. Use a VM, container, or Windows Sandbox for untrusted code.
-- **`fetch` SSRF & proxy policy (`LoopbackOnly` vs `Strict`):** Direct `fetch` honors `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` and the Windows WinINET system proxy, permits `LoopbackOnly` targets (`127.0.0.1`, `localhost`, `[::1]`) plus explicit `FASTSH_SSRF_ALLOW_CIDRS` entries for corporate intranets while blocking cloud IMDS (`169.254.169.254`), RFC1918 private ranges, CGNAT, link-local, `.local`/`.internal`, reserved IPv4/IPv6 ranges, and fail-closed DNS errors. Any cross-origin redirect and all `websearch --fetch` calls enforce `Strict` mode, which blocks loopback targets as well.
-- **`FASTSH_NO_BUILTIN` opt-out & safe external fallback:** When `--root` is not set, eligible read-only/POSIX built-ins (`rg`, `grep`, `fd`, `awk`, `jq`, `sed`, `diff`, `wc`, etc.) automatically fall back to the matching external `PATH` binary (with a stderr notice, while skipping Windows `System32` traps like MS-DOS `find.exe`/`sort.exe`) whenever an unsupported flag is passed. Set `FASTSH_NO_BUILTIN=awk,jq` (or `1` / `*`) to bypass specific (or all) `fastsh` built-ins unconditionally. If `fastsh` returns `shell parse error`, fall back to the native shell.
+- **Workspace access.** Set `--root` or `FASTSH_ROOT` to restrict the working
+  directory and built-in file operations, including reads, writes and redirects.
+  External programs still run with your account's permissions and can access
+  the network. Use a separate, suitably isolated environment for untrusted code.
+- **Web access and proxies.** On macOS and Windows, `fetch` reads `HTTP_PROXY`,
+  `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY`. Windows also checks WinINET if
+  no proxy is set in the environment. Direct fetches allow loopback by default
+  and can use explicitly permitted ranges in `FASTSH_SSRF_ALLOW_CIDRS`.
+  Cross-origin redirects and `websearch --fetch` apply stricter checks that
+  also block loopback.
+- **External tools.** Without a workspace root, eligible built-ins can fall
+  back to a tool on `PATH` for unsupported flags. For example, set
+  `FASTSH_NO_BUILTIN=awk,jq` to select the external versions of those tools.
 
 ---
 

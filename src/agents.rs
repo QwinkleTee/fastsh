@@ -17,6 +17,7 @@ pub enum JsonServerShape {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HomeBase {
     UserProfile,
+    /// Roaming AppData on Windows, Application Support on macOS.
     AppData,
     XdgConfig,
     HermesHome,

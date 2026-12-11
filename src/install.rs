@@ -35,6 +35,7 @@ fn strip_bom(s: &str) -> &str {
 pub struct HomePaths {
     pub user_profile: PathBuf,
     pub appdata: PathBuf,
+    #[cfg(windows)]
     pub local_appdata: PathBuf,
     pub xdg_config: PathBuf,
     pub hermes_home: PathBuf,
@@ -310,14 +311,14 @@ fn resolve_claude_dirs(user_profile: &Path, claude_config_dir_env: Option<&str>)
 }
 
 fn expand_tilde_env(raw: &str, user_profile: &Path) -> Option<PathBuf> {
-    let t = raw.trim();
-    if t.is_empty() {
+    let t = if cfg!(windows) { raw.trim() } else { raw };
+    if t.trim().is_empty() {
         return None;
     }
     if t == "~" {
         return Some(user_profile.to_path_buf());
     }
-    if let Some(rest) = t.strip_prefix("~/").or_else(|| t.strip_prefix("~\\")) {
+    if let Some(rest) = t.strip_prefix("~/").or_else(|| if cfg!(windows) { t.strip_prefix("~\\") } else { None }) {
         return Some(if rest.is_empty() {
             user_profile.to_path_buf()
         } else {
@@ -327,15 +328,57 @@ fn expand_tilde_env(raw: &str, user_profile: &Path) -> Option<PathBuf> {
     Some(PathBuf::from(t))
 }
 
-impl HomePaths {
-    pub fn from_env() -> Result<Self, String> {
-        let user_profile = std::env::var_os("USERPROFILE")
+pub(crate) fn user_home() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE")
+            .filter(|p| !p.is_empty())
             .or_else(|| std::env::var_os("HOME"))
             .map(PathBuf::from)
-            .ok_or_else(|| "cannot determine USERPROFILE".to_string())?;
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::home_dir().filter(|p| p.is_absolute())
+    }
+}
+
+#[cfg(not(windows))]
+fn application_support(home: &Path) -> PathBuf {
+    home.join("Library/Application Support")
+}
+
+pub(crate) fn fastsh_data_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let base = std::env::var("LOCALAPPDATA")
+        .ok()
+        .filter(|p| !p.trim().is_empty())
+        .map(PathBuf::from);
+    #[cfg(not(windows))]
+    let base = user_home().map(|home| application_support(&home));
+    base.map(|path| path.join("fastsh"))
+}
+
+impl HomePaths {
+    fn installed_binary(&self) -> PathBuf {
+        #[cfg(windows)]
+        {
+            self.local_appdata.join("fastsh").join("fastsh.exe")
+        }
+        #[cfg(not(windows))]
+        {
+            self.user_profile.join(".local/bin/fastsh")
+        }
+    }
+
+    pub fn from_env() -> Result<Self, String> {
+        let user_profile = user_home().ok_or_else(|| "cannot determine home directory".to_string())?;
+        #[cfg(windows)]
         let appdata = std::env::var_os("APPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(|| user_profile.join("AppData").join("Roaming"));
+        #[cfg(not(windows))]
+        let appdata = application_support(&user_profile);
+        #[cfg(windows)]
         let local_appdata = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(|| user_profile.join("AppData").join("Local"));
@@ -422,6 +465,7 @@ impl HomePaths {
         Ok(Self {
             user_profile,
             appdata,
+            #[cfg(windows)]
             local_appdata,
             xdg_config,
             hermes_home,
@@ -648,7 +692,7 @@ fn render_rule_content(
     let mut out = String::new();
     if always_on_frontmatter {
         out.push_str(
-            "---\ntrigger: always_on\ndescription: \"Task-based Windows command, search, and web doc routing via fastsh MCP.\"\n---\n\n",
+            "---\ntrigger: always_on\ndescription: \"Task-based command, search, and web doc routing via fastsh MCP.\"\n---\n\n",
         );
     }
     let (tools_list, batch_name, session_name, native_list) = match naming {
@@ -656,7 +700,7 @@ fn render_rule_content(
             "`call_mcp_tool` with `ServerName: \"fastsh\"` and `ToolName: \"run\" | \"run_batch\" | \"session\"`",
             "`call_mcp_tool(ServerName=\"fastsh\", ToolName=\"run_batch\")`",
             "`call_mcp_tool(ServerName=\"fastsh\", ToolName=\"session\", Arguments={action:\"start\", wait_for:\"READY\"|\"port:3000\"})`",
-            "PowerShell (`run_command`)",
+            "the native shell (`run_command`)",
         ),
         RuleNaming::DoubleUnderscore => (
             "`mcp__fastsh__run`, `mcp__fastsh__run_batch`, `mcp__fastsh__session`",
@@ -677,7 +721,7 @@ fn render_rule_content(
             "PowerShell or Bash",
         ),
     };
-    out.push_str("# fastsh Usage (Windows)\n");
+    out.push_str("# fastsh Usage\n");
     out.push_str(&format!(
         "- Use `fastsh` MCP ({tools_list}) instead of {native_list} for local code/file searches, log/JSON inspection, multi-step checks, git/build/test runs, and web fetches.\n"
     ));
@@ -701,7 +745,7 @@ fn render_rule_content(
     ));
     if naming == RuleNaming::AntigravityCallMcp {
         out.push_str(
-            "- Antigravity subagents and `/swarm` workers: enable MCP via `define_subagent(..., EnableMCPTools: true)` or `TypeName: \"self\"`, and invoke `call_mcp_tool` (`ServerName: \"fastsh\"`). If a subagent or worker has no MCP tools, run `fastsh run \"<cmd>\"` or `fastsh batch --cwd \"<dir>\" \"<cmd1>\" \"<cmd2>\"` (supports `--stdin`, or invoke via `& \"$env:LOCALAPPDATA\\fastsh\\fastsh.exe\"`) instead of writing raw PowerShell.\n",
+            "- Antigravity subagents and `/swarm` workers: enable MCP via `define_subagent(..., EnableMCPTools: true)` or `TypeName: \"self\"`, and invoke `call_mcp_tool` (`ServerName: \"fastsh\"`). If a subagent or worker has no MCP tools, run `fastsh run \"<cmd>\"` or `fastsh batch --cwd \"<dir>\" \"<cmd1>\" \"<cmd2>\"` (supports `--stdin`).\n",
         );
     }
     if include_allow_shell {
@@ -925,7 +969,7 @@ fn deny_json(host: HookHost) -> String {
     match host {
         HookHost::Antigravity => serde_json::to_string(&json!({
             "decision": "deny",
-            "reason": "Blocked by fastsh hook: use call_mcp_tool with ServerName \"fastsh\" (run, run_batch, or session) instead of built-in run_command. In subagents or /swarm workers without MCP tools, run `fastsh run \"<cmd>\"` or `fastsh batch --cwd \"<dir>\" \"<cmd1>\" \"<cmd2>\"` (supports `--stdin`, or invoke via `& \"$env:LOCALAPPDATA\\fastsh\\fastsh.exe\"`). Include `# allow-shell` for shell loops/PowerShell cmdlets, long-running (>30s) tasks, interactive TTYs, host-only shell env, or fallback after `shell parse error`."
+            "reason": "Blocked by fastsh hook: use call_mcp_tool with ServerName \"fastsh\" (run, run_batch, or session) instead of built-in run_command. In subagents or /swarm workers without MCP tools, run `fastsh run \"<cmd>\"` or `fastsh batch --cwd \"<dir>\" \"<cmd1>\" \"<cmd2>\"` (supports `--stdin`). Include `# allow-shell` for shell loops/PowerShell cmdlets, long-running (>30s) tasks, interactive TTYs, host-only shell env, or fallback after `shell parse error`."
         }))
         .unwrap_or_else(|_| r#"{"decision":"deny","reason":"Use fastsh MCP instead of run_command."}"#.to_string()),
         HookHost::ClaudeCode => serde_json::to_string(&json!({
@@ -1623,12 +1667,15 @@ pub fn run_install_filtered(
     }
     let allowed = |id: &str| only.is_none_or(|ids| ids.iter().any(|x| x == id));
     let start = Instant::now();
-    let target_exe = homes.local_appdata.join("fastsh").join("fastsh.exe");
+    let target_exe = homes.installed_binary();
 
     let same_exe = match (
         crate::shell::canonicalize_clean(source_exe),
         crate::shell::canonicalize_clean(&target_exe),
     ) {
+        #[cfg(not(windows))]
+        (Ok(a), Ok(b)) => a == b,
+        #[cfg(windows)]
         (Ok(a), Ok(b)) => a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()),
         _ => false,
     };
@@ -1654,35 +1701,42 @@ pub fn run_install_filtered(
         out.push_str(&format!("Binary: installed -> {}\n", target_exe.display()));
     }
 
-    // Path written into agent configs, hooks, and the shortcut: the physical file when an MSIX
-    // package (e.g. Claude Desktop) virtualized the install, so agents outside it can start it.
-    let config_exe = msix_physical_path(homes, &target_exe).unwrap_or_else(|| target_exe.clone());
-    if config_exe != target_exe {
-        out.push_str(&format!(
-            "Packaged app: {} is virtualized; agents will use {}\n",
-            target_exe.display(),
-            config_exe.display()
-        ));
-    }
-
-    let shortcut_path = start_menu_shortcut_path(homes);
-    if dry_run {
-        out.push_str(&format!(
-            "Start Menu: would create {}\n\n",
-            shortcut_path.display()
-        ));
-    } else {
-        match create_start_menu_shortcut(&shortcut_path, &config_exe) {
-            Ok(()) => out.push_str(&format!(
-                "Start Menu: created -> {} (searchable in Windows Start)\n\n",
-                shortcut_path.display()
-            )),
-            Err(e) => out.push_str(&format!(
-                "Start Menu: warning ({}): {e}\n\n",
-                shortcut_path.display()
-            )),
+    #[cfg(windows)]
+    let config_exe = {
+        // Path written into agent configs, hooks, and the shortcut: the physical file when an MSIX
+        // package (e.g. Claude Desktop) virtualized the install, so agents outside it can start it.
+        let config_exe = msix_physical_path(homes, &target_exe);
+        if let Some(ref config_exe) = config_exe {
+            out.push_str(&format!(
+                "Packaged app: {} is virtualized; agents will use {}\n",
+                target_exe.display(),
+                config_exe.display()
+            ));
         }
-    }
+
+        let config_exe = config_exe.unwrap_or(target_exe);
+        let shortcut_path = start_menu_shortcut_path(homes);
+        if dry_run {
+            out.push_str(&format!(
+                "Start Menu: would create {}\n\n",
+                shortcut_path.display()
+            ));
+        } else {
+            match create_start_menu_shortcut(&shortcut_path, &config_exe) {
+                Ok(()) => out.push_str(&format!(
+                    "Start Menu: created -> {} (searchable in Windows Start)\n\n",
+                    shortcut_path.display()
+                )),
+                Err(e) => out.push_str(&format!(
+                    "Start Menu: warning ({}): {e}\n\n",
+                    shortcut_path.display()
+                )),
+            }
+        }
+        config_exe
+    };
+    #[cfg(not(windows))]
+    let config_exe = target_exe;
 
     let mut args = vec!["mcp".to_string()];
     if let Some(r) = root {
@@ -1929,7 +1983,6 @@ pub fn run_install_filtered(
     Ok(out)
 }
 
-/// Identity of the file `path` opens to: (volume serial, file index) on Windows, (dev, ino) elsewhere.
 #[cfg(windows)]
 fn file_identity(path: &Path) -> Option<(u32, u64)> {
     use std::os::windows::io::AsRawHandle;
@@ -1950,15 +2003,9 @@ fn file_identity(path: &Path) -> Option<(u32, u64)> {
     })
 }
 
-#[cfg(not(windows))]
-fn file_identity(path: &Path) -> Option<(u32, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    let md = fs::metadata(path).ok()?;
-    Some((md.dev() as u32, md.ino()))
-}
-
 /// Physical location of `path` when this process runs inside an MSIX app's file-system
 /// virtualization (e.g. the Claude Desktop Store package).
+#[cfg(windows)]
 fn msix_physical_path(homes: &HomePaths, path: &Path) -> Option<PathBuf> {
     let packages = homes.local_appdata.join("Packages");
     if path.starts_with(&packages) {
@@ -2217,19 +2264,22 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
         }
     }
 
-    let shortcut_path = start_menu_shortcut_path(homes);
-    if shortcut_path.is_file() {
-        out.push_str("\nStart Menu:\n");
-        if dry_run {
-            out.push_str(&format!("  ✔ would remove {}\n", shortcut_path.display()));
-        } else {
-            match remove_start_menu_shortcut(&shortcut_path) {
-                Ok(true) => out.push_str(&format!("  ✔ removed {}\n", shortcut_path.display())),
-                Ok(false) => {}
-                Err(e) => {
-                    let warn = format!("{}: {e}", shortcut_path.display());
-                    out.push_str(&format!("  ⚠ {warn}\n"));
-                    warnings.push(warn);
+    #[cfg(windows)]
+    {
+        let shortcut_path = start_menu_shortcut_path(homes);
+        if shortcut_path.is_file() {
+            out.push_str("\nStart Menu:\n");
+            if dry_run {
+                out.push_str(&format!("  ✔ would remove {}\n", shortcut_path.display()));
+            } else {
+                match remove_start_menu_shortcut(&shortcut_path) {
+                    Ok(true) => out.push_str(&format!("  ✔ removed {}\n", shortcut_path.display())),
+                    Ok(false) => {}
+                    Err(e) => {
+                        let warn = format!("{}: {e}", shortcut_path.display());
+                        out.push_str(&format!("  ⚠ {warn}\n"));
+                        warnings.push(warn);
+                    }
                 }
             }
         }
@@ -2247,6 +2297,20 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
     Ok(out)
 }
 
+#[cfg(not(windows))]
+fn install_binary(source_exe: &Path, target_exe: &Path) -> Result<(), String> {
+    let copy = || -> std::io::Result<()> {
+        let mut source = fs::File::open(source_exe)?;
+        let mut file = crate::atomic_fs::SafeAtomicFile::create(target_exe, None, false)?;
+        std::io::copy(&mut source, &mut file)?;
+        file.writer_mut()?.get_ref().set_permissions(source.metadata()?.permissions())?;
+        file.commit_durable()?;
+        Ok(())
+    };
+    copy().map_err(|e| format!("failed to install {}: {e}", target_exe.display()))
+}
+
+#[cfg(windows)]
 fn install_binary(source_exe: &Path, target_exe: &Path) -> Result<(), String> {
     if let Some(parent) = target_exe.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
@@ -2285,6 +2349,7 @@ fn install_binary(source_exe: &Path, target_exe: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(windows)]
 fn start_menu_shortcut_path(homes: &HomePaths) -> PathBuf {
     homes
         .appdata
@@ -2501,11 +2566,6 @@ fn create_start_menu_shortcut(shortcut_path: &Path, target_exe: &Path) -> Result
     Ok(())
 }
 
-#[cfg(not(windows))]
-fn create_start_menu_shortcut(_shortcut_path: &Path, _target_exe: &Path) -> Result<(), String> {
-    Ok(())
-}
-
 #[cfg(windows)]
 fn remove_start_menu_shortcut(shortcut_path: &Path) -> Result<bool, String> {
     use std::ffi::c_void;
@@ -2545,11 +2605,6 @@ fn remove_start_menu_shortcut(shortcut_path: &Path) -> Result<bool, String> {
         }
     }
     Ok(true)
-}
-
-#[cfg(not(windows))]
-fn remove_start_menu_shortcut(_shortcut_path: &Path) -> Result<bool, String> {
-    Ok(false)
 }
 
 fn ensure_backup(path: &Path) -> Result<bool, String> {
@@ -3418,14 +3473,21 @@ fn write_json_pretty(path: &Path, val: &Value) -> Result<bool, String> {
     Ok(backed_up)
 }
 
-fn antigravity_hook_command(target_exe: &Path) -> String {
+fn shell_hook_command(target_exe: &Path, host: &str) -> String {
     let exe = target_exe.to_string_lossy();
-    format!("\"{exe}\" hook antigravity")
-}
-
-fn claude_code_hook_command(target_exe: &Path) -> String {
-    let fwd = target_exe.to_string_lossy().replace('\\', "/");
-    format!("\"{fwd}\" hook claude-code")
+    #[cfg(windows)]
+    {
+        let exe = if host == "claude-code" {
+            exe.replace('\\', "/")
+        } else {
+            exe.into_owned()
+        };
+        format!("\"{exe}\" hook {host}")
+    }
+    #[cfg(not(windows))]
+    {
+        format!("'{}' hook {host}", exe.replace('\'', "'\\''"))
+    }
 }
 
 fn is_fastsh_json_hook_item(kind: JsonHookKind, h: &Value) -> bool {
@@ -3486,7 +3548,7 @@ fn upsert_json_hook(path: &Path, kind: JsonHookKind, target_exe: &Path) -> Resul
                     "matcher": "run_command",
                     "hooks": [{
                         "type": "command",
-                        "command": antigravity_hook_command(target_exe),
+                        "command": shell_hook_command(target_exe, "antigravity"),
                         "timeout": 5
                     }]
                 }]
@@ -3500,7 +3562,7 @@ fn upsert_json_hook(path: &Path, kind: JsonHookKind, target_exe: &Path) -> Resul
             &["hooks"][..],
             json!({
                 "type": "command",
-                "command": claude_code_hook_command(target_exe),
+                "command": shell_hook_command(target_exe, "claude-code"),
                 "timeout": 5
             }),
         ),
@@ -4841,6 +4903,7 @@ mod tests {
                 claude_config_dir: up.join(".claude"),
                 user_profile: up.clone(),
                 appdata: app,
+                #[cfg(windows)]
                 local_appdata: loc.clone(),
                 hermes_home: loc.join("hermes"),
                 pi_agent_home: loc.join("pi").join("agent"),
@@ -4859,6 +4922,51 @@ mod tests {
         )
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_install_records_executable_and_skips_start_menu() {
+        use std::os::unix::fs::PermissionsExt;
+        let (base, homes) = temp_homes("mac_install");
+        fs::create_dir_all(homes.user_profile.join(".cursor")).unwrap();
+        let source = base.join("source");
+        fs::write(&source, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o755)).unwrap();
+        let target = homes.user_profile.join(".local/bin/fastsh");
+        let dry = run_install_with_paths(&homes, &source, true, None).unwrap();
+        assert!(!dry.contains("Start Menu"));
+        assert!(!target.exists());
+        let installed = run_install_with_paths(&homes, &source, false, None).unwrap();
+        assert!(!installed.contains("Start Menu"));
+        let cfg_path = homes.user_profile.join(".cursor/mcp.json");
+        let cfg = read_json_object_or_empty(&cfg_path).unwrap();
+        assert_eq!(cfg["mcpServers"]["fastsh"]["command"], target.to_str().unwrap());
+        assert_ne!(fs::metadata(&target).unwrap().permissions().mode() & 0o111, 0);
+        assert_eq!(fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777, 0o600);
+        fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o640)).unwrap();
+        run_install_with_paths(&homes, &target, false, Some("/tmp")).unwrap();
+        assert_eq!(fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777, 0o640);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_hooks_run_the_literal_installed_path() {
+        use std::{os::unix::fs::PermissionsExt, process::Command};
+        let (base, _) = temp_homes("mac_hooks");
+        let exe = base.join("fastsh ' \" $HOME");
+        fs::write(&exe, "#!/bin/sh\nprintf '%s %s' \"$1\" \"$2\"\n").unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+        for (command, host) in [
+            (shell_hook_command(&exe, "antigravity"), "antigravity"),
+            (shell_hook_command(&exe, "claude-code"), "claude-code"),
+        ] {
+            let out = Command::new("/bin/sh").args(["-c", &command]).output().unwrap();
+            assert!(out.status.success());
+            assert_eq!(String::from_utf8(out.stdout).unwrap(), format!("hook {host}"));
+        }
+        fs::remove_dir_all(base).unwrap();
+    }
+
     #[test]
     fn install_dry_run_makes_zero_modifications() {
         let (base, homes) = temp_homes("dry");
@@ -4872,7 +4980,7 @@ mod tests {
         let out = run_install_with_paths(&homes, &src_exe, true, None).unwrap();
         assert!(out.contains("dry-run"));
         assert!(out.contains("Antigravity"));
-        assert!(!homes.local_appdata.join("fastsh").join("fastsh.exe").exists());
+        assert!(!homes.installed_binary().exists());
         assert_eq!(fs::read_to_string(&agy_cfg).unwrap(), orig);
         let _ = fs::remove_dir_all(&base);
     }
@@ -4916,7 +5024,7 @@ mod tests {
         assert!(out.contains("Claude Code"));
         assert!(out.contains("Cursor"));
         assert!(out.contains("Codex CLI"));
-        assert!(homes.local_appdata.join("fastsh").join("fastsh.exe").is_file());
+        assert!(homes.installed_binary().is_file());
 
         // Check backup created and Roblox_Studio preserved
         assert!(agy_dir.join("mcp_config.json.fastsh.bak").is_file());
@@ -5755,9 +5863,11 @@ model:
         );
         assert_eq!(
             expand_tilde_env("~\\.pi\\agent", up),
-            Some(up.join(".pi\\agent"))
+            Some(if cfg!(windows) { up.join(".pi\\agent") } else { PathBuf::from("~\\.pi\\agent") })
         );
         assert_eq!(expand_tilde_env("   ", up), None);
+        #[cfg(target_os = "macos")]
+        assert_eq!(expand_tilde_env("~/équipe ", up), Some(up.join("équipe ")));
         assert_eq!(
             expand_tilde_env("D:\\custom\\pi", up),
             Some(PathBuf::from("D:\\custom\\pi"))
@@ -6247,15 +6357,18 @@ model:
             "{}"
         );
 
-        // Simplified Antigravity hook command avoids cmd.exe `if exist (...)` parenthesis hazard.
-        let paren_exe = Path::new(r"C:\Users\Alice (Work)\AppData\Local\fastsh\fastsh.exe");
-        let cmd = antigravity_hook_command(paren_exe);
-        assert_eq!(
-            cmd,
-            r#""C:\Users\Alice (Work)\AppData\Local\fastsh\fastsh.exe" hook antigravity"#
-        );
-        assert!(!cmd.to_ascii_lowercase().contains("if exist"), "{cmd}");
-        assert!(!cmd.contains("else ("), "{cmd}");
+        #[cfg(windows)]
+        {
+            // Simplified Antigravity hook command avoids cmd.exe `if exist (...)` parenthesis hazard.
+            let paren_exe = Path::new(r"C:\tools (local)\fastsh.exe");
+            let cmd = shell_hook_command(paren_exe, "antigravity");
+            assert_eq!(
+                cmd,
+                r#""C:\tools (local)\fastsh.exe" hook antigravity"#
+            );
+            assert!(!cmd.to_ascii_lowercase().contains("if exist"), "{cmd}");
+            assert!(!cmd.contains("else ("), "{cmd}");
+        }
     }
 
     #[test]
@@ -6414,7 +6527,7 @@ model:
         );
         assert_eq!(
             resolve_codex_home(up, Some(r"~\custom-codex")),
-            up.join("custom-codex")
+            if cfg!(windows) { up.join("custom-codex") } else { PathBuf::from(r"~\custom-codex") }
         );
         assert_eq!(
             resolve_codex_home(up, Some(r"D:\codex-home")),
@@ -6434,10 +6547,8 @@ model:
             resolve_claude_dirs(up, Some("~/claude-alt")),
             (up.join("claude-alt"), up.join("claude-alt"))
         );
-        assert_eq!(
-            resolve_claude_dirs(up, Some(r"~\claude-alt")),
-            (up.join("claude-alt"), up.join("claude-alt"))
-        );
+        let expected = if cfg!(windows) { up.join("claude-alt") } else { PathBuf::from(r"~\claude-alt") };
+        assert_eq!(resolve_claude_dirs(up, Some(r"~\claude-alt")), (expected.clone(), expected));
         assert_eq!(
             resolve_claude_dirs(up, Some(r"E:\claude-cfg")),
             (PathBuf::from(r"E:\claude-cfg"), PathBuf::from(r"E:\claude-cfg"))
@@ -6589,6 +6700,7 @@ model:
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[cfg(windows)]
     #[test]
     fn install_writes_physical_exe_path_when_appdata_is_virtualized() {
         let (base, homes) = temp_homes("msix_install");
@@ -6641,7 +6753,7 @@ model:
         assert!(out.contains("Devin") && out.contains("mcp_config.json"), "out: {out}");
         let val: Value = serde_json::from_str(&fs::read_to_string(&devin_cfg).unwrap()).unwrap();
         let fastsh = val["mcpServers"]["fastsh"].as_object().unwrap();
-        assert!(fastsh["command"].as_str().unwrap().ends_with("fastsh.exe"));
+        assert_eq!(fastsh["command"], homes.installed_binary().to_str().unwrap());
         assert_eq!(fastsh["args"], json!(["mcp"]));
         assert!(!fastsh.contains_key("type"));
         assert_eq!(val["mcpServers"]["rea"]["env"]["K"], "V");
