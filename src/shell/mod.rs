@@ -3469,6 +3469,13 @@ mod tests {
             ("cat <<< -n", "-n\n"),
             ("cat <<< --help", "--help\n"),
             ("jq -r '.a' <<< '{\"a\":\"ok\"}'", "ok\n"),
+            ("cat <<< hi # trailing comment", "hi\n"),
+            ("cat <<< \"hi # kept\" # trailing", "hi # kept\n"),
+            ("cat <<< \"$(echo \"a b\")\"", "a b\n"),
+            ("cat <<< \"$(echo 'x;y')\"", "x;y\n"),
+            ("grep -o a0<<< a0", "a0\n"),
+            ("grep -o a2<<< a2", "a2\n"),
+            ("cat 0<<< zero_fd", "zero_fd\n"),
         ];
         for (cmd, expected) in cases {
             let r = run_command(cmd, Some(&cwd), None).await.unwrap();
@@ -3514,6 +3521,7 @@ mod tests {
             "echo a | cat <<< b",
             "cat <<<",
             "cd <<< /tmp",
+            "cat 2<<< bad_fd",
         ] {
             let err = run_command(cmd, Some(&cwd), None)
                 .await

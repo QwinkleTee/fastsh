@@ -488,7 +488,11 @@ fn jq_scan_unsupported_range(
                 }
                 if let Ok(ident) = std::str::from_utf8(&src[start..*i]) {
                     let prev = if start > 0 { Some(src[start - 1]) } else { None };
-                    let next = src.get(*i).copied();
+                    let mut k = *i;
+                    while k < src.len() && src[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    let next = src.get(k).copied();
                     if prev != Some(b'.')
                         && next != Some(b':')
                         && JQ_UNSUPPORTED_IDENTS.contains(&ident)
@@ -3644,6 +3648,7 @@ mod tests {
         assert!(!has(&[".try"]));
         assert!(!has(&[".sub"]));
         assert!(!has(&["{reduce: 1}"]));
+        assert!(!has(&["{ reduce : .reduce }"]));
         assert!(!has(&[r#""\(.a)""#]));
         assert!(!has(&[".a +"]));
         assert!(!has(&["\"\\(.a"]));

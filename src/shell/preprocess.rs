@@ -921,6 +921,116 @@ fn hs_next_char_len(s: &str, i: usize) -> usize {
     s[i..].chars().next().map_or(1, char::len_utf8)
 }
 
+/// Skips a `$(...)` / `$((...))` / `${...}` expansion starting at `s[start] == b'$'`.
+/// Returns `Some(end)` just past the closing delimiter, or `None` if unterminated.
+fn hs_skip_dollar_group(s: &str, start: usize, depth: usize) -> Option<usize> {
+    if depth > 64 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let open = *bytes.get(start + 1)?;
+    let (is_paren, mut nest) = match open {
+        b'(' => (true, 1usize),
+        b'{' => (false, 1usize),
+        _ => return None,
+    };
+    let mut i = start + 2;
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut in_bt = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_sq {
+            if b == b'\'' {
+                in_sq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_dq {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 1 + hs_next_char_len(s, i + 1);
+                continue;
+            }
+            if b == b'$' && matches!(bytes.get(i + 1), Some(b'(' | b'{')) {
+                i = hs_skip_dollar_group(s, i, depth + 1)?;
+                continue;
+            }
+            if b == b'"' {
+                in_dq = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_bt {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 1 + hs_next_char_len(s, i + 1);
+                continue;
+            }
+            if b == b'`' {
+                in_bt = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
+            i += 1 + hs_next_char_len(s, i + 1);
+            continue;
+        }
+        if is_paren
+            && b == b'#'
+            && (i == start + 2
+                || matches!(
+                    bytes[i - 1],
+                    b' ' | b'\t' | b'\n' | b'\r' | b';' | b'&' | b'|' | b'('
+                ))
+        {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        match b {
+            b'\'' => {
+                in_sq = true;
+                i += 1;
+            }
+            b'"' => {
+                in_dq = true;
+                i += 1;
+            }
+            b'`' => {
+                in_bt = true;
+                i += 1;
+            }
+            b'(' if is_paren => {
+                nest += 1;
+                i += 1;
+            }
+            b')' if is_paren => {
+                nest -= 1;
+                i += 1;
+                if nest == 0 {
+                    return Some(i);
+                }
+            }
+            b'{' if !is_paren => {
+                nest += 1;
+                i += 1;
+            }
+            b'}' if !is_paren => {
+                nest -= 1;
+                i += 1;
+                if nest == 0 {
+                    return Some(i);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
 /// Splits `cmd` into top-level segments at `;`, newline, `&&`, `||`, `&` and
 /// `|`, tracking quotes, escapes, comments, backticks and `()`/`{}` nesting.
 /// Returns `(start, end, has_upstream_pipe)` per segment.
@@ -948,6 +1058,13 @@ fn hs_split_segments(cmd: &str) -> Vec<(usize, usize, bool)> {
             if b == b'\\' && i + 1 < bytes.len() {
                 i += 1 + hs_next_char_len(cmd, i + 1);
                 continue;
+            }
+            if b == b'$' && matches!(bytes.get(i + 1), Some(b'(' | b'{')) {
+                if let Some(next) = hs_skip_dollar_group(cmd, i, 0) {
+                    i = next;
+                    continue;
+                }
+                break;
             }
             if b == b'"' {
                 in_dq = false;
@@ -1076,6 +1193,13 @@ fn hs_scan_word(segment: &str, start: usize) -> (usize, usize, bool) {
                 i += 1 + hs_next_char_len(segment, i + 1);
                 continue;
             }
+            if b == b'$' && matches!(bytes.get(i + 1), Some(b'(' | b'{')) {
+                let Some(next) = hs_skip_dollar_group(segment, i, 0) else {
+                    return (word_start, bytes.len(), false);
+                };
+                i = next;
+                continue;
+            }
             if b == b'"' {
                 in_dq = false;
             }
@@ -1105,6 +1229,12 @@ fn hs_scan_word(segment: &str, start: usize) -> (usize, usize, bool) {
             b'`' => {
                 in_bt = true;
                 i += 1;
+            }
+            b'$' if matches!(bytes.get(i + 1), Some(b'(' | b'{')) => {
+                let Some(next) = hs_skip_dollar_group(segment, i, 0) else {
+                    return (word_start, bytes.len(), false);
+                };
+                i = next;
             }
             b'\\' => {
                 if i + 1 < bytes.len() {
@@ -1161,6 +1291,13 @@ fn hs_parens_balanced(s: &str) -> bool {
         if in_dq || in_bt {
             if b == b'\\' && i + 1 < bytes.len() {
                 i += 1 + hs_next_char_len(s, i + 1);
+                continue;
+            }
+            if in_dq && b == b'$' && matches!(bytes.get(i + 1), Some(b'(' | b'{')) {
+                let Some(next) = hs_skip_dollar_group(s, i, 0) else {
+                    return false;
+                };
+                i = next;
                 continue;
             }
             if in_dq && b == b'"' {
@@ -1276,6 +1413,7 @@ fn hs_lower_segment(segment: &str, has_upstream_pipe: bool) -> Option<String> {
     let mut brace = 0usize;
     let mut other_input = false;
     let mut here: Option<(usize, usize, usize)> = None;
+    let mut comment_start: Option<usize> = None;
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
@@ -1289,6 +1427,11 @@ fn hs_lower_segment(segment: &str, has_upstream_pipe: bool) -> Option<String> {
         if in_dq {
             if b == b'\\' && i + 1 < bytes.len() {
                 i += 1 + hs_next_char_len(segment, i + 1);
+                continue;
+            }
+            if b == b'$' && matches!(bytes.get(i + 1), Some(b'(' | b'{')) {
+                let next = hs_skip_dollar_group(segment, i, 0)?;
+                i = next;
                 continue;
             }
             if b == b'"' {
@@ -1312,17 +1455,17 @@ fn hs_lower_segment(segment: &str, has_upstream_pipe: bool) -> Option<String> {
             i += 1 + hs_next_char_len(segment, i + 1);
             continue;
         }
-        if b == b'#'
+        if paren == 0
+            && brace == 0
+            && b == b'#'
             && (i == 0
                 || matches!(
                     bytes[i - 1],
                     b' ' | b'\t' | b'\n' | b'\r' | b';' | b'&' | b'|' | b'('
                 ))
         {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
-            }
-            continue;
+            comment_start = Some(i);
+            break;
         }
         match b {
             b'\'' => {
@@ -1358,21 +1501,22 @@ fn hs_lower_segment(segment: &str, has_upstream_pipe: bool) -> Option<String> {
                     if here.is_some() {
                         return None;
                     }
-                    // Optional fd digits immediately before `<<<`.
+                    // Optional IO_NUMBER fd digits immediately before `<<<` (must start at token boundary).
                     let mut fd_start = i;
                     while fd_start > 0 && bytes[fd_start - 1].is_ascii_digit() {
                         fd_start -= 1;
                     }
-                    if fd_start < i
-                        && segment[fd_start..i].bytes().any(|d| d != b'0')
-                    {
+                    let is_io_number = fd_start < i
+                        && (fd_start == 0 || matches!(bytes[fd_start - 1], b' ' | b'\t'));
+                    if is_io_number && segment[fd_start..i].bytes().any(|d| d != b'0') {
                         return None;
                     }
+                    let rm_start = if is_io_number { fd_start } else { i };
                     let (word_start, word_end, ok) = hs_scan_word(segment, i + 3);
                     if !ok || word_start == word_end {
                         return None;
                     }
-                    here = Some((fd_start, word_start, word_end));
+                    here = Some((rm_start, word_start, word_end));
                     i = word_end;
                 } else {
                     other_input = true;
@@ -1387,9 +1531,10 @@ fn hs_lower_segment(segment: &str, has_upstream_pipe: bool) -> Option<String> {
     }
     let (rm_start, word_start, word_end) = here?;
     let word = &segment[word_start..word_end];
-    let mut rest = String::with_capacity(segment.len());
+    let body_end = comment_start.unwrap_or(segment.len());
+    let mut rest = String::with_capacity(body_end);
     rest.push_str(&segment[..rm_start]);
-    rest.push_str(&segment[word_end..]);
+    rest.push_str(&segment[word_end..body_end]);
     let rest = rest.trim();
     if rest.is_empty() || rest.starts_with('(') || !hs_parens_balanced(rest) {
         return None;
@@ -1409,7 +1554,11 @@ fn hs_lower_segment(segment: &str, has_upstream_pipe: bool) -> Option<String> {
     ) {
         return None;
     }
-    Some(format!("( printf '%s\\n' {word} | {rest} )"))
+    if let Some(c) = comment_start {
+        Some(format!("( printf '%s\\n' {word} | {rest} ) {}", &segment[c..]))
+    } else {
+        Some(format!("( printf '%s\\n' {word} | {rest} )"))
+    }
 }
 
 /// Scans an unquoted heredoc body for shell expansions (`$((`, `$(`, `${`, backticks)
