@@ -1142,11 +1142,11 @@
           <p class="est-note" data-i18n="est.note">Estimated from local counts · adjust assumptions below</p>
           <div class="est-measured">
             <div class="est-sec-title" data-i18n="est.measured">Measured (from your local ledger)</div>
-            <div class="est-meas-row"><span>Shell trimmed</span><span id="estMeasShell">—</span></div>
-            <div class="est-meas-row"><span>Web trimmed</span><span id="estMeasWeb">—</span></div>
-            <div class="est-meas-row"><span>Turns avoided</span><span id="estMeasTurns">—</span></div>
-            <div class="est-meas-row"><span>Built-in jobs</span><span id="estMeasBuiltin">—</span></div>
-            <div class="est-meas-row"><span>Tokens priced at a preset rate</span><span id="estMeasMapped">—</span></div>
+            <div class="est-meas-row"><span data-i18n="est.measShell">Shell trimmed</span><span id="estMeasShell">—</span></div>
+            <div class="est-meas-row"><span data-i18n="est.measWeb">Web trimmed</span><span id="estMeasWeb">—</span></div>
+            <div class="est-meas-row"><span data-i18n="est.measTurns">Turns avoided</span><span id="estMeasTurns">—</span></div>
+            <div class="est-meas-row"><span data-i18n="est.measBuiltin">Built-in jobs</span><span id="estMeasBuiltin">—</span></div>
+            <div class="est-meas-row"><span data-i18n="est.measMapped">Tokens priced at a preset rate</span><span id="estMeasMapped">—</span></div>
           </div>
           <div class="preset-grid" id="presetGrid"></div>
           <div class="est-fields">
@@ -1321,6 +1321,7 @@
       "hero.moneyPrefix": "~{tok} tok · ",
       "hero.moneyTipTurns": "Est. @ ${rate}/M · {trimmed} trimmed + {turnTok} turn tok ({turnKTok}K/turn)",
       "hero.moneyTipTrim": "Est. @ ${rate}/M · {trimmed} trimmed tok",
+      "hero.moneyRange": " · Range ${low}-${high} (unmapped hosts at preset min/max)",
       "hero.contextSaved": "Context saved",
       "hero.compBreakdown": "Context compression breakdown",
       "hero.ctxSub": "{bytes} trimmed",
@@ -1336,6 +1337,11 @@
       "est.turnS": "Turn sec",
       "est.custom": "Custom",
       "est.measured": "Measured (from your local ledger)",
+      "est.measShell": "Shell trimmed",
+      "est.measWeb": "Web trimmed",
+      "est.measTurns": "Turns avoided",
+      "est.measBuiltin": "Built-in jobs",
+      "est.measMapped": "Tokens priced at a preset rate",
       "est.shellBpt": "Shell bytes / tok",
       "est.webBpt": "Web bytes / tok",
       "est.rateTip": "Assumed $ per million input tokens. Preset prices are placeholders, not your plan's billing rate.",
@@ -1490,6 +1496,7 @@
       "hero.moneyPrefix": "約 {tok} tok · ",
       "hero.moneyTipTurns": "推定 @ ${rate}/M · 圧縮 {trimmed} + ターン削減 {turnTok} tok ({turnKTok}K/ターン)",
       "hero.moneyTipTrim": "推定 @ ${rate}/M · 圧縮 {trimmed} tok",
+      "hero.moneyRange": " · 範囲 ${low}-${high} (未マップのホストはプリセット最小/最大単価で計算)",
       "hero.contextSaved": "コンテキスト削減",
       "hero.compBreakdown": "コンテキスト圧縮の内訳",
       "hero.ctxSub": "{bytes} 削減",
@@ -1504,6 +1511,11 @@
       "est.spawnMs": "起動時間 (ms)",
       "est.turnS": "ターン時間 (秒)",
       "est.custom": "カスタム",
+      "est.measShell": "Shell 削減量",
+      "est.measWeb": "Web 削減量",
+      "est.measTurns": "削減ターン数",
+      "est.measBuiltin": "ビルトイン実行数",
+      "est.measMapped": "プリセット単価で評価したトークン",
       "tab.hosts": "ホスト",
       "tab.activity": "アクティビティ",
       "tab.projects": "プロジェクト",
@@ -1646,6 +1658,7 @@
       "hero.moneyPrefix": "约 {tok} tok · ",
       "hero.moneyTipTurns": "估算 @ ${rate}/M · 压缩 {trimmed} + 省轮 {turnTok} tok ({turnKTok}K/轮)",
       "hero.moneyTipTrim": "估算 @ ${rate}/M · 压缩 {trimmed} tok",
+      "hero.moneyRange": " · 区间 ${low}-${high} (未映射主机按预设最低/最高费率计)",
       "hero.contextSaved": "上下文压缩",
       "hero.compBreakdown": "上下文压缩占比",
       "hero.ctxSub": "已压缩 {bytes}",
@@ -1660,6 +1673,11 @@
       "est.spawnMs": "启动耗时 (ms)",
       "est.turnS": "单轮耗时 (秒)",
       "est.custom": "自定义",
+      "est.measShell": "Shell 压缩量",
+      "est.measWeb": "Web 压缩量",
+      "est.measTurns": "减少轮次",
+      "est.measBuiltin": "内置执行数",
+      "est.measMapped": "按预设费率计价的 tok",
       "tab.hosts": "主机",
       "tab.activity": "活动",
       "tab.projects": "项目",
@@ -2159,7 +2177,7 @@
     if (st.presetExplicit) {
       rate = activeRate();
       label = activePresetLabel();
-      mappedShare = 1;
+      mappedShare = (st.preset === "custom" || totalF <= 0) ? 0 : 1;
     } else {
       const fallbackRate = DEFAULTS.customRate;
       const presetRates = PRESETS.map(p => p.rate);
@@ -2427,7 +2445,7 @@
           rate: est.rate.toFixed(2),
           trimmed: fmtTok(est.trimmedTokens)
         });
-    if (est.highUsd > est.lowUsd) moneyTip += ` · Range $${est.lowUsd.toFixed(2)}-$${est.highUsd.toFixed(2)} (unmapped hosts at preset min/max)`;
+    if (est.highUsd > est.lowUsd) moneyTip += tr("hero.moneyRange", { low: est.lowUsd.toFixed(2), high: est.highUsd.toFixed(2) });
     $("heroMoney").title = moneyTip;
 
     // 3. CONTEXT SAVED
