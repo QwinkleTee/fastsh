@@ -523,7 +523,7 @@ pub(crate) fn check_jq_unsupported_expr(args: &[String]) -> Option<String> {
     let filter = parsed.into_positionals().into_iter().next()?;
     let bytes = filter.as_bytes();
     let mut i = 0;
-    jq_scan_unsupported_range(&bytes, &mut i, 0, false)
+    jq_scan_unsupported_range(bytes, &mut i, 0, false)
         .map(|feat| format!("jq: unsupported feature '{feat}'"))
 }
 
