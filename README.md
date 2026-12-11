@@ -1,6 +1,56 @@
 # fastsh
 
-**Run AI coding agents on Windows at Linux speed — in one standalone `.exe`.**
+fastsh is a local command runner and stdio MCP server for Windows and macOS.
+
+## Quick start
+
+| Platform | Package | First check |
+| --- | --- | --- |
+| macOS on Apple Silicon or Intel | `fastsh-macos-universal.zip` | Extract the ZIP and run `./fastsh doctor` in the extracted folder. |
+| Windows 10/11 on x86_64 or ARM64 | `fastsh-windows-x86_64.exe` or `fastsh-windows-arm64.exe` | Follow the [Windows installation steps](#windows-installation). |
+
+### macOS installation
+
+For a release that includes macOS assets, download the universal ZIP and
+`SHA256SUMS.txt` from the same [release](../../releases). No Rust installation
+or Homebrew packages are needed to run it. From the download directory:
+
+```sh
+awk '$2 == "fastsh-macos-universal.zip"' SHA256SUMS.txt | shasum -a 256 -c -
+```
+
+Continue only if the ZIP reports `OK`. Extract into an empty folder, then try
+a command and preview the installer before it changes any client settings.
+
+```sh
+unzip fastsh-macos-universal.zip -d "fastsh for Mac"
+cd "fastsh for Mac"
+./fastsh doctor
+./fastsh run -q "printf 'hello from macOS\n' | /usr/bin/tr a-z A-Z"
+./fastsh install --dry-run
+```
+
+To configure a detected client, for example Claude Code, run
+`./fastsh install --only claude-code` and restart the client. The installer
+copies the executable to `~/.local/bin/fastsh`. Preview removal with
+`./fastsh uninstall --dry-run`. Running `./fastsh uninstall` removes managed client
+entries. The installed binary and local usage data remain on disk.
+
+For manual setup, use the full installed path as the client's `command`.
+Running `printf '%s\n' "$HOME/.local/bin/fastsh"` gives the value to paste.
+Supply `mcp`, `--root`, and the absolute project directory as three separate
+arguments. This also works for paths containing spaces and for GUI clients with
+a different `PATH` from Terminal. If you move the executable, update the client
+configuration. See the [agent setup guide](docs/AGENT_SETUP.md).
+
+The universal executable is ad-hoc signed. A browser download may trigger
+Gatekeeper because the release workflow does not notarize it. The port was tested
+on macOS 27.2.1, natively on Apple Silicon and with the Intel executable under
+Rosetta. Physical Intel hardware and earlier macOS versions still need validation.
+The optional `fastsh update` installs the release for the running architecture.
+Use a new universal ZIP to retain both architectures.
+
+For source builds and universal packaging, see [Contributing](CONTRIBUTING.md).
 
 ---
 
@@ -26,7 +76,7 @@ Instead of spawning a new Windows shell for every tool call, your AI agent sends
 
 ---
 
-## It's.. Really Really Fast. Take a look at the benchmarks.
+## Windows benchmarks
 
 ### 1. Command & Microprocess Speed (up to ~3,730× faster)
 
@@ -71,7 +121,7 @@ See [`BENCHMARKS.md`](BENCHMARKS.md) for reproducible commands, recorded video r
 | arXiv HTML paper | `132.5 KB` | **`8,375 B`** | **15.8×** | `1 ms` warm map; **4/4** buried facts vs `0/4` blind head+tail |
 
 - **Strictly 3 MCP tools (`run`, `run_batch`, `session`):** Zero `anyOf` / `oneOf` schema bloat across all 22 supported MCP clients (Antigravity, Claude Code, Claude Desktop, Cursor, Devin, Windsurf, Codex CLI, ZCode, DSH, Grok, Hermes, OpenCode, Muse, Oh-My-Pi, Pi, OpenClaw, MiniMax Code, Kimi Code, Copilot CLI, CodeBuddy (incl. WorkBuddy Code), Qoder CLI, and Strata), with `_meta: {"anthropic/alwaysLoad": true}` so Claude Code Tool Search keeps all 3 tools eagerly loaded. Batching commands into `run_batch` eliminates repeated multi-turn prompt replay overhead — where most of the **~48%** API cost reduction comes from.
-- **100% local savings dashboard (`fastsh ui` / `fastsh stats`):** Press `Win` and search `fastsh`, double-click `fastsh.exe`, or run `fastsh ui` to inspect time saved, estimated money saved (`Gemini` / `Claude` / `ChatGPT` + `K tok / turn`), context trimmed, and categorized command traces strictly on `127.0.0.1` — zero outbound telemetry, zero raw commands stored:
+- **100% local savings dashboard (`fastsh ui` / `fastsh stats`):** Run `fastsh ui` on either platform, or use the Windows Start Menu shortcut to inspect time saved, estimated money saved (`Gemini` / `Claude` / `ChatGPT` + `K tok / turn`), context trimmed, and categorized command traces strictly on `127.0.0.1` — zero outbound telemetry, zero raw commands stored:
 
 ![fastsh local dashboard — sample multi-week usage view](docs/dashboard.png)
 
@@ -79,7 +129,7 @@ See [`BENCHMARKS.md`](BENCHMARKS.md) for reproducible commands, recorded video r
 
 ---
 
-## 5-Second Install (Previewable & Reversible)
+## Windows installation
 
 Download `fastsh-windows-x86_64.exe` (Intel/AMD) or `fastsh-windows-arm64.exe` (Snapdragon / Windows on ARM) from [GitHub Releases](../../releases), verify `SHA256SUMS.txt`, and run:
 
@@ -107,7 +157,7 @@ cargo build --release --locked
 
 ## Security Boundaries & Opt-Outs
 
-- **`--root` / `FASTSH_ROOT` scope (built-in FS fence + `cwd`, not an OS sandbox):** `--root` restricts `fastsh` built-in file reads, writes, unlinks, redirects, globs, recursive `cp`/`rm`, `fetch -o`, and `cwd` inside the target directory (with eager symlink and NTFS junction canonicalization). It is **not** an OS process or network sandbox — external binaries (`git`, `cargo`, `node`, `python`, `powershell`, etc.) run under your normal Windows user token. Use a VM, container, or Windows Sandbox for untrusted code.
+- **`--root` / `FASTSH_ROOT` scope (built-in FS fence + `cwd`, not an OS sandbox):** `--root` restricts `fastsh` built-in file reads, writes, unlinks, redirects, globs, recursive `cp`/`rm`, `fetch -o`, and `cwd` inside the target directory (with eager symlink and NTFS junction canonicalization). It is **not** an OS process or network sandbox — external binaries (`git`, `cargo`, `node`, `python`, `powershell`, etc.) run with the permissions of your user account on either platform. Use a suitably isolated environment for untrusted code.
 - **`fetch` SSRF & proxy policy (`LoopbackOnly` vs `Strict`):** Direct `fetch` honors `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` and the Windows WinINET system proxy, permits `LoopbackOnly` targets (`127.0.0.1`, `localhost`, `[::1]`) plus explicit `FASTSH_SSRF_ALLOW_CIDRS` entries for corporate intranets while blocking cloud IMDS (`169.254.169.254`), RFC1918 private ranges, CGNAT, link-local, `.local`/`.internal`, reserved IPv4/IPv6 ranges, and fail-closed DNS errors. Any cross-origin redirect and all `websearch --fetch` calls enforce `Strict` mode, which blocks loopback targets as well.
 - **`FASTSH_NO_BUILTIN` opt-out & safe external fallback:** When `--root` is not set, eligible read-only/POSIX built-ins (`rg`, `grep`, `fd`, `awk`, `jq`, `sed`, `diff`, `wc`, etc.) automatically fall back to the matching external `PATH` binary (with a stderr notice, while skipping Windows `System32` traps like MS-DOS `find.exe`/`sort.exe`) whenever an unsupported flag is passed. Set `FASTSH_NO_BUILTIN=awk,jq` (or `1` / `*`) to bypass specific (or all) `fastsh` built-ins unconditionally. If `fastsh` returns `shell parse error`, fall back to the native shell.
 
