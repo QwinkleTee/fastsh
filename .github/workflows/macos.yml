@@ -1,0 +1,70 @@
+name: macOS
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_call:
+jobs:
+  macos:
+    runs-on: macos-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: clippy
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - run: cargo test --locked
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo build --locked --release
+      - run: python3 scripts/verify-macos.py target/release/fastsh
+      - name: Package native Mach-O executables
+        run: |
+          bash scripts/build-macos-universal.sh
+          python3 scripts/verify-macos.py target/universal-apple-darwin/release/fastsh
+          mkdir dist
+          cp target/universal-apple-darwin/release/fastsh-macos-universal.zip dist/
+          for pair in aarch64:arm64 x86_64:x86_64; do
+            target="${pair%:*}-apple-darwin"
+            asset="fastsh-macos-${pair#*:}"
+            lipo target/universal-apple-darwin/release/fastsh -thin "${pair#*:}" -output "dist/$asset"
+            codesign --verify --strict "dist/$asset"
+            test "$(lipo -archs "dist/$asset")" = "${pair#*:}"
+            cargo metadata --locked --format-version 1 --filter-platform "$target" | jq -r '.packages[] | select(.name != "fastsh") | "\(.name) \(.version) | \(.license // .license_file // "unspecified")"' | sort > "dist/THIRD_PARTY_LICENSES-$asset.txt"
+          done
+          (cd dist && shasum -a 256 fastsh-macos-* > SHA256SUMS-macos.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fastsh-macos
+          path: dist/
+  test-package:
+    needs: macos
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15, arch: arm64 }
+          - { os: macos-15-intel, arch: x86_64 }
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: fastsh-macos
+          path: dist/
+      - name: Run the extracted release on native hardware
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+          FASTSH_NO_METRICS: "1"
+        run: |
+          test "$(uname -m)" = "$EXPECTED_ARCH"
+          (cd dist && shasum -a 256 -c SHA256SUMS-macos.txt)
+          package="$RUNNER_TEMP/fastsh for Mac"
+          unzip -q dist/fastsh-macos-universal.zip -d "$package"
+          codesign --verify --strict --all-architectures "$package/fastsh"
+          "$package/fastsh" doctor
+          python3 scripts/verify-macos.py --arch "$EXPECTED_ARCH" "$package/fastsh"
