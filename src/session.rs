@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+#[cfg(windows)]
 use std::ffi::{OsStr, OsString};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -7,6 +8,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, WaitTimeoutResult};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
 use deno_task_shell::parser::{self, CommandInner, PipelineInner, Sequence, Word, WordPart};
 use grep_matcher::Matcher;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
@@ -39,6 +41,7 @@ enum WaitForSpec {
     Regex(RegexMatcher),
 }
 
+#[cfg(windows)]
 enum SessionLaunch {
     Direct(PathBuf, Vec<OsString>, HashMap<OsString, OsString>),
     CmdRaw(String),
@@ -219,7 +222,7 @@ impl Default for SessionManager {
 }
 
 fn shutdown_session(mut sess: Session) {
-    // Terminate job BEFORE taking stdin_write so any blocked WriteFile unblocks with ERROR_BROKEN_PIPE.
+    // Stop the child before locking stdin so a writer blocked on a full pipe can finish.
     runner_win::terminate_job(&sess.job, 1);
     sess.abort_flag.store(true, Ordering::Release);
     runner_win::signal_event(&sess.shutdown_event);
@@ -380,11 +383,11 @@ impl SessionManager {
         let t0 = Instant::now();
         let resolved_cwd = match (root, cwd) {
             (Some(r), None) => shell::canonicalize_clean(r).unwrap_or_else(|_| r.to_path_buf()),
-            (Some(r), Some(raw)) if raw.trim().is_empty() => {
+            (Some(r), Some(raw)) if shell::fence::cwd_operand(r, raw).is_empty() => {
                 shell::canonicalize_clean(r).unwrap_or_else(|_| r.to_path_buf())
             }
             (Some(r), Some(raw)) => {
-                let p = shell::normalize_windows_path(raw.trim());
+                let p = shell::normalize_windows_path(shell::fence::cwd_operand(r, raw));
                 let candidate = if p.is_absolute() { p } else { r.join(p) };
                 shell::check_path_within_root(r, &candidate)?
             }
@@ -414,9 +417,11 @@ impl SessionManager {
         self.ensure_capacity_before_spawn()?;
 
         let env = runner_win::cached_process_env();
-        let launch = resolve_session_command(cmd, &resolved_cwd, &env)?;
-
-        let mut child = match launch {
+        // Preserve POSIX quoting, expansions and built-ins by passing the original text to /bin/sh.
+        #[cfg(target_os = "macos")]
+        let mut child = ManagedChild::spawn_cmd_raw(cmd, &resolved_cwd, &env)?;
+        #[cfg(windows)]
+        let mut child = match resolve_session_command(cmd, &resolved_cwd, &env)? {
             SessionLaunch::Direct(program, args, launch_env) => {
                 ManagedChild::spawn(&program, &args, &resolved_cwd, &launch_env)?
             }
@@ -1080,12 +1085,14 @@ impl Drop for SessionManager {
     }
 }
 
+#[cfg(windows)]
 fn get_env_case_insensitive(env: &HashMap<OsString, OsString>, key: &str) -> Option<String> {
     env.iter()
         .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(key))
         .map(|(_, v)| v.to_string_lossy().into_owned())
 }
 
+#[cfg(windows)]
 fn set_env_case_insensitive(env: &mut HashMap<OsString, OsString>, key: &str, val: &str) {
     let existing: Vec<OsString> = env
         .keys()
@@ -1098,6 +1105,7 @@ fn set_env_case_insensitive(env: &mut HashMap<OsString, OsString>, key: &str, va
     env.insert(OsString::from(key), OsString::from(val));
 }
 
+#[cfg(windows)]
 fn eval_session_word(word: &Word, env: &HashMap<OsString, OsString>) -> Option<String> {
     let mut s = String::new();
     for part in word.parts() {
@@ -1127,6 +1135,7 @@ fn eval_session_word(word: &Word, env: &HashMap<OsString, OsString>) -> Option<S
     Some(s)
 }
 
+#[cfg(windows)]
 fn try_session_args(words: &[Word], env: &HashMap<OsString, OsString>) -> Option<Vec<String>> {
     let mut out = Vec::with_capacity(words.len());
     for w in words {
@@ -1135,12 +1144,14 @@ fn try_session_args(words: &[Word], env: &HashMap<OsString, OsString>) -> Option
     Some(out)
 }
 
+#[cfg(windows)]
 fn is_valid_env_key(key: &str) -> bool {
     !key.is_empty()
         && !key.bytes().next().is_some_and(|b| b.is_ascii_digit())
         && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+#[cfg(windows)]
 fn resolve_session_command(
     cmd: &str,
     cwd: &Path,
@@ -1308,7 +1319,7 @@ impl Drop for DoctorTempFixture {
     }
 }
 
-/// Runs a ~1-second latency profiler + Windows 11 Dev Drive & tool check.
+/// Profiles command latency and reports host diagnostics.
 pub async fn run_doctor() -> String {
     let total_start = Instant::now();
     let cpus = std::thread::available_parallelism()
@@ -1323,10 +1334,12 @@ pub async fn run_doctor() -> String {
     report.push_str("fastsh doctor\n");
     report.push_str("=============\n");
     report.push_str(&format!("Binary:   {exe_path}\n"));
-    report.push_str(&format!("OS / CPU: Windows · {cpus} logical threads\n"));
+    let os = if cfg!(windows) { "Windows" } else { "macOS" };
+    report.push_str(&format!("OS / CPU: {os} · {cpus} logical threads\n"));
     report.push_str(&format!("CWD:      {}\n", cwd.display()));
     report.push_str(&format!("Web search: {}\n", crate::web::search_provider_status()));
 
+    #[cfg(windows)]
     if let Some((root, fs_name, is_refs)) = runner_win::inspect_volume(&cwd) {
         if is_refs {
             report.push_str(&format!(
@@ -1396,30 +1409,26 @@ pub async fn run_doctor() -> String {
     let temp_cwd_ref = Some(temp_cwd.as_str());
 
     // 3. External native spawn latency (5 runs — run in temp_dir so child CWD handles never lock `fixture`)
+    let external_cmd = if cfg!(windows) {
+        "cmd /c exit 0"
+    } else {
+        "/bin/sh -c 'exit 0'"
+    };
     let mut ext_samples = Vec::with_capacity(5);
     for _ in 0..5 {
         let t = Instant::now();
-        let _ = shell::run_command("cmd /c exit 0", temp_cwd_ref, None).await;
-        ext_samples.push(t.elapsed().as_secs_f64() * 1000.0);
-    }
-    ext_samples.sort_by(|a, b| a.total_cmp(b));
-    let ext_med = ext_samples[2];
-
-    // 4. PowerShell 5.1 baseline (1 run — run in temp_dir so powershell/conhost handles never lock `fixture`)
-    let ps_t = Instant::now();
-    let ps_res = shell::run_command(
-        "powershell -NoProfile -NonInteractive -Command exit 0",
-        temp_cwd_ref,
-        Some(5000),
-    )
-    .await;
-    let ps_ms = ps_t.elapsed().as_secs_f64() * 1000.0;
-    let ps_note = match ps_res {
-        Ok(o) if o.exit_code == 0 => {
-            let ratio = ps_ms / builtin_med.max(0.05);
-            format!("{ps_ms:.1} ms ({ratio:.0}x slower than fastsh built-in)")
+        match shell::run_command(external_cmd, temp_cwd_ref, None).await {
+            Ok(output) if output.exit_code == 0 => {
+                ext_samples.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            _ => break,
         }
-        _ => "unavailable".to_string(),
+    }
+    let ext_note = if ext_samples.len() == 5 {
+        ext_samples.sort_by(|a, b| a.total_cmp(b));
+        format!("{:.2} ms", ext_samples[2])
+    } else {
+        "unavailable".to_string()
     };
 
     let (tc, ec, lb, hits, misses) = workspace_cache::global().stats_summary();
@@ -1439,8 +1448,26 @@ pub async fn run_doctor() -> String {
         "  piped `| rg` self-test:            {}\n",
         if pipe_ok { "PASS" } else { "FAIL" }
     ));
-    report.push_str(&format!("  external (cmd /c exit, median 5):  {ext_med:.2} ms\n"));
-    report.push_str(&format!("  powershell 5.1 (-NoProfile):       {ps_note}\n"));
+    report.push_str(&format!("  external ({external_cmd}, median 5): {ext_note}\n"));
+    #[cfg(windows)]
+    {
+        let ps_t = Instant::now();
+        let ps_res = shell::run_command(
+            "powershell -NoProfile -NonInteractive -Command exit 0",
+            temp_cwd_ref,
+            Some(5000),
+        )
+        .await;
+        let ps_ms = ps_t.elapsed().as_secs_f64() * 1000.0;
+        let ps_note = match ps_res {
+            Ok(o) if o.exit_code == 0 => {
+                let ratio = ps_ms / builtin_med.max(0.05);
+                format!("{ps_ms:.1} ms ({ratio:.0}x slower than fastsh built-in)")
+            }
+            _ => "unavailable".to_string(),
+        };
+        report.push_str(&format!("  powershell 5.1 (-NoProfile):       {ps_note}\n"));
+    }
     report.push_str(&format!(
         "  workspace cache:                   enabled={} (trees={}, entries={}, lru={}KB, hits={}, misses={})\n",
         workspace_cache::global().is_enabled(),
@@ -1452,7 +1479,8 @@ pub async fn run_doctor() -> String {
     ));
 
     report.push_str("\nTools on PATH:\n");
-    for tool in ["git", "python", "node", "cargo"] {
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    for tool in ["git", python, "node", "cargo"] {
         match which::which(tool) {
             Ok(p) => report.push_str(&format!("  {tool:<7} -> {}\n", p.display())),
             Err(_) => report.push_str(&format!("  {tool:<7} -> not found\n")),
@@ -1468,12 +1496,27 @@ pub async fn run_doctor() -> String {
 mod tests {
     use super::*;
 
+    const fn platform_cmd(windows: &'static str, macos: &'static str) -> &'static str {
+        if cfg!(windows) {
+            windows
+        } else {
+            macos
+        }
+    }
+
+    const SLEEP: &str = platform_cmd("cmd /c ping -n 5 127.0.0.1 >nul", "exec /bin/sleep 10");
+    const REPL: &str = platform_cmd("cmd /q", "exec /bin/sh");
+    const EXIT_OK: &str = platform_cmd("cmd /c exit 0", "exit 0");
+
     #[test]
     fn session_start_wait_for_banner_and_kill_work() {
         let mgr = SessionManager::new();
         let out = mgr
             .start_with_root_opts(
-                "cmd /c echo BEFORE_TOKEN & ping -n 2 127.0.0.1 >nul",
+                platform_cmd(
+                    "cmd /c echo BEFORE_TOKEN & ping -n 2 127.0.0.1 >nul",
+                    "echo BEFORE_TOKEN; exec /bin/sleep 10",
+                ),
                 None,
                 None,
                 Some("BEFORE_TOKEN"),
@@ -1495,13 +1538,7 @@ mod tests {
     fn kill_unblocks_full_stdin_pipe_writer_without_deadlock() {
         let mgr = Arc::new(SessionManager::new());
         let out = mgr
-            .start_with_root_opts(
-                "cmd /c ping -n 4 127.0.0.1 >nul",
-                None,
-                None,
-                None,
-                Some(200),
-            )
+            .start_with_root_opts(SLEEP, None, None, None, Some(200))
             .unwrap();
         let id = out
             .split_whitespace()
@@ -1512,7 +1549,7 @@ mod tests {
         let mgr_writer = mgr.clone();
         let id_writer = id.clone();
         let writer_handle = thread::spawn(move || {
-            let big = "x".repeat(128 * 1024);
+            let big = "x".repeat(1024 * 1024);
             mgr_writer.write(&id_writer, &big)
         });
 
@@ -1538,7 +1575,7 @@ mod tests {
         // Pre-existing listener must fail before spawning.
         let err = mgr
             .start_with_root_opts(
-                "cmd /c echo should_not_run",
+                platform_cmd("cmd /c echo should_not_run", "echo should_not_run"),
                 None,
                 None,
                 Some(&format!("port:{port}")),
@@ -1556,7 +1593,7 @@ mod tests {
         let t0 = Instant::now();
         let out = mgr
             .start_with_root_opts(
-                "cmd /c exit 7",
+                platform_cmd("cmd /c exit 7", "exit 7"),
                 None,
                 None,
                 Some(&format!("port:{port}")),
@@ -1577,11 +1614,11 @@ mod tests {
         assert!(mgr.list().unwrap().contains("0 sessions"));
 
         let s1 = mgr
-            .start_with_root_opts("cmd /c ping -n 5 127.0.0.1 >nul", None, None, None, Some(20))
+            .start_with_root_opts(SLEEP, None, None, None, Some(20))
             .unwrap();
         let id1 = s1.split_whitespace().nth(1).unwrap().to_string();
         let s2 = mgr
-            .start_with_root_opts("cmd /c ping -n 5 127.0.0.1 >nul", None, None, None, Some(20))
+            .start_with_root_opts(SLEEP, None, None, None, Some(20))
             .unwrap();
         let id2 = s2.split_whitespace().nth(1).unwrap().to_string();
 
@@ -1591,7 +1628,7 @@ mod tests {
 
         // 3rd live session must fail with MAX_SESSIONS limit.
         let err = mgr
-            .start_with_root_opts("cmd /c ping -n 5 127.0.0.1 >nul", None, None, None, Some(20))
+            .start_with_root_opts(SLEEP, None, None, None, Some(20))
             .unwrap_err();
         assert!(err.contains("maximum active sessions"), "got: {err}");
 
@@ -1600,10 +1637,10 @@ mod tests {
 
         // Start 2 short-lived sessions that exit quickly, then start a 3rd: auto-reap must free slots!
         let _ = mgr
-            .start_with_root_opts("cmd /c exit 0", None, None, None, Some(200))
+            .start_with_root_opts(EXIT_OK, None, None, None, Some(200))
             .unwrap();
         let _ = mgr
-            .start_with_root_opts("cmd /c exit 0", None, None, None, Some(200))
+            .start_with_root_opts(EXIT_OK, None, None, None, Some(200))
             .unwrap();
         // Wait briefly for watch_threads to record exit.
         let dl = Instant::now() + Duration::from_secs(2);
@@ -1614,7 +1651,7 @@ mod tests {
             thread::sleep(Duration::from_millis(15));
         }
         let s5 = mgr
-            .start_with_root_opts("cmd /c exit 0", None, None, None, Some(200))
+            .start_with_root_opts(EXIT_OK, None, None, None, Some(200))
             .unwrap();
         assert!(s5.contains("started"));
     }
@@ -1623,7 +1660,7 @@ mod tests {
     fn session_manager_drop_handles_poisoned_mutex_without_panic() {
         let mgr = Arc::new(SessionManager::new());
         let _ = mgr
-            .start_with_root_opts("cmd /c ping -n 5 127.0.0.1 >nul", None, None, None, Some(20))
+            .start_with_root_opts(SLEEP, None, None, None, Some(20))
             .unwrap();
         let mgr_poison = mgr.clone();
         let _ = thread::spawn(move || {
@@ -1641,7 +1678,10 @@ mod tests {
         let mgr = SessionManager::new();
         let mut combined = mgr
             .start_with_root_opts(
-                "cmd /c \"echo SESS_OUT & echo SESS_ERR 1>&2 & exit 3\"",
+                platform_cmd(
+                    r#"cmd /c "echo SESS_OUT & echo SESS_ERR 1>&2 & exit 3""#,
+                    "echo SESS_OUT; echo SESS_ERR >&2; exit 3",
+                ),
                 None,
                 None,
                 None,
@@ -1666,14 +1706,14 @@ mod tests {
     fn session_interactive_write_and_read_roundtrip() {
         let mgr = SessionManager::new();
         let started = mgr
-            .start_with_root_opts("cmd /q", None, None, None, Some(150))
+            .start_with_root_opts(REPL, None, None, None, Some(150))
             .unwrap();
         let id = started.split_whitespace().nth(1).unwrap().to_string();
 
         let echoed = mgr
             .write_opts(
                 &id,
-                "echo PING_ROUNDTRIP\r\n",
+                platform_cmd("echo PING_ROUNDTRIP\r\n", "echo PING_ROUNDTRIP\n"),
                 Some(2000),
                 Some("PING_ROUNDTRIP"),
                 Some(2000),
@@ -1691,7 +1731,7 @@ mod tests {
         let mgr = SessionManager::new();
         let started = mgr
             .start_with_root_opts(
-                "cmd /c ping -n 5 127.0.0.1 >nul",
+                SLEEP,
                 None,
                 None,
                 Some("NEVER_MATCHES"),
@@ -1718,13 +1758,13 @@ mod tests {
         mgr.kill(&id).unwrap();
 
         let repl = mgr
-            .start_with_root_opts("cmd /q", None, None, None, Some(150))
+            .start_with_root_opts(REPL, None, None, None, Some(150))
             .unwrap();
         let repl_id = repl.split_whitespace().nth(1).unwrap().to_string();
         let write_out = mgr
             .write_opts(
                 &repl_id,
-                "rem quiet\r\n",
+                platform_cmd("rem quiet\r\n", ":\n"),
                 None,
                 Some("NEVER_MATCHES"),
                 Some(80),
@@ -1740,12 +1780,19 @@ mod tests {
 
         // Exited process must report `exited <code>`, never `session still running`.
         let exited = mgr
-            .start_with_root_opts("cmd /c exit 2", None, None, Some("NEVER_MATCHES"), Some(5000))
+            .start_with_root_opts(
+                platform_cmd("cmd /c exit 2", "exit 2"),
+                None,
+                None,
+                Some("NEVER_MATCHES"),
+                Some(5000),
+            )
             .unwrap();
         assert!(exited.contains("exited 2"), "got: {exited:?}");
         assert!(!exited.contains("session still running"), "got: {exited:?}");
     }
 
+    #[cfg(windows)]
     #[test]
     fn session_routes_env_vars_and_question_bracket_args_without_raw_cmd() {
         let base = std::env::temp_dir().join(format!(
@@ -1870,6 +1917,25 @@ mod tests {
         assert!(qb.contains("query?x=1 arr[0]"), "got: {qb:?}");
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_session_preserves_posix_assignments_quoting_and_redirection() {
+        let mgr = SessionManager::new();
+        let out = mgr.start_with_root_opts(
+            r#"port='two words' PORT=upper /bin/sh -c 'printf "%s|%s|%s\n" "$port" "$PORT" "$1"' sh 'item[0]?' >&2"#,
+            None,
+            None,
+            Some(r"^two words\|upper\|item\[0\]\?$"),
+            Some(3000),
+        )
+        .unwrap();
+        assert!(
+            out.lines().any(|line| line == "two words|upper|item[0]?"),
+            "{out}"
+        );
+        assert!(!out.contains("wait_for timed out"), "{out}");
     }
 
     #[test]
@@ -2002,6 +2068,16 @@ mod tests {
             !report.to_ascii_lowercase().contains("rojo"),
             "domain-specific tool should be removed from doctor: {report}"
         );
+        #[cfg(target_os = "macos")]
+        {
+            assert!(report.contains("OS / CPU: macOS"), "{report}");
+            let external = report
+                .lines()
+                .find(|line| line.contains("external (/bin/sh"))
+                .expect("missing macOS spawn probe");
+            assert!(external.ends_with(" ms"), "{external}");
+            assert!(!report.contains("Dev Drive") && !report.contains("powershell"), "{report}");
+        }
         let leftover: Vec<_> = std::fs::read_dir(std::env::temp_dir())
             .into_iter()
             .flatten()
@@ -2019,7 +2095,7 @@ mod tests {
     }
 
     #[test]
-    fn wait_for_respects_start_cursor_and_cancel_and_rejects_env_with_redirect() {
+    fn wait_for_respects_start_cursor_and_cancel() {
         let shared = Arc::new((
             Mutex::new(SessionOutputState {
                 buf: VecDeque::new(),
@@ -2055,8 +2131,11 @@ mod tests {
             t0.elapsed() < Duration::from_secs(2),
             "cancellation should exit wait_for well before 5s cap"
         );
+    }
 
-        // Inline KEY=VAL + shell redirect returns a clear error instead of silent cmd.exe failure.
+    #[cfg(windows)]
+    #[test]
+    fn windows_session_rejects_env_with_redirect() {
         let env = runner_win::cached_process_env();
         let err = match resolve_session_command("FOO=1 echo hi > out.txt", &std::env::temp_dir(), &env)
         {

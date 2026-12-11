@@ -10,6 +10,7 @@ mod hash_ops;
 mod install;
 mod metrics;
 mod output;
+#[cfg_attr(target_os = "macos", path = "runner_macos.rs")]
 mod runner_win;
 mod session;
 mod shell;
@@ -34,7 +35,7 @@ use session::SessionManager;
 use shell::BatchJob;
 
 #[derive(Parser)]
-#[command(name = "fastsh", version, about = "Fast native Windows 11 command runner & MCP server")]
+#[command(name = "fastsh", version, about = "Native command runner and MCP server for Windows and macOS")]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
@@ -46,7 +47,7 @@ enum Commands {
     Run {
         /// Command string to execute
         cmd: String,
-        /// Working directory (accepts /f/..., F:/..., F:\...)
+        /// Working directory (native paths accepted)
         #[arg(long)]
         cwd: Option<String>,
         /// Timeout in milliseconds
@@ -73,7 +74,7 @@ enum Commands {
         #[arg(long)]
         stdin: bool,
     },
-    /// Run 1-second latency profiler and Windows 11 Dev Drive check
+    /// Profile command latency and show host diagnostics
     Doctor,
     /// Auto-configure fastsh for installed AI coding agents
     Install {
@@ -167,15 +168,15 @@ enum StdinBatchItem {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct RunArgs {
-    /// POSIX/bash command string (supports &&, ||, |, redirects, globs, /dev/null, /f/... or F:\... paths)
+    /// POSIX/bash command string (supports &&, ||, |, redirects, globs, /dev/null, native paths)
     cmd: String,
-    /// Optional working directory (accepts /f/..., F:/..., or F:\...)
+    /// Optional working directory (native paths accepted)
     cwd: Option<String>,
     /// Optional timeout in milliseconds
     timeout_ms: Option<u64>,
     /// Fold repetitive build/test chatter and duplicate lines (default false)
     compact: Option<bool>,
-    /// Max response bytes before content-typed framing + %TEMP% spill (default 8800 on Antigravity/unknown, 16384 on Claude/Codex/Cursor; >9500 spills in Antigravity; 0 disables)
+    /// Max response bytes before content-typed framing + temporary-file spill (default 8800 on Antigravity/unknown, 16384 on Claude/Codex/Cursor; >9500 spills in Antigravity; 0 disables)
     max_output_bytes: Option<usize>,
 }
 
@@ -251,6 +252,7 @@ struct FastshMcp {
     metrics_writer: Arc<metrics::MetricsWriter>,
     root: Option<PathBuf>,
     env_max_output_bytes: Option<usize>,
+    fallback_client: String,
     client_name: Arc<OnceLock<String>>,
 }
 
@@ -261,7 +263,9 @@ impl FastshMcp {
 
     #[cfg(test)]
     fn with_metrics_path(root: Option<PathBuf>, metrics_path: PathBuf) -> Self {
-        Self::with_metrics_writer(root, Arc::new(metrics::MetricsWriter::with_path(metrics_path)))
+        let mut server = Self::with_metrics_writer(root, Arc::new(metrics::MetricsWriter::with_path(metrics_path)));
+        server.fallback_client = "other".into();
+        server
     }
 
     fn with_metrics_writer(root: Option<PathBuf>, metrics_writer: Arc<metrics::MetricsWriter>) -> Self {
@@ -283,6 +287,7 @@ impl FastshMcp {
             metrics_writer,
             root,
             env_max_output_bytes: output::env_max_output_bytes(),
+            fallback_client: metrics::resolve_mcp_client(""),
             client_name: Arc::new(OnceLock::new()),
         }
     }
@@ -308,7 +313,7 @@ impl FastshMcp {
         let resolved = ctx
             .client_info()
             .as_ref()
-            .map(resolve_client_info)?;
+            .map(|info| resolve_client_info(info, &self.fallback_client))?;
         let _ = self.client_name.set(resolved.clone());
         Some(resolved)
     }
@@ -320,7 +325,7 @@ impl FastshMcp {
         self.client_name
             .get()
             .cloned()
-            .unwrap_or_else(|| metrics::resolve_mcp_client(""))
+            .unwrap_or_else(|| self.fallback_client.clone())
     }
 }
 
@@ -338,13 +343,12 @@ fn explicit_client_from_info(info: &rmcp::model::Implementation) -> Option<Strin
     None
 }
 
-fn resolve_client_info(info: &rmcp::model::Implementation) -> String {
+fn resolve_client_info(info: &rmcp::model::Implementation, fallback: &str) -> String {
     if let Some(c) = explicit_client_from_info(info) {
         return metrics::resolve_mcp_client(&c);
     }
-    let by_env = metrics::resolve_mcp_client("");
-    if by_env != "other" {
-        return by_env;
+    if fallback != "other" {
+        return fallback.to_owned();
     }
     let by_name = metrics::normalize_client(&info.name);
     if by_name != "other" {
@@ -383,7 +387,7 @@ fn link_mcp_cancel(ctx: &rmcp::service::RequestContext<rmcp::RoleServer>) -> (sh
 
 #[tool_router]
 impl FastshMcp {
-    #[tool(description = "Run a single POSIX/bash command in-process (rg, grep, fd, find, ls, cat, head, tail, wc, sort, uniq, sed, diff, cut, tr, awk, jq, xargs, tee, nl, stat, du, outline, slice, fetch, websearch, mkdir, rm, cp, mv, fold, compact) or isolated Windows external .exe with zero orphan-pipe hangs.")]
+    #[tool(description = "Run a single POSIX/bash command in-process (rg, grep, fd, find, ls, cat, head, tail, wc, sort, uniq, sed, diff, cut, tr, awk, jq, xargs, tee, nl, stat, du, outline, slice, fetch, websearch, mkdir, rm, cp, mv, fold, compact) or an external executable.")]
     async fn run(
         &self,
         ctx: rmcp::service::RequestContext<rmcp::RoleServer>,
@@ -682,7 +686,7 @@ impl FastshMcp {
 impl ServerHandler for FastshMcp {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            "Fast cached Windows shell MCP (subset POSIX parser — no if/for/while/case loops, shell functions, or PowerShell cmdlets; built-in `ls` emits no `total` header line). Prefer `run_batch` with top-level `cwd` + `cmds: [...]` (or `jobs` with `id`/`after` DAG) instead of shell loops. In-process built-ins: `rg --counts`, `fd --max-results N`, `fd | xargs wc -l`, `awk`, `jq`, `cut`, `tr`, `outline`, `slice a:1-80 b:20-90`, `diff`, `fetch --find/--section/--lines`, and `session(wait_for=...)`.",
+            "Fast native shell MCP (subset POSIX parser — no if/for/while/case loops, shell functions, or PowerShell cmdlets; built-in `ls` emits no `total` header line). Prefer `run_batch` with top-level `cwd` + `cmds: [...]` (or `jobs` with `id`/`after` DAG) instead of shell loops. In-process built-ins: `rg --counts`, `fd --max-results N`, `fd | xargs wc -l`, `awk`, `jq`, `cut`, `tr`, `outline`, `slice a:1-80 b:20-90`, `diff`, `fetch --find/--section/--lines`, and `session(wait_for=...)`.",
         )
     }
 
@@ -693,7 +697,7 @@ impl ServerHandler for FastshMcp {
     ) -> Result<rmcp::model::InitializeResult, McpError> {
         let _ = self
             .client_name
-            .set(resolve_client_info(&request.client_info));
+            .set(resolve_client_info(&request.client_info, &self.fallback_client));
         context.peer.set_peer_info(request.clone());
         self.negotiate_initialize(&request)
     }
@@ -761,9 +765,9 @@ fn resolve_cli_effective_cwd_from(
     if resolved_root.is_none() {
         return explicit_cwd.map(str::to_string);
     }
-    let target = match explicit_cwd {
-        Some(raw) if !raw.trim().is_empty() => {
-            let p = shell::normalize_windows_path(raw.trim());
+    let target = match explicit_cwd.map(|s| shell::fence::cwd_operand(process_cwd, s)) {
+        Some(raw) if !raw.is_empty() => {
+            let p = shell::normalize_windows_path(raw);
             if p.is_absolute()
                 || matches!(p.components().next(), Some(std::path::Component::Prefix(_)))
             {
@@ -1879,7 +1883,7 @@ mod tests {
                 "jsonrpc": "2.0", "id": 4, "method": "tools/call",
                 "params": {"name": "session", "arguments": {
                     "action": "start",
-                    "cmd": "cmd /c type big.rs",
+                    "cmd": if cfg!(windows) { "cmd /c type big.rs" } else { "/bin/cat big.rs" },
                     "cwd": cwd_str,
                     "wait_for": "func_350",
                     "timeout_ms": 5000

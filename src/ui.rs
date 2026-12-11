@@ -261,12 +261,9 @@ fn default_locales_dir() -> PathBuf {
             return PathBuf::from(trimmed);
         }
     }
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        if !local.trim().is_empty() {
-            return PathBuf::from(local).join("fastsh").join("locales");
-        }
-    }
-    std::env::temp_dir().join("fastsh").join("locales")
+    install::fastsh_data_dir()
+        .unwrap_or_else(|| std::env::temp_dir().join("fastsh"))
+        .join("locales")
 }
 
 fn is_valid_lang_code(stem: &str) -> bool {
@@ -520,6 +517,22 @@ pub fn start_ui_server_background(
     })
 }
 
+#[cfg(target_os = "macos")]
+fn find_chromium_app_browser() -> Option<PathBuf> {
+    let roots = install::user_home().map(|p| p.join("Applications"))
+        .into_iter().chain([PathBuf::from("/Applications")]);
+    for root in roots {
+        for name in ["Google Chrome", "Microsoft Edge", "Chromium"] {
+            let exe = root.join(format!("{name}.app/Contents/MacOS/{name}"));
+            if exe.is_file() {
+                return Some(exe);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "macos"))]
 fn find_chromium_app_browser() -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
     for env_key in ["ProgramFiles(x86)", "ProgramFiles"] {
@@ -540,12 +553,9 @@ fn find_chromium_app_browser() -> Option<PathBuf> {
 }
 
 pub(crate) fn app_profile_dir() -> PathBuf {
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        if !local.trim().is_empty() {
-            return PathBuf::from(local).join("fastsh").join("ui-profile");
-        }
-    }
-    std::env::temp_dir().join("fastsh-ui-profile")
+    install::fastsh_data_dir()
+        .map(|p| p.join("ui-profile"))
+        .unwrap_or_else(|| std::env::temp_dir().join("fastsh-ui-profile"))
 }
 
 fn launch_ui_window(url: &str, force_browser: bool) -> Option<Child> {
@@ -570,19 +580,37 @@ fn launch_ui_window(url: &str, force_browser: bool) -> Option<Child> {
             }
         }
     }
-    let mut cmd = Command::new("cmd");
-    cmd.args(["/C", "start", "", url])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+    let mut cmd = default_browser_command(url);
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    #[cfg(target_os = "macos")]
+    match cmd.status() {
+        Ok(status) if status.success() => {}
+        _ => eprintln!("Could not open the default browser. Open {url} to view the dashboard."),
     }
+    #[cfg(not(target_os = "macos"))]
     let _ = cmd.spawn();
     None
+}
+
+fn default_browser_command(url: &str) -> Command {
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = Command::new("/usr/bin/open");
+        cmd.arg(url);
+        cmd
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/C", "start", "", url]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        cmd
+    }
 }
 
 #[cfg(windows)]
@@ -1268,6 +1296,59 @@ fn percent_decode(s: &str) -> String {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_agent_and_dashboard_paths_follow_home_and_overrides() {
+        // Use a subprocess so parallel tests never see the fixture environment.
+        if std::env::var_os("FASTSH_TEST_MAC_PATHS").is_none() {
+            let home = std::env::temp_dir().join(format!("fastsh-paths-{}", std::process::id()));
+            fs::create_dir_all(home.join("Library/Application Support/Claude")).unwrap();
+            fs::create_dir_all(home.join("xdg/devin")).unwrap();
+            let browser = home.join("Applications/Chromium.app/Contents/MacOS/Chromium");
+            fs::create_dir_all(browser.parent().unwrap()).unwrap();
+            fs::write(browser, b"fixture").unwrap();
+            for overridden in [false, true] {
+                let mut cmd = Command::new(std::env::current_exe().unwrap());
+                cmd.args(["--exact", "ui::tests::macos_agent_and_dashboard_paths_follow_home_and_overrides"])
+                    .env_clear().env("FASTSH_TEST_MAC_PATHS", "1").env("HOME", &home)
+                    .env("XDG_CONFIG_HOME", home.join("xdg"))
+                    .env("USERPROFILE", home.join("unused")).env("APPDATA", home.join("unused"))
+                    .env("LOCALAPPDATA", home.join("unused"));
+                if overridden {
+                    cmd.env("FASTSH_METRICS_PATH", home.join("ledger"))
+                        .env("FASTSH_LOCALES_DIR", home.join("languages"));
+                }
+                assert!(cmd.status().unwrap().success());
+            }
+            fs::remove_dir_all(home).unwrap();
+            return;
+        }
+        let home = PathBuf::from(std::env::var_os("HOME").unwrap());
+        let data = home.join("Library/Application Support/fastsh");
+        assert_eq!(app_profile_dir(), data.join("ui-profile"));
+        assert_eq!(find_chromium_app_browser(), Some(home.join("Applications/Chromium.app/Contents/MacOS/Chromium")));
+        if std::env::var_os("FASTSH_METRICS_PATH").is_some() {
+            assert_eq!(default_locales_dir(), home.join("languages"));
+            assert_eq!(metrics::metrics_path(), home.join("ledger"));
+        } else {
+            assert_eq!(default_locales_dir(), data.join("locales"));
+            assert_eq!(metrics::metrics_path(), data.join("metrics.jsonl"));
+        }
+        let status = install::inspect_agent_status();
+        for id in ["claude-desktop", "devin"] {
+            assert!(status.iter().any(|a| a.id == id && a.detected));
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_opens_the_complete_dashboard_url_as_one_argument() {
+        let url = "http://127.0.0.1:3210/?from=2026-01-01&to=2026-01-02";
+        let cmd = default_browser_command(url);
+        assert_eq!(cmd.get_program(), "/usr/bin/open");
+        assert_eq!(cmd.get_args().collect::<Vec<_>>(), [url]);
+    }
 
     fn send_raw_http(addr: SocketAddr, req: &str) -> (u16, String) {
         let mut s = TcpStream::connect(addr).unwrap();

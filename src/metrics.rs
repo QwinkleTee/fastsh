@@ -6,7 +6,7 @@ use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos"))]
 use std::time::Instant;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -628,12 +628,9 @@ pub fn metrics_path() -> PathBuf {
             return PathBuf::from(trimmed);
         }
     }
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        if !local.trim().is_empty() {
-            return PathBuf::from(local).join("fastsh").join("metrics.jsonl");
-        }
-    }
-    std::env::temp_dir().join("fastsh").join("metrics.jsonl")
+    crate::install::fastsh_data_dir()
+        .unwrap_or_else(|| std::env::temp_dir().join("fastsh"))
+        .join("metrics.jsonl")
 }
 
 pub fn record_event(event: &MetricEvent) {
@@ -839,6 +836,14 @@ fn ledger_lock_path(path: &Path) -> PathBuf {
     ))
 }
 
+fn ledger_open_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.create(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+}
+
 fn acquire_ledger_lock(path: &Path, exclusive: bool) -> Option<LedgerLockGuard> {
     acquire_ledger_lock_with_timeout(path, exclusive, LEDGER_LOCK_TIMEOUT)
 }
@@ -854,36 +859,43 @@ fn acquire_ledger_lock_with_timeout(
         }
     }
     let lock_path = ledger_lock_path(path);
-    let file = OpenOptions::new()
-        .create(true)
+    let file = ledger_open_options()
         .read(true)
         .write(true)
         .truncate(false)
         .open(&lock_path)
         .ok()?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
-        let flags =
-            LOCKFILE_FAIL_IMMEDIATELY | if exclusive { LOCKFILE_EXCLUSIVE_LOCK } else { 0 };
         let deadline = Instant::now() + timeout;
         let mut backoff_ms = 2u64;
         loop {
-            let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
-            let ok = unsafe {
-                LockFileEx(
-                    file.as_raw_handle() as HANDLE,
-                    flags,
-                    0,
-                    u32::MAX,
-                    u32::MAX,
-                    &mut ov,
-                )
+            #[cfg(windows)]
+            let locked = {
+                let flags =
+                    LOCKFILE_FAIL_IMMEDIATELY | if exclusive { LOCKFILE_EXCLUSIVE_LOCK } else { 0 };
+                let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+                unsafe {
+                    LockFileEx(file.as_raw_handle() as HANDLE, flags, 0, u32::MAX, u32::MAX, &mut ov) != 0
+                }
             };
-            if ok != 0 {
+            #[cfg(target_os = "macos")]
+            let locked = {
+                use std::os::fd::AsRawFd;
+                let op = if exclusive { libc::LOCK_EX } else { libc::LOCK_SH };
+                // The guard owns this fd. Closing it releases the advisory lock.
+                unsafe { libc::flock(file.as_raw_fd(), op | libc::LOCK_NB) == 0 }
+            };
+            if locked {
                 return Some(LedgerLockGuard { file });
             }
             let err = std::io::Error::last_os_error();
+            #[cfg(windows)]
             if err.raw_os_error() != Some(ERROR_LOCK_VIOLATION as i32) {
+                return None;
+            }
+            #[cfg(target_os = "macos")]
+            if !matches!(err.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) {
                 return None;
             }
             let now = Instant::now();
@@ -896,7 +908,7 @@ fn acquire_ledger_lock_with_timeout(
             backoff_ms = (backoff_ms * 2).min(10);
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (exclusive, timeout);
         Some(LedgerLockGuard { file })
@@ -910,7 +922,7 @@ fn append_bytes_and_maybe_rotate(path: &Path, bytes: &[u8], count: u64) {
     let Some(_lock) = acquire_ledger_lock(path, true) else {
         return;
     };
-    let opened = match OpenOptions::new().create(true).append(true).open(path) {
+    let opened = match ledger_open_options().append(true).open(path) {
         Ok(f) => Ok(f),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             if let Some(parent) = path.parent() {
@@ -918,7 +930,7 @@ fn append_bytes_and_maybe_rotate(path: &Path, bytes: &[u8], count: u64) {
                     let _ = fs::create_dir_all(parent);
                 }
             }
-            OpenOptions::new().create(true).append(true).open(path)
+            ledger_open_options().append(true).open(path)
         }
         Err(err) => Err(err),
     };
@@ -1128,7 +1140,9 @@ pub use crate::agents::normalize_client;
 pub(crate) use crate::agents::resolve_mcp_client_with_env;
 
 pub fn resolve_mcp_client(raw: &str) -> String {
-    crate::agents::resolve_mcp_client_with_env(raw, std::env::vars())
+    crate::agents::resolve_mcp_client_with_env(raw, std::env::vars_os().filter_map(|(k, v)| {
+        Some((k.into_string().ok()?, v.into_string().ok()?))
+    }))
 }
 
 fn client_display_name(id: &str) -> String {
@@ -1244,11 +1258,8 @@ fn sanitize_project_with_home(cwd: Option<&str>, user_home: Option<&str>) -> Str
 }
 
 pub fn sanitize_project(cwd: Option<&str>) -> String {
-    let home = std::env::var("USERPROFILE")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| std::env::var("HOME").ok().filter(|s| !s.trim().is_empty()));
-    sanitize_project_with_home(cwd, home.as_deref())
+    let home = crate::install::user_home();
+    sanitize_project_with_home(cwd, home.as_deref().and_then(Path::to_str))
 }
 
 fn is_env_assignment_tok(tok: &str) -> bool {
@@ -3919,7 +3930,7 @@ mod tests {
         assert!(crosses_rotate_boundary(64, 64));
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     #[test]
     fn ledger_lock_times_out_promptly_when_contended_and_recovers_after_release() {
         let path = std::env::temp_dir().join(format!(
@@ -3987,6 +3998,11 @@ mod tests {
         let ev = build_run_event("cli", "run", "echo ok", Some("F:\\w\\projA"), &ok_out, &fmt);
         record_event_to_path(&path, &ev);
         assert_eq!(read_events_from_path(&path).len(), 1);
+        #[cfg(target_os = "macos")]
+        for file in [&path, &lock_path] {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(file).unwrap().permissions().mode() & 0o077, 0);
+        }
         assert!(reset_metrics_at_path(&path).is_ok());
         assert!(read_events_from_path(&path).is_empty());
 

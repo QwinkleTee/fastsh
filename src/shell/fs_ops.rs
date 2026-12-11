@@ -48,6 +48,10 @@ pub(crate) fn arg_strings(args: &[OsString]) -> Vec<String> {
         .collect()
 }
 
+pub(crate) fn display_separators(s: &str) -> String {
+    if cfg!(windows) { s.replace('\\', "/") } else { s.to_owned() }
+}
+
 fn strip_verbatim_for_display(s: &str) -> std::borrow::Cow<'_, str> {
     if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
         std::borrow::Cow::Owned(format!(r"\\{unc}"))
@@ -173,7 +177,7 @@ impl DisplayPrefix {
             if rel_s.is_empty() {
                 return self.format_rel("");
             }
-            if memchr::memchr(b'\\', rel_s.as_bytes()).is_none() {
+            if !cfg!(windows) || memchr::memchr(b'\\', rel_s.as_bytes()).is_none() {
                 return std::borrow::Cow::Owned(self.format_rel(&rel_s).into_owned());
             }
             let norm = rel_s.replace('\\', "/");
@@ -185,6 +189,10 @@ impl DisplayPrefix {
 }
 
 pub(crate) fn format_path_display(base: &Path, path: &Path) -> String {
+    if !cfg!(windows) {
+        let rel = path.strip_prefix(base).unwrap_or(path);
+        return if rel.as_os_str().is_empty() { ".".into() } else { rel.to_string_lossy().into_owned() };
+    }
     if let Some(rel) = try_strip_prefix_display_ci(base, path) {
         return rel;
     }
