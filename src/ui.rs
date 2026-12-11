@@ -1404,6 +1404,7 @@ mod tests {
                     ms: 50,
                     slowest_ms: 50,
                     slowest_op: Some("cargo".to_string()),
+                    ext: None,
                 },
             );
         }
@@ -1577,6 +1578,15 @@ mod tests {
         assert!(UI_HTML_TEMPLATE.contains("I18N.en"));
         assert!(UI_HTML_TEMPLATE.contains("fastsh_lang"));
         assert!(UI_HTML_TEMPLATE.contains("__FASTSH_CUSTOM_LOCALES__"));
+    }
+
+    #[test]
+    fn ui_html_localizes_replaceable_external_alert_in_every_builtin_locale() {
+        // en, ja, zh each carry both keys; the retired ratio-based strings are gone.
+        assert_eq!(UI_HTML_TEMPLATE.matches("\"alert.replaceable.title\":").count(), 3);
+        assert_eq!(UI_HTML_TEMPLATE.matches("\"alert.replaceable.detail\":").count(), 3);
+        assert!(!UI_HTML_TEMPLATE.contains("alert.externalDrag."));
+        assert!(UI_HTML_TEMPLATE.contains("p.replaceable != null"));
     }
 
     #[test]
@@ -1828,6 +1838,7 @@ mod tests {
             ms: 1,
             slowest_ms: 1,
             slowest_op: None,
+            ext: None,
         };
 
         metrics::record_event_to_path(&tmp, &mk_ev(1000));
