@@ -848,6 +848,19 @@ fn format_session_status(
     }
 }
 
+fn wait_for_mentions_cr(wait_for: &str) -> bool {
+    if wait_for.contains('\r') {
+        return true;
+    }
+    let lowered = wait_for.to_ascii_lowercase();
+    lowered.contains("\\r")
+        || lowered.contains("\\x0d")
+        || lowered.contains("\\u000d")
+        || lowered.contains("\\u{0d}")
+        || lowered.contains("\\u{000d}")
+        || lowered.contains("\\u{d}")
+}
+
 fn parse_wait_for(wait_for: &str) -> Result<WaitForSpec, String> {
     if let Some(port_str) = wait_for.strip_prefix("port:") {
         let port: u16 = port_str
@@ -859,14 +872,29 @@ fn parse_wait_for(wait_for: &str) -> Result<WaitForSpec, String> {
         }
         return Ok(WaitForSpec::Port(port));
     }
-    let matcher = RegexMatcherBuilder::new()
-        .multi_line(true)
-        .crlf(true)
-        .size_limit(2 * 1024 * 1024)
-        .dfa_size_limit(2 * 1024 * 1024)
-        .build(wait_for)
-        .map_err(|e| format!("invalid wait_for regex '{wait_for}': {e}"))?;
-    Ok(WaitForSpec::Regex(matcher))
+    // `crlf(true)` rejects patterns containing a literal `\r`, so explicit-CR
+    // patterns (e.g. `DONE_STEP\r?\nPS `) retry without CRLF mode. Patterns
+    // that compile under `crlf(true)` keep their exact semantics.
+    let build = |crlf: bool| {
+        RegexMatcherBuilder::new()
+            .multi_line(true)
+            .crlf(crlf)
+            .size_limit(2 * 1024 * 1024)
+            .dfa_size_limit(2 * 1024 * 1024)
+            .build(wait_for)
+    };
+    match build(true) {
+        Ok(matcher) => Ok(WaitForSpec::Regex(matcher)),
+        Err(first_err) => {
+            if wait_for_mentions_cr(wait_for) {
+                build(false)
+                    .map(WaitForSpec::Regex)
+                    .map_err(|e| format!("invalid wait_for regex '{wait_for}': {e}"))
+            } else {
+                Err(format!("invalid wait_for regex '{wait_for}': {first_err}"))
+            }
+        }
+    }
 }
 
 fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
@@ -2064,5 +2092,52 @@ mod tests {
             Ok(_) => panic!("KEY=VAL with redirect must error cleanly"),
         };
         assert!(err.contains("KEY=VAL"), "got: {err}");
+    }
+
+    fn wait_for_matches(pattern: &str, haystack: &[u8]) -> bool {
+        use grep_matcher::Matcher as _;
+        let spec = parse_wait_for(pattern).unwrap();
+        let WaitForSpec::Regex(matcher) = spec else {
+            panic!("expected regex wait_for for pattern {pattern:?}");
+        };
+        matcher.is_match(haystack).unwrap_or(false)
+    }
+
+    #[test]
+    fn wait_for_cr_escape_optional_compiles_and_matches_crlf() {
+        // Issue #96: `DONE_STEP\r?\nPS ` must compile and match CRLF output.
+        assert!(wait_for_matches(r"DONE_STEP\r?\nPS ", b"DONE_STEP\r\nPS "));
+        assert!(wait_for_matches(r"DONE_STEP\r?\nPS ", b"DONE_STEP\nPS "));
+        assert!(!wait_for_matches(r"DONE_STEP\r?\nPS ", b"DONE_STEPPS "));
+    }
+
+    #[test]
+    fn wait_for_explicit_crlf_compiles_and_matches() {
+        assert!(wait_for_matches(r"DONE_STEP\r\nPS ", b"DONE_STEP\r\nPS "));
+        assert!(!wait_for_matches(r"DONE_STEP\r\nPS ", b"DONE_STEP\nPS "));
+    }
+
+    #[test]
+    fn wait_for_without_cr_keeps_crlf_anchor_semantics() {
+        // Patterns without `\r` keep `crlf(true)` + multi-line semantics:
+        // `$` matches before the `\r\n` terminator and `^` after it.
+        assert!(wait_for_matches("^READY$", b"READY\r\n"));
+        assert!(wait_for_matches("^READY$", b"READY\n"));
+        assert!(wait_for_matches("^PS ", b"BOOT\r\nPS READY"));
+        assert!(!wait_for_matches("^READY$", b"xREADY\r\n"));
+        assert!(wait_for_matches("READY", b"xxREADYyy"));
+    }
+
+    #[test]
+    fn wait_for_invalid_regex_still_rejected() {
+        for pattern in ["(", r"(\r", "[a-"] {
+            match parse_wait_for(pattern) {
+                Ok(_) => panic!("pattern {pattern:?} must be rejected"),
+                Err(e) => assert!(
+                    e.contains("invalid wait_for regex"),
+                    "pattern {pattern:?} error must be a clear invalid-regex error, got: {e}"
+                ),
+            }
+        }
     }
 }
