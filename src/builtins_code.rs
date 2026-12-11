@@ -3610,19 +3610,26 @@ mod tests {
             abort_event: None,
             allowed_read_files: Arc::new(Vec::new()),
         };
-        let mut stdin = std::io::Cursor::new(Vec::new());
-        let mut out: Vec<u8> = Vec::new();
-        let mut err: Vec<u8> = Vec::new();
+        let (stdin_r, stdin_w) = deno_task_shell::pipe();
+        drop(stdin_w);
+        let (out_r, mut out_w) = deno_task_shell::pipe();
+        let (err_r, mut err_w) = deno_task_shell::pipe();
         let code = run_jq_sync(
             &[r#""\(.a"#.to_string()],
             std::path::Path::new("."),
             &ctx,
-            &mut stdin,
-            &mut out,
-            &mut err,
+            stdin_r,
+            &mut out_w,
+            &mut err_w,
         );
+        drop(out_w);
+        drop(err_w);
+        let mut out_buf = Vec::new();
+        let mut err_buf = Vec::new();
+        let _ = out_r.pipe_to(&mut out_buf);
+        let _ = err_r.pipe_to(&mut err_buf);
         assert_eq!(code, 3);
-        assert!(String::from_utf8_lossy(&err).contains("unterminated"));
+        assert!(String::from_utf8_lossy(&err_buf).contains("unterminated"));
     }
 
     #[test]
