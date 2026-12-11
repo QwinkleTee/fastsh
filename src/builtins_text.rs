@@ -1363,6 +1363,7 @@ pub(crate) const DU_SPECS: &[FlagSpec] = &[
 ];
 
 fn normalize_drive_upper_str(s: &str) -> String {
+    if !cfg!(windows) { return s.to_owned(); }
     let b = s.as_bytes();
     if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
         let mut out = String::with_capacity(s.len());
@@ -1425,7 +1426,7 @@ pub(crate) fn run_du_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
             }
         };
         let root = normalize_drive_upper_path(&root_raw);
-        let p_disp = normalize_drive_upper_str(&p.replace('\\', "/"));
+        let p_disp = normalize_drive_upper_str(&crate::shell::display_separators(&p));
         let meta = match fs::metadata(&root) {
             Ok(m) => m,
             Err(e) => {
@@ -1581,7 +1582,7 @@ pub(crate) fn run_path_util_sync(
     let Some(raw) = positional.first() else {
         return (1, String::new(), "missing path operand\n".to_string());
     };
-    let norm = raw.replace('\\', "/");
+    let norm = crate::shell::display_separators(raw);
     match kind {
         PathUtilKind::Basename => {
             let mut b = Path::new(&norm)
@@ -1599,7 +1600,7 @@ pub(crate) fn run_path_util_sync(
             let trimmed = norm.trim_end_matches('/');
             let d = if norm.starts_with('/') && trimmed.is_empty() {
                 "/".to_string()
-            } else if norm.as_bytes().first().is_some_and(|b| b.is_ascii_alphabetic())
+            } else if cfg!(windows) && norm.as_bytes().first().is_some_and(|b| b.is_ascii_alphabetic())
                 && norm.as_bytes().get(1) == Some(&b':')
                 && (norm.len() == 2 || norm[2..].bytes().all(|b| b == b'/'))
             {
@@ -1625,7 +1626,7 @@ pub(crate) fn run_path_util_sync(
                 }
                 (
                     0,
-                    format!("{}\n", canonical.to_string_lossy().replace('\\', "/")),
+                    format!("{}\n", crate::shell::display_separators(&canonical.to_string_lossy())),
                     String::new(),
                 )
             }
@@ -1705,7 +1706,7 @@ pub(crate) fn run_touch_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32
                 }
             };
             #[cfg(not(windows))]
-            let open_res = OpenOptions::new().write(true).open(&clean);
+            let open_res = if clean.is_dir() { std::fs::File::open(&clean) } else { OpenOptions::new().write(true).open(&clean) };
 
             match open_res {
                 Ok(file) => {
@@ -2297,7 +2298,7 @@ pub(crate) fn run_which_sync(
             for p in runner_win::resolve_all_executables(std::ffi::OsStr::new(name), cwd, env) {
                 found = true;
                 if !silent {
-                    out.push_str(&format!("{}\n", p.to_string_lossy().replace('\\', "/")));
+                    out.push_str(&format!("{}\n", crate::shell::display_separators(&p.to_string_lossy())));
                 }
             }
             if !found {
@@ -2312,7 +2313,7 @@ pub(crate) fn run_which_sync(
             }
         } else if let Ok(p) = runner_win::resolve_executable(std::ffi::OsStr::new(name), cwd, env) {
             if !silent {
-                out.push_str(&format!("{}\n", p.to_string_lossy().replace('\\', "/")));
+                out.push_str(&format!("{}\n", crate::shell::display_separators(&p.to_string_lossy())));
             }
         } else {
             if !silent {
@@ -2586,6 +2587,7 @@ pub(crate) fn run_date_sync(args: &[String]) -> (i32, String, String) {
     (0, format!("{body}\n"), String::new())
 }
 
+#[cfg(not(target_os = "macos"))]
 fn env_or_proc(env: &HashMap<std::ffi::OsString, std::ffi::OsString>, key: &str) -> String {
     lookup_env_ci(env, key)
         .map(|v| v.to_string_lossy().into_owned())
@@ -2620,6 +2622,20 @@ pub(crate) fn run_hostname_sync(
             }
         }
     }
+    #[cfg(target_os = "macos")]
+    let name = {
+        let _ = env;
+        let mut bytes = [0u8; 256];
+        // gethostname writes at most len bytes into the provided buffer.
+        if unsafe { libc::gethostname(bytes.as_mut_ptr().cast(), bytes.len()) } != 0 {
+            return (1, String::new(), format!("hostname: {}\n", std::io::Error::last_os_error()));
+        }
+        let name = String::from_utf8_lossy(&bytes[..bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len())]);
+        if args.iter().any(|a| a == "-s" || a == "--short") {
+            name.split('.').next().unwrap_or_default().to_owned()
+        } else { name.into_owned() }
+    };
+    #[cfg(not(target_os = "macos"))]
     let name = env_or_proc(env, "COMPUTERNAME");
     let out = if name.is_empty() {
         "unknown".to_string()
@@ -2650,6 +2666,28 @@ pub(crate) fn run_whoami_sync(
             }
         }
     }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = env;
+        let mut record = std::mem::MaybeUninit::uninit();
+        let mut result = std::ptr::null_mut();
+        let mut storage = vec![0u8; 4096];
+        loop {
+            // The returned name borrows storage and is copied before it is dropped.
+            let rc = unsafe { libc::getpwuid_r(libc::geteuid(), record.as_mut_ptr(), storage.as_mut_ptr().cast(), storage.len(), &mut result) };
+            if rc == libc::ERANGE && storage.len() < 1024 * 1024 {
+                storage.resize(storage.len() * 2, 0);
+                continue;
+            }
+            if rc != 0 || result.is_null() {
+                return (1, String::new(), "whoami: unable to resolve effective user\n".into());
+            }
+            let name = unsafe { std::ffi::CStr::from_ptr((*result).pw_name) };
+            return (0, format!("{}\n", name.to_string_lossy()), String::new());
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
     let user = env_or_proc(env, "USERNAME");
     let domain = env_or_proc(env, "USERDOMAIN");
     let out = if user.is_empty() {
@@ -2660,6 +2698,7 @@ pub(crate) fn run_whoami_sync(
         format!("{domain}\\{user}\n")
     };
     (0, out, String::new())
+    }
 }
 
 pub struct PrintenvCommand {
@@ -5796,9 +5835,9 @@ mod tests {
         for (input, expected) in [
             ("/", "/\n"),
             ("///", "/\n"),
-            ("C:/", "C:/\n"),
-            (r"C:\", "C:/\n"),
-            ("C:", "C:/\n"),
+            ("C:/", if cfg!(windows) { "C:/\n" } else { ".\n" }),
+            (r"C:\", if cfg!(windows) { "C:/\n" } else { ".\n" }),
+            ("C:", if cfg!(windows) { "C:/\n" } else { ".\n" }),
             ("foo", ".\n"),
             ("a/b", "a\n"),
         ] {
@@ -6367,22 +6406,28 @@ mod tests {
         let r_host_ip = crate::shell::run_command("hostname -I", None, None).await.unwrap();
         assert_ne!(r_host_ip.exit_code, 0, "hostname -I must not lie with hostname");
 
+        #[cfg(windows)]
+        {
         let r_host_env = crate::shell::run_command("COMPUTERNAME=custombox hostname -s", None, None)
             .await
             .unwrap();
         assert_eq!(r_host_env.exit_code, 0);
         assert_eq!(r_host_env.stdout.trim(), "custombox");
+        }
 
         let r_who = crate::shell::run_command("whoami", None, None).await.unwrap();
         assert_eq!(r_who.exit_code, 0, "{}", r_who.stderr);
         assert!(r_who.used_builtin && !r_who.used_external);
         assert!(!r_who.stdout.trim().is_empty());
 
+        #[cfg(windows)]
+        {
         let r_who_env = crate::shell::run_command("USERDOMAIN=DEV USERNAME=alice whoami", None, None)
             .await
             .unwrap();
         assert_eq!(r_who_env.exit_code, 0);
         assert_eq!(r_who_env.stdout.trim(), r"DEV\alice");
+        }
 
         // 3. printenv: direct env, missing var exit 1, multi-var, env -i isolation, -0
         let r_pe = crate::shell::run_command("printenv PATH", None, None).await.unwrap();
@@ -6435,7 +6480,8 @@ mod tests {
         let r_time_missing = crate::shell::run_command("time", None, None).await.unwrap();
         assert_eq!(r_time_missing.exit_code, 2);
 
-        let r_time_ext = crate::shell::run_command("time cmd /c echo ext_ok", None, None)
+        let cmd = if cfg!(windows) { "time cmd /c echo ext_ok" } else { "time /bin/echo ext_ok" };
+        let r_time_ext = crate::shell::run_command(cmd, None, None)
             .await
             .unwrap();
         assert_eq!(r_time_ext.exit_code, 0, "{}", r_time_ext.stderr);

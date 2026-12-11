@@ -970,8 +970,8 @@ static BUILTIN_REGISTRY: &[BuiltinSpec] = &[
     BuiltinSpec::full("which", Some(|c, _, _| Some(Rc::new(WhichCommand { stats: c.stats.clone() }))), d_which, DirectTier::None, false, false),
     BuiltinSpec::full("env", Some(|c, _, _| Some(Rc::new(EnvCommand { ctx: c.clone() }))), d_env, DirectTier::None, false, false),
     BuiltinSpec::full("date", Some(|c, _, _| Some(Rc::new(SysUtilCommand { ctx: c.clone(), kind: SysUtilKind::Date }))), d_sys_util, DirectTier::Instant, false, false),
-    BuiltinSpec::full("hostname", Some(|c, _, _| Some(Rc::new(SysUtilCommand { ctx: c.clone(), kind: SysUtilKind::Hostname }))), d_sys_util, DirectTier::Instant, false, false).with_env(),
-    BuiltinSpec::full("whoami", Some(|c, _, _| Some(Rc::new(SysUtilCommand { ctx: c.clone(), kind: SysUtilKind::Whoami }))), d_sys_util, DirectTier::Instant, false, false).with_env(),
+    BuiltinSpec::full("hostname", Some(|c, _, _| Some(Rc::new(SysUtilCommand { ctx: c.clone(), kind: SysUtilKind::Hostname }))), d_sys_util, if cfg!(windows) { DirectTier::Instant } else { DirectTier::Fast }, false, false).with_env(),
+    BuiltinSpec::full("whoami", Some(|c, _, _| Some(Rc::new(SysUtilCommand { ctx: c.clone(), kind: SysUtilKind::Whoami }))), d_sys_util, if cfg!(windows) { DirectTier::Instant } else { DirectTier::Fast }, false, false).with_env(),
     BuiltinSpec::full("printenv", Some(|c, _, _| Some(Rc::new(PrintenvCommand { ctx: c.clone() }))), d_printenv, DirectTier::Instant, false, false).with_env(),
     BuiltinSpec::full("time", Some(|c, _, _| Some(Rc::new(TimeCommand { ctx: c.clone() }))), d_time, DirectTier::Fast, false, false).with_env(),
     BuiltinSpec::full("fold", Some(|c, _, _| Some(Rc::new(FoldCommand { ctx: c.clone() }))), d_fold, DirectTier::Fast, false, false),
@@ -1092,6 +1092,7 @@ fn parse_no_builtin_opt_out(raw: &str, name: &str) -> bool {
 }
 
 pub(crate) fn lookup_env_ci<'a>(env: &'a HashMap<OsString, OsString>, key: &str) -> Option<&'a OsString> {
+    if !cfg!(windows) { return env.get(OsStr::new(key)); }
     env.iter()
         .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(key))
         .map(|(_, v)| v)
@@ -2316,7 +2317,7 @@ async fn open_output_redirect_async(
     is_append: bool,
     root: Option<PathBuf>,
 ) -> Result<(ShellPipeWriter, Option<PathBuf>), String> {
-    if raw_path == "/dev/null" || raw_path.eq_ignore_ascii_case("NUL") {
+    if raw_path == "/dev/null" || (cfg!(windows) && raw_path.eq_ignore_ascii_case("NUL")) {
         return Ok((ShellPipeWriter::null(), None));
     }
     tokio::task::spawn_blocking(move || {
@@ -3613,8 +3614,8 @@ impl ShellCommand for WindowsUnsetCommand {
         let mut changes = Vec::new();
         for name in parsed.into_positionals() {
             let upper = name.to_ascii_uppercase();
-            changes.push(EnvChange::UnsetVar(OsString::from(&upper)));
-            if upper != name {
+            if cfg!(windows) { changes.push(EnvChange::UnsetVar(OsString::from(&upper))); }
+            if !cfg!(windows) || upper != name {
                 changes.push(EnvChange::UnsetVar(OsString::from(&name)));
             }
         }
@@ -4968,9 +4969,9 @@ async fn run_command_with_root_env_and_files_cancel_opts(
         .map_err(anyhow::Error::msg)?;
     let resolved_cwd = match (&root_owned, cwd) {
         (Some(r), None) => r.clone(),
-        (Some(r), Some(raw)) if raw.trim().is_empty() => r.clone(),
+        (Some(r), Some(raw)) if super::fence::cwd_operand(r, raw).is_empty() => r.clone(),
         (Some(r), Some(raw)) => {
-            let candidate = super::fence::resolve_arg_path(r, raw.trim());
+            let candidate = super::fence::resolve_arg_path(r, super::fence::cwd_operand(r, raw));
             match super::fence::check_path_within_clean_root(r, &candidate, PathAccess::Read) {
                 Ok(ok_path) => ok_path,
                 Err(_) => {
@@ -5086,6 +5087,7 @@ async fn run_command_with_root_env_and_files_cancel_opts(
             let stale_key = env_vars
                 .keys()
                 .find(|existing| {
+                    if !cfg!(windows) { return *existing == k; }
                     existing
                         .to_string_lossy()
                         .eq_ignore_ascii_case(&k.to_string_lossy())
@@ -5156,7 +5158,7 @@ async fn run_command_with_root_env_and_files_cancel_opts(
                     kill_signal.clone(),
                 );
 
-                let stdin = match File::open("NUL") {
+                let stdin = match File::open(if cfg!(windows) { "NUL" } else { "/dev/null" }) {
                     Ok(f) => ShellPipeReader::from_std(f),
                     Err(_) => {
                         let (r, w) = pipe();
@@ -5490,7 +5492,7 @@ async fn run_command_with_root_env_and_files_cancel_opts(
 fn sync_live_env_var(env_vars: &mut HashMap<OsString, OsString>, name: &str) {
     let stale_key = env_vars
         .keys()
-        .find(|existing| existing.to_string_lossy().eq_ignore_ascii_case(name))
+        .find(|existing| if cfg!(windows) { existing.to_string_lossy().eq_ignore_ascii_case(name) } else { existing.as_os_str() == OsStr::new(name) })
         .cloned();
     if let Some(sk) = stale_key {
         env_vars.remove(&sk);
@@ -5567,7 +5569,7 @@ where
 {
     let stdin = match stdin_opt {
         Some(r) => r,
-        None => match File::open("NUL") {
+        None => match File::open(if cfg!(windows) { "NUL" } else { "/dev/null" }) {
             Ok(f) => ShellPipeReader::from_std(f),
             Err(_) => {
                 let (r, w) = pipe();

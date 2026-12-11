@@ -91,6 +91,7 @@ impl ExecCtx {
 /// Passes surrounding whitespace through verbatim: quoting decides the filename,
 /// while directory entry points (`resolve_cwd`, CLI `--cwd`, `SessionManager`) trim explicitly.
 pub fn normalize_windows_path(raw: &str) -> PathBuf {
+    if !cfg!(windows) { return PathBuf::from(raw); }
     let bytes = raw.as_bytes();
     if bytes.len() >= 2 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() {
         if bytes.len() == 2 {
@@ -158,7 +159,7 @@ pub fn canonicalize_clean(path: &Path) -> io::Result<PathBuf> {
 
 /// Resolves and canonicalizes a `--root` fence directory.
 pub fn resolve_root_dir(raw: &str) -> anyhow::Result<PathBuf> {
-    if raw.trim().is_empty() {
+    if cwd_operand(&std::env::current_dir()?, raw).is_empty() {
         anyhow::bail!("root path cannot be empty");
     }
     let abs = resolve_cwd(Some(raw))?;
@@ -187,6 +188,7 @@ pub(super) fn normalize_lexical_components(path: &Path) -> PathBuf {
 
 #[inline]
 fn os_str_eq_ci(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+    if !cfg!(windows) { return a == b; }
     let ab = a.as_encoded_bytes();
     let bb = b.as_encoded_bytes();
     if ab.eq_ignore_ascii_case(bb) {
@@ -256,6 +258,7 @@ pub(crate) fn paths_equal_ci(a: &Path, b: &Path) -> bool {
 /// `.` or `' '` — non-verbatim Win32 APIs silently strip trailing dots and spaces,
 /// so `'real.'` or `'real '` aliases `'real'` and `'sub./x'` aliases `'sub/x'`.
 pub(crate) fn raw_win32_trailing_dot_or_space_segment(raw: &str) -> Option<&str> {
+    if !cfg!(windows) { return None; }
     let bytes = raw.as_bytes();
     let without_drive = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
         &raw[2..]
@@ -279,6 +282,11 @@ pub(crate) fn raw_win32_trailing_dot_or_space_segment(raw: &str) -> Option<&str>
 /// and spaces, so `.`, `..`, `...`, `. `, ` .`, `.. `, `   `, and `sub/...` all
 /// alias the current directory or its parent.
 pub(crate) fn raw_trailing_dot_or_space_component(raw: &str) -> Option<&'static str> {
+    if !cfg!(windows) {
+        return match raw.trim_end_matches('/').rsplit('/').next() {
+            Some(".") => Some("."), Some("..") => Some(".."), _ => None,
+        };
+    }
     let trimmed = raw.trim_end_matches(['/', '\\']);
     let bytes = trimmed.as_bytes();
     let without_drive = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
@@ -301,6 +309,7 @@ pub(crate) fn raw_trailing_dot_or_space_component(raw: &str) -> Option<&'static 
 /// trailing `/` or `\` (even followed by trailing Win32 spaces like `'dir/ '`),
 /// or a trailing Win32 dot/space-only component (`.`, `..`, `...`, `dir/.`, `dir/...`).
 pub(crate) fn raw_implies_dir_target(raw: &str) -> bool {
+    if !cfg!(windows) { return raw.ends_with('/') || raw_trailing_dot_or_space_component(raw).is_some(); }
     if raw.is_empty() {
         return false;
     }
@@ -314,6 +323,7 @@ pub(crate) fn raw_implies_dir_target(raw: &str) -> bool {
 /// reserved DOS device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`,
 /// `LPT1`..`LPT9`, `CONIN$`, `CONOUT$`) on file-creation / write paths.
 pub(crate) fn validate_safe_write_path_components(path: &Path, allow_nul: bool) -> io::Result<()> {
+    if !cfg!(windows) { return Ok(()); }
     for comp in path.components() {
         if let Component::Normal(seg) = comp {
             let s = seg.to_string_lossy();
@@ -554,9 +564,6 @@ pub(crate) fn check_path_within_root_access(
 }
 
 pub(crate) fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -565,7 +572,7 @@ pub(crate) fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
             return true;
         }
     }
-    false
+    meta.file_type().is_symlink()
 }
 
 /// Ensures `candidate` (existing or not yet created) stays inside canonical `root`.
@@ -573,12 +580,23 @@ pub fn check_path_within_root(root: &Path, candidate: &Path) -> Result<PathBuf, 
     check_path_within_root_access(root, candidate, PathAccess::Write)
 }
 
+/// On macOS whitespace may be part of an existing directory name. Prefer that
+/// exact spelling, retaining legacy padded-input handling for other callers.
+pub(crate) fn cwd_operand<'a>(base: &Path, raw: &'a str) -> &'a str {
+    let trimmed = raw.trim();
+    if cfg!(target_os = "macos") && trimmed != raw && base.join(raw).is_dir() {
+        raw
+    } else {
+        trimmed
+    }
+}
+
 /// Resolves an optional `cwd` string without `\\?\` verbatim prefixes.
 pub fn resolve_cwd(cwd: Option<&str>) -> anyhow::Result<PathBuf> {
     let base = std::env::current_dir()?;
-    let target = match cwd {
-        Some(raw) if !raw.trim().is_empty() => {
-            let p = normalize_windows_path(raw.trim());
+    let target = match cwd.map(|s| cwd_operand(&base, s)) {
+        Some(raw) if !raw.is_empty() => {
+            let p = normalize_windows_path(raw);
             if p.is_absolute() {
                 p
             } else {

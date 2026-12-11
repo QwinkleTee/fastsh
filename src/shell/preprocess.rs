@@ -668,13 +668,13 @@ pub fn preprocess_command(cmd: &str) -> String {
                 let at_dq_boundary = bytes[i - 1] == b'"'
                     || matches!(bytes[i - 1], b' ' | b'\t' | b'=' | b',' | b';');
 
-                if at_dq_boundary && match_unc_start(bytes, i, true) {
+                if cfg!(windows) && at_dq_boundary && match_unc_start(bytes, i, true) {
                     out.push_str("//");
                     i = rewrite_windows_path_segment(cmd, i + 2, true, &mut out);
                     continue;
                 }
 
-                if at_dq_boundary
+                if cfg!(windows) && at_dq_boundary
                     && bytes[i].is_ascii_alphabetic()
                     && i + 2 < bytes.len()
                     && bytes[i + 1] == b':'
@@ -688,7 +688,7 @@ pub fn preprocess_command(cmd: &str) -> String {
                     continue;
                 }
 
-                if matches!(bytes[i - 1], b'"' | b'=') && !suppress_msys {
+                if cfg!(windows) && matches!(bytes[i - 1], b'"' | b'=') && !suppress_msys {
                     if bytes[i..].starts_with(b"/dev/null") {
                         let after = bytes.get(i + 9).copied();
                         if matches!(after, None | Some(b'"' | b' ' | b'\t' | b'\n' | b'\r')) {
@@ -714,7 +714,11 @@ pub fn preprocess_command(cmd: &str) -> String {
 
                 if cur == b'\\' && i + 1 < bytes.len() {
                     let next_ch = cmd[i + 1..].chars().next().unwrap();
-                    if next_ch == '\'' {
+                    if cfg!(target_os = "macos") && next_ch == '\\' {
+                        // deno_task_shell otherwise treats the second slash as escaping
+                        // the following quote or dollar. Append one literal slash.
+                        out.push_str(r#""'\'""#);
+                    } else if next_ch == '\'' {
                         // `deno_task_shell` 0.33 mistakenly treats `\'` as an escape inside double
                         // quotes instead of unquoted mode; emitting `\\'` preserves POSIX `\'`.
                         out.push_str("\\\\'");
@@ -740,13 +744,13 @@ pub fn preprocess_command(cmd: &str) -> String {
                 b' ' | b'\t' | b'\n' | b'\r' | b'=' | b'>' | b'<' | b'(' | b';' | b',' | b'|' | b'&'
             );
 
-        if at_boundary && match_unc_start(bytes, i, false) {
+        if cfg!(windows) && at_boundary && match_unc_start(bytes, i, false) {
             out.push_str("//");
             i = rewrite_windows_path_segment(cmd, i + 2, false, &mut out);
             continue;
         }
 
-        if at_boundary && !suppress_msys && bytes[i..].starts_with(b"/dev/null") {
+        if cfg!(windows) && at_boundary && !suppress_msys && bytes[i..].starts_with(b"/dev/null") {
             let after = bytes.get(i + 9).copied();
             if after.is_none()
                 || matches!(
@@ -760,7 +764,7 @@ pub fn preprocess_command(cmd: &str) -> String {
             }
         }
 
-        if at_boundary
+        if cfg!(windows) && at_boundary
             && !suppress_msys
             && b == b'/'
             && i + 2 < bytes.len()
@@ -776,7 +780,7 @@ pub fn preprocess_command(cmd: &str) -> String {
             continue;
         }
 
-        if at_boundary
+        if cfg!(windows) && at_boundary
             && b.is_ascii_alphabetic()
             && i + 2 < bytes.len()
             && bytes[i + 1] == b':'
@@ -3672,7 +3676,7 @@ pub(super) struct AstWalkInfo {
 
 fn record_output_redirect_word(w: &parser::Word, info: &mut AstWalkInfo) {
     if let Some(raw) = literal_argv_word(w) {
-        if raw.is_empty() || raw.eq_ignore_ascii_case("NUL") || raw == "/dev/null" {
+        if raw.is_empty() || (cfg!(windows) && raw.eq_ignore_ascii_case("NUL")) || raw == "/dev/null" {
             return;
         }
         let p = normalize_windows_path(&raw);
@@ -3743,7 +3747,7 @@ fn check_redirect_word_within_root(
                 .to_string(),
         );
     }
-    if raw.eq_ignore_ascii_case("NUL") || raw == "/dev/null" {
+    if (cfg!(windows) && raw.eq_ignore_ascii_case("NUL")) || raw == "/dev/null" {
         return Ok(());
     }
     let p = normalize_windows_path(&raw);
@@ -4010,7 +4014,7 @@ fn collect_sequence_inner(
                         .to_string(),
                 );
             }
-            if ev.name.bytes().any(|b| b.is_ascii_lowercase()) {
+            if cfg!(windows) && ev.name.bytes().any(|b| b.is_ascii_lowercase()) {
                 let upper = ev.name.to_ascii_uppercase();
                 if upper == "PWD"
                     || std::env::var_os(&ev.name).is_some()
@@ -4173,7 +4177,7 @@ fn check_export_pwd_under_root(
 }
 
 fn multiredir_target_openable(raw: &str, is_input: bool, sim_cwd: Option<&Path>) -> bool {
-    if raw.eq_ignore_ascii_case("NUL") || raw == "/dev/null" {
+    if (cfg!(windows) && raw.eq_ignore_ascii_case("NUL")) || raw == "/dev/null" {
         return true;
     }
     let p = normalize_windows_path(raw);
@@ -4387,6 +4391,7 @@ fn collect_word_subcommands(
 /// whereas `Sequence::ShellVar` stores them verbatim. Uppercasing assignment names
 /// keeps `$name` expansion consistent on Windows.
 pub(super) fn uppercase_var_names(list: &mut SequentialList) {
+    if !cfg!(windows) { return; }
     for item in &mut list.items {
         uppercase_sequence(&mut item.sequence);
     }
@@ -4597,7 +4602,7 @@ fn redirect_needs_bash_eval(redir: &parser::Redirect) -> bool {
         if matches!(redir.op, parser::RedirectOp::Output(_)) {
             let is_null = match w.parts().as_slice() {
                 [parser::WordPart::Text(s)] => {
-                    s == "/dev/null" || s.eq_ignore_ascii_case("NUL")
+                    s == "/dev/null" || (cfg!(windows) && s.eq_ignore_ascii_case("NUL"))
                 }
                 _ => false,
             };

@@ -1,10 +1,21 @@
 # AI Agent Setup Guide
 
-`fastsh install --with-rules` sets up the binary, MCP server configs, usage rules, `PreToolUse` enforcement hooks, and a Windows Start Menu shortcut in one step.
+`fastsh install --with-rules` sets up the binary, MCP server configs, usage rules, `PreToolUse` enforcement hooks, and a Start Menu shortcut on Windows.
 
 ---
 
 ## 1. Auto-Install & Uninstall
+
+### macOS
+
+Follow the [macOS installation guide](../README.md#macos-installation) to verify
+and unpack the universal ZIP. From the extracted folder, run
+`./fastsh install --dry-run` to see which configuration files would change.
+Use `./fastsh install --only claude-code` to configure just that client.
+The client starts the executable at its absolute installed path, including any
+spaces. No shell profile changes are needed. Restart the client after installation.
+
+### Windows
 
 ```powershell
 # Preview detected agents, config paths, and Start Menu shortcut without editing disk

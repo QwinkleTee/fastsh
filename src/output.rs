@@ -119,7 +119,11 @@ pub fn save_overflow_file(text: &str) -> Result<PathBuf, std::io::Error> {
     for _ in 0..8 {
         let seq = OVERFLOW_SEQ.fetch_add(1, Ordering::Relaxed);
         let save_path = temp_dir.join(format!("fastsh-out-{pid}-{ms}-{seq}.txt"));
-        match OpenOptions::new().write(true).create_new(true).open(&save_path) {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        match options.open(&save_path) {
             Ok(mut f) => {
                 f.write_all(text.as_bytes())?;
                 f.flush()?;
@@ -4089,11 +4093,10 @@ mod tests {
         for i in 10..=200 {
             boundary.push_str(&format!("{i}: let b = \"{}\";\n", "y".repeat(48)));
         }
-        let b_run = mk_run(&boundary);
-        // Tight budget big enough for all of first.rs (~750B) + header of second.rs, not body of second.rs
-        let b_out = format_capped_run_for_cmd(&b_run, "slice src/first.rs:1-12 src/second.rs:10-200", 1_000, false);
-        cleanup_test_spill(&b_out);
-        assert!(b_out.len() <= 1_000, "got {}", b_out.len());
+        // Exercise the exact boundary independently of the host's temporary-directory length.
+        let budget = boundary.find("10: let b").unwrap() + 72;
+        let b_out = format_slice_overflow(&boundary, budget, &JumpHint::None);
+        assert!(b_out.len() <= budget, "got {}", b_out.len());
         assert!(
             b_out.contains("12: let a ="),
             "first target lost:\n{b_out}"

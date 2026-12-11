@@ -105,9 +105,12 @@ jobs:
             dist/THIRD_PARTY_LICENSES-${{ matrix.arch }}.txt
           if-no-files-found: error
 
+  build-macos:
+    uses: ./.github/workflows/macos.yml
+
   release:
     name: Publish GitHub Release
-    needs: build-windows
+    needs: [build-windows, build-macos]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -116,7 +119,7 @@ jobs:
       - name: Download release artifacts
         uses: actions/download-artifact@v4
         with:
-          pattern: fastsh-windows-*
+          pattern: fastsh-*
           merge-multiple: true
           path: dist
 
@@ -124,13 +127,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cat dist/SHA256SUMS-amd64.txt dist/SHA256SUMS-arm64.txt | sort -k2 > dist/SHA256SUMS.txt
+          cat dist/SHA256SUMS-*.txt | sort -k2 > dist/SHA256SUMS.txt
           cat dist/SHA256SUMS.txt
           {
-            echo "Third-Party Crate Licenses bundled in fastsh (Windows x86_64 & ARM64 MSVC)"
+            echo "Third-party crate licenses bundled in fastsh for Windows and macOS"
             echo "=========================================================================="
             echo ""
-            cat dist/THIRD_PARTY_LICENSES-amd64.txt dist/THIRD_PARTY_LICENSES-arm64.txt | LC_ALL=C sort -u
+            cat dist/THIRD_PARTY_LICENSES-*.txt | LC_ALL=C sort -u
           } > dist/THIRD_PARTY_LICENSES.txt
           (cd dist && sha256sum -c SHA256SUMS.txt)
 
@@ -140,10 +143,17 @@ jobs:
           files: |
             dist/fastsh-windows-x86_64.exe
             dist/fastsh-windows-arm64.exe
+            dist/fastsh-macos-arm64
+            dist/fastsh-macos-x86_64
+            dist/fastsh-macos-universal.zip
             dist/SHA256SUMS.txt
             dist/THIRD_PARTY_LICENSES.txt
           generate_release_notes: true
           body: |
+            ### macOS on Apple Silicon and Intel
+
+            Verify the SHA-256 of `fastsh-macos-universal.zip` against `SHA256SUMS.txt`, extract it, and run `./fastsh doctor` in the extracted folder. The executable is ad-hoc signed and has not been notarized by Apple.
+
             ### Quick Install & SHA-256 Verification (Windows 10/11 `x86_64` & `ARM64`)
 
             Download `fastsh-windows-x86_64.exe` (Intel/AMD) or `fastsh-windows-arm64.exe` (Snapdragon / Windows on ARM). Prebuilt binaries are compiled directly on GitHub Actions (`windows-latest` / `windows-11-arm`, `+crt-static`) and are not yet Authenticode-signed, so Windows SmartScreen may prompt on first run. Verify the checksum before running, or build locally from source with `cargo build --release --locked`.
