@@ -701,7 +701,7 @@ fn render_rule_content(
     ));
     if naming == RuleNaming::AntigravityCallMcp {
         out.push_str(
-            "- Antigravity subagents and `/swarm` workers: enable MCP via `define_subagent(..., EnableMCPTools: true)` or `TypeName: \"self\"`, and invoke `call_mcp_tool` (`ServerName: \"fastsh\"`). If a subagent or worker has no MCP tools, run `fastsh run \"<cmd>\"` or `fastsh batch --cwd \"<dir>\" \"<cmd1>\" \"<cmd2>\"` (supports `--stdin`, or invoke via `& \"$env:LOCALAPPDATA\\fastsh\\fastsh.exe\"`) instead of writing raw PowerShell.\n",
+            "- Antigravity subagents and `/swarm` workers: enable MCP via `define_subagent(..., EnableMCPTools: true)` or `TypeName: \"self\"`, and invoke `call_mcp_tool` (`ServerName: \"fastsh\"`). If a subagent or worker has no MCP tools, run `fastsh run \"<cmd>\"` or `fastsh batch --cwd \"<dir>\" \"<cmd1>\" \"<cmd2>\"` (supports `--stdin`). If fastsh is off PATH, use the executable path in the fastsh MCP configuration.\n",
         );
     }
     if include_allow_shell {
@@ -925,7 +925,7 @@ fn deny_json(host: HookHost) -> String {
     match host {
         HookHost::Antigravity => serde_json::to_string(&json!({
             "decision": "deny",
-            "reason": "Blocked by fastsh hook: use call_mcp_tool with ServerName \"fastsh\" (run, run_batch, or session) instead of built-in run_command. In subagents or /swarm workers without MCP tools, run `fastsh run \"<cmd>\"` or `fastsh batch --cwd \"<dir>\" \"<cmd1>\" \"<cmd2>\"` (supports `--stdin`, or invoke via `& \"$env:LOCALAPPDATA\\fastsh\\fastsh.exe\"`). Include `# allow-shell` for shell loops/PowerShell cmdlets, long-running (>30s) tasks, interactive TTYs, host-only shell env, or fallback after `shell parse error`."
+            "reason": "Blocked by fastsh hook: use call_mcp_tool with ServerName \"fastsh\" (run, run_batch, or session) instead of built-in run_command. In subagents or /swarm workers without MCP tools, run `fastsh run \"<cmd>\"` or `fastsh batch --cwd \"<dir>\" \"<cmd1>\" \"<cmd2>\"` (supports `--stdin`). If fastsh is off PATH, use the executable path in the fastsh MCP configuration. Include `# allow-shell` for shell loops/PowerShell cmdlets, long-running (>30s) tasks, interactive TTYs, host-only shell env, or fallback after `shell parse error`."
         }))
         .unwrap_or_else(|_| r#"{"decision":"deny","reason":"Use fastsh MCP instead of run_command."}"#.to_string()),
         HookHost::ClaudeCode => serde_json::to_string(&json!({
@@ -1530,11 +1530,89 @@ fn detect_hook_targets(homes: &HomePaths, targets: &[AgentTarget], dry_run: bool
     hooks
 }
 
-#[allow(dead_code)]
-pub fn run_install(dry_run: bool, root: Option<&str>) -> Result<String, String> {
-    run_install_opts(dry_run, root, false, false, None, None)
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum InstallBinaryMode {
+    /// Default: copy to `%LOCALAPPDATA%\fastsh\fastsh.exe` and create a Start Menu shortcut,
+    /// unless `source_exe` is in a package-manager-managed directory (Scoop / winget / MSIX),
+    /// in which case use `source_exe` in place without copying or creating a Start Menu shortcut.
+    #[default]
+    Default,
+    /// `--no-copy`: use `source_exe` in place without copying or creating a Start Menu shortcut.
+    InPlace,
+    /// `--binary <path>`: configure agents to invoke this existing executable path without
+    /// copying or creating a Start Menu shortcut.
+    Explicit(PathBuf),
 }
 
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\").filter(|s| Path::new(s).is_absolute()) {
+        PathBuf::from(rest)
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// Resolve drive-relative paths in the installer's context. On Windows absolute() uses
+/// GetFullPathNameW, so it also cleans dot components without following Scoop's current junction.
+fn resolve_in_place_binary(path: &Path, flag: &str) -> Result<PathBuf, String> {
+    let cleaned = std::path::absolute(strip_verbatim_prefix(path))
+        .map_err(|e| format!("{flag} cannot resolve '{}': {e}", path.display()))?;
+    if !cleaned.is_absolute() || !cleaned.is_file() {
+        return Err(format!(
+            "{flag} '{}' does not point to an existing file",
+            cleaned.display()
+        ));
+    }
+    validate_in_place_exe_name(&cleaned, flag)?;
+    Ok(cleaned)
+}
+
+fn resolve_explicit_binary_path(
+    raw: &str,
+    user_profile: &Path,
+    cwd: &Path,
+) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("--binary path cannot be empty".to_string());
+    }
+    let expanded = if trimmed == "~" {
+        user_profile.to_path_buf()
+    } else if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix(r"~\")) {
+        user_profile.join(rest)
+    } else {
+        crate::shell::normalize_windows_path(trimmed)
+    };
+    resolve_in_place_binary(&cwd.join(expanded), "--binary")
+}
+
+/// Keep the file name recognizable on reinstall and uninstall, independently of its directory.
+fn is_fastsh_exe_name(path: &Path) -> bool {
+    path.file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .is_some_and(|n| n.ends_with(".exe") && n.contains("fastsh"))
+}
+
+fn validate_in_place_exe_name(path: &Path, flag: &str) -> Result<(), String> {
+    if is_fastsh_exe_name(path) {
+        return Ok(());
+    }
+    Err(format!(
+        "{flag} '{}' must be an .exe whose file name contains \"fastsh\" (e.g. fastsh.exe): \
+         PreToolUse hooks and `fastsh uninstall` identify fastsh entries by that name",
+        path.display()
+    ))
+}
+
+#[allow(dead_code)]
+pub fn run_install(dry_run: bool, root: Option<&str>) -> Result<String, String> {
+    run_install_opts(dry_run, root, false, false, None, None, false, None)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn run_install_opts(
     dry_run: bool,
     root: Option<&str>,
@@ -1542,7 +1620,12 @@ pub fn run_install_opts(
     no_hooks: bool,
     only: Option<&[String]>,
     profile: Option<&str>,
+    no_copy: bool,
+    binary: Option<&str>,
 ) -> Result<String, String> {
+    if no_copy && binary.is_some() {
+        return Err("--no-copy and --binary cannot be used together".to_string());
+    }
     let mut homes = HomePaths::from_env()?;
     if let Some(raw_profile) = profile {
         let valid = validate_dsh_profile_name(raw_profile)
@@ -1550,6 +1633,15 @@ pub fn run_install_opts(
         homes.dsh_profile = Some(valid);
     }
     let current_exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+    let binary_mode = if let Some(raw_bin) = binary {
+        let cwd = std::env::current_dir().map_err(|e| format!("current_dir failed: {e}"))?;
+        let resolved = resolve_explicit_binary_path(raw_bin, &homes.user_profile, &cwd)?;
+        InstallBinaryMode::Explicit(resolved)
+    } else if no_copy {
+        InstallBinaryMode::InPlace
+    } else {
+        InstallBinaryMode::Default
+    };
     let resolved_root = match root {
         Some(r) => Some(
             crate::shell::resolve_root_dir(r)
@@ -1559,7 +1651,7 @@ pub fn run_install_opts(
         ),
         None => None,
     };
-    run_install_filtered(
+    run_install_with_mode(
         &homes,
         &current_exe,
         dry_run,
@@ -1567,6 +1659,7 @@ pub fn run_install_opts(
         with_rules,
         no_hooks,
         only,
+        &binary_mode,
     )
 }
 
@@ -1613,6 +1706,29 @@ pub fn run_install_filtered(
     no_hooks: bool,
     only: Option<&[String]>,
 ) -> Result<String, String> {
+    run_install_with_mode(
+        homes,
+        source_exe,
+        dry_run,
+        root,
+        with_rules,
+        no_hooks,
+        only,
+        &InstallBinaryMode::Default,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_install_with_mode(
+    homes: &HomePaths,
+    source_exe: &Path,
+    dry_run: bool,
+    root: Option<&str>,
+    with_rules: bool,
+    no_hooks: bool,
+    only: Option<&[String]>,
+    binary_mode: &InstallBinaryMode,
+) -> Result<String, String> {
     if let Some(ids) = only {
         if let Some(bad) = ids.iter().find(|id| crate::agents::find_agent(id).is_none()) {
             return Err(format!(
@@ -1623,15 +1739,7 @@ pub fn run_install_filtered(
     }
     let allowed = |id: &str| only.is_none_or(|ids| ids.iter().any(|x| x == id));
     let start = Instant::now();
-    let target_exe = homes.local_appdata.join("fastsh").join("fastsh.exe");
-
-    let same_exe = match (
-        crate::shell::canonicalize_clean(source_exe),
-        crate::shell::canonicalize_clean(&target_exe),
-    ) {
-        (Ok(a), Ok(b)) => a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()),
-        _ => false,
-    };
+    let appdata_exe = homes.local_appdata.join("fastsh").join("fastsh.exe");
 
     let mut out = String::new();
     if dry_run {
@@ -1641,46 +1749,139 @@ pub fn run_install_filtered(
     }
     out.push_str("==============\n");
 
-    if same_exe {
-        out.push_str(&format!("Binary: {} (already installed here)\n", target_exe.display()));
-    } else if dry_run {
-        out.push_str(&format!(
-            "Binary: would copy {} -> {}\n",
-            source_exe.display(),
-            target_exe.display()
-        ));
-    } else {
-        install_binary(source_exe, &target_exe)?;
-        out.push_str(&format!("Binary: installed -> {}\n", target_exe.display()));
+    let (effective_exe, in_place_reason): (PathBuf, Option<String>) = match binary_mode {
+        InstallBinaryMode::Explicit(explicit_path) => {
+            let cleaned = resolve_in_place_binary(explicit_path, "--binary")?;
+            if dry_run {
+                out.push_str(&format!("Binary: would use --binary -> {}\n", cleaned.display()));
+            } else {
+                out.push_str(&format!("Binary: using --binary -> {}\n", cleaned.display()));
+            }
+            (cleaned, Some("--binary".to_string()))
+        }
+        InstallBinaryMode::InPlace => {
+            let cleaned = resolve_in_place_binary(source_exe, "--no-copy")?;
+            if dry_run {
+                out.push_str(&format!(
+                    "Binary: would use in place -> {} (--no-copy)\n",
+                    cleaned.display()
+                ));
+            } else {
+                out.push_str(&format!(
+                    "Binary: using in place -> {} (--no-copy)\n",
+                    cleaned.display()
+                ));
+            }
+            (cleaned, Some("--no-copy".to_string()))
+        }
+        InstallBinaryMode::Default => {
+            // A renamed managed binary falls back to the standard copy (named fastsh.exe).
+            if let Some(managed) = crate::update::detect_managed_install_kind(source_exe)
+                .filter(|_| is_fastsh_exe_name(source_exe))
+            {
+                let cleaned = resolve_in_place_binary(source_exe, managed.label())?;
+                let label = managed.label();
+                if dry_run {
+                    out.push_str(&format!(
+                        "Binary: would use managed binary in place -> {} ({label}; no copy)\n",
+                        cleaned.display()
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "Binary: using managed binary in place -> {} ({label}; skipped %LOCALAPPDATA% copy)\n",
+                        cleaned.display()
+                    ));
+                }
+                (cleaned, Some(format!("managed by {label}")))
+            } else {
+                let same_exe = match (
+                    crate::shell::canonicalize_clean(source_exe),
+                    crate::shell::canonicalize_clean(&appdata_exe),
+                ) {
+                    (Ok(a), Ok(b)) => a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()),
+                    _ => false,
+                };
+                if same_exe {
+                    out.push_str(&format!(
+                        "Binary: {} (already installed here)\n",
+                        appdata_exe.display()
+                    ));
+                } else if dry_run {
+                    out.push_str(&format!(
+                        "Binary: would copy {} -> {}\n",
+                        source_exe.display(),
+                        appdata_exe.display()
+                    ));
+                } else {
+                    let retained_old = install_binary(source_exe, &appdata_exe)?;
+                    out.push_str(&format!("Binary: installed -> {}\n", appdata_exe.display()));
+                    if let Some(old_path) = retained_old {
+                        out.push_str(&format!(
+                            "Note: locked previous binary retained as {} (reload MCP servers; next install/update will clean it up)\n",
+                            old_path.display()
+                        ));
+                    }
+                }
+                (appdata_exe.clone(), None)
+            }
+        }
+    };
+
+    // Warn gently when using an in-place/explicit binary while a different copy still sits in %LOCALAPPDATA%.
+    if in_place_reason.is_some() && appdata_exe.is_file() {
+        let same_path = match (
+            crate::shell::canonicalize_clean(&effective_exe),
+            crate::shell::canonicalize_clean(&appdata_exe),
+        ) {
+            (Ok(a), Ok(b)) => a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()),
+            _ => false,
+        };
+        // Hard links resolve to different paths but the same file: not an "older copy".
+        let same_as_appdata = same_path
+            || matches!(
+                (file_identity(&effective_exe), file_identity(&appdata_exe)),
+                (Some(a), Some(b)) if a == b
+            );
+        if !same_as_appdata {
+            out.push_str(&format!(
+                "Note: an older copy still exists at {} (updated configs will no longer use it)\n",
+                appdata_exe.display()
+            ));
+        }
     }
 
     // Path written into agent configs, hooks, and the shortcut: the physical file when an MSIX
     // package (e.g. Claude Desktop) virtualized the install, so agents outside it can start it.
-    let config_exe = msix_physical_path(homes, &target_exe).unwrap_or_else(|| target_exe.clone());
-    if config_exe != target_exe {
+    let config_exe =
+        msix_physical_path(homes, &effective_exe).unwrap_or_else(|| effective_exe.clone());
+    if config_exe != effective_exe {
         out.push_str(&format!(
             "Packaged app: {} is virtualized; agents will use {}\n",
-            target_exe.display(),
+            effective_exe.display(),
             config_exe.display()
         ));
     }
 
-    let shortcut_path = start_menu_shortcut_path(homes);
-    if dry_run {
-        out.push_str(&format!(
-            "Start Menu: would create {}\n\n",
-            shortcut_path.display()
-        ));
+    if let Some(reason) = in_place_reason {
+        out.push_str(&format!("Start Menu: skipped ({reason})\n\n"));
     } else {
-        match create_start_menu_shortcut(&shortcut_path, &config_exe) {
-            Ok(()) => out.push_str(&format!(
-                "Start Menu: created -> {} (searchable in Windows Start)\n\n",
+        let shortcut_path = start_menu_shortcut_path(homes);
+        if dry_run {
+            out.push_str(&format!(
+                "Start Menu: would create {}\n\n",
                 shortcut_path.display()
-            )),
-            Err(e) => out.push_str(&format!(
-                "Start Menu: warning ({}): {e}\n\n",
-                shortcut_path.display()
-            )),
+            ));
+        } else {
+            match create_start_menu_shortcut(&shortcut_path, &config_exe) {
+                Ok(()) => out.push_str(&format!(
+                    "Start Menu: created -> {} (searchable in Windows Start)\n\n",
+                    shortcut_path.display()
+                )),
+                Err(e) => out.push_str(&format!(
+                    "Start Menu: warning ({}): {e}\n\n",
+                    shortcut_path.display()
+                )),
+            }
         }
     }
 
@@ -1763,7 +1964,7 @@ pub fn run_install_filtered(
         out.push_str("\nRestart your AI agent (or reload MCP servers) to activate `fastsh`.\n");
         if !with_rules {
             out.push_str(
-                "Tip: Run `fastsh install --with-rules` so supported agents (including Codex CLI) prefer `fastsh` over their built-in shell.\n",
+                "Tip: Repeat this install command with `--with-rules` to configure usage rules and update supported hooks to the same executable.\n",
             );
         }
     }
@@ -2247,7 +2448,7 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
     Ok(out)
 }
 
-fn install_binary(source_exe: &Path, target_exe: &Path) -> Result<(), String> {
+fn install_binary(source_exe: &Path, target_exe: &Path) -> Result<Option<PathBuf>, String> {
     if let Some(parent) = target_exe.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
     }
@@ -2278,11 +2479,17 @@ fn install_binary(source_exe: &Path, target_exe: &Path) -> Result<(), String> {
         return Err(format!("failed to install {}: {e}", target_exe.display()));
     }
 
-    if moved_old {
-        let _ = fs::remove_file(&old_exe);
+    let mut retained_old = None;
+    if moved_old && fs::remove_file(&old_exe).is_err() {
+        retained_old = Some(old_exe.clone());
     }
     crate::update::cleanup_stale_exe_artifacts(target_exe);
-    Ok(())
+    if let Some(ref p) = retained_old {
+        if !p.exists() {
+            retained_old = None;
+        }
+    }
+    Ok(retained_old)
 }
 
 fn start_menu_shortcut_path(homes: &HomePaths) -> PathBuf {
@@ -3424,31 +3631,50 @@ fn antigravity_hook_command(target_exe: &Path) -> String {
 }
 
 fn claude_code_hook_command(target_exe: &Path) -> String {
-    let fwd = target_exe.to_string_lossy().replace('\\', "/");
+    // Claude Code passes the command through a shell. Double quotes still expand
+    // dollar expressions and backticks, both legal in Windows file names.
+    let fwd = target_exe
+        .to_string_lossy()
+        .replace('\\', "/")
+        .replace('$', "\\$")
+        .replace('`', "\\`");
     format!("\"{fwd}\" hook claude-code")
 }
 
 fn is_fastsh_json_hook_item(kind: JsonHookKind, h: &Value) -> bool {
-    let cmd = h
-        .get("command")
-        .and_then(|c| c.as_str())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if !cmd.contains("fastsh") {
+    let Some(cmd) = h.get("command").and_then(Value::as_str) else {
         return false;
-    }
-    match kind {
-        JsonHookKind::Antigravity => true,
-        JsonHookKind::ClaudeCode => cmd.contains("hook claude-code"),
-        JsonHookKind::Zcode => {
-            cmd.contains("hook zcode")
-                || h.get("args")
-                    .and_then(|a| a.as_array())
-                    .is_some_and(|arr| {
-                        let strs: Vec<&str> = arr.iter().filter_map(|v| v.as_str()).collect();
-                        strs.windows(2).any(|w| w[0] == "hook" && w[1] == "zcode")
-                    })
+    };
+    // Match the executable and the complete hook invocation, never just a parent
+    // directory named fastsh or a mention in another tool's arguments.
+    let is_binary = |exe: &str| {
+        exe.eq_ignore_ascii_case("fastsh") || is_fastsh_exe_name(Path::new(exe))
+    };
+    let suffix = match kind {
+        JsonHookKind::Antigravity => return false, // identified by its fastsh-enforce key
+        JsonHookKind::ClaudeCode => " hook claude-code",
+        JsonHookKind::Zcode if h.get("args").is_some() => {
+            return h["args"] == json!(["hook", "zcode"]) && is_binary(cmd);
         }
+        JsonHookKind::Zcode => " hook zcode",
+    };
+    let lower = cmd.trim().to_ascii_lowercase();
+    let Some(exe) = lower.strip_suffix(suffix) else {
+        return false;
+    };
+    if let Some(quoted) = exe.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        if quoted.contains('"') {
+            return false;
+        }
+        // Only our forward-slash shell commands use backslashes as escapes.
+        // In native paths a backslash before '$' can be a directory boundary.
+        if kind == JsonHookKind::ClaudeCode && quoted.contains('/') {
+            is_binary(&quoted.replace("\\$", "$").replace("\\`", "`"))
+        } else {
+            is_binary(quoted)
+        }
+    } else {
+        !exe.contains(char::is_whitespace) && is_binary(exe)
     }
 }
 
@@ -3534,25 +3760,16 @@ fn upsert_json_hook(path: &Path, kind: JsonHookKind, target_exe: &Path) -> Resul
         JsonHookKind::Antigravity => unreachable!(),
     };
 
-    if let Some(existing) = pre_arr.iter_mut().find(|e| is_fastsh_json_hook_entry(kind, e)) {
-        let mut sole_fastsh = false;
-        if let Some(hooks) = existing.get_mut("hooks").and_then(|v| v.as_array_mut()) {
-            let mut updated_first = false;
-            hooks.retain_mut(|item| {
-                if is_fastsh_json_hook_item(kind, item) {
-                    if !updated_first {
-                        *item = hook_item.clone();
-                        updated_first = true;
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    true
-                }
-            });
-            sole_fastsh = hooks.len() == 1;
+    // Older installs can leave multiple PreToolUse groups. Keep a single fastsh
+    // command per matcher while preserving other hooks and custom matcher scopes.
+    let mut seen = std::collections::HashSet::new();
+    pre_arr.retain_mut(|existing| {
+        if !is_fastsh_json_hook_entry(kind, existing) {
+            return true;
         }
+        let sole_fastsh = existing["hooks"].as_array().is_some_and(|hooks| {
+            hooks.iter().all(|item| is_fastsh_json_hook_item(kind, item))
+        });
         // Upgrade a fastsh-only Claude Code `"Bash"` entry to `"Bash|PowerShell"` without altering
         // any shared user hook's matcher.
         if kind == JsonHookKind::ClaudeCode
@@ -3563,7 +3780,25 @@ fn upsert_json_hook(path: &Path, kind: JsonHookKind, target_exe: &Path) -> Resul
                 obj.insert("matcher".to_string(), json!(default_matcher));
             }
         }
-    } else {
+        let matcher = existing.get("matcher").and_then(Value::as_str).map(str::to_owned);
+        let mut keep = seen.insert(matcher);
+        let Some(hooks) = existing.get_mut("hooks").and_then(Value::as_array_mut) else {
+            return true;
+        };
+        hooks.retain_mut(|item| {
+            if !is_fastsh_json_hook_item(kind, item) {
+                return true;
+            }
+            if !keep {
+                return false;
+            }
+            *item = hook_item.clone();
+            keep = false;
+            true
+        });
+        !hooks.is_empty()
+    });
+    if seen.is_empty() {
         pre_arr.push(json!({
             "matcher": default_matcher,
             "hooks": [hook_item]
@@ -6711,7 +6946,7 @@ model:
         assert_eq!(validate_dsh_profile_name("a\\b"), None);
         assert_eq!(validate_dsh_profile_name(""), None);
         assert_eq!(validate_dsh_profile_name("desktop"), Some("desktop".to_string()));
-        assert!(run_install_opts(true, None, false, true, None, Some("../evil")).is_err());
+        assert!(run_install_opts(true, None, false, true, None, Some("../evil"), false, None).is_err());
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -7386,6 +7621,345 @@ model:
         let rules_after = fs::read_to_string(&strata_agents_md).unwrap();
         assert!(rules_after.contains("# User Strata notes"));
         assert!(!rules_after.contains(RULE_BLOCK_START));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn explicit_binary_drive_relative_and_msys_paths_issue121() {
+        let exe = std::path::absolute(strip_verbatim_prefix(&std::env::current_exe().unwrap())).unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let relative = exe.strip_prefix(&cwd).unwrap_or(&exe);
+        let path = exe.to_str().unwrap();
+        if path.as_bytes().get(1) == Some(&b':') {
+            if relative.is_relative() {
+                let drive_relative = format!("{}{}", &path[..2], relative.display());
+                let resolved = resolve_explicit_binary_path(&drive_relative, &cwd, &cwd).unwrap();
+                assert_eq!(resolved, exe);
+            }
+            let msys = format!("/{}{}", &path[..1], path[2..].replace('\\', "/"));
+            assert_eq!(resolve_explicit_binary_path(&msys, &cwd, &cwd).unwrap(), exe);
+        }
+    }
+
+    #[test]
+    fn reinstall_preserves_unrelated_hooks_and_removes_duplicates_issue121() {
+        let (base, _) = temp_homes("issue121_hook_ownership");
+        let settings = base.join("settings.json");
+        let new_exe = base.join("My Apps").join("FastSH-x64.EXE");
+        for kind in [JsonHookKind::ClaudeCode, JsonHookKind::Zcode] {
+            let user_hook = match kind {
+                JsonHookKind::ClaudeCode => json!({
+                    "type": "command", "command": r#""D:/fastsh/other.exe" hook claude-code"#
+                }),
+                JsonHookKind::Zcode => json!({
+                    "type": "process", "command": r"D:\fastsh\other.exe", "args": ["hook", "zcode"]
+                }),
+                JsonHookKind::Antigravity => unreachable!(),
+            };
+            fs::write(&settings, "{}").unwrap();
+            upsert_json_hook(&settings, kind, Path::new("fastsh.exe")).unwrap();
+            let mut root = read_json_object_or_empty(&settings).unwrap();
+            let pointer = if kind == JsonHookKind::ClaudeCode {
+                "/hooks/PreToolUse"
+            } else {
+                "/hooks/events/PreToolUse"
+            };
+            let entries = root.pointer_mut(pointer).unwrap().as_array_mut().unwrap();
+            entries.push(entries[0].clone());
+            entries[0]["hooks"].as_array_mut().unwrap().insert(0, user_hook.clone());
+            fs::write(&settings, root.to_string()).unwrap();
+            for _ in 0..2 {
+                upsert_json_hook(&settings, kind, &new_exe).unwrap();
+                let root = read_json_object_or_empty(&settings).unwrap();
+                let entries = root.pointer(pointer).unwrap().as_array().unwrap();
+                assert_eq!(entries.len(), 1, "{root}");
+                let hooks = entries[0]["hooks"].as_array().unwrap();
+                assert_eq!(hooks.len(), 2);
+                assert_eq!(hooks[0], user_hook);
+                assert!(hooks[1]["command"].as_str().unwrap().contains("FastSH-x64.EXE"));
+            }
+            assert!(remove_json_hook(&settings, kind).unwrap());
+            let root = read_json_object_or_empty(&settings).unwrap();
+            assert_eq!(root.pointer(pointer).unwrap()[0]["hooks"], json!([user_hook]));
+            assert!(!json_hook_has_fastsh(&settings, kind));
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn claude_hook_quotes_literal_shell_characters_issue121() {
+        let path = Path::new("D:/My $Tools/`bin`/fastsh.exe");
+        assert_eq!(
+            claude_code_hook_command(path),
+            r#""D:/My \$Tools/\`bin\`/fastsh.exe" hook claude-code"#
+        );
+        let cmd = claude_code_hook_command(Path::new("D:/bin/fastsh$dev.exe"));
+        assert!(is_fastsh_json_hook_item(JsonHookKind::ClaudeCode, &json!({"command": cmd})));
+        let other = r#""D:\fastsh\$other.exe" hook claude-code"#;
+        assert!(!is_fastsh_json_hook_item(JsonHookKind::ClaudeCode, &json!({"command": other})));
+    }
+
+    #[test]
+    fn install_no_copy_explicit_binary_and_managed_paths_issue121() {
+        let (base, homes) = temp_homes("issue121_inplace");
+        let appdata_dir = homes.local_appdata.join("fastsh");
+        let appdata_exe = appdata_dir.join("fastsh.exe");
+        let shortcut = start_menu_shortcut_path(&homes);
+
+        // Seed ZCode and Claude Code so we verify MCP + rules + PreToolUse hook paths.
+        let zcode_dir = homes.user_profile.join(".zcode").join("cli");
+        fs::create_dir_all(&zcode_dir).unwrap();
+        let zcode_cfg = zcode_dir.join("config.json");
+        fs::write(&zcode_cfg, "{}").unwrap();
+        let claude_cfg = homes.claude_json_dir.join(".claude.json");
+        fs::write(&claude_cfg, "{}").unwrap();
+        fs::create_dir_all(&homes.claude_config_dir).unwrap();
+        let claude_settings = homes.claude_config_dir.join("settings.json");
+        fs::write(&claude_settings, "{}").unwrap();
+
+        let only_zc_cc = ["zcode".to_string(), "claude-code".to_string()];
+
+        // 1. `--no-copy` (`InstallBinaryMode::InPlace`) uses `source_exe` without copying or creating a Start Menu shortcut.
+        let custom_dir = base.join("custom-bin");
+        fs::create_dir_all(&custom_dir).unwrap();
+        let custom_exe = custom_dir.join("fastsh.exe");
+        fs::write(&custom_exe, b"fake-fastsh").unwrap();
+
+        let dry_no_copy = run_install_with_mode(
+            &homes,
+            &custom_exe,
+            true,
+            None,
+            true,
+            false,
+            Some(&only_zc_cc),
+            &InstallBinaryMode::InPlace,
+        )
+        .unwrap();
+        assert!(dry_no_copy.contains("would use in place"), "{dry_no_copy}");
+        assert!(dry_no_copy.contains("Start Menu: skipped (--no-copy)"), "{dry_no_copy}");
+        assert!(!appdata_dir.exists());
+        assert!(!shortcut.exists());
+
+        let out_no_copy = run_install_with_mode(
+            &homes,
+            &custom_exe,
+            false,
+            None,
+            true,
+            false,
+            Some(&only_zc_cc),
+            &InstallBinaryMode::InPlace,
+        )
+        .unwrap();
+        assert!(out_no_copy.contains("using in place"), "{out_no_copy}");
+        assert!(!appdata_dir.exists(), "must not create %LOCALAPPDATA%\\fastsh");
+        assert!(!shortcut.exists(), "must not create Start Menu shortcut");
+
+        let zcode_v: Value = serde_json::from_str(&fs::read_to_string(&zcode_cfg).unwrap()).unwrap();
+        assert_eq!(
+            zcode_v["mcp"]["servers"]["fastsh"]["command"].as_str(),
+            Some(custom_exe.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            zcode_v["hooks"]["events"]["PreToolUse"][0]["hooks"][0]["command"].as_str(),
+            Some(custom_exe.to_string_lossy().as_ref())
+        );
+        let claude_v: Value =
+            serde_json::from_str(&fs::read_to_string(&claude_cfg).unwrap()).unwrap();
+        assert_eq!(
+            claude_v["mcpServers"]["fastsh"]["command"].as_str(),
+            Some(custom_exe.to_string_lossy().as_ref())
+        );
+        let cc_settings_v: Value =
+            serde_json::from_str(&fs::read_to_string(&claude_settings).unwrap()).unwrap();
+        let cc_hook_cmd = cc_settings_v["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        let expected_fwd = custom_exe.to_string_lossy().replace('\\', "/");
+        assert!(
+            cc_hook_cmd.contains(&expected_fwd),
+            "Claude Code hook should point to in-place exe: {cc_hook_cmd}"
+        );
+
+        // Uninstall cleanly rolls back MCP, rules, and hooks.
+        run_uninstall_with_paths(&homes, false).unwrap();
+        let zcode_after: Value =
+            serde_json::from_str(&fs::read_to_string(&zcode_cfg).unwrap()).unwrap();
+        assert!(zcode_after["mcp"]["servers"].get("fastsh").is_none());
+        assert!(zcode_after.get("hooks").is_none());
+
+        // 2. `--binary <path>` (`InstallBinaryMode::Explicit`) resolves relative / `~` paths
+        //    lexically (preserving junctions like `current`) and rejects missing/directory paths.
+        let scoop_cur = base.join("scoop").join("apps").join("fastsh").join("current");
+        fs::create_dir_all(&scoop_cur).unwrap();
+        let scoop_exe = scoop_cur.join("fastsh.exe");
+        fs::write(&scoop_exe, b"fake-scoop-fastsh").unwrap();
+
+        let rel_resolved = resolve_explicit_binary_path(
+            r".\current\..\current\fastsh.exe",
+            &homes.user_profile,
+            scoop_cur.parent().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(rel_resolved, scoop_exe);
+
+        let home_bin_dir = homes.user_profile.join("mytools");
+        fs::create_dir_all(&home_bin_dir).unwrap();
+        let home_bin = home_bin_dir.join("fastsh.exe");
+        fs::write(&home_bin, b"fake-home-fastsh").unwrap();
+        assert_eq!(
+            resolve_explicit_binary_path(r"~\mytools\fastsh.exe", &homes.user_profile, &base)
+                .unwrap(),
+            home_bin
+        );
+
+        assert!(resolve_explicit_binary_path("", &homes.user_profile, &base).is_err());
+        assert!(resolve_explicit_binary_path("   ", &homes.user_profile, &base).is_err());
+        assert!(resolve_explicit_binary_path(
+            scoop_cur.to_str().unwrap(),
+            &homes.user_profile,
+            &base
+        )
+        .is_err());
+        assert!(resolve_explicit_binary_path(
+            base.join("does-not-exist.exe").to_str().unwrap(),
+            &homes.user_profile,
+            &base
+        )
+        .is_err());
+
+        let out_explicit = run_install_with_mode(
+            &homes,
+            &custom_exe,
+            false,
+            None,
+            true,
+            false,
+            Some(&only_zc_cc),
+            &InstallBinaryMode::Explicit(home_bin.clone()),
+        )
+        .unwrap();
+        assert!(out_explicit.contains("using --binary ->"), "{out_explicit}");
+        assert!(out_explicit.contains("Start Menu: skipped (--binary)"), "{out_explicit}");
+        assert!(!appdata_dir.exists());
+        assert!(!shortcut.exists());
+        let zcode_exp: Value =
+            serde_json::from_str(&fs::read_to_string(&zcode_cfg).unwrap()).unwrap();
+        assert_eq!(
+            zcode_exp["mcp"]["servers"]["fastsh"]["command"].as_str(),
+            Some(home_bin.to_string_lossy().as_ref())
+        );
+
+        // 3. Managed Scoop path in `InstallBinaryMode::Default` automatically uses in-place mode,
+        //    skips copy/shortcut, and warns if an older %LOCALAPPDATA% copy already exists.
+        fs::create_dir_all(&appdata_dir).unwrap();
+        fs::write(&appdata_exe, b"older-appdata-copy").unwrap();
+
+        let out_scoop = run_install_with_mode(
+            &homes,
+            &scoop_exe,
+            false,
+            None,
+            true,
+            false,
+            Some(&only_zc_cc),
+            &InstallBinaryMode::Default,
+        )
+        .unwrap();
+        assert!(
+            out_scoop.contains("using managed binary in place") && out_scoop.contains("Scoop"),
+            "{out_scoop}"
+        );
+        assert!(out_scoop.contains("Start Menu: skipped (managed by Scoop)"), "{out_scoop}");
+        assert!(out_scoop.contains("older copy still exists"), "{out_scoop}");
+        assert_eq!(fs::read(&appdata_exe).unwrap(), b"older-appdata-copy");
+        assert!(!shortcut.exists());
+        let zcode_scoop: Value =
+            serde_json::from_str(&fs::read_to_string(&zcode_cfg).unwrap()).unwrap();
+        assert_eq!(
+            zcode_scoop["mcp"]["servers"]["fastsh"]["command"].as_str(),
+            Some(scoop_exe.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            zcode_scoop["hooks"]["events"]["PreToolUse"][0]["hooks"][0]["command"].as_str(),
+            Some(scoop_exe.to_string_lossy().as_ref())
+        );
+
+        // Clean rollback for Scoop in-place install as well.
+        run_uninstall_with_paths(&homes, false).unwrap();
+        let zcode_final: Value =
+            serde_json::from_str(&fs::read_to_string(&zcode_cfg).unwrap()).unwrap();
+        assert!(zcode_final["mcp"]["servers"].get("fastsh").is_none());
+        assert!(zcode_final.get("hooks").is_none());
+
+        // 4. In-place binaries must keep a `fastsh*.exe` name, otherwise Claude Code / ZCode
+        //    hooks are not recognized on reinstall (duplicates) or uninstall (residue).
+        let renamed = custom_dir.join("fsh.exe");
+        fs::write(&renamed, b"fake-renamed").unwrap();
+        let not_exe = custom_dir.join("fastsh.cmd");
+        fs::write(&not_exe, b"@echo off").unwrap();
+        for bad in [&renamed, &not_exe] {
+            let err = resolve_explicit_binary_path(bad.to_str().unwrap(), &homes.user_profile, &base)
+                .unwrap_err();
+            assert!(err.contains("must be an .exe"), "{err}");
+            let err = run_install_with_mode(
+                &homes,
+                &custom_exe,
+                true,
+                None,
+                true,
+                false,
+                Some(&only_zc_cc),
+                &InstallBinaryMode::Explicit(bad.clone()),
+            )
+            .unwrap_err();
+            assert!(err.contains("--binary"), "{err}");
+            let err = run_install_with_mode(
+                &homes,
+                bad,
+                true,
+                None,
+                true,
+                false,
+                Some(&only_zc_cc),
+                &InstallBinaryMode::InPlace,
+            )
+            .unwrap_err();
+            assert!(err.contains("--no-copy"), "{err}");
+        }
+        let scoop_renamed = scoop_cur.join("fsh.exe");
+        fs::write(&scoop_renamed, b"fake-renamed-scoop").unwrap();
+        let dry_renamed = run_install_with_mode(
+            &homes,
+            &scoop_renamed,
+            true,
+            None,
+            true,
+            false,
+            Some(&only_zc_cc),
+            &InstallBinaryMode::Default,
+        )
+        .unwrap();
+        assert!(dry_renamed.contains("would copy"), "{dry_renamed}");
+
+        // 5. A hard link to the %LOCALAPPDATA% copy is the same file, not an "older copy".
+        let linked = custom_dir.join("fastsh-linked.exe");
+        fs::hard_link(&appdata_exe, &linked).unwrap();
+        let dry_linked = run_install_with_mode(
+            &homes,
+            &linked,
+            true,
+            None,
+            true,
+            false,
+            Some(&only_zc_cc),
+            &InstallBinaryMode::InPlace,
+        )
+        .unwrap();
+        assert!(!dry_linked.contains("older copy still exists"), "{dry_linked}");
 
         let _ = fs::remove_dir_all(&base);
     }

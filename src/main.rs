@@ -95,6 +95,12 @@ enum Commands {
         /// Target a specific profile for profile-based agents such as DSH (overrides DSH_PROFILE)
         #[arg(long)]
         profile: Option<String>,
+        /// Use the running .exe in place (file name must contain "fastsh"). Skip the copy and shortcut
+        #[arg(long, conflicts_with = "binary")]
+        no_copy: bool,
+        /// Use an existing .exe whose file name contains "fastsh" (case-insensitive). Skip the copy and shortcut
+        #[arg(long, value_name = "PATH", conflicts_with = "no_copy")]
+        binary: Option<String>,
     },
     /// Remove fastsh from detected AI coding agent configs
     Uninstall {
@@ -1048,6 +1054,8 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             no_hooks,
             only,
             profile,
+            no_copy,
+            binary,
         } => match install::run_install_opts(
             dry_run,
             root.as_deref(),
@@ -1055,6 +1063,8 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             no_hooks,
             only.as_deref(),
             profile.as_deref(),
+            no_copy,
+            binary.as_deref(),
         ) {
             Ok(msg) => println!("{msg}"),
             Err(e) => {
@@ -1981,5 +1991,56 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn install_cli_parses_no_copy_and_binary_and_rejects_both_issue121() {
+        let cli_no_copy = Cli::try_parse_from(["fastsh", "install", "--no-copy", "--with-rules"])
+            .expect("--no-copy should parse");
+        match cli_no_copy.command {
+            Some(Commands::Install {
+                no_copy,
+                binary,
+                with_rules,
+                ..
+            }) => {
+                assert!(no_copy);
+                assert!(binary.is_none());
+                assert!(with_rules);
+            }
+            _ => panic!("expected Commands::Install"),
+        }
+
+        let cli_bin = Cli::try_parse_from([
+            "fastsh",
+            "install",
+            "--binary",
+            r"D:\Scoop\apps\fastsh\current\fastsh.exe",
+        ])
+        .expect("--binary should parse");
+        match cli_bin.command {
+            Some(Commands::Install {
+                no_copy, binary, ..
+            }) => {
+                assert!(!no_copy);
+                assert_eq!(
+                    binary.as_deref(),
+                    Some(r"D:\Scoop\apps\fastsh\current\fastsh.exe")
+                );
+            }
+            _ => panic!("expected Commands::Install"),
+        }
+
+        assert!(
+            Cli::try_parse_from([
+                "fastsh",
+                "install",
+                "--no-copy",
+                "--binary",
+                r"D:\tools\fastsh.exe",
+            ])
+            .is_err(),
+            "--no-copy and --binary must be mutually exclusive"
+        );
     }
 }

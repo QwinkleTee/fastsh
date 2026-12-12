@@ -13,11 +13,17 @@
 # Install to %LOCALAPPDATA%\fastsh\fastsh.exe, add Start Menu shortcut, patch MCP configs (.fastsh.bak backups), and enable rules + hooks
 .\fastsh-windows-x86_64.exe install --with-rules
 
-# Optional variants: rules without PreToolUse hooks, only specific agents, or built-ins fenced to one repo
+# Optional variants: rules without PreToolUse hooks, only specific agents, built-ins fenced to one repo, or in-place binary (no %LOCALAPPDATA% copy / no Start Menu shortcut)
 .\fastsh-windows-x86_64.exe install --with-rules --no-hooks
 .\fastsh-windows-x86_64.exe install --only claude-code,devin --with-rules
 .\fastsh-windows-x86_64.exe install --root C:\my\repo --with-rules
+fastsh install --no-copy --with-rules
+fastsh install --binary D:\tools\fastsh.exe --with-rules
 ```
+
+Use `--no-copy` for the running executable or `--binary <path>` for another existing file. Both skip the copy and Start Menu shortcut. The file name must contain `fastsh` and end in `.exe`, ignoring case, so the installer can recognize its hooks on reinstall and uninstall. When changing paths, include `--with-rules` to update existing hooks along with MCP settings.
+
+By default, the installer uses matching executables in place under Scoop (`apps` or `shims`, including `SCOOP` and `SCOOP_GLOBAL` roots), WinGet (`Packages` or `Links`), and `WindowsApps`. A renamed executable that fails the name check or a Cargo debug/release build follows the standard copy workflow. Use `--dry-run` to preview the selected path.
 
 Restart your client (or reload MCP servers), then run `fastsh doctor`.
 
@@ -51,7 +57,7 @@ Paste into rules/instructions for Cursor, Windsurf, Codex CLI, Claude Desktop, o
 
 ## 3. Manual Config Locations
 
-Print `<FASTSH_EXE>` first (`$env:LOCALAPPDATA\fastsh\fastsh.exe` — clients do not expand `%LOCALAPPDATA%` inside JSON/TOML):
+Replace `<FASTSH_EXE>` with the absolute executable path reported by the installer. A standard install uses `$env:LOCALAPPDATA\fastsh\fastsh.exe`. Expand the environment variable before pasting the path into JSON or TOML.
 
 | Client | MCP Config | Rule Placement |
 | --- | --- | --- |
