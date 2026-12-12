@@ -71,6 +71,8 @@ pub struct HomePaths {
     /// Strata home directory: `STRATA_HOME` (with `~` expansion), else `%USERPROFILE%\.strata`.
     /// Its embedded DSH harness home lives at `<strata_home>\data\agent\home`.
     pub strata_home: PathBuf,
+    /// AtomCode home directory: `ATOMCODE_HOME` (with `~` expansion), else `%USERPROFILE%\.atomcode`.
+    pub atomcode_home: PathBuf,
     /// Optional explicit DSH profile name (`DSH_PROFILE` or `--profile <name>`).
     pub dsh_profile: Option<String>,
 }
@@ -416,6 +418,11 @@ impl HomePaths {
             std::env::var("STRATA_HOME").ok().as_deref(),
             ".strata",
         );
+        let atomcode_home = resolve_env_home(
+            &user_profile,
+            std::env::var("ATOMCODE_HOME").ok().as_deref(),
+            ".atomcode",
+        );
         let dsh_profile = std::env::var("DSH_PROFILE")
             .ok()
             .and_then(|v| validate_dsh_profile_name(&v));
@@ -439,6 +446,7 @@ impl HomePaths {
             codebuddy_home,
             qoder_home,
             strata_home,
+            atomcode_home,
             dsh_profile,
         })
     }
@@ -462,6 +470,7 @@ impl HomePaths {
             HomeBase::CodeBuddyHome => &self.codebuddy_home,
             HomeBase::QoderHome => &self.qoder_home,
             HomeBase::StrataHome => &self.strata_home,
+            HomeBase::AtomCodeHome => &self.atomcode_home,
         }
     }
 
@@ -899,6 +908,7 @@ pub enum HookHost {
     Antigravity,
     ClaudeCode,
     Zcode,
+    AtomCode,
 }
 
 impl HookHost {
@@ -907,8 +917,9 @@ impl HookHost {
             "antigravity" | "agy" => Ok(Self::Antigravity),
             "claude-code" | "claude" => Ok(Self::ClaudeCode),
             "zcode" | "zcode-cli" => Ok(Self::Zcode),
+            "atomcode" | "atom-code" => Ok(Self::AtomCode),
             other => Err(format!(
-                "unsupported hook host '{other}' (expected antigravity, claude-code, or zcode)"
+                "unsupported hook host '{other}' (expected antigravity, claude-code, zcode, or atomcode)"
             )),
         }
     }
@@ -918,6 +929,7 @@ fn allow_json(host: HookHost) -> String {
     match host {
         HookHost::Antigravity => r#"{"decision":"ask"}"#.to_string(),
         HookHost::ClaudeCode | HookHost::Zcode => "{}".to_string(),
+        HookHost::AtomCode => r#"{"action":"allow"}"#.to_string(),
     }
 }
 
@@ -944,6 +956,11 @@ fn deny_json(host: HookHost) -> String {
             }
         }))
         .unwrap_or_else(|_| "{}".to_string()),
+        HookHost::AtomCode => serde_json::to_string(&json!({
+            "action": "block",
+            "reason": "Blocked by fastsh hook: use fastsh MCP (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, or `mcp__fastsh__session`) instead of built-in bash. Include `# allow-shell` for shell loops/PowerShell cmdlets, long-running (>30s) tasks, interactive TTYs, or fallback after `shell parse error`."
+        }))
+        .unwrap_or_else(|_| r#"{"action":"block","reason":"Use fastsh MCP instead of bash."}"#.to_string()),
     }
 }
 
@@ -961,6 +978,7 @@ fn is_hook_host_configured(host: HookHost, homes: &HomePaths) -> bool {
         HookHost::Antigravity => "antigravity",
         HookHost::ClaudeCode => "claude-code",
         HookHost::Zcode => "zcode",
+        HookHost::AtomCode => "atomcode",
     };
     detect_targets(homes)
         .into_iter()
@@ -1240,7 +1258,7 @@ fn evaluate_pre_tool_use_hook_with_homes(
                 let is_shell_tool = match host {
                     HookHost::ClaudeCode => matches!(n, "Bash" | "PowerShell"),
                     HookHost::Zcode => n == "Bash",
-                    HookHost::Antigravity => unreachable!(),
+                    HookHost::Antigravity | HookHost::AtomCode => unreachable!(),
                 };
                 if !is_shell_tool {
                     return allow_json(host);
@@ -1255,6 +1273,40 @@ fn evaluate_pre_tool_use_hook_with_homes(
                 .and_then(|a| {
                     a.get("run_in_background")
                         .or_else(|| a.get("runInBackground"))
+                })
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            (name, cmd, daemon)
+        }
+        HookHost::AtomCode => {
+            let name = val
+                .get("tool_name")
+                .or_else(|| val.get("toolName"))
+                .or_else(|| val.get("tool"))
+                .and_then(|v| v.as_str());
+            if let Some(n) = name {
+                if !n.eq_ignore_ascii_case("bash") {
+                    return allow_json(host);
+                }
+            }
+            let args = val
+                .get("tool_input")
+                .or_else(|| val.get("toolInput"))
+                .or_else(|| val.get("toolArgs"))
+                .or_else(|| val.get("input"));
+            let cmd = args
+                .and_then(|a| {
+                    a.get("command")
+                        .or_else(|| a.get("cmd"))
+                        .or_else(|| a.get("CommandLine"))
+                })
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let daemon = args
+                .and_then(|a| {
+                    a.get("run_in_background")
+                        .or_else(|| a.get("runInBackground"))
+                        .or_else(|| a.get("background"))
                 })
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
@@ -1279,6 +1331,7 @@ pub fn evaluate_pre_tool_use_hook(host: HookHost, stdin_json: &str) -> String {
 pub fn hook_fallback_json(host_raw: &str) -> String {
     match HookHost::parse(host_raw) {
         Ok(HookHost::Antigravity) => allow_json(HookHost::Antigravity),
+        Ok(HookHost::AtomCode) => allow_json(HookHost::AtomCode),
         _ => "{}".to_string(),
     }
 }
@@ -1323,6 +1376,25 @@ pub struct AgentStatus {
     pub detected: bool,
     pub configured: bool,
     pub default_preset: Option<&'static str>,
+}
+
+// A disabled entry is still present for uninstall, but must not turn on rules
+// or enforcement. Read the flag before install as well, including dry runs.
+fn atomcode_mcp_disabled(t: &AgentTarget) -> bool {
+    let ConfigKindSpec::JsonServers {
+        path,
+        shape: JsonServerShape::AtomCode,
+        ..
+    } = t.kind
+    else {
+        return false;
+    };
+    let Ok(root) = read_json_object_or_empty(&t.config_path) else {
+        return false;
+    };
+    json_get_path(&root, path)
+        .and_then(|servers| servers.get("fastsh"))
+        .is_some_and(|entry| entry.get("disabled") == Some(&Value::Bool(true)))
 }
 
 fn is_target_configured(t: &AgentTarget) -> bool {
@@ -1482,11 +1554,13 @@ fn detect_hook_targets(homes: &HomePaths, targets: &[AgentTarget], dry_run: bool
         match hook.kind {
             AgentHookKind::JsonAntigravity
             | AgentHookKind::JsonClaudeCode
-            | AgentHookKind::JsonZcode => {
+            | AgentHookKind::JsonZcode
+            | AgentHookKind::JsonAtomCode => {
                 let kind = match hook.kind {
                     AgentHookKind::JsonAntigravity => JsonHookKind::Antigravity,
                     AgentHookKind::JsonClaudeCode => JsonHookKind::ClaudeCode,
                     AgentHookKind::JsonZcode => JsonHookKind::Zcode,
+                    AgentHookKind::JsonAtomCode => JsonHookKind::AtomCode,
                     _ => unreachable!(),
                 };
                 hooks.push(HookTarget::Json {
@@ -1690,13 +1764,13 @@ pub fn run_install_filtered(
         args.push(r.to_string());
     }
 
-    let targets = detect_targets(homes);
+    let mut targets = detect_targets(homes);
     let mut detected_count = 0usize;
-    let mut succeeded_count = 0usize;
+    let mut updated_or_planned = 0usize;
     let mut failed_count = 0usize;
     out.push_str("Agents:\n");
 
-    for t in &targets {
+    for t in &mut targets {
         if !allowed(t.id) {
             out.push_str(&format!("  - {:<15} skipped (not in --only)\n", t.name));
             continue;
@@ -1706,7 +1780,14 @@ pub fn run_install_filtered(
             continue;
         }
         detected_count += 1;
+        if atomcode_mcp_disabled(t) {
+            // Also exclude this target from install's dry-run rule/hook previews.
+            t.detected = false;
+            out.push_str(&format!("  - {:<15} skipped (fastsh MCP disabled)\n", t.name));
+            continue;
+        }
         if dry_run {
+            updated_or_planned += 1;
             out.push_str(&format!(
                 "  ✔ {:<15} would update {}\n",
                 t.name,
@@ -1736,7 +1817,7 @@ pub fn run_install_filtered(
         };
         match res {
             Ok(backed_up) => {
-                succeeded_count += 1;
+                updated_or_planned += 1;
                 let bak_note = if backed_up { " (backup saved)" } else { "" };
                 out.push_str(&format!(
                     "  ✔ {:<15} updated {}{}\n",
@@ -1759,7 +1840,7 @@ pub fn run_install_filtered(
 
     if detected_count == 0 {
         out.push_str("\nNo supported AI agent config directories detected.\n");
-    } else if dry_run || succeeded_count > 0 {
+    } else if updated_or_planned > 0 {
         out.push_str("\nRestart your AI agent (or reload MCP servers) to activate `fastsh`.\n");
         if !with_rules {
             out.push_str(
@@ -1852,6 +1933,15 @@ pub fn run_install_filtered(
                 match h {
                     HookTarget::Json { path, kind, detected: true, .. } => {
                         if dry_run {
+                            if *kind == JsonHookKind::AtomCode {
+                                let check = read_json_object_or_empty(path).and_then(|mut root| {
+                                    atomcode_hooks_for_update(&mut root).map(|_| ())
+                                });
+                                if let Err(e) = check {
+                                    out.push_str(&format!("  - would skip {}: {e}\n", path.display()));
+                                    continue;
+                                }
+                            }
                             out.push_str(&format!("  ✔ would update {}\n", path.display()));
                         } else {
                             match upsert_json_hook(path, *kind, &config_exe) {
@@ -1921,7 +2011,7 @@ pub fn run_install_filtered(
     }
     let ms = start.elapsed().as_millis();
     out.push_str(&format!("[{ms}ms · install]"));
-    if !dry_run && detected_count > 0 && succeeded_count == 0 {
+    if !dry_run && failed_count > 0 && updated_or_planned == 0 {
         return Err(format!(
             "{out}\ninstall failed: all {failed_count} detected target(s) failed to update"
         ));
@@ -2016,7 +2106,7 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
                     }
                 }
             } else {
-                let has_entry = is_target_configured(t);
+                let has_entry = is_target_configured(t) || atomcode_mcp_disabled(t);
                 if has_entry {
                     out.push_str(&format!(
                         "  ✔ {:<15} would remove fastsh from {}\n",
@@ -2572,6 +2662,7 @@ enum JsonHookKind {
     Antigravity,
     ClaudeCode,
     Zcode,
+    AtomCode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3236,6 +3327,16 @@ fn json_servers_has_fastsh(raw: &str, path: &[&str], shape: JsonServerShape) -> 
     };
     match shape {
         JsonServerShape::Standard | JsonServerShape::CopilotLocal => true,
+        JsonServerShape::AtomCode => {
+            matches!(entry.get("disabled"), None | Some(Value::Bool(false)))
+                && entry
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+                && entry.get("args").is_none_or(|v| {
+                    v.as_array().is_some_and(|args| args.iter().all(Value::is_string))
+                })
+        }
         JsonServerShape::TypedStdio | JsonServerShape::StandardEnabled => {
             entry.get("enabled").and_then(|b| b.as_bool()) != Some(false)
         }
@@ -3275,7 +3376,7 @@ fn upsert_json_servers(
         .cloned()
         .unwrap_or_default();
     match shape {
-        JsonServerShape::Standard => {
+        JsonServerShape::Standard | JsonServerShape::AtomCode => {
             entry.insert(
                 "command".to_string(),
                 Value::String(command.to_string_lossy().into_owned()),
@@ -3428,6 +3529,82 @@ fn claude_code_hook_command(target_exe: &Path) -> String {
     format!("\"{fwd}\" hook claude-code")
 }
 
+// AtomCode 5.2.10 passes the whole command to cmd.exe with literal backslash-
+// escaped double quotes. Use a direct invocation when possible. For other paths
+// keep the resolved (possibly MSIX) location and pass no path metacharacters to
+// cmd or PowerShell. Only the path is constructed, never evaluated as code.
+const ATOMCODE_PS_PREFIX: &str = r"%systemroot%\system32\windowspowershell\v1.0\powershell.exe -noprofile -noninteractive -command . ('";
+
+fn atomcode_plain_path_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || matches!(c, ':' | '/' | '_' | '-' | '.')
+}
+
+fn atomcode_hook_command(target_exe: &Path) -> String {
+    let path = target_exe.to_string_lossy().replace('\\', "/");
+    if path.chars().all(atomcode_plain_path_char) {
+        return format!("{path} hook atomcode");
+    }
+    let mut command = ATOMCODE_PS_PREFIX.to_owned();
+    for c in path.chars() {
+        if atomcode_plain_path_char(c) || c == ' ' {
+            command.push(c);
+        } else {
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                command.push_str(&format!("'+[char]{unit}+'"));
+            }
+        }
+    }
+    command.push_str("') hook atomcode");
+    command
+}
+
+// Match the whole invocation, including the old quoted form and manual aliases.
+// A hook ID or a mention of fastsh in another program's arguments is not ownership.
+fn is_atomcode_hook_command(cmd: &str) -> bool {
+    let cmd = cmd.trim();
+    if let Some(path) = cmd.strip_prefix(ATOMCODE_PS_PREFIX) {
+        let Some(dir) = path.strip_suffix("/fastsh.exe') hook atomcode") else {
+            return false;
+        };
+        let literal = |s: &str| s.chars().all(|c| atomcode_plain_path_char(c) || c == ' ');
+        let mut parts = dir.split("'+[char]");
+        return parts.next().is_some_and(literal)
+            && parts.all(|s| {
+                s.split_once("+'")
+                    .is_some_and(|(unit, tail)| unit.parse::<u16>().is_ok() && literal(tail))
+            });
+    }
+    let (exe, args) = match cmd.chars().next() {
+        Some(q @ ('"' | '\'')) => {
+            let Some((exe, rest)) = cmd[1..].split_once(q) else {
+                return false;
+            };
+            if !rest.starts_with([' ', '\t']) {
+                return false;
+            }
+            (exe, rest)
+        }
+        _ => {
+            let Some((exe, rest)) = cmd.split_once([' ', '\t']) else {
+                return false;
+            };
+            if exe.contains(['&', '|', '<', '>', '^', ';', '"', '\'', '(', ')']) {
+                return false;
+            }
+            (exe, rest)
+        }
+    };
+    if !matches!(exe.rsplit(['/', '\\']).next(), Some("fastsh" | "fastsh.exe"))
+        || cmd.contains(['\r', '\n'])
+    {
+        return false;
+    }
+    let mut args = args.split_ascii_whitespace();
+    args.next() == Some("hook")
+        && matches!(args.next(), Some("atomcode" | "atom-code"))
+        && args.next().is_none()
+}
+
 fn is_fastsh_json_hook_item(kind: JsonHookKind, h: &Value) -> bool {
     let cmd = h
         .get("command")
@@ -3449,6 +3626,15 @@ fn is_fastsh_json_hook_item(kind: JsonHookKind, h: &Value) -> bool {
                         strs.windows(2).any(|w| w[0] == "hook" && w[1] == "zcode")
                     })
         }
+        JsonHookKind::AtomCode => {
+            h.get("event").is_none_or(|event| {
+                event.as_str().is_some_and(|s| {
+                    s.eq_ignore_ascii_case("pre_tool_use") || s.eq_ignore_ascii_case("PreToolUse")
+                })
+            }) && h.get("matcher").is_none_or(|matcher| {
+                matcher.as_str().is_some_and(|s| s.eq_ignore_ascii_case("bash"))
+            }) && is_atomcode_hook_command(&cmd)
+        }
     }
 }
 
@@ -3465,12 +3651,28 @@ fn json_hook_has_fastsh(path: &Path, kind: JsonHookKind) -> bool {
     };
     let arr_path: &[&str] = match kind {
         JsonHookKind::Antigravity => return val.get("fastsh-enforce").is_some(),
+        JsonHookKind::AtomCode => {
+            return json_get_path(&val, &["hooks"])
+                .and_then(|v| v.as_object())
+                .is_some_and(|map| map.values().any(|v| is_fastsh_json_hook_item(kind, v)));
+        }
         JsonHookKind::ClaudeCode => &["hooks", "PreToolUse"],
         JsonHookKind::Zcode => &["hooks", "events", "PreToolUse"],
     };
     json_get_path(&val, arr_path)
         .and_then(|p| p.as_array())
         .is_some_and(|arr| arr.iter().any(|e| is_fastsh_json_hook_entry(kind, e)))
+}
+
+fn atomcode_hooks_for_update(root: &mut Value) -> Result<&mut Map<String, Value>, String> {
+    let hooks = json_ensure_obj_path(root, &["hooks"])?;
+    if hooks
+        .get("fastsh-enforce")
+        .is_some_and(|v| !is_fastsh_json_hook_item(JsonHookKind::AtomCode, v))
+    {
+        return Err("preserved user-owned hooks.fastsh-enforce in hooks.json".into());
+    }
+    Ok(hooks)
 }
 
 fn upsert_json_hook(path: &Path, kind: JsonHookKind, target_exe: &Path) -> Result<bool, String> {
@@ -3490,6 +3692,20 @@ fn upsert_json_hook(path: &Path, kind: JsonHookKind, target_exe: &Path) -> Resul
                         "timeout": 5
                     }]
                 }]
+            }),
+        );
+        return write_json_pretty(path, &root_val);
+    }
+    if kind == JsonHookKind::AtomCode {
+        let hooks_obj = atomcode_hooks_for_update(&mut root_val)?;
+        hooks_obj.retain(|_, v| !is_fastsh_json_hook_item(kind, v));
+        hooks_obj.insert(
+            "fastsh-enforce".to_string(),
+            json!({
+                "event": "pre_tool_use",
+                "matcher": "bash",
+                "command": atomcode_hook_command(target_exe),
+                "timeout_ms": 5000
             }),
         );
         return write_json_pretty(path, &root_val);
@@ -3518,7 +3734,7 @@ fn upsert_json_hook(path: &Path, kind: JsonHookKind, target_exe: &Path) -> Resul
                 }),
             )
         }
-        JsonHookKind::Antigravity => unreachable!(),
+        JsonHookKind::Antigravity | JsonHookKind::AtomCode => unreachable!(),
     };
 
     let parent_obj = json_ensure_obj_path(&mut root_val, parent_path)?;
@@ -3531,7 +3747,7 @@ fn upsert_json_hook(path: &Path, kind: JsonHookKind, target_exe: &Path) -> Resul
     let default_matcher = match kind {
         JsonHookKind::ClaudeCode => "Bash|PowerShell",
         JsonHookKind::Zcode => "Bash",
-        JsonHookKind::Antigravity => unreachable!(),
+        JsonHookKind::Antigravity | JsonHookKind::AtomCode => unreachable!(),
     };
 
     if let Some(existing) = pre_arr.iter_mut().find(|e| is_fastsh_json_hook_entry(kind, e)) {
@@ -3587,11 +3803,28 @@ fn remove_json_hook(path: &Path, kind: JsonHookKind) -> Result<bool, String> {
         let _ = write_json_pretty(path, &root_val)?;
         return Ok(true);
     }
+    if kind == JsonHookKind::AtomCode {
+        let Some(hooks_obj) = json_get_obj_path_mut(&mut root_val, &["hooks"]) else {
+            return Ok(false);
+        };
+        let before = hooks_obj.len();
+        hooks_obj.retain(|_, v| !is_fastsh_json_hook_item(kind, v));
+        if hooks_obj.len() == before {
+            return Ok(false);
+        }
+        if hooks_obj.is_empty() {
+            if let Some(obj) = root_val.as_object_mut() {
+                obj.remove("hooks");
+            }
+        }
+        let _ = write_json_pretty(path, &root_val)?;
+        return Ok(true);
+    }
 
     let parent_path: &[&str] = match kind {
         JsonHookKind::ClaudeCode => &["hooks"],
         JsonHookKind::Zcode => &["hooks", "events"],
-        JsonHookKind::Antigravity => unreachable!(),
+        JsonHookKind::Antigravity | JsonHookKind::AtomCode => unreachable!(),
     };
     let Some(parent_obj) = json_get_obj_path_mut(&mut root_val, parent_path) else {
         return Ok(false);
@@ -4854,6 +5087,7 @@ mod tests {
                 codebuddy_home: up.join(".codebuddy"),
                 qoder_home: up.join(".qoder"),
                 strata_home: up.join(".strata"),
+                atomcode_home: up.join(".atomcode"),
                 dsh_profile: None,
             },
         )
@@ -6204,6 +6438,8 @@ model:
             ("agy", r#"{"decision":"ask"}"#),
             ("claude-code", "{}"),
             ("zcode", "{}"),
+            ("atomcode", r#"{"action":"allow"}"#),
+            ("atom-code", r#"{"action":"allow"}"#),
         ] {
             let out = run_hook_infallible_with(host, || {
                 run_hook_from_reader(host, &mut std::io::empty())
@@ -6224,7 +6460,14 @@ model:
         // Fallback helper + Err/panic recovery
         assert_eq!(hook_fallback_json("antigravity"), r#"{"decision":"ask"}"#);
         assert_eq!(hook_fallback_json("claude-code"), "{}");
+        assert_eq!(hook_fallback_json("atom-code"), r#"{"action":"allow"}"#);
         assert_eq!(hook_fallback_json("unknown-host"), "{}");
+        assert_eq!(
+            run_hook_infallible_with("atomcode", || -> Result<String, String> {
+                panic!("simulated hook panic")
+            }),
+            r#"{"action":"allow"}"#
+        );
 
         assert_eq!(
             run_hook_infallible_with("antigravity", || Err("simulated hook error".into())),
@@ -7386,6 +7629,446 @@ model:
         let rules_after = fs::read_to_string(&strata_agents_md).unwrap();
         assert!(rules_after.contains("# User Strata notes"));
         assert!(!rules_after.contains(RULE_BLOCK_START));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn install_and_uninstall_atomcode_mcp_rules_and_hooks_issue107() {
+        let (base, homes) = temp_homes("atomcode_install");
+        let exe = std::env::current_exe().unwrap();
+        let mcp_cfg = homes.atomcode_home.join("mcp.json");
+        let rules_md = homes.atomcode_home.join("ATOMCODE.md");
+        let hooks_json = homes.atomcode_home.join("hooks.json");
+
+        // 1. Absent ~/.atomcode must not be detected or created.
+        let only_atomcode = ["atomcode".to_string()];
+        let out_absent = run_install_filtered(
+            &homes,
+            &exe,
+            false,
+            None,
+            true,
+            false,
+            Some(&only_atomcode),
+        )
+        .unwrap();
+        assert!(!mcp_cfg.exists(), "out: {out_absent}");
+        assert!(!rules_md.exists());
+        assert!(!hooks_json.exists());
+
+        // 2. Seed existing AtomCode directory, user MCP server, ATOMCODE.md, and map-based hooks.json.
+        fs::create_dir_all(&homes.atomcode_home).unwrap();
+        let orig_mcp = r#"{"mcpServers":{"other":{"command":"other.exe","args":[]}}}"#;
+        let orig_rules = "# User AtomCode notes\nKeep existing user preferences.\n";
+        let orig_hooks = r#"{"hooks":{"user-guard":{"event":"pre_tool_use","matcher":"edit","command":"echo hi"}}}"#;
+        fs::write(&mcp_cfg, orig_mcp).unwrap();
+        fs::write(&rules_md, orig_rules).unwrap();
+        fs::write(&hooks_json, orig_hooks).unwrap();
+
+        // 3. Dry run reports AtomCode MCP, ATOMCODE.md, and hooks.json without mutating files.
+        let dry_out = run_install_filtered(
+            &homes,
+            &exe,
+            true,
+            None,
+            true,
+            false,
+            Some(&only_atomcode),
+        )
+        .unwrap();
+        assert!(dry_out.contains("AtomCode"), "dry_out: {dry_out}");
+        assert!(dry_out.contains("mcp.json"), "dry_out: {dry_out}");
+        assert!(dry_out.contains("ATOMCODE.md"), "dry_out: {dry_out}");
+        assert!(dry_out.contains("hooks.json"), "dry_out: {dry_out}");
+        assert_eq!(fs::read_to_string(&mcp_cfg).unwrap(), orig_mcp);
+        assert_eq!(fs::read_to_string(&rules_md).unwrap(), orig_rules);
+        assert_eq!(fs::read_to_string(&hooks_json).unwrap(), orig_hooks);
+
+        // 4. Install with --no-hooks: writes Standard MCP shape (no `type`), marked rules without `# allow-shell`, and leaves hooks.json untouched.
+        let out_no_hooks = run_install_filtered(
+            &homes,
+            &exe,
+            false,
+            None,
+            true,
+            true,
+            Some(&only_atomcode),
+        )
+        .unwrap();
+        assert!(out_no_hooks.contains("AtomCode"), "out: {out_no_hooks}");
+        let mcp_val: Value = serde_json::from_str(&fs::read_to_string(&mcp_cfg).unwrap()).unwrap();
+        assert_eq!(mcp_val["mcpServers"]["other"]["command"], "other.exe");
+        assert!(mcp_val["mcpServers"]["fastsh"]["command"].is_string());
+        assert_eq!(mcp_val["mcpServers"]["fastsh"]["args"], json!(["mcp"]));
+        assert!(mcp_val["mcpServers"]["fastsh"].get("type").is_none());
+        assert!(homes.atomcode_home.join("mcp.json.fastsh.bak").is_file());
+
+        let rules_no_hooks = fs::read_to_string(&rules_md).unwrap();
+        assert!(rules_no_hooks.contains("# User AtomCode notes"));
+        assert!(rules_no_hooks.contains("mcp__fastsh__run"));
+        assert!(rules_no_hooks.contains("mcp__fastsh__run_batch"));
+        assert!(rules_no_hooks.contains("mcp__fastsh__session"));
+        assert!(!rules_no_hooks.contains("# allow-shell"));
+        assert_eq!(fs::read_to_string(&hooks_json).unwrap(), orig_hooks);
+
+        // 5. Install with hooks enabled: updates ATOMCODE.md with `# allow-shell` and adds `hooks.fastsh-enforce` preserving `user-guard`.
+        let out_hooks = run_install_filtered(
+            &homes,
+            &exe,
+            false,
+            None,
+            true,
+            false,
+            Some(&only_atomcode),
+        )
+        .unwrap();
+        assert!(out_hooks.contains("AtomCode"), "out: {out_hooks}");
+        assert!(fs::read_to_string(&rules_md)
+            .unwrap()
+            .contains("# allow-shell"));
+        let hooks_val: Value =
+            serde_json::from_str(&fs::read_to_string(&hooks_json).unwrap()).unwrap();
+        assert_eq!(hooks_val["hooks"]["user-guard"]["matcher"], "edit");
+        let enforce = &hooks_val["hooks"]["fastsh-enforce"];
+        assert_eq!(enforce["event"], "pre_tool_use");
+        assert_eq!(enforce["matcher"], "bash");
+        assert_eq!(enforce["timeout_ms"], 5000);
+        assert!(enforce["command"]
+            .as_str()
+            .is_some_and(|c| c.contains("hook atomcode")));
+        assert!(homes.atomcode_home.join("hooks.json.fastsh.bak").is_file());
+        assert!(json_hook_has_fastsh(&hooks_json, JsonHookKind::AtomCode));
+
+        // 6. Second install is idempotent.
+        run_install_filtered(
+            &homes,
+            &exe,
+            false,
+            None,
+            true,
+            false,
+            Some(&only_atomcode),
+        )
+        .unwrap();
+        let hooks_after_second: Value =
+            serde_json::from_str(&fs::read_to_string(&hooks_json).unwrap()).unwrap();
+        assert_eq!(hooks_after_second, hooks_val);
+
+        // 7. Uninstall removes only fastsh entries and preserves user MCP server, ATOMCODE.md notes, and user-guard hook.
+        run_uninstall_with_paths(&homes, false).unwrap();
+        let mcp_after: Value = serde_json::from_str(&fs::read_to_string(&mcp_cfg).unwrap()).unwrap();
+        assert!(mcp_after["mcpServers"].get("fastsh").is_none());
+        assert_eq!(mcp_after["mcpServers"]["other"]["command"], "other.exe");
+        let rules_after = fs::read_to_string(&rules_md).unwrap();
+        assert!(rules_after.contains("# User AtomCode notes"));
+        assert!(!rules_after.contains(RULE_BLOCK_START));
+        let hooks_after: Value =
+            serde_json::from_str(&fs::read_to_string(&hooks_json).unwrap()).unwrap();
+        assert!(hooks_after["hooks"].get("fastsh-enforce").is_none());
+        assert_eq!(hooks_after["hooks"]["user-guard"]["matcher"], "edit");
+        assert!(!json_hook_has_fastsh(&hooks_json, JsonHookKind::AtomCode));
+
+        // 8. When hooks.json contains only fastsh-enforce, remove_json_hook removes empty `"hooks"` map cleanly.
+        let solo_hooks = homes.atomcode_home.join("hooks-solo.json");
+        let installed = homes.local_appdata.join("fastsh").join("fastsh.exe");
+        assert!(!upsert_json_hook(&solo_hooks, JsonHookKind::AtomCode, &installed).unwrap());
+        assert!(json_hook_has_fastsh(&solo_hooks, JsonHookKind::AtomCode));
+        assert!(remove_json_hook(&solo_hooks, JsonHookKind::AtomCode).unwrap());
+        let solo_after: Value =
+            serde_json::from_str(&fs::read_to_string(&solo_hooks).unwrap()).unwrap();
+        assert_eq!(solo_after, json!({}));
+        assert!(!json_hook_has_fastsh(&solo_hooks, JsonHookKind::AtomCode));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn atomcode_pre_tool_use_hook_blocks_bash_and_allows_bypasses_issue107() {
+        assert_eq!(HookHost::parse("atomcode"), Ok(HookHost::AtomCode));
+        assert_eq!(HookHost::parse("atom-code"), Ok(HookHost::AtomCode));
+        assert_eq!(hook_fallback_json("atomcode"), r#"{"action":"allow"}"#);
+
+        let (base, homes) = temp_homes("atomcode_hook");
+        let exe = std::env::current_exe().unwrap();
+
+        // Fail open when AtomCode MCP is not configured.
+        assert_eq!(
+            evaluate_pre_tool_use_hook_with_homes(
+                HookHost::AtomCode,
+                r#"{"tool_name":"bash","tool_input":{"command":"git status"}}"#,
+                Some(&homes),
+            ),
+            r#"{"action":"allow"}"#
+        );
+
+        // Configure AtomCode MCP.
+        fs::create_dir_all(&homes.atomcode_home).unwrap();
+        let only_atomcode = ["atomcode".to_string()];
+        run_install_filtered(
+            &homes,
+            &exe,
+            false,
+            None,
+            false,
+            true,
+            Some(&only_atomcode),
+        )
+        .unwrap();
+
+        // Blocks bash across supported payload field aliases.
+        for payload in [
+            r#"{"tool_name":"bash","tool_input":{"command":"git status"}}"#,
+            r#"{"toolName":"Bash","toolInput":{"command":"rg foo src"}}"#,
+            r#"{"tool":"bash","input":{"cmd":"ls -la"}}"#,
+            r#"{"tool":"BASH","toolArgs":{"CommandLine":"dir /s"}}"#,
+            // No tool name but a command: the hook is registered with `matcher: "bash"`, so treat it as bash.
+            r#"{"tool_input":{"command":"git status"}}"#,
+        ] {
+            let out = evaluate_pre_tool_use_hook_with_homes(
+                HookHost::AtomCode,
+                payload,
+                Some(&homes),
+            );
+            let v: Value = serde_json::from_str(&out).unwrap();
+            assert_eq!(v["action"], "block", "payload: {payload}");
+            assert!(
+                v["reason"]
+                    .as_str()
+                    .is_some_and(|r| r.contains("mcp__fastsh__run")),
+                "out: {out}"
+            );
+        }
+
+        // Allows `# allow-shell`, background execution, non-bash tools, MCP fastsh tools, and empty/malformed stdin.
+        for payload in [
+            r#"{"tool_name":"bash","tool_input":{"command":"git status # allow-shell"}}"#,
+            r#"{"tool_name":"bash","tool_input":{"command":"npm run dev","run_in_background":true}}"#,
+            r#"{"tool_name":"bash","tool_input":{"command":"npm run dev","background":true}}"#,
+            r#"{"tool_name":"bash","tool_input":{"command":"   "}}"#,
+            r#"{"tool_name":"bash","tool_input":"git status"}"#,
+            "{}",
+            r#"{"tool_name":"read_file","tool_input":{"path":"README.md"}}"#,
+            r#"{"tool_name":"mcp__fastsh__run","tool_input":{"cmd":"ls"}}"#,
+            "",
+            "not valid json",
+        ] {
+            assert_eq!(
+                evaluate_pre_tool_use_hook_with_homes(
+                    HookHost::AtomCode,
+                    payload,
+                    Some(&homes),
+                ),
+                r#"{"action":"allow"}"#,
+                "payload: {payload}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn atomcode_commands_handle_windows_paths_and_match_only_the_guard() {
+        let owned = |cmd: &str| {
+            is_fastsh_json_hook_item(JsonHookKind::AtomCode, &json!({"command": cmd}))
+        };
+        let plain = atomcode_hook_command(Path::new(r"C:\tools\fastsh.exe"));
+        assert_eq!(plain, "C:/tools/fastsh.exe hook atomcode");
+        assert!(owned(&plain));
+        for dir in ["User Name", "A & B (test) %TEMP% !^", "O'Brien", "測試 🚀"] {
+            let path = format!(r"C:\{dir}\Packages\Agent\LocalCache\Local\fastsh\fastsh.exe");
+            let command = atomcode_hook_command(Path::new(&path));
+            assert!(command.starts_with(ATOMCODE_PS_PREFIX), "{command}");
+            assert!(command.contains("/Packages/Agent/LocalCache/Local/fastsh/fastsh.exe"));
+            assert!(!command.contains(['"', '&', '!', '^']));
+            assert!(!command.contains("%TEMP%"));
+            assert!(owned(&command), "{command}");
+            assert!(!owned(&format!("{command} && echo hi")));
+        }
+        for cmd in [
+            r#""C:\Old Tools\fastsh.exe" hook atomcode"#,
+            "fastsh.exe  hook  atomcode",
+            "FASTSH\thook\tatom-code",
+            " 'C:/bin/fastsh.exe' hook atom-code ",
+        ] {
+            assert!(owned(cmd), "{cmd}");
+        }
+        for cmd in [
+            "echo fastsh hook atomcode",
+            "fastsh-audit.exe hook atomcode",
+            "C:/fastsh/audit.exe hook atomcode",
+            "fastsh.exe hook atomcode-log",
+            "fastsh.exe hook atomcode && echo hi",
+            "fastsh.exe hook atomcode --custom",
+            "echo&c:/tools/fastsh.exe hook atomcode",
+            r#""C:/tools/fastsh.exe"hook atomcode"#,
+            r#""C:/tools/fastsh.exe hook atomcode"#,
+        ] {
+            assert!(!owned(cmd), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn atomcode_hook_conflicts_preserve_user_commands_and_existing_backup() {
+        let (base, homes) = temp_homes("atomcode_conflict");
+        fs::create_dir_all(&homes.atomcode_home).unwrap();
+        let path = homes.atomcode_home.join("hooks.json");
+        let bak = homes.atomcode_home.join("hooks.json.fastsh.bak");
+        let exe = Path::new("C:/My Tools/fastsh.exe");
+        let kind = JsonHookKind::AtomCode;
+        let mut user = json!({"hooks": {
+            "fastsh-enforce": {"command":"node my-policy.js"},
+            "notice": {"command":"echo fastsh hook atomcode"},
+            "audit": {"command":"\"C:/tools/fastsh-audit.exe\" hook atomcode-log"},
+            "custom": {"event":"post_tool_use","command":"fastsh hook atomcode"},
+            "other-tool": {"matcher":"edit","command":"fastsh hook atomcode"}
+        }});
+        let original = user.to_string();
+        fs::write(&path, &original).unwrap();
+        let dry = run_install_filtered(
+            &homes,
+            exe,
+            true,
+            None,
+            true,
+            false,
+            Some(&["atomcode".to_string()]),
+        )
+        .unwrap();
+        assert!(dry.contains("would skip") && dry.contains("user-owned"), "{dry}");
+        assert!(!json_hook_has_fastsh(&path, kind));
+        assert!(!remove_json_hook(&path, kind).unwrap());
+        let err = upsert_json_hook(&path, kind, exe).unwrap_err();
+        assert!(err.contains("user-owned"), "{err}");
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        assert!(!bak.exists());
+
+        // A user-owned key must survive even when another entry really is ours.
+        fs::write(&bak, "original backup").unwrap();
+        let mut mixed = user.clone();
+        mixed["hooks"]["alias"] = json!({"command": "fastsh.exe  hook  atom-code"});
+        fs::write(&path, mixed.to_string()).unwrap();
+        assert!(json_hook_has_fastsh(&path, kind));
+        assert!(upsert_json_hook(&path, kind, exe).is_err());
+        assert_eq!(read_json_object_or_empty(&path).unwrap(), mixed);
+        assert!(remove_json_hook(&path, kind).unwrap());
+        assert_eq!(read_json_object_or_empty(&path).unwrap(), user);
+
+        user["hooks"].as_object_mut().unwrap().remove("fastsh-enforce");
+        fs::write(&path, user.to_string()).unwrap();
+        upsert_json_hook(&path, kind, exe).unwrap();
+        assert!(json_hook_has_fastsh(&path, kind));
+        assert!(remove_json_hook(&path, kind).unwrap());
+        assert_eq!(read_json_object_or_empty(&path).unwrap(), user);
+        assert_eq!(fs::read_to_string(&bak).unwrap(), "original backup");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn atomcode_disabled_or_invalid_mcp_never_enforces_bash() {
+        let (base, homes) = temp_homes("atomcode_disabled");
+        fs::create_dir_all(&homes.atomcode_home).unwrap();
+        let config = homes.atomcode_home.join("mcp.json");
+        let rules = homes.atomcode_home.join("ATOMCODE.md");
+        let hooks = homes.atomcode_home.join("hooks.json");
+        let exe = std::env::current_exe().unwrap();
+        let only = ["atomcode".to_string()];
+        let install = |dry| {
+            run_install_filtered(&homes, &exe, dry, None, true, false, Some(&only)).unwrap()
+        };
+        let action = || {
+            let out = evaluate_pre_tool_use_hook_with_homes(
+                HookHost::AtomCode,
+                r#"{"tool_name":"bash","tool_input":{"command":"git status"}}"#,
+                Some(&homes),
+            );
+            serde_json::from_str::<Value>(&out).unwrap()["action"].clone()
+        };
+        let set = |entry: Value| {
+            fs::write(&config, json!({"mcpServers":{"fastsh":entry}}).to_string()).unwrap();
+        };
+        let disabled = json!({"command":"fastsh.exe","args":["mcp"],"disabled":true});
+        set(disabled.clone());
+        let before = fs::read(&config).unwrap();
+        for dry in [true, false] {
+            let out = install(dry);
+            assert!(out.contains("fastsh MCP disabled"), "{out}");
+            assert!(!out.contains("Restart your AI agent"));
+            assert!(!out.contains("hooks.json") && !out.contains("ATOMCODE.md"));
+            assert_eq!(fs::read(&config).unwrap(), before);
+            assert!(!homes.atomcode_home.join("mcp.json.fastsh.bak").exists());
+            assert!(!rules.exists() && !hooks.exists());
+            assert_eq!(action(), "allow");
+        }
+        set(json!({"command":"fastsh.exe","args":["mcp"],"disabled":false}));
+        install(false);
+        assert!(rules.exists() && hooks.exists());
+        assert_eq!(action(), "block");
+        for invalid in [
+            disabled,
+            Value::Null,
+            json!("bad"),
+            json!({}),
+            json!({"command":" "}),
+            json!({"command":"fastsh.exe","args":[false]}),
+            json!({"command":"fastsh.exe","disabled":"true"}),
+        ] {
+            set(invalid.clone());
+            assert!(!is_hook_host_configured(HookHost::AtomCode, &homes), "{invalid}");
+            assert_eq!(action(), "allow", "{invalid}");
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn atomcode_hooks_json_dedupes_aliases_and_rejects_non_object_hooks_issue107() {
+        let (base, homes) = temp_homes("atomcode_hooks_edge");
+        let exe = homes.local_appdata.join("fastsh").join("fastsh.exe");
+        fs::create_dir_all(&homes.atomcode_home).unwrap();
+        let hooks_json = homes.atomcode_home.join("hooks.json");
+        let hooks_bak = homes.atomcode_home.join("hooks.json.fastsh.bak");
+
+        // A hand-written fastsh entry under another key (spelled with the `atom-code` alias)
+        // is folded into `fastsh-enforce` so the guard never runs twice; user hooks survive.
+        fs::write(
+            &hooks_json,
+            r#"{"hooks":{"my-fastsh":{"event":"pre_tool_use","matcher":"bash","command":"\"C:/tools/fastsh.exe\" hook atom-code"},"user-guard":{"event":"pre_tool_use","matcher":"edit","command":"echo hi"}}}"#,
+        )
+        .unwrap();
+        assert!(json_hook_has_fastsh(&hooks_json, JsonHookKind::AtomCode));
+        upsert_json_hook(&hooks_json, JsonHookKind::AtomCode, &exe).unwrap();
+        let v: Value = serde_json::from_str(&fs::read_to_string(&hooks_json).unwrap()).unwrap();
+        let map = v["hooks"].as_object().unwrap();
+        assert!(!map.contains_key("my-fastsh"), "{v}");
+        assert!(map.contains_key("fastsh-enforce"), "{v}");
+        assert_eq!(map["user-guard"]["matcher"], "edit");
+        assert_eq!(map.len(), 2, "{v}");
+
+        // Uninstall also removes alias-spelled fastsh entries and drops the emptied `hooks` map.
+        fs::write(
+            &hooks_json,
+            r#"{"hooks":{"my-fastsh":{"command":"C:/tools/fastsh.exe hook atom-code"}}}"#,
+        )
+        .unwrap();
+        assert!(remove_json_hook(&hooks_json, JsonHookKind::AtomCode).unwrap());
+        let v: Value = serde_json::from_str(&fs::read_to_string(&hooks_json).unwrap()).unwrap();
+        assert_eq!(v, json!({}));
+
+        // Non-object `hooks`: install errors without touching the file or writing a backup;
+        // detection and uninstall treat it as "no fastsh hook".
+        for bad in [r#"{"hooks":[]}"#, r#"{"hooks":null}"#, r#"{"hooks":"x"}"#] {
+            fs::write(&hooks_json, bad).unwrap();
+            let _ = fs::remove_file(&hooks_bak);
+            assert!(
+                upsert_json_hook(&hooks_json, JsonHookKind::AtomCode, &exe).is_err(),
+                "bad: {bad}"
+            );
+            assert_eq!(fs::read_to_string(&hooks_json).unwrap(), bad);
+            assert!(!hooks_bak.exists(), "bad: {bad}");
+            assert!(!json_hook_has_fastsh(&hooks_json, JsonHookKind::AtomCode));
+            assert!(!remove_json_hook(&hooks_json, JsonHookKind::AtomCode).unwrap());
+            assert_eq!(fs::read_to_string(&hooks_json).unwrap(), bad);
+        }
 
         let _ = fs::remove_dir_all(&base);
     }
