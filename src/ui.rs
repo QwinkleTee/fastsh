@@ -1167,6 +1167,7 @@ fn run_selftest_events(ledger_path: &Path) -> Result<usize, String> {
                 timeout_ms: None,
                 after: vec![],
                 after_any: vec![],
+                reserve_output_bytes: None,
             },
             BatchJob {
                 id: Some("b".into()),
@@ -1175,6 +1176,7 @@ fn run_selftest_events(ledger_path: &Path) -> Result<usize, String> {
                 timeout_ms: None,
                 after: vec![],
                 after_any: vec![],
+                reserve_output_bytes: None,
             },
             BatchJob {
                 id: Some("c".into()),
@@ -1183,6 +1185,7 @@ fn run_selftest_events(ledger_path: &Path) -> Result<usize, String> {
                 timeout_ms: None,
                 after: vec![],
                 after_any: vec![],
+                reserve_output_bytes: None,
             },
             BatchJob {
                 id: Some("d".into()),
@@ -1191,6 +1194,7 @@ fn run_selftest_events(ledger_path: &Path) -> Result<usize, String> {
                 timeout_ms: None,
                 after: vec!["c".into()],
                 after_any: vec![],
+                reserve_output_bytes: None,
             },
         ];
         let batch_out = shell::run_batch(jobs.clone(), None).await;

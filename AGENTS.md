@@ -11,7 +11,7 @@ Strictly **3 tools** (zero `anyOf`/`oneOf`):
 | Tool | Use | Key Parameters & Defaults |
 | --- | --- | --- |
 | `run` | Single POSIX/bash command | `cmd`, `cwd?`, `timeout_ms?`, `compact?` (`false`), `max_output_bytes?` (`8800` Antigravity/unknown, `16384` Claude/Codex/Cursor) |
-| `run_batch` | Parallel (`cmds`) or DAG (`jobs`: `id`, `after`, `after_any`, `$OUT_<id>`, `$FILE_<id>`) | Default budget **`8,800 B`** (`%TEMP%\fastsh-out-*.txt` spill if exceeded) |
+| `run_batch` | Parallel (`cmds`) or DAG (`jobs`: `id`, `after`, `after_any`, `reserve_output_bytes`, `$OUT_<id>`, `$FILE_<id>`) | Default budget **`8,800 B`** (`%TEMP%\fastsh-out-*.txt` spill if exceeded) |
 | `session` | Background servers, watchers, REPLs | `action` (`start\|read\|write\|kill`), `id?`, `cmd?`, `cwd?`, `input?`, `wait_for?` (regex / `port:<N>`) |
 
 - **Batch independent work in 1 call** (`run_batch` with top-level `cwd` + `cmds`); keep `8,800 B` cap.

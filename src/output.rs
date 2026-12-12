@@ -2491,6 +2491,8 @@ fn render_exact_stdout_body(
     }
 }
 
+const MIN_SPLIT_STREAM_BYTES: usize = 240;
+
 fn digest_local_output_with_codec(
     streams: &StreamBody,
     codec: &OutputCodec,
@@ -2510,7 +2512,7 @@ fn digest_local_output_with_codec(
 
     // Exact-read / search / slice commands NEVER pass stdout through `BuildLog` or middle-folding.
     if codec.is_exact() {
-        let mut rendered = if streams.has_both_streams() && budget >= 240 {
+        let mut rendered = if streams.has_both_streams() && budget >= MIN_SPLIT_STREAM_BYTES {
             let stdout_part = streams.stdout.as_str();
             let stderr_part = streams.stderr.as_str();
             let marker = "\n[stderr]\n";
@@ -2561,7 +2563,7 @@ fn digest_local_output_with_codec(
         None
     };
 
-    let mut rendered = if streams.has_both_streams() && budget >= 240 {
+    let mut rendered = if streams.has_both_streams() && budget >= MIN_SPLIT_STREAM_BYTES {
         let stdout_part = streams.stdout.as_str();
         let stderr_part = streams.stderr.as_str();
         let marker = "\n[stderr]\n";
@@ -2794,8 +2796,165 @@ fn digest_for_run_with_codec(
     }
 }
 
+/// Bytes of body every unreserved `run_batch` job keeps before sibling reservations are
+/// honored (bodies this short also stay verbatim in the tight-budget fallback).
+const BATCH_MIN_VISIBLE_BYTES: usize = 256;
+
+struct BatchBudgetPlan {
+    /// Byte cap assigned to each job's body (`>= body_lens[i]` renders verbatim).
+    alloc: Vec<usize>,
+    /// Reserved byte floor granted to each job (`> 0` only when the job opted into
+    /// `reserve_output_bytes`, produced non-empty output and the budget had room).
+    reserved: Vec<usize>,
+}
+
+fn allocate_batch_body_budgets(
+    body_lens: &[usize],
+    requests: &[usize],
+    body_budget: usize,
+) -> BatchBudgetPlan {
+    let n = body_lens.len();
+    if n == 0 {
+        return BatchBudgetPlan {
+            alloc: Vec::new(),
+            reserved: Vec::new(),
+        };
+    }
+
+    let need: Vec<usize> = body_lens
+        .iter()
+        .zip(requests.iter())
+        .map(|(&len, &req)| req.min(len))
+        .collect();
+    let total_need: usize = need.iter().copied().fold(0usize, usize::saturating_add);
+
+    // Default allocation (no opt-in reservations): keep existing two-pass water-filling exact.
+    if total_need == 0 {
+        let mut locked = vec![None::<usize>; n];
+        let mut rem = body_budget;
+        let mut remaining = n;
+        loop {
+            if remaining == 0 {
+                break;
+            }
+            let fair_share = rem / remaining;
+            let mut changed = false;
+            for i in 0..n {
+                if locked[i].is_none() && body_lens[i] <= fair_share {
+                    locked[i] = Some(body_lens[i]);
+                    rem = rem.saturating_sub(body_lens[i]);
+                    remaining -= 1;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        let fallback_share = rem.checked_div(remaining).unwrap_or(0);
+        let alloc = (0..n)
+            .map(|i| locked[i].unwrap_or(fallback_share))
+            .collect();
+        return BatchBudgetPlan {
+            alloc,
+            reserved: vec![0; n],
+        };
+    }
+
+    // Reservations active. Share the body budget in three tiers:
+    //   1. visibility: every unreserved job keeps up to `BATCH_MIN_VISIBLE_BYTES` of its body;
+    //   2. reservations: filled smallest-first, so a small reservation is honored in full
+    //      before a larger one takes the rest (ties split evenly);
+    //   3. leftover: water-filled across all jobs, lowest allocation first.
+    // Under pressure each pool gets at least half, capped at its demand.
+    // The visibility pool gets the odd byte when both pools need it.
+    let vis_caps: Vec<usize> = (0..n)
+        .map(|i| {
+            if need[i] == 0 {
+                body_lens[i].min(BATCH_MIN_VISIBLE_BYTES)
+            } else {
+                0
+            }
+        })
+        .collect();
+    let total_vis: usize = vis_caps.iter().copied().fold(0usize, usize::saturating_add);
+    let vis_budget = total_vis.min(body_budget - total_need.min(body_budget / 2));
+    let res_budget = total_need.min(body_budget - vis_budget);
+
+    let mut alloc = vec![0usize; n];
+    let vis_idx: Vec<usize> = (0..n).filter(|&i| vis_caps[i] > 0).collect();
+    let vis_left = water_fill_budget(&mut alloc, &vis_caps, vis_idx, vis_budget);
+
+    let mut order: Vec<usize> = (0..n).filter(|&i| need[i] > 0).collect();
+    order.sort_by_key(|&i| (need[i], i));
+    let mut res_rem = res_budget;
+    let mut filled = 0;
+    // Only commit a whole group. Funding part of a tie in input order could
+    // otherwise leave the last job with nothing when the budget increases.
+    for group in order.chunk_by(|&a, &b| need[a] == need[b]) {
+        let amount = need[group[0]];
+        if amount > res_rem / group.len() {
+            break;
+        }
+        for &i in group {
+            alloc[i] = amount;
+        }
+        res_rem -= amount * group.len();
+        filled += group.len();
+    }
+    // Share the remainder across the first group that did not fit and all larger needs.
+    let res_left = water_fill_budget(&mut alloc, &need, order[filled..].to_vec(), res_rem);
+
+    let reserved: Vec<usize> = (0..n).map(|i| alloc[i].min(need[i])).collect();
+    let leftover = body_budget - vis_budget - res_budget + vis_left + res_left;
+    let all_idx: Vec<usize> = (0..n).collect();
+    water_fill_budget(&mut alloc, body_lens, all_idx, leftover);
+
+    BatchBudgetPlan { alloc, reserved }
+}
+
+/// Raises the lowest `alloc[i]` among `idx` first (max-min fairness), never past `caps[i]`,
+/// until `rem` is spent or every job in `idx` is capped. Returns the unspent bytes.
+fn water_fill_budget(alloc: &mut [usize], caps: &[usize], idx: Vec<usize>, mut rem: usize) -> usize {
+    let mut active: Vec<usize> = idx.into_iter().filter(|&i| alloc[i] < caps[i]).collect();
+    while rem > 0 && !active.is_empty() {
+        let min_cur = active.iter().map(|&i| alloc[i]).min().unwrap_or(0);
+        let band: Vec<usize> = active
+            .iter()
+            .copied()
+            .filter(|&i| alloc[i] == min_cur)
+            .collect();
+        let band_cap = band.iter().map(|&i| caps[i]).min().unwrap_or(min_cur);
+        let next_floor = active
+            .iter()
+            .filter(|&&i| alloc[i] > min_cur)
+            .map(|&i| alloc[i])
+            .min()
+            .unwrap_or(usize::MAX);
+        let target = band_cap.min(next_floor);
+        let step = target - min_cur;
+
+        // Check affordability before multiplying, even when rem == usize::MAX.
+        if step <= rem / band.len() {
+            for &i in &band {
+                alloc[i] = target;
+            }
+            rem -= step * band.len();
+        } else {
+            let each = rem / band.len();
+            let extra = rem % band.len();
+            for (pos, &i) in band.iter().enumerate() {
+                alloc[i] += each + usize::from(pos < extra);
+            }
+            rem = 0;
+        }
+        active.retain(|&i| alloc[i] < caps[i]);
+    }
+    rem
+}
+
 /// Formats `run_batch` output while enforcing an optional total byte budget across all jobs
-/// with proportional per-job fairness (short jobs stay 100% verbatim).
+/// with optional best-effort reservations via `BatchJob::reserve_output_bytes`.
 #[cfg(test)]
 pub fn format_budgeted_batch(
     batch: &BatchOutput,
@@ -2982,63 +3141,89 @@ pub fn format_budgeted_batch_measured(
 
     let body_budget = total_budget.saturating_sub(fixed_overhead);
 
-    // Two-pass water-filling allocation so short outputs never lose bytes to one huge job
-    let mut alloc = vec![None::<usize>; jobs.len()];
-    let mut rem_budget = body_budget;
-    let mut remaining = jobs.len();
-
-    loop {
-        if remaining == 0 {
-            break;
-        }
-        let fair_share = rem_budget / remaining;
-        let mut changed = false;
-        for i in 0..jobs.len() {
-            if alloc[i].is_none() && body_lens[i] <= fair_share {
-                alloc[i] = Some(body_lens[i]);
-                rem_budget = rem_budget.saturating_sub(body_lens[i]);
-                remaining -= 1;
-                changed = true;
+    let requests: Vec<usize> = jobs
+        .iter()
+        .map(|j| j.reserve_output_bytes.unwrap_or(0))
+        .collect();
+    let mut plan = allocate_batch_body_budgets(&body_lens, &requests, body_budget);
+    let has_reservations = plan.reserved.iter().any(|&r| r > 0);
+    let hint = match spill_path_str {
+        Some(path) => JumpHint::SpillFile {
+            path,
+            is_batch: true,
+        },
+        None => JumpHint::None,
+    };
+    let render_body = |i: usize, share: usize| {
+        let s = &streams_list[i];
+        let codec = codecs.get(i).unwrap_or(&OutputCodec::Auto);
+        if body_lens[i] <= share {
+            s.render_combined()
+        } else if share == 0 {
+            String::new()
+        } else if let Some(src) = src_refs[i] {
+            render_source_ref(src, &s.render_combined(), share)
+        } else if has_reservations
+            && exit_failed_flags[i]
+            && codec.is_exact()
+            && share < MIN_SPLIT_STREAM_BYTES
+            && !s.stderr.trim().is_empty()
+        {
+            // Below the normal split threshold an exact read would show stdout alone.
+            // Keep the error first in the budget, even if the stream marker cannot fit.
+            let err = s.stderr.trim_end_matches(['\r', '\n']);
+            if s.stdout.is_empty() || err.len() + "\n[stderr]\n".len() >= share {
+                return fit_head_utf8_fence_safe(err, share);
             }
+            BudgetFrame {
+                header: "",
+                body: &s.stdout,
+                footer: &format!("\n[stderr]\n{err}"),
+            }
+            .render(share, CutMode::Head)
+        } else {
+            digest_local_output_with_codec(
+                s,
+                codec,
+                exit_failed_flags[i],
+                share,
+                job_line_offsets[i],
+                &hint,
+            )
         }
-        if !changed {
-            break;
+    };
+
+    // A tiny request can replace a larger default preview. Defer these bodies so
+    // bytes left unused by line/UTF-8 truncation can top them up without taking
+    // another job's grant or rendering a body twice.
+    let mut deferred = Vec::new();
+    let mut spare = 0;
+    let mut capped_bodies = Vec::with_capacity(jobs.len());
+    for (i, &share) in plan.alloc.iter().enumerate() {
+        if requests[i] > 0
+            && requests[i] <= share
+            && share < body_lens[i].min(BATCH_MIN_VISIBLE_BYTES)
+        {
+            deferred.push(i);
+            capped_bodies.push(String::new());
+        } else {
+            let body = render_body(i, share);
+            spare += share.saturating_sub(body.len());
+            capped_bodies.push(body);
         }
     }
-
-    let capped_bodies: Vec<String> = match rem_budget.checked_div(remaining) {
-        None => streams_list.iter().map(|s| s.render_combined()).collect(),
-        Some(share) => streams_list
-            .iter()
-            .enumerate()
-            .map(|(i, s)| {
-                if alloc[i].is_some() || body_lens[i] <= share {
-                    s.render_combined()
-                } else if share == 0 {
-                    String::new()
-                } else if let Some(src) = src_refs[i] {
-                    let body = s.render_combined();
-                    render_source_ref(src, &body, share)
-                } else {
-                    let hint = match &spill_path_str {
-                        Some(p) => JumpHint::SpillFile {
-                            path: p.clone(),
-                            is_batch: true,
-                        },
-                        None => JumpHint::None,
-                    };
-                    digest_local_output_with_codec(
-                        s,
-                        codecs.get(i).unwrap_or(&OutputCodec::Auto),
-                        exit_failed_flags[i],
-                        share,
-                        job_line_offsets[i],
-                        &hint,
-                    )
-                }
-            })
-            .collect(),
-    };
+    if !deferred.is_empty() {
+        if spare > 0 {
+            let caps: Vec<_> = body_lens
+                .iter()
+                .map(|&len| len.min(BATCH_MIN_VISIBLE_BYTES))
+                .collect();
+            water_fill_budget(&mut plan.alloc, &caps, deferred.clone(), spare);
+        }
+        for i in deferred {
+            capped_bodies[i] = render_body(i, plan.alloc[i]);
+        }
+    }
 
     let assembled = assemble_with(&headers, &capped_bodies, Some(&footer_hint));
     if assembled.len() <= total_budget {
@@ -3051,12 +3236,57 @@ pub fn format_budgeted_batch_measured(
         };
     }
 
-    // Tight budget fallback: preserve short jobs (alloc[i].is_some()) and only shrink oversized bodies
+    // Tight budget fallback 1: if reservations are active, trim only non-reserved headroom first
+    // so reserved jobs stay intact before falling back to uniform compaction.
+    if has_reservations {
+        let mut excess = assembled.len() - total_budget;
+        let mut trimmed = capped_bodies.clone();
+        let mut trim_order: Vec<usize> = (0..trimmed.len())
+            .filter(|&i| trimmed[i].len() > plan.reserved[i])
+            .collect();
+        trim_order.sort_by(|&a, &b| {
+            let ha = trimmed[a].len().saturating_sub(plan.reserved[a]);
+            let hb = trimmed[b].len().saturating_sub(plan.reserved[b]);
+            hb.cmp(&ha).then_with(|| a.cmp(&b))
+        });
+        for i in trim_order {
+            if excess == 0 {
+                break;
+            }
+            let headroom = trimmed[i].len().saturating_sub(plan.reserved[i]);
+            if headroom == 0 {
+                continue;
+            }
+            let cut = headroom.min(excess);
+            let target = trimmed[i].len().saturating_sub(cut);
+            let before_len = trimmed[i].len();
+            trimmed[i] = if target == 0 {
+                String::new()
+            } else {
+                truncate_head_tail_strict(&trimmed[i], target, "")
+            };
+            excess = excess.saturating_sub(before_len.saturating_sub(trimmed[i].len()));
+        }
+        let retry_reserved = assemble_with(&headers, &trimmed, Some(&footer_hint));
+        if retry_reserved.len() <= total_budget {
+            let sent_bytes = retry_reserved.len();
+            return FormattedOutput {
+                text: retry_reserved,
+                raw_bytes: raw_full_bytes,
+                sent_bytes,
+                spilled: true,
+            };
+        }
+    }
+
+    // Tight budget fallback 2: preserve reserved and short verbatim jobs, shrink oversized bodies
     let compacted_bodies: Vec<String> = capped_bodies
         .iter()
         .enumerate()
         .map(|(i, b)| {
-            if alloc[i].is_some() && b.len() <= 256 {
+            if (plan.reserved[i] > 0 && b.len() <= plan.reserved[i])
+                || (body_lens[i] <= plan.alloc[i] && b.len() <= BATCH_MIN_VISIBLE_BYTES)
+            {
                 b.clone()
             } else if b.len() > 128 {
                 truncate_head_tail_strict(b, 128, "")
@@ -3155,9 +3385,9 @@ mod tests {
     #[test]
     fn budgeted_batch_preserves_short_jobs_and_caps_total() {
         let jobs = vec![
-            BatchJob { id: None, cmd: "short_one".into(), cwd: None, timeout_ms: None, after: vec![], after_any: vec![] },
-            BatchJob { id: None, cmd: "huge_one".into(), cwd: None, timeout_ms: None, after: vec![], after_any: vec![] },
-            BatchJob { id: None, cmd: "short_two".into(), cwd: None, timeout_ms: None, after: vec![], after_any: vec![] },
+            BatchJob { id: None, cmd: "short_one".into(), cwd: None, timeout_ms: None, after: vec![], after_any: vec![], reserve_output_bytes: None },
+            BatchJob { id: None, cmd: "huge_one".into(), cwd: None, timeout_ms: None, after: vec![], after_any: vec![], reserve_output_bytes: None },
+            BatchJob { id: None, cmd: "short_two".into(), cwd: None, timeout_ms: None, after: vec![], after_any: vec![], reserve_output_bytes: None },
         ];
         let huge = (0..1000).map(|i| format!("HUGE_LINE_{i:04}_ABCDEFGHIJKLMNOPQRSTUVWXYZ\n")).collect::<String>();
         let batch = BatchOutput {
@@ -3245,6 +3475,7 @@ mod tests {
                 timeout_ms: None,
                 after: vec![],
                 after_any: vec![],
+                reserve_output_bytes: None,
             });
             results.push(Ok(mk_run(&body)));
         }
@@ -3262,6 +3493,7 @@ mod tests {
             timeout_ms: None,
             after: vec![],
             after_any: vec![],
+            reserve_output_bytes: None,
         });
         results.push(Ok(mk_run(&build_log)));
 
@@ -3277,6 +3509,7 @@ mod tests {
             timeout_ms: None,
             after: vec![],
             after_any: vec![],
+            reserve_output_bytes: None,
         });
         results.push(Ok(mk_run(&local_md)));
 
@@ -3295,6 +3528,7 @@ mod tests {
             timeout_ms: None,
             after: vec![],
             after_any: vec![],
+            reserve_output_bytes: None,
         });
         results.push(Ok(mk_run(&local_rs)));
 
@@ -3324,6 +3558,7 @@ mod tests {
             timeout_ms: None,
             after: vec![],
             after_any: vec![],
+            reserve_output_bytes: None,
         });
         results.push(Ok(run_web_a));
 
@@ -3353,6 +3588,7 @@ mod tests {
             timeout_ms: None,
             after: vec![],
             after_any: vec![],
+            reserve_output_bytes: None,
         });
         results.push(Ok(run_web_b));
 
@@ -3430,6 +3666,7 @@ mod tests {
                 timeout_ms: None,
                 after: vec![],
                 after_any: vec![],
+                reserve_output_bytes: None,
             })
             .collect();
         let batch = BatchOutput {
@@ -3507,6 +3744,7 @@ mod tests {
                 timeout_ms: None,
                 after: vec![],
                 after_any: vec![],
+                reserve_output_bytes: None,
             });
             let big = (0..120)
                 .map(|k| format!("job {i} regular output line {k:03} filler content\n"))
@@ -3527,6 +3765,7 @@ mod tests {
             timeout_ms: None,
             after: vec![],
             after_any: vec![],
+            reserve_output_bytes: None,
         });
         batch_results.push(Ok(fail_run));
 
@@ -4328,6 +4567,7 @@ test result: FAILED. 11 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;
                 timeout_ms: None,
                 after: vec![],
                 after_any: vec![],
+                reserve_output_bytes: None,
             },
             BatchJob {
                 id: Some("test".into()),
@@ -4336,6 +4576,7 @@ test result: FAILED. 11 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;
                 timeout_ms: None,
                 after: vec![],
                 after_any: vec![],
+                reserve_output_bytes: None,
             },
         ];
         let batch = BatchOutput {
@@ -4366,5 +4607,313 @@ test result: FAILED. 11 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;
                 "cargo test job did not fold warnings:\n{rendered}"
             );
         }
+    }
+
+    #[test]
+    fn allocate_batch_body_budgets_handles_default_reserved_overflow_and_oversubscribed_issue109() {
+        // 1. Default (no reservations): matches classic water-filling.
+        let def = allocate_batch_body_budgets(&[100, 3000, 200], &[0, 0, 0], 1000);
+        assert_eq!(def.alloc, vec![100, 700, 200]);
+        assert_eq!(def.reserved, vec![0, 0, 0]);
+
+        // 2. Single reservation where actual output < reservation: unused bytes return to other job.
+        let p = allocate_batch_body_budgets(&[660, 3550], &[900, 0], 1242);
+        assert_eq!(p.alloc, vec![660, 582]);
+        assert_eq!(p.reserved, vec![660, 0]);
+
+        // 3. Reserved job overflows its own reservation: unreserved job catches up on remainder
+        //    rather than reserved job double-dipping beyond its floor.
+        let p = allocate_batch_body_budgets(&[2000, 2000], &[900, 0], 1200);
+        assert_eq!(p.alloc, vec![900, 300]);
+        assert_eq!(p.reserved, vec![900, 0]);
+
+        // 4. Abundant budget: unreserved job catches up to 900, then both split the surplus evenly.
+        let p = allocate_batch_body_budgets(&[2000, 2000], &[900, 0], 2400);
+        assert_eq!(p.alloc, vec![1200, 1200]);
+        assert_eq!(p.reserved, vec![900, 0]);
+
+        // 5. Short unreserved job stays verbatim and its unused remainder flows back to reserved job.
+        let p = allocate_batch_body_budgets(&[2000, 150], &[900, 0], 1200);
+        assert_eq!(p.alloc, vec![1050, 150]);
+        assert_eq!(p.reserved, vec![900, 0]);
+
+        // 6. Empty reserved job wastes zero bytes.
+        let p = allocate_batch_body_budgets(&[0, 2000], &[900, 0], 1000);
+        assert_eq!(p.alloc, vec![0, 1000]);
+        assert_eq!(p.reserved, vec![0, 0]);
+
+        // 7. Over-subscribed reservations fill smallest-first: the small one is honored in full,
+        //    the larger one takes what is left.
+        let p = allocate_batch_body_budgets(&[900, 300], &[900, 300], 800);
+        assert_eq!(p.alloc, vec![500, 300]);
+        assert_eq!(p.reserved, vec![500, 300]);
+
+        // 8. A sibling asking for `usize::MAX` cannot starve a small reservation.
+        let p = allocate_batch_body_budgets(&[600, 5000], &[600, usize::MAX], 1000);
+        assert_eq!(p.alloc, vec![600, 400]);
+        assert_eq!(p.reserved, vec![600, 400]);
+
+        // 9. Equal reservations that don't fit split evenly.
+        let p = allocate_batch_body_budgets(&[5000, 5000], &[usize::MAX, usize::MAX], 1001);
+        assert_eq!(p.alloc, vec![501, 500]);
+
+        // 10. Unreserved jobs keep up to BATCH_MIN_VISIBLE_BYTES (a failed job's short error
+        //     line stays verbatim) even when a reservation asks for everything.
+        let p = allocate_batch_body_budgets(&[3000, 37], &[usize::MAX, 0], 1500);
+        assert_eq!(p.alloc, vec![1463, 37]);
+        assert_eq!(p.reserved, vec![1463, 0]);
+
+        let p = allocate_batch_body_budgets(&[3000, 20], &[1000, 0], 1000);
+        assert_eq!(p.alloc, vec![980, 20]);
+
+        let p = allocate_batch_body_budgets(&[500, 3000, 2000], &[900, 300, 0], 700);
+        assert_eq!(p.alloc, vec![144, 300, 256]);
+        assert_eq!(p.reserved, vec![144, 300, 0]);
+
+        // 11. Under pressure, visibility and reservations each keep at least half the budget.
+        let mut lens = vec![300; 10];
+        lens.push(2000);
+        let mut reqs = vec![0; 10];
+        reqs.push(2000);
+        let p = allocate_batch_body_budgets(&lens, &reqs, 2000);
+        assert_eq!(p.alloc[10], 1000);
+        assert!(p.alloc[..10].iter().all(|&a| a == 100), "{:?}", p.alloc);
+
+        // 12. Zero budget allocates nothing.
+        let p = allocate_batch_body_budgets(&[100, 200], &[usize::MAX, 0], 0);
+        assert_eq!(p.alloc, vec![0, 0]);
+        assert_eq!(p.reserved, vec![0, 0]);
+    }
+
+    #[test]
+    fn batch_reservation_ties_are_funded_as_a_group_issue109() {
+        for (budget, expected) in [
+            (599, [300, 299]),
+            (600, [300, 300]),
+            (601, [301, 300]),
+            (1000, [500, 500]),
+            (1200, [600, 600]),
+        ] {
+            let p = allocate_batch_body_budgets(&[3000; 2], &[600; 2], budget);
+            assert_eq!(p.alloc, expected, "budget={budget}");
+            assert_eq!(p.reserved, expected, "budget={budget}");
+        }
+
+        // A smaller group fits first. The two equal needs come from different requests.
+        let p = allocate_batch_body_budgets(&[600, 200, 800], &[usize::MAX, 200, 600], 800);
+        assert_eq!(p.alloc, [300, 200, 300]);
+        assert_eq!(p.reserved, p.alloc);
+
+        // The first group that does not fit shares with the larger need too.
+        let p = allocate_batch_body_budgets(&[400, 300, 300], &[400, 300, 300], 500);
+        assert_eq!(p.alloc, [166, 167, 167]);
+        assert_eq!(p.reserved, p.alloc);
+    }
+
+    #[test]
+    fn batch_water_fill_respects_usize_max_issue109() {
+        let max = usize::MAX;
+        let mut alloc = [0; 2];
+        let left = water_fill_budget(&mut alloc, &[max; 2], vec![0, 1], max);
+        assert_eq!(left, 0);
+        assert_eq!(alloc, [max / 2 + 1, max / 2]);
+
+        let p = allocate_batch_body_budgets(&[max; 2], &[max; 2], max);
+        assert_eq!(p.alloc, alloc);
+        assert_eq!(p.reserved, alloc);
+    }
+
+    #[test]
+    fn budgeted_batch_reservation_keeps_sibling_error_visible_issue109() {
+        let big: String = (0..400)
+            .map(|i| format!("{i}: bulk line payload payload payload\n"))
+            .collect();
+        let mut failed = mk_run("");
+        failed.stderr = "error[E0425]: cannot find value `x` in this scope\n".into();
+        failed.exit_code = 101;
+        let batch = BatchOutput {
+            results: vec![Ok(mk_run(&big)), Ok(failed)],
+            total_elapsed_ms: 2,
+        };
+        let jobs = vec![
+            BatchJob {
+                id: None,
+                cmd: "slice big.txt:1-400".into(),
+                cwd: None,
+                timeout_ms: None,
+                after: vec![],
+                after_any: vec![],
+                reserve_output_bytes: Some(usize::MAX),
+            },
+            BatchJob {
+                id: None,
+                cmd: "cargo check".into(),
+                cwd: None,
+                timeout_ms: None,
+                after: vec![],
+                after_any: vec![],
+                reserve_output_bytes: None,
+            },
+        ];
+        // Exact line truncation leaves enough spare space to restore the short
+        // error even when job 2 explicitly requested just one byte.
+        for request in [None, Some(0), Some(1), Some(32)] {
+            let mut jobs = jobs.clone();
+            jobs[1].reserve_output_bytes = request;
+            let out = format_budgeted_batch(&batch, &jobs, 1500, false);
+            cleanup_test_spill(&out);
+            assert!(out.len() <= 1500, "len={}:\n{out}", out.len());
+            let job2 = &out[out.find("=== [2] cargo check ===").expect("missing job 2")..];
+            assert!(
+                job2.contains("error[E0425]: cannot find value `x` in this scope"),
+                "failed sibling lost its error with request={request:?}:\n{job2}"
+            );
+            assert!(out.contains("0: bulk line"), "reserved job lost its head:\n{out}");
+        }
+    }
+
+    #[test]
+    fn tight_batch_keeps_failed_exact_read_stderr_issue109() {
+        let bulk = "line of stdout\n".repeat(400);
+        let mut failed = mk_run(&bulk);
+        failed.stderr = "missing.txt: 無法開啟檔案\n".into();
+        failed.exit_code = 1;
+        let batch = BatchOutput {
+            results: vec![Ok(mk_run(&bulk)), Ok(failed)],
+            total_elapsed_ms: 2,
+        };
+        let first = BatchJob {
+            id: None,
+            cmd: "cat a.txt".into(),
+            cwd: None,
+            timeout_ms: None,
+            after: vec![],
+            after_any: vec![],
+            reserve_output_bytes: Some(usize::MAX),
+        };
+        let second = BatchJob {
+            cmd: "cat b.txt missing.txt".into(),
+            reserve_output_bytes: None,
+            ..first.clone()
+        };
+        let jobs = [first, second];
+        // With both headers, footers and spill note, job 2 has less than 240 B.
+        for compact in [false, true] {
+            let out = format_budgeted_batch(&batch, &jobs, 650, compact);
+            cleanup_test_spill(&out);
+            assert!(out.len() <= 650, "{out}");
+            let (_, second) = out.split_once("=== [2] cat b.txt missing.txt ===").unwrap();
+            assert!(second.contains("[stderr]\nmissing.txt: 無法開啟檔案"), "{second}");
+        }
+    }
+
+    #[test]
+    fn budgeted_batch_reserve_output_bytes_repro_issue109() {
+        // Exact Issue #109 sample.txt fixture:
+        // line 1: "func(test)\n", lines 2..=101: "line001 example data 012345678901234567890123456789\n"
+        let mut slice1 = String::from("==> sample.txt:1-12 (of 101) <==\n1: func(test)\n");
+        for i in 1..=11 {
+            slice1.push_str(&format!(
+                "{}: line{i:03} example data 012345678901234567890123456789\n",
+                i + 1
+            ));
+        }
+        let mut slice2 = String::from("==> sample.txt:13-75 (of 101) <==\n");
+        for i in 12..=74 {
+            slice2.push_str(&format!(
+                "{}: line{i:03} example data 012345678901234567890123456789\n",
+                i + 1
+            ));
+        }
+
+        let batch = BatchOutput {
+            results: vec![Ok(mk_run(&slice1)), Ok(mk_run(&slice2))],
+            total_elapsed_ms: 2,
+        };
+
+        // 1. Default allocation (no reservation) and explicit `Some(0)` remain identical.
+        let default_jobs = vec![
+            BatchJob {
+                id: None,
+                cmd: "slice sample.txt:1-12".into(),
+                cwd: None,
+                timeout_ms: None,
+                after: vec![],
+                after_any: vec![],
+                reserve_output_bytes: None,
+            },
+            BatchJob {
+                id: None,
+                cmd: "slice sample.txt:13-75".into(),
+                cwd: None,
+                timeout_ms: None,
+                after: vec![],
+                after_any: vec![],
+                reserve_output_bytes: None,
+            },
+        ];
+        let zero_jobs = vec![
+            BatchJob {
+                reserve_output_bytes: Some(0),
+                ..default_jobs[0].clone()
+            },
+            BatchJob {
+                reserve_output_bytes: Some(0),
+                ..default_jobs[1].clone()
+            },
+        ];
+        let default_out = format_budgeted_batch(&batch, &default_jobs, 1500, false);
+        let zero_out = format_budgeted_batch(&batch, &zero_jobs, 1500, false);
+        cleanup_test_spill(&default_out);
+        cleanup_test_spill(&zero_out);
+        assert!(default_out.len() <= 1500, "default_out len={}", default_out.len());
+        assert!(
+            !default_out.contains("12: line011"),
+            "default equal split should spill the tail of slice 1:\n{default_out}"
+        );
+        // Strip spill filename before comparing structural equality with Some(0).
+        let strip_spill_path = |s: &str| {
+            s.split("full batch saved to:").next().unwrap_or(s).to_string()
+        };
+        assert_eq!(strip_spill_path(&default_out), strip_spill_path(&zero_out));
+
+        // 2. Reserving 900 bytes for the first slice keeps ALL 12 lines inline AND preserves a preview of slice 2.
+        let reserved_jobs = vec![
+            BatchJob {
+                reserve_output_bytes: Some(900),
+                ..default_jobs[0].clone()
+            },
+            default_jobs[1].clone(),
+        ];
+        let reserved_out = format_budgeted_batch(&batch, &reserved_jobs, 1500, false);
+        cleanup_test_spill(&reserved_out);
+        assert!(
+            reserved_out.len() <= 1500,
+            "reserved_out exceeded 1500B ({}B):\n{reserved_out}",
+            reserved_out.len()
+        );
+        assert!(reserved_out.contains("1: func(test)"), "{reserved_out}");
+        assert!(
+            reserved_out.contains("12: line011 example data 012345678901234567890123456789"),
+            "first slice lost its last line:\n{reserved_out}"
+        );
+        // Verify job 1 section itself has no truncation marker while job 2 has a preview + batch spill.
+        let job2_pos = reserved_out
+            .find("=== [2] slice sample.txt:13-75 ===")
+            .expect("missing job 2 header");
+        let job1_section = &reserved_out[..job2_pos];
+        let job2_section = &reserved_out[job2_pos..];
+        assert!(
+            !job1_section.contains("[truncated"),
+            "job 1 should be verbatim:\n{job1_section}"
+        );
+        assert!(
+            job2_section.contains("13: line012"),
+            "job 2 lost its preview:\n{job2_section}"
+        );
+        assert!(
+            reserved_out.contains("full batch saved to:"),
+            "missing batch spill footer:\n{reserved_out}"
+        );
     }
 }

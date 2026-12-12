@@ -1370,6 +1370,7 @@ pub async fn run_doctor() -> String {
             timeout_ms: None,
             after: Vec::new(),
             after_any: Vec::new(),
+            reserve_output_bytes: None,
         })
         .collect();
     let burst_out = shell::run_batch(jobs, None).await;
@@ -1387,6 +1388,7 @@ pub async fn run_doctor() -> String {
             timeout_ms: Some(5000),
             after: Vec::new(),
             after_any: Vec::new(),
+            reserve_output_bytes: None,
         })
         .collect();
     let rg_cold = shell::run_batch(rg_jobs.clone(), None).await;
