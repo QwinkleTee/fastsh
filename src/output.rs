@@ -1,3 +1,5 @@
+mod rtk;
+
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
@@ -1784,6 +1786,22 @@ pub fn format_capped_run_measured(
     compact: bool,
 ) -> FormattedOutput {
     format_capped_run_measured_for_cmd(out, None, max_bytes, compact)
+}
+
+/// External filters only see the final MCP response, never CLI pipes or batch inputs.
+pub(crate) async fn format_mcp_run(
+    out: &RunOutput,
+    cmd: &str,
+    max_bytes: usize,
+    compact: bool,
+    timeout_ms: Option<u64>,
+) -> FormattedOutput {
+    if compact && out.stdout.len() >= 8 * 1024 && !out.timed_out {
+        if let Some(summary) = rtk::try_tsc(out, cmd, max_bytes, timeout_ms).await {
+            return summary;
+        }
+    }
+    format_capped_run_measured_for_cmd(out, Some(cmd), max_bytes, compact)
 }
 
 pub fn format_capped_run_measured_for_cmd(

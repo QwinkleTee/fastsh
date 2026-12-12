@@ -407,7 +407,7 @@ impl FastshMcp {
         {
             Ok(out) => {
                 let measured =
-                    output::format_capped_run_measured_for_cmd(&out, Some(&args.cmd), cap, compact);
+                    output::format_mcp_run(&out, &args.cmd, cap, compact, args.timeout_ms).await;
                 let ev = metrics::build_run_event(
                     &client,
                     "run",

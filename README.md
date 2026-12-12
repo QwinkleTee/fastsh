@@ -113,6 +113,18 @@ cargo build --release --locked
 
 ---
 
+## Optional RTK summaries for TypeScript diagnostics
+
+Set `FASTSH_RTK_EXE` in the **MCP server environment** to the absolute path of a separately installed [RTK](https://github.com/rtk-ai/rtk) executable that supports `rtk pipe -f tsc`. Restart the server and use the existing `run` tool, for example:
+
+```json
+{"cmd":"pnpm exec tsc --noEmit --pretty false","compact":true}
+```
+
+For a standalone `tsc`, `npx tsc`, or `pnpm exec tsc` command with at least 8 KiB of stdout containing TypeScript errors, FastSH sends the captured stdout to RTK once. It does not rerun the compiler. The original exit status and stderr handling stay intact. If the original output exceeds the byte budget, the summary links to the full output in the usual spill file.
+
+Filtering adds one process with a time budget of up to one second. If the filter fails or its summary does not fit, FastSH uses its normal formatter. Unset `FASTSH_RTK_EXE` to disable it. CLI output, pipelines, `run_batch`, and `session` are unchanged.
+
 ## Go Deeper
 
 - [`docs/AGENT_SETUP.md`](docs/AGENT_SETUP.md) — Manual MCP configs, drop-in rules, `--root` fences, and all environment variables
