@@ -193,13 +193,18 @@ struct BatchJobArg {
     after: Option<Vec<String>>,
     /// Wait for these job IDs to finish (any exit status) before starting
     after_any: Option<Vec<String>>,
+    /// Best-effort body bytes after batch overhead. Zero or omitted uses the shared preview
+    /// (up to 256 B per job). Previews can reduce reservations even when requests alone fit.
+    /// Smaller needs go first, equal needs share evenly, and unused bytes are redistributed.
+    /// A small positive request can show less than the default preview under pressure.
+    reserve_output_bytes: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct RunBatchArgs {
     /// Shorthand command strings sharing top-level `cwd` (use this or `jobs`)
     cmds: Option<Vec<String>>,
-    /// Detailed job objects supporting per-job `cwd` and DAG `id`/`after` dependencies
+    /// Detailed job objects supporting per-job `cwd`, `reserve_output_bytes`, and DAG `id`/`after` dependencies
     jobs: Option<Vec<BatchJobArg>>,
     /// Default working directory for all jobs in this batch
     cwd: Option<String>,
@@ -480,6 +485,7 @@ impl FastshMcp {
                     timeout_ms: args.timeout_ms,
                     after: Vec::new(),
                     after_any: Vec::new(),
+                    reserve_output_bytes: None,
                 });
             }
         }
@@ -492,6 +498,7 @@ impl FastshMcp {
                     timeout_ms: j.timeout_ms.or(args.timeout_ms),
                     after: j.after.unwrap_or_default(),
                     after_any: j.after_any.unwrap_or_default(),
+                    reserve_output_bytes: j.reserve_output_bytes,
                 });
             }
         }
@@ -963,6 +970,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                             timeout_ms,
                             after: Vec::new(),
                             after_any: Vec::new(),
+                            reserve_output_bytes: None,
                         }),
                         StdinBatchItem::Obj {
                             cmd,
@@ -975,6 +983,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                             timeout_ms: item_timeout.or(timeout_ms),
                             after: Vec::new(),
                             after_any: Vec::new(),
+                            reserve_output_bytes: None,
                         }),
                     }
                 }
@@ -987,6 +996,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                     timeout_ms,
                     after: Vec::new(),
                     after_any: Vec::new(),
+                    reserve_output_bytes: None,
                 });
             }
             if jobs.is_empty() {
@@ -1979,6 +1989,93 @@ mod tests {
             assert!(!text.contains("truncated at L"), "{client_name} unexpectedly truncated at 8.8KB");
             assert!(text.contains("140: pub fn func_140"));
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn mcp_run_batch_reserve_output_bytes_issue109() {
+        let dir = std::env::temp_dir().join(format!(
+            "fastsh-issue109-mcp-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut sample = String::from("func(test)\n");
+        for i in 1..=100 {
+            sample.push_str(&format!(
+                "line{i:03} example data 012345678901234567890123456789\n"
+            ));
+        }
+        std::fs::write(dir.join("sample.txt"), &sample).unwrap();
+
+        let cleanup_batch_spill = |text: &str| {
+            if let Some(idx) = text.find("full batch saved to: ") {
+                let rest = &text[idx + "full batch saved to: ".len()..];
+                let end = rest.find(']').unwrap_or(rest.len());
+                let _ = std::fs::remove_file(rest[..end].trim());
+            }
+        };
+
+        let cwd_str = dir.to_string_lossy().to_string();
+        let msgs = [
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "codex-mcp-client", "version": "1.0"}}
+            })
+            .to_string(),
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#.to_string(),
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {
+                    "name": "run_batch",
+                    "arguments": {
+                        "cwd": cwd_str,
+                        "compact": false,
+                        "max_output_bytes": 1500,
+                        "jobs": [
+                            {"cmd": "slice sample.txt:1-12", "reserve_output_bytes": 900},
+                            {"cmd": "slice sample.txt:13-75"}
+                        ]
+                    }
+                }
+            })
+            .to_string(),
+        ];
+        let refs: Vec<&str> = msgs.iter().map(String::as_str).collect();
+        let (resps, _) = run_mcp_client_attribution_test("issue109_batch_reserve", &refs).await;
+        let text = resps
+            .iter()
+            .find(|r| r["id"] == 2)
+            .unwrap()["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap();
+        cleanup_batch_spill(text);
+
+        assert!(
+            text.len() <= 1500,
+            "run_batch response exceeded 1500B ({}B):\n{text}",
+            text.len()
+        );
+        assert!(text.contains("1: func(test)"), "{text}");
+        assert!(
+            text.contains("12: line011 example data 012345678901234567890123456789"),
+            "reserved first slice lost its last lines:\n{text}"
+        );
+        let job2_pos = text
+            .find("=== [2] slice sample.txt:13-75 ===")
+            .expect("missing job 2 header");
+        assert!(
+            !text[..job2_pos].contains("[truncated"),
+            "reserved job 1 should not truncate:\n{}",
+            &text[..job2_pos]
+        );
+        assert!(
+            text[job2_pos..].contains("13: line012"),
+            "job 2 lost inline preview:\n{}",
+            &text[job2_pos..]
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

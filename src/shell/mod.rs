@@ -187,6 +187,7 @@ pub struct BatchJob {
     pub timeout_ms: Option<u64>,
     pub after: Vec<String>,
     pub after_any: Vec<String>,
+    pub reserve_output_bytes: Option<usize>,
 }
 
 /// Result of a `run_batch` execution.
@@ -558,6 +559,7 @@ mod tests {
                 timeout_ms: None,
                 after: vec![],
                 after_any: vec![],
+                reserve_output_bytes: None,
             },
             BatchJob {
                 id: Some("step2".into()),
@@ -566,6 +568,7 @@ mod tests {
                 timeout_ms: None,
                 after: vec!["step1".into()],
                 after_any: vec![],
+                reserve_output_bytes: None,
             },
             BatchJob {
                 id: Some("failer".into()),
@@ -574,6 +577,7 @@ mod tests {
                 timeout_ms: None,
                 after: vec![],
                 after_any: vec![],
+                reserve_output_bytes: None,
             },
             BatchJob {
                 id: Some("skipped_dep".into()),
@@ -582,6 +586,7 @@ mod tests {
                 timeout_ms: None,
                 after: vec!["failer".into()],
                 after_any: vec![],
+                reserve_output_bytes: None,
             },
         ];
         let out = run_batch_with_opts(jobs, Some(4), None, false).await;
@@ -975,6 +980,7 @@ mod tests {
             timeout_ms: None,
             after: vec![],
             after_any: vec![],
+            reserve_output_bytes: None,
         }];
         let bad_out = run_batch_with_opts(bad_dag, None, None, false).await;
         assert!(bad_out.results[0].is_err());
@@ -987,6 +993,7 @@ mod tests {
                 timeout_ms: None,
                 after: vec![],
                 after_any: vec![],
+                reserve_output_bytes: None,
             },
             BatchJob {
                 id: Some("foo".into()),
@@ -995,6 +1002,7 @@ mod tests {
                 timeout_ms: None,
                 after: vec![],
                 after_any: vec![],
+                reserve_output_bytes: None,
             },
         ];
         let dup_out = run_batch_with_opts(dup_dag, None, None, false).await;
@@ -1008,6 +1016,7 @@ mod tests {
                 timeout_ms: None,
                 after: vec![],
                 after_any: vec![],
+                reserve_output_bytes: None,
             },
             BatchJob {
                 id: Some("cleanup".into()),
@@ -1016,6 +1025,7 @@ mod tests {
                 timeout_ms: None,
                 after: vec![],
                 after_any: vec!["bad".into()],
+                reserve_output_bytes: None,
             },
         ];
         let ff_out = run_batch_with_opts(fail_fast_dag, Some(2), None, true).await;
@@ -1375,6 +1385,7 @@ mod tests {
                 timeout_ms: None,
                 after: vec![],
                 after_any: vec![],
+                reserve_output_bytes: None,
             },
             BatchJob {
                 id: Some("b".into()),
@@ -1383,6 +1394,7 @@ mod tests {
                 timeout_ms: None,
                 after: vec!["a".into()],
                 after_any: vec![],
+                reserve_output_bytes: None,
             },
         ];
         let batch_res = run_batch_with_root(jobs, Some(2), Some(&base)).await;
@@ -1466,6 +1478,7 @@ mod tests {
                     timeout_ms: None,
                     after: vec![],
                     after_any: vec![],
+                    reserve_output_bytes: None,
                 },
                 BatchJob {
                     id: Some("b".into()),
@@ -1474,6 +1487,7 @@ mod tests {
                     timeout_ms: None,
                     after: vec!["a".into()],
                     after_any: vec![],
+                    reserve_output_bytes: None,
                 },
             ],
             Some(2),
@@ -4411,6 +4425,7 @@ mod tests {
                     cwd: None,
                     after: vec![],
                     after_any: vec![],
+                    reserve_output_bytes: None,
                     timeout_ms: Some(5_000),
                 },
                 BatchJob {
@@ -4419,6 +4434,7 @@ mod tests {
                     cwd: None,
                     after: vec!["a".into()],
                     after_any: vec![],
+                    reserve_output_bytes: None,
                     timeout_ms: Some(5_000),
                 },
                 BatchJob {
@@ -4427,6 +4443,7 @@ mod tests {
                     cwd: None,
                     after: vec!["b".into()],
                     after_any: vec![],
+                    reserve_output_bytes: None,
                     timeout_ms: Some(5_000),
                 },
                 BatchJob {
@@ -4435,6 +4452,7 @@ mod tests {
                     cwd: None,
                     after: vec![],
                     after_any: vec!["b".into()],
+                    reserve_output_bytes: None,
                     timeout_ms: Some(5_000),
                 },
             ],
