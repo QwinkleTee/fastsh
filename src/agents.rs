@@ -2,6 +2,8 @@
 pub enum JsonServerShape {
     /// `{ "command": "<exe>", "args": [...] }`
     Standard,
+    /// Standard stdio entry with AtomCode's user-controlled "disabled" flag.
+    AtomCode,
     /// `{ "command": "<exe>", "args": [...] }` where hosts honor `"enabled": false` (e.g., OpenClaw).
     /// Install clears `"enabled": false`; detection treats it as not configured.
     StandardEnabled,
@@ -37,6 +39,8 @@ pub enum HomeBase {
     /// Strata home directory: `STRATA_HOME` if set, else `%USERPROFILE%\.strata`.
     /// Its embedded DSH harness home lives at `<strata_home>\data\agent\home`.
     StrataHome,
+    /// AtomCode home directory: `ATOMCODE_HOME` if set, else `%USERPROFILE%\.atomcode`.
+    AtomCodeHome,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,6 +158,7 @@ pub enum AgentHookKind {
     JsonAntigravity,
     JsonClaudeCode,
     JsonZcode,
+    JsonAtomCode,
     DshGuard,
     PiGuardTs,
     OmpGuardTs,
@@ -190,7 +195,7 @@ const DEVIN_BASE: HomeBase = if cfg!(windows) {
     HomeBase::XdgConfig
 };
 
-/// Canonical registry of all 22 supported coding agents.
+/// Canonical registry of all 23 supported coding agents.
 /// Ordering matters: `claude-code` MUST precede `claude-desktop`, `devin` MUST precede `windsurf`,
 /// and `oh-my-pi` MUST precede `pi`.
 pub const AGENTS: &[AgentSpec] = &[
@@ -985,6 +990,45 @@ pub const AGENTS: &[AgentSpec] = &[
             rel_path: &["data", "agent", "home", "profiles", "web"],
         }),
     },
+    // 23. AtomCode (@atomgit.com/atomcode)
+    AgentSpec {
+        id: "atomcode",
+        display_name: "AtomCode",
+        default_preset: None,
+        client_matchers: &[
+            ClientMatcher::Exact("atomcode"),
+            ClientMatcher::Contains("atomcode"),
+        ],
+        runtime_env_rules: &[RuntimeEnvRule::RuntimePrefix("ATOMCODE_")],
+        config: AgentConfigSpec {
+            label: "AtomCode",
+            base: HomeBase::AtomCodeHome,
+            rel_dir: &[],
+            detect_rel_dir: None,
+            file_name: "mcp.json",
+            preferred_alt_file_name: None,
+            legacy_file_name: None,
+            detect_mode: DetectMode::FileOrDir,
+            kind: ConfigKindSpec::JsonServers {
+                path: MCP_SERVERS_PATH,
+                shape: JsonServerShape::AtomCode,
+                ensure_schema_version: None,
+            },
+        },
+        rules: &[AgentRuleSpec {
+            base: HomeBase::AtomCodeHome,
+            rel_path: &["ATOMCODE.md"],
+            format: RuleFormat::MarkedBlock {
+                naming: RuleNaming::DoubleUnderscore,
+            },
+            requires_dir: None,
+        }],
+        hook: Some(AgentHookSpec {
+            kind: AgentHookKind::JsonAtomCode,
+            base: HomeBase::AtomCodeHome,
+            rel_path: &["hooks.json"],
+        }),
+    },
 ];
 
 pub fn find_agent(id: &str) -> Option<&'static AgentSpec> {
@@ -1160,8 +1204,8 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn registry_has_22_unique_agents_in_canonical_order() {
-        assert_eq!(AGENTS.len(), 22);
+    fn registry_has_23_unique_agents_in_canonical_order() {
+        assert_eq!(AGENTS.len(), 23);
         let ids: Vec<&str> = AGENTS.iter().map(|a| a.id).collect();
         assert_eq!(
             ids,
@@ -1188,14 +1232,15 @@ mod tests {
                 "codebuddy",
                 "qoder-cli",
                 "strata",
+                "atomcode",
             ]
         );
 
         let unique_ids: HashSet<&str> = ids.iter().copied().collect();
-        assert_eq!(unique_ids.len(), 22);
+        assert_eq!(unique_ids.len(), 23);
 
         let unique_names: HashSet<&str> = AGENTS.iter().map(|a| a.display_name).collect();
-        assert_eq!(unique_names.len(), 22);
+        assert_eq!(unique_names.len(), 23);
     }
 
     #[test]
@@ -1249,6 +1294,9 @@ mod tests {
             ("STRATA_HOME".to_string(), "C:\\strata".to_string()),
             ("STRATA_HARNESS_DIR".to_string(), "C:\\strata\\harness".to_string()),
             ("STRATA_UPDATE_PAUSE_FILE".to_string(), "C:\\strata\\pause".to_string()),
+            ("ATOMCODE_HOME".to_string(), "C:\\atomcode".to_string()),
+            ("ATOMCODE_PROJECT_DIR".to_string(), "C:\\atomcode\\proj".to_string()),
+            ("ATOMCODE_API_KEY".to_string(), "sk-atom".to_string()),
             ("MAVIS_DATA_DIR".to_string(), "C:\\mavis".to_string()),
             ("OPENCLAW_CONFIG_PATH".to_string(), "C:\\oc.json".to_string()),
             ("OPENCLAW_WORKSPACE_DIR".to_string(), "C:\\oc-ws".to_string()),
@@ -1271,6 +1319,7 @@ mod tests {
             ("STRATA_SESSION_ID", "strata"),
             ("STRATA_MEMORY_API", "strata"),
             ("STRATA_VISUAL_BROWSER_API", "strata"),
+            ("ATOMCODE_SESSION_ID", "atomcode"),
         ] {
             assert_eq!(
                 resolve_mcp_client_with_env("", vec![(key.to_string(), "s1".to_string())]),
@@ -1375,6 +1424,9 @@ mod tests {
         assert_eq!(normalize_client("Qoder CLI"), "qoder-cli");
         assert_eq!(normalize_client("Strata"), "strata");
         assert_eq!(normalize_client("strata-desktop"), "strata");
+        assert_eq!(normalize_client("atomcode"), "atomcode");
+        assert_eq!(normalize_client("AtomCode"), "atomcode");
+        assert_eq!(normalize_client("atomcode-cli"), "atomcode");
         assert_eq!(normalize_client("unknown-host"), "unknown-host");
         // Privacy guard: path/email-like clientInfo strings must collapse to "other".
         assert_eq!(normalize_client(r"C:\Users\Demo\agent"), "other");
@@ -1390,6 +1442,7 @@ mod tests {
         assert_eq!(display_name("codebuddy"), "CodeBuddy");
         assert_eq!(display_name("qoder-cli"), "Qoder CLI");
         assert_eq!(display_name("strata"), "Strata");
+        assert_eq!(display_name("atomcode"), "AtomCode");
         assert_eq!(display_name("missing"), "Other");
 
         assert_eq!(default_preset("antigravity"), Some("gemini"));
