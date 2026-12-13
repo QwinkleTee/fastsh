@@ -44,6 +44,7 @@ enum SessionLaunch {
     CmdRaw(String),
 }
 
+#[derive(Default)]
 struct SessionOutputState {
     buf: VecDeque<u8>,
     base_offset: u64,
@@ -52,9 +53,19 @@ struct SessionOutputState {
     stdout_eof: bool,
     stderr_eof: bool,
     generation: u64,
+    consumer_queue: VecDeque<u64>,
+    next_consumer_id: u64,
+    closing: bool,
 }
 
 impl SessionOutputState {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            buf: VecDeque::with_capacity(cap),
+            ..Self::default()
+        }
+    }
+
     fn is_fully_finished(&self) -> bool {
         self.exited && self.stdout_eof && self.stderr_eof
     }
@@ -218,7 +229,141 @@ impl Default for SessionManager {
     }
 }
 
+struct SessionConsumerGuard {
+    shared: Arc<(Mutex<SessionOutputState>, Condvar)>,
+    ticket: u64,
+}
+
+impl Drop for SessionConsumerGuard {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.shared;
+        let mut guard = lock_unpoisoned(lock);
+        if let Some(pos) = guard.consumer_queue.iter().position(|&t| t == self.ticket) {
+            guard.consumer_queue.remove(pos);
+        }
+        cvar.notify_all();
+    }
+}
+
+enum ConsumerAcquire {
+    Acquired(SessionConsumerGuard),
+    TimedOut { exited: bool, exit_code: Option<i32> },
+    Cancelled,
+    Closing,
+}
+
+enum WaitOutcome {
+    Done {
+        text: String,
+        exited: bool,
+        exit_code: Option<i32>,
+        matched: bool,
+    },
+    Cancelled,
+    Closed,
+}
+
+fn reserve_initial_consumer_turn(
+    shared: &Arc<(Mutex<SessionOutputState>, Condvar)>,
+) -> SessionConsumerGuard {
+    let (lock, _) = &**shared;
+    let mut guard = lock_unpoisoned(lock);
+    let ticket = guard.next_consumer_id;
+    guard.next_consumer_id = guard.next_consumer_id.wrapping_add(1);
+    guard.consumer_queue.push_back(ticket);
+    drop(guard);
+    SessionConsumerGuard {
+        shared: shared.clone(),
+        ticket,
+    }
+}
+
+fn acquire_consumer_turn(
+    shared: &Arc<(Mutex<SessionOutputState>, Condvar)>,
+    deadline: Instant,
+    cancel: Option<&AtomicBool>,
+) -> ConsumerAcquire {
+    let (lock, cvar) = &**shared;
+    let mut guard = lock_unpoisoned(lock);
+    if is_cancelled(cancel) {
+        return ConsumerAcquire::Cancelled;
+    }
+    if guard.closing {
+        return ConsumerAcquire::Closing;
+    }
+    // Fast path: when no consumer is active, grant immediately even if `deadline <= now` (e.g. wait_ms=0).
+    if guard.consumer_queue.is_empty() {
+        let ticket = guard.next_consumer_id;
+        guard.next_consumer_id = guard.next_consumer_id.wrapping_add(1);
+        guard.consumer_queue.push_back(ticket);
+        drop(guard);
+        return ConsumerAcquire::Acquired(SessionConsumerGuard {
+            shared: shared.clone(),
+            ticket,
+        });
+    }
+    if Instant::now() >= deadline {
+        return ConsumerAcquire::TimedOut {
+            exited: guard.exited,
+            exit_code: guard.exit_code,
+        };
+    }
+    let ticket = guard.next_consumer_id;
+    guard.next_consumer_id = guard.next_consumer_id.wrapping_add(1);
+    guard.consumer_queue.push_back(ticket);
+    loop {
+        if guard.closing {
+            if let Some(pos) = guard.consumer_queue.iter().position(|&t| t == ticket) {
+                guard.consumer_queue.remove(pos);
+            }
+            cvar.notify_all();
+            return ConsumerAcquire::Closing;
+        }
+        if is_cancelled(cancel) {
+            if let Some(pos) = guard.consumer_queue.iter().position(|&t| t == ticket) {
+                guard.consumer_queue.remove(pos);
+            }
+            cvar.notify_all();
+            return ConsumerAcquire::Cancelled;
+        }
+        if guard.consumer_queue.front() == Some(&ticket) {
+            drop(guard);
+            return ConsumerAcquire::Acquired(SessionConsumerGuard {
+                shared: shared.clone(),
+                ticket,
+            });
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            if let Some(pos) = guard.consumer_queue.iter().position(|&t| t == ticket) {
+                guard.consumer_queue.remove(pos);
+            }
+            cvar.notify_all();
+            return ConsumerAcquire::TimedOut {
+                exited: guard.exited,
+                exit_code: guard.exit_code,
+            };
+        }
+        let rem = deadline.duration_since(now);
+        let step = if cancel.is_some() {
+            rem.min(Duration::from_millis(25))
+        } else {
+            rem
+        };
+        let (ng, _) = wait_timeout_unpoisoned(cvar, guard, step);
+        guard = ng;
+    }
+}
+
 fn shutdown_session(mut sess: Session) {
+    // Mark explicit closing BEFORE terminating so queued/in-flight consumers stop draining
+    // and leave the remaining tail strictly for `kill_cap` (distinct from natural process EOF).
+    {
+        let (lock, cvar) = &*sess.shared;
+        let mut guard = lock_unpoisoned(lock);
+        guard.closing = true;
+        cvar.notify_all();
+    }
     // Terminate job BEFORE taking stdin_write so any blocked WriteFile unblocks with ERROR_BROKEN_PIPE.
     runner_win::terminate_job(&sess.job, 1);
     sess.abort_flag.store(true, Ordering::Release);
@@ -431,15 +576,7 @@ impl SessionManager {
         let shutdown_event = Arc::new(runner_win::create_manual_reset_event()?);
 
         let shared = Arc::new((
-            Mutex::new(SessionOutputState {
-                buf: VecDeque::with_capacity(4096),
-                base_offset: 0,
-                exited: false,
-                exit_code: None,
-                stdout_eof: false,
-                stderr_eof: false,
-                generation: 0,
-            }),
+            Mutex::new(SessionOutputState::with_capacity(4096)),
             Condvar::new(),
         ));
 
@@ -534,6 +671,10 @@ impl SessionManager {
             pump_thread: Some(pump_thread),
         };
 
+        // Reserve the initial consumer turn BEFORE exposing the session in `self.sessions`
+        // so concurrent `read`/`write` calls queue behind `start`'s initial wait.
+        let initial_consumer = reserve_initial_consumer_turn(&shared);
+
         // Register session BEFORE `wait_for` so concurrent list/drop/capacity checks see it.
         let mut reaped_for_cap = Vec::new();
         let rejected_session: Option<Session> = {
@@ -552,6 +693,7 @@ impl SessionManager {
             shutdown_session(old_sess);
         }
         if let Some(rejected) = rejected_session {
+            drop(initial_consumer);
             shutdown_session(rejected);
             return Err(format!(
                 "maximum active sessions ({}) reached; kill or wait for an existing session first",
@@ -559,17 +701,39 @@ impl SessionManager {
             ));
         }
 
-        let (initial_output, exited, exit_code, matched) = if let Some(spec) = wait_spec.as_ref() {
-            let cap_ms = timeout_ms.unwrap_or(10_000).clamp(50, 30_000);
-            wait_for_session_condition(&shared, spec, cap_ms, None, cancel)
-        } else {
-            let cap_ms = timeout_ms.unwrap_or(50).min(5_000);
-            wait_until_output_or_exit(&shared, cap_ms, cancel)
+        let wait_outcome = {
+            let _consumer = initial_consumer;
+            if let Some(spec) = wait_spec.as_ref() {
+                let cap_ms = timeout_ms.unwrap_or(10_000).clamp(50, 30_000);
+                let deadline = t0 + Duration::from_millis(cap_ms);
+                wait_for_session_condition_deadline(&shared, spec, deadline, None, cancel)
+            } else {
+                let cap_ms = timeout_ms.unwrap_or(50).min(5_000);
+                let deadline = t0 + Duration::from_millis(cap_ms);
+                wait_until_output_or_exit_deadline(&shared, deadline, cap_ms > 0, cancel)
+            }
         };
-        if is_cancelled(cancel) {
-            let _ = self.kill(&id);
-            return Err("session request cancelled".to_string());
-        }
+        let (initial_output, exited, exit_code, matched) = match wait_outcome {
+            WaitOutcome::Cancelled => {
+                let _ = self.kill(&id);
+                return Err("session request cancelled".to_string());
+            }
+            WaitOutcome::Closed => {
+                return Err(format!("session '{id}' was killed"));
+            }
+            WaitOutcome::Done {
+                text,
+                exited,
+                exit_code,
+                matched,
+            } => {
+                if is_cancelled(cancel) {
+                    let _ = self.kill(&id);
+                    return Err("session request cancelled".to_string());
+                }
+                (text, exited, exit_code, matched)
+            }
+        };
 
         let ms = t0.elapsed().as_millis();
         let status = format_session_status(
@@ -644,10 +808,58 @@ impl SessionManager {
 
         let (text, exited, exit_code, matched) = if let Some(spec) = wait_spec.as_ref() {
             let cap_ms = timeout_ms.or(wait_ms).unwrap_or(10_000).clamp(50, 30_000);
-            wait_for_session_condition(&shared, spec, cap_ms, None, cancel)
+            let deadline = t0 + Duration::from_millis(cap_ms);
+            match acquire_consumer_turn(&shared, deadline, cancel) {
+                ConsumerAcquire::Cancelled => return Err("session request cancelled".to_string()),
+                ConsumerAcquire::Closing => return Err(format!("session '{id}' was killed")),
+                ConsumerAcquire::TimedOut { exited, exit_code } => {
+                    (String::new(), exited, exit_code, false)
+                }
+                ConsumerAcquire::Acquired(_consumer) => {
+                    match wait_for_session_condition_deadline(&shared, spec, deadline, None, cancel)
+                    {
+                        WaitOutcome::Cancelled => {
+                            return Err("session request cancelled".to_string())
+                        }
+                        WaitOutcome::Closed => return Err(format!("session '{id}' was killed")),
+                        WaitOutcome::Done {
+                            text,
+                            exited,
+                            exit_code,
+                            matched,
+                        } => (text, exited, exit_code, matched),
+                    }
+                }
+            }
         } else {
             let wait_cap = wait_ms.or(timeout_ms).unwrap_or(0).min(10_000);
-            wait_until_output_or_exit(&shared, wait_cap, cancel)
+            let deadline = t0 + Duration::from_millis(wait_cap);
+            match acquire_consumer_turn(&shared, deadline, cancel) {
+                ConsumerAcquire::Cancelled => return Err("session request cancelled".to_string()),
+                ConsumerAcquire::Closing => return Err(format!("session '{id}' was killed")),
+                ConsumerAcquire::TimedOut { exited, exit_code } => {
+                    (String::new(), exited, exit_code, true)
+                }
+                ConsumerAcquire::Acquired(_consumer) => {
+                    match wait_until_output_or_exit_deadline(
+                        &shared,
+                        deadline,
+                        wait_cap > 0,
+                        cancel,
+                    ) {
+                        WaitOutcome::Cancelled => {
+                            return Err("session request cancelled".to_string())
+                        }
+                        WaitOutcome::Closed => return Err(format!("session '{id}' was killed")),
+                        WaitOutcome::Done {
+                            text,
+                            exited,
+                            exit_code,
+                            matched,
+                        } => (text, exited, exit_code, matched),
+                    }
+                }
+            }
         };
         if is_cancelled(cancel) {
             return Err("session request cancelled".to_string());
@@ -727,16 +939,22 @@ impl SessionManager {
                 .ok_or_else(|| format!("unknown session '{id}'"))?;
             (sess.stdin_write.clone(), sess.shared.clone())
         };
-        let start_cursor = lock_unpoisoned(&shared.0).end_offset();
-        {
-            let stdin_guard = lock_unpoisoned(&stdin_arc);
-            let stdin_h = stdin_guard
-                .as_ref()
-                .ok_or_else(|| format!("session '{id}' stdin is closed"))?;
-            runner_win::write_all_handle(stdin_h, input.as_bytes())?;
-        }
-
+        // Fire-and-forget write (no wait_for/wait_ms/timeout_ms): bypass the output consumer
+        // queue so a caller can send stdin to wake a concurrently blocked `read(wait_for)`.
         if wait_for.is_none() && wait_ms.is_none() && timeout_ms.is_none() {
+            if is_cancelled(cancel) {
+                return Err("session request cancelled".to_string());
+            }
+            if lock_unpoisoned(&shared.0).closing {
+                return Err(format!("session '{id}' was killed"));
+            }
+            {
+                let stdin_guard = lock_unpoisoned(&stdin_arc);
+                let stdin_h = stdin_guard
+                    .as_ref()
+                    .ok_or_else(|| format!("session '{id}' stdin is closed"))?;
+                runner_win::write_all_handle(stdin_h, input.as_bytes())?;
+            }
             let ms = t0.elapsed().as_millis();
             return Ok(format!(
                 "wrote {} bytes to session {id}\n[{ms}ms · session {id} · wrote {} bytes]",
@@ -745,12 +963,61 @@ impl SessionManager {
             ));
         }
 
-        let (text, exited, exit_code, matched) = if let Some(spec) = wait_spec.as_ref() {
-            let cap_ms = timeout_ms.or(wait_ms).unwrap_or(10_000).clamp(50, 30_000);
-            wait_for_session_condition(&shared, spec, cap_ms, Some(start_cursor), cancel)
+        let cap_ms = if wait_spec.is_some() {
+            timeout_ms.or(wait_ms).unwrap_or(10_000).clamp(50, 30_000)
         } else {
-            let wait_cap = wait_ms.or(timeout_ms).unwrap_or(200).min(10_000);
-            wait_until_output_or_exit(&shared, wait_cap, cancel)
+            wait_ms.or(timeout_ms).unwrap_or(200).min(10_000)
+        };
+        let deadline = t0 + Duration::from_millis(cap_ms);
+
+        let _consumer = match acquire_consumer_turn(&shared, deadline, cancel) {
+            ConsumerAcquire::Cancelled => return Err("session request cancelled".to_string()),
+            ConsumerAcquire::Closing => return Err(format!("session '{id}' was killed")),
+            ConsumerAcquire::TimedOut { .. } => {
+                return Err(format!(
+                    "session '{id}' busy: timed out after {cap_ms}ms waiting for another read/write (input not sent)"
+                ));
+            }
+            ConsumerAcquire::Acquired(guard) => guard,
+        };
+
+        if is_cancelled(cancel) {
+            return Err("session request cancelled".to_string());
+        }
+        let start_cursor = {
+            let guard = lock_unpoisoned(&shared.0);
+            if guard.closing {
+                return Err(format!("session '{id}' was killed"));
+            }
+            if cap_ms > 0 && Instant::now() >= deadline {
+                return Err(format!(
+                    "session '{id}' busy: timed out after {cap_ms}ms waiting for another read/write (input not sent)"
+                ));
+            }
+            guard.end_offset()
+        };
+        {
+            let stdin_guard = lock_unpoisoned(&stdin_arc);
+            let stdin_h = stdin_guard
+                .as_ref()
+                .ok_or_else(|| format!("session '{id}' stdin is closed"))?;
+            runner_win::write_all_handle(stdin_h, input.as_bytes())?;
+        }
+
+        let wait_outcome = if let Some(spec) = wait_spec.as_ref() {
+            wait_for_session_condition_deadline(&shared, spec, deadline, Some(start_cursor), cancel)
+        } else {
+            wait_until_output_or_exit_deadline(&shared, deadline, cap_ms > 0, cancel)
+        };
+        let (text, exited, exit_code, matched) = match wait_outcome {
+            WaitOutcome::Cancelled => return Err("session request cancelled".to_string()),
+            WaitOutcome::Closed => return Err(format!("session '{id}' was killed")),
+            WaitOutcome::Done {
+                text,
+                exited,
+                exit_code,
+                matched,
+            } => (text, exited, exit_code, matched),
         };
         if is_cancelled(cancel) {
             return Err("session request cancelled".to_string());
@@ -878,9 +1145,13 @@ fn drain_eof_grace<'a>(
     cvar: &Condvar,
     cancel: Option<&AtomicBool>,
 ) -> std::sync::MutexGuard<'a, SessionOutputState> {
-    if guard.exited && !(guard.stdout_eof && guard.stderr_eof) && !is_cancelled(cancel) {
+    if guard.exited
+        && !(guard.stdout_eof && guard.stderr_eof)
+        && !guard.closing
+        && !is_cancelled(cancel)
+    {
         let drain_dl = Instant::now() + Duration::from_millis(EOF_DRAIN_GRACE_MS);
-        while !(guard.stdout_eof && guard.stderr_eof) && !is_cancelled(cancel) {
+        while !(guard.stdout_eof && guard.stderr_eof) && !guard.closing && !is_cancelled(cancel) {
             let now = Instant::now();
             if now >= drain_dl {
                 break;
@@ -895,16 +1166,20 @@ fn drain_eof_grace<'a>(
     guard
 }
 
-fn wait_until_output_or_exit(
+fn wait_until_output_or_exit_deadline(
     shared: &Arc<(Mutex<SessionOutputState>, Condvar)>,
-    wait_cap_ms: u64,
+    deadline: Instant,
+    allow_wait: bool,
     cancel: Option<&AtomicBool>,
-) -> (String, bool, Option<i32>, bool) {
+) -> WaitOutcome {
     let (lock, cvar) = &**shared;
     let mut guard = lock_unpoisoned(lock);
-    if wait_cap_ms > 0 {
-        let deadline = Instant::now() + Duration::from_millis(wait_cap_ms);
-        while guard.buf.is_empty() && !guard.is_fully_finished() && !is_cancelled(cancel) {
+    if allow_wait {
+        while guard.buf.is_empty()
+            && !guard.is_fully_finished()
+            && !guard.closing
+            && !is_cancelled(cancel)
+        {
             let now = Instant::now();
             if now >= deadline {
                 break;
@@ -918,10 +1193,29 @@ fn wait_until_output_or_exit(
             guard = ng;
         }
     }
+    if guard.closing {
+        return WaitOutcome::Closed;
+    }
+    if is_cancelled(cancel) {
+        return WaitOutcome::Cancelled;
+    }
     let mut guard = drain_eof_grace(guard, cvar, cancel);
-    (guard.drain_string(), guard.exited, guard.exit_code, true)
+    if guard.closing {
+        return WaitOutcome::Closed;
+    }
+    if is_cancelled(cancel) {
+        return WaitOutcome::Cancelled;
+    }
+    let text = guard.drain_string();
+    WaitOutcome::Done {
+        text,
+        exited: guard.exited,
+        exit_code: guard.exit_code,
+        matched: true,
+    }
 }
 
+#[cfg(test)]
 fn wait_for_session_condition(
     shared: &Arc<(Mutex<SessionOutputState>, Condvar)>,
     spec: &WaitForSpec,
@@ -930,6 +1224,38 @@ fn wait_for_session_condition(
     cancel: Option<&AtomicBool>,
 ) -> (String, bool, Option<i32>, bool) {
     let deadline = Instant::now() + Duration::from_millis(cap_ms);
+    match wait_for_session_condition_deadline(shared, spec, deadline, start_cursor, cancel) {
+        WaitOutcome::Done {
+            text,
+            exited,
+            exit_code,
+            matched,
+        } => (text, exited, exit_code, matched),
+        WaitOutcome::Cancelled | WaitOutcome::Closed => {
+            let guard = lock_unpoisoned(&shared.0);
+            (String::new(), guard.exited, guard.exit_code, false)
+        }
+    }
+}
+
+fn wait_for_session_condition_deadline(
+    shared: &Arc<(Mutex<SessionOutputState>, Condvar)>,
+    spec: &WaitForSpec,
+    deadline: Instant,
+    start_cursor: Option<u64>,
+    cancel: Option<&AtomicBool>,
+) -> WaitOutcome {
+    wait_for_session_condition_inner(shared, spec, deadline, start_cursor, cancel, None)
+}
+
+fn wait_for_session_condition_inner(
+    shared: &Arc<(Mutex<SessionOutputState>, Condvar)>,
+    spec: &WaitForSpec,
+    deadline: Instant,
+    start_cursor: Option<u64>,
+    cancel: Option<&AtomicBool>,
+    after_snapshot_hook: Option<&dyn Fn()>,
+) -> WaitOutcome {
     let (lock, cvar) = &**shared;
 
     match spec {
@@ -939,12 +1265,15 @@ fn wait_for_session_condition(
             let mut connected = false;
             loop {
                 if is_cancelled(cancel) {
-                    break;
+                    return WaitOutcome::Cancelled;
                 }
-                // Check exited state BEFORE probing loopback so a process that died on EADDRINUSE
+                // Check exited/closing state BEFORE probing loopback so a process that died on EADDRINUSE
                 // cannot match a pre-existing or external listener.
                 {
                     let guard = lock_unpoisoned(lock);
+                    if guard.closing {
+                        return WaitOutcome::Closed;
+                    }
                     if guard.exited {
                         break;
                     }
@@ -957,7 +1286,13 @@ fn wait_for_session_condition(
                 let v4_ok = TcpStream::connect_timeout(&addr_v4, probe_timeout).is_ok();
                 let v6_ok = if !v4_ok && !is_cancelled(cancel) {
                     let rem_v6 = deadline.saturating_duration_since(Instant::now());
-                    let exited = lock_unpoisoned(lock).exited;
+                    let (exited, closing) = {
+                        let g = lock_unpoisoned(lock);
+                        (g.exited, g.closing)
+                    };
+                    if closing {
+                        return WaitOutcome::Closed;
+                    }
                     if exited || rem_v6.is_zero() {
                         false
                     } else {
@@ -969,6 +1304,9 @@ fn wait_for_session_condition(
                 };
                 if v4_ok || v6_ok {
                     let guard = lock_unpoisoned(lock);
+                    if guard.closing {
+                        return WaitOutcome::Closed;
+                    }
                     if !guard.exited {
                         connected = true;
                     }
@@ -980,7 +1318,7 @@ fn wait_for_session_condition(
                 }
                 let next_probe = (now + Duration::from_millis(25)).min(deadline);
                 let mut guard = lock_unpoisoned(lock);
-                while !guard.exited && !is_cancelled(cancel) {
+                while !guard.exited && !guard.closing && !is_cancelled(cancel) {
                     let cur = Instant::now();
                     if cur >= next_probe {
                         break;
@@ -992,12 +1330,34 @@ fn wait_for_session_condition(
                         break;
                     }
                 }
+                if guard.closing {
+                    return WaitOutcome::Closed;
+                }
                 if guard.exited || is_cancelled(cancel) || Instant::now() >= deadline {
                     break;
                 }
             }
-            let mut guard = drain_eof_grace(lock_unpoisoned(lock), cvar, cancel);
-            (guard.drain_string(), guard.exited, guard.exit_code, connected)
+            let guard = lock_unpoisoned(lock);
+            if guard.closing {
+                return WaitOutcome::Closed;
+            }
+            if is_cancelled(cancel) {
+                return WaitOutcome::Cancelled;
+            }
+            let mut guard = drain_eof_grace(guard, cvar, cancel);
+            if guard.closing {
+                return WaitOutcome::Closed;
+            }
+            if is_cancelled(cancel) {
+                return WaitOutcome::Cancelled;
+            }
+            let text = guard.drain_string();
+            WaitOutcome::Done {
+                text,
+                exited: guard.exited,
+                exit_code: guard.exit_code,
+                matched: connected,
+            }
         }
         WaitForSpec::Regex(matcher) => {
             let matched;
@@ -1007,9 +1367,11 @@ fn wait_for_session_condition(
                 .max(guard.base_offset);
             let mut last_gen: Option<u64> = None;
             loop {
+                if guard.closing {
+                    return WaitOutcome::Closed;
+                }
                 if is_cancelled(cancel) {
-                    matched = false;
-                    break;
+                    return WaitOutcome::Cancelled;
                 }
                 let current_gen = guard.generation;
                 if last_gen != Some(current_gen) {
@@ -1018,6 +1380,9 @@ fn wait_for_session_condition(
                     last_gen = Some(snap_gen);
                     if !snap.is_empty() {
                         drop(guard);
+                        if let Some(hook) = after_snapshot_hook {
+                            hook();
+                        }
                         let cleaned = output::strip_ansi(&snap);
                         let is_hit = if prev_byte == b'\n' {
                             matcher.is_match(cleaned.as_bytes()).unwrap_or(false)
@@ -1032,12 +1397,24 @@ fn wait_for_session_condition(
                                 .is_some()
                         };
                         if is_hit {
-                            matched = true;
                             guard = lock_unpoisoned(lock);
+                            if guard.closing {
+                                return WaitOutcome::Closed;
+                            }
+                            if is_cancelled(cancel) {
+                                return WaitOutcome::Cancelled;
+                            }
+                            matched = true;
                             break;
                         }
                         scan_cursor = end_offset;
                         guard = lock_unpoisoned(lock);
+                        if guard.closing {
+                            return WaitOutcome::Closed;
+                        }
+                        if is_cancelled(cancel) {
+                            return WaitOutcome::Cancelled;
+                        }
                         if guard.generation != snap_gen {
                             continue;
                         }
@@ -1063,7 +1440,19 @@ fn wait_for_session_condition(
                 let (ng, _) = wait_timeout_unpoisoned(cvar, guard, wait_step);
                 guard = ng;
             }
-            (guard.drain_string(), guard.exited, guard.exit_code, matched)
+            if guard.closing {
+                return WaitOutcome::Closed;
+            }
+            if is_cancelled(cancel) {
+                return WaitOutcome::Cancelled;
+            }
+            let text = guard.drain_string();
+            WaitOutcome::Done {
+                text,
+                exited: guard.exited,
+                exit_code: guard.exit_code,
+                matched,
+            }
         }
     }
 }
@@ -1874,15 +2263,7 @@ mod tests {
 
     #[test]
     fn ring_buffer_overflow_never_splits_multibyte_utf8_chars() {
-        let mut st = SessionOutputState {
-            buf: VecDeque::new(),
-            base_offset: 0,
-            exited: false,
-            exit_code: None,
-            stdout_eof: false,
-            stderr_eof: false,
-            generation: 0,
-        };
+        let mut st = SessionOutputState::default();
 
         // Mix 2-byte (`é`), 3-byte (`漢`), 4-byte (`🚀`), and ASCII across tiny ring cap.
         let chunks = ["aé漢", "🚀bc", "漢字é", "🚀xy"];
@@ -1919,15 +2300,7 @@ mod tests {
 
     #[test]
     fn incremental_regex_scan_cursor_handles_large_chunks_splits_ansi_and_anchors() {
-        let mut st = SessionOutputState {
-            buf: VecDeque::new(),
-            base_offset: 0,
-            exited: false,
-            exit_code: None,
-            stdout_eof: false,
-            stderr_eof: false,
-            generation: 0,
-        };
+        let mut st = SessionOutputState::default();
 
         // 1. Push 256 KB of noise in 1 KB chunks; incremental window stays bounded O(1) per chunk.
         let line = format!("{}\n", "noisy_log_line_0123456789abcdef".repeat(32));
@@ -1950,15 +2323,7 @@ mod tests {
 
         // 2. Live wait_for_session_condition with split token, split ANSI, and ^-anchor.
         let shared = Arc::new((
-            Mutex::new(SessionOutputState {
-                buf: VecDeque::new(),
-                base_offset: 0,
-                exited: false,
-                exit_code: None,
-                stdout_eof: false,
-                stderr_eof: false,
-                generation: 0,
-            }),
+            Mutex::new(SessionOutputState::default()),
             Condvar::new(),
         ));
         let sh_bg = shared.clone();
@@ -2021,15 +2386,7 @@ mod tests {
     #[test]
     fn wait_for_respects_start_cursor_and_cancel_and_rejects_env_with_redirect() {
         let shared = Arc::new((
-            Mutex::new(SessionOutputState {
-                buf: VecDeque::new(),
-                base_offset: 0,
-                exited: false,
-                exit_code: None,
-                stdout_eof: false,
-                stderr_eof: false,
-                generation: 0,
-            }),
+            Mutex::new(SessionOutputState::default()),
             Condvar::new(),
         ));
         {
@@ -2064,5 +2421,436 @@ mod tests {
             Ok(_) => panic!("KEY=VAL with redirect must error cleanly"),
         };
         assert!(err.contains("KEY=VAL"), "got: {err}");
+    }
+
+    #[test]
+    fn concurrent_write_wait_for_and_read_do_not_steal_each_other_output() {
+        let mgr = Arc::new(SessionManager::new());
+        let started = mgr
+            .start_with_root_opts(
+                r#"cmd /Q /K "echo SESS_READY""#,
+                None,
+                None,
+                Some("SESS_READY"),
+                Some(5_000),
+            )
+            .expect("start cmd session");
+        let id = started.split_whitespace().nth(1).unwrap().to_string();
+
+        for i in 0..12 {
+            let tok = format!("CONC_TOK_{i}");
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+
+            let m_w = mgr.clone();
+            let id_w = id.clone();
+            let tok_w = tok.clone();
+            let b_w = barrier.clone();
+            let t_w = thread::spawn(move || {
+                b_w.wait();
+                m_w.write_opts(
+                    &id_w,
+                    &format!("echo {tok_w}\r\n"),
+                    None,
+                    Some(&tok_w),
+                    Some(2_000),
+                )
+            });
+
+            let m_r = mgr.clone();
+            let id_r = id.clone();
+            let b_r = barrier.clone();
+            let t_r = thread::spawn(move || {
+                b_r.wait();
+                m_r.read_opts(&id_r, Some(30), None, None)
+            });
+
+            let w_res = t_w.join().unwrap().expect("write should succeed");
+            let _r_res = t_r.join().unwrap().expect("read should succeed");
+            assert!(
+                !w_res.contains("wait_for timed out"),
+                "iter {i}: concurrent read stole {tok} causing write timeout:\n{w_res}"
+            );
+            assert!(
+                w_res.contains(&tok),
+                "iter {i}: write returned without its own token {tok}:\n{w_res}"
+            );
+        }
+
+        // Two concurrent write(wait_for) calls on the same session must each receive their own token.
+        for i in 0..4 {
+            let tok_a = format!("PAR_A_{i}");
+            let tok_b = format!("PAR_B_{i}");
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+
+            let (ma, ia, ta, ba) = (mgr.clone(), id.clone(), tok_a.clone(), barrier.clone());
+            let th_a = thread::spawn(move || {
+                ba.wait();
+                ma.write_opts(&ia, &format!("echo {ta}\r\n"), None, Some(&ta), Some(3_000))
+            });
+
+            let (mb, ib, tb, bb) = (mgr.clone(), id.clone(), tok_b.clone(), barrier.clone());
+            let th_b = thread::spawn(move || {
+                bb.wait();
+                mb.write_opts(&ib, &format!("echo {tb}\r\n"), None, Some(&tb), Some(3_000))
+            });
+
+            let ra = th_a.join().unwrap().expect("write A should succeed");
+            let rb = th_b.join().unwrap().expect("write B should succeed");
+            assert!(
+                !ra.contains("wait_for timed out") && ra.contains(&tok_a),
+                "write A missed {tok_a}:\n{ra}"
+            );
+            assert!(
+                !rb.contains("wait_for timed out") && rb.contains(&tok_b),
+                "write B missed {tok_b}:\n{rb}"
+            );
+        }
+
+        // Zero-wait poll (`wait_ms=0`) while another consumer holds the turn returns empty without stealing.
+        let shared = {
+            let g = lock_unpoisoned(&mgr.sessions);
+            g.get(&id).unwrap().shared.clone()
+        };
+        let held = acquire_consumer_turn(&shared, Instant::now() + Duration::from_secs(1), None);
+        let held_guard = match held {
+            ConsumerAcquire::Acquired(g) => g,
+            _ => panic!("expected immediate consumer acquire on idle session"),
+        };
+        {
+            let mut st = lock_unpoisoned(&shared.0);
+            st.push_bytes(b"PROTECTED_FOR_HOLDER\n");
+        }
+        let poll_out = mgr.read_opts(&id, Some(0), None, None).expect("zero-wait read");
+        assert!(
+            !poll_out.contains("PROTECTED_FOR_HOLDER"),
+            "wait_ms=0 poll must not steal holder's buffer: {poll_out}"
+        );
+        drop(held_guard);
+        let holder_after = mgr.read_opts(&id, Some(0), None, None).expect("read after release");
+        assert!(
+            holder_after.contains("PROTECTED_FOR_HOLDER"),
+            "buffer should remain intact for next consumer: {holder_after}"
+        );
+
+        // Explicit `write(wait_ms=Some(0))` works on idle session and returns busy error when occupied.
+        let idle_zero = mgr
+            .write_opts(&id, "echo ZERO_OK\r\n", Some(0), None, None)
+            .expect("explicit wait_ms=0 write on idle session should succeed");
+        assert!(idle_zero.contains("session"), "got: {idle_zero}");
+
+        let _ = mgr.kill(&id);
+    }
+
+    #[test]
+    fn fire_and_forget_write_wakes_blocked_read_and_other_sessions_stay_parallel() {
+        let mgr = Arc::new(SessionManager::new());
+        let s1 = mgr
+            .start_with_root_opts(
+                r#"cmd /Q /K "echo S1_READY""#,
+                None,
+                None,
+                Some("S1_READY"),
+                Some(5_000),
+            )
+            .expect("start s1");
+        let id1 = s1.split_whitespace().nth(1).unwrap().to_string();
+
+        let s2 = mgr
+            .start_with_root_opts(
+                r#"cmd /Q /K "echo S2_READY""#,
+                None,
+                None,
+                Some("S2_READY"),
+                Some(5_000),
+            )
+            .expect("start s2");
+        let id2 = s2.split_whitespace().nth(1).unwrap().to_string();
+
+        let shared1 = {
+            let g = lock_unpoisoned(&mgr.sessions);
+            g.get(&id1).unwrap().shared.clone()
+        };
+
+        // Start a blocking read(wait_for="WAKE_ME_UP") on s1.
+        let m_read = mgr.clone();
+        let id1_r = id1.clone();
+        let reader = thread::spawn(move || {
+            m_read.read_opts(&id1_r, None, Some("WAKE_ME_UP"), Some(5_000))
+        });
+
+        // Wait deterministically until reader holds s1's consumer turn.
+        let wait_dl = Instant::now() + Duration::from_secs(2);
+        while lock_unpoisoned(&shared1.0).consumer_queue.is_empty() {
+            assert!(Instant::now() < wait_dl, "reader never acquired consumer turn");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // Other session s2 must stay completely parallel while s1 is blocked.
+        let s2_out = mgr
+            .write_opts(&id2, "echo OTHER_OK\r\n", None, Some("OTHER_OK"), Some(2_000))
+            .expect("s2 write must not block behind s1");
+        assert!(s2_out.contains("OTHER_OK") && !s2_out.contains("wait_for timed out"));
+
+        // Fire-and-forget write (no wait_for/wait_ms/timeout_ms) bypasses FIFO and wakes s1 reader.
+        let ff_out = mgr
+            .write(&id1, "echo WAKE_ME_UP\r\n")
+            .expect("fire-and-forget write must bypass FIFO");
+        assert!(ff_out.contains("wrote"), "got: {ff_out}");
+
+        let read_out = reader.join().unwrap().expect("reader should finish");
+        assert!(
+            read_out.contains("WAKE_ME_UP") && !read_out.contains("wait_for timed out"),
+            "reader was not woken by fire-and-forget write:\n{read_out}"
+        );
+
+        // Initial `start` output must not be stolen by a racing `read` after registration.
+        let mgr_start = mgr.clone();
+        let t_start = thread::spawn(move || {
+            mgr_start.start_with_root_opts(
+                r#"cmd /c "ping -n 1 127.0.0.1 >nul & echo START_BANNER_77""#,
+                None,
+                None,
+                Some("START_BANNER_77"),
+                Some(5_000),
+            )
+        });
+        let probe_dl = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < probe_dl {
+            let third_id = {
+                let g = lock_unpoisoned(&mgr.sessions);
+                g.keys()
+                    .find(|k| *k != &id1 && *k != &id2)
+                    .cloned()
+            };
+            if let Some(id3) = third_id {
+                let _ = mgr.read_opts(&id3, Some(0), None, None);
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        let s3_out = t_start.join().unwrap().expect("start s3");
+        assert!(
+            s3_out.contains("START_BANNER_77") && !s3_out.contains("wait_for timed out"),
+            "start initial output was stolen:\n{s3_out}"
+        );
+        let id3 = s3_out.split_whitespace().nth(1).unwrap().to_string();
+
+        let _ = mgr.kill(&id1);
+        let _ = mgr.kill(&id2);
+        let _ = mgr.kill(&id3);
+    }
+
+    #[test]
+    fn queued_write_timeout_and_cancel_do_not_send_stdin_and_holder_cancel_preserves_buffer() {
+        let mgr = Arc::new(SessionManager::new());
+        let started = mgr
+            .start_with_root_opts(
+                r#"cmd /Q /K "echo Q_READY""#,
+                None,
+                None,
+                Some("Q_READY"),
+                Some(5_000),
+            )
+            .expect("start cmd");
+        let id = started.split_whitespace().nth(1).unwrap().to_string();
+        let shared = {
+            let g = lock_unpoisoned(&mgr.sessions);
+            g.get(&id).unwrap().shared.clone()
+        };
+
+        // Hold ticket 0 externally so subsequent writes queue deterministically.
+        let holder = match acquire_consumer_turn(&shared, Instant::now() + Duration::from_secs(1), None) {
+            ConsumerAcquire::Acquired(g) => g,
+            _ => panic!("expected acquire"),
+        };
+
+        // 1. Queued write that times out must return busy error and NEVER write stdin.
+        let err_to = mgr
+            .write_opts(&id, "echo NEVER_TIMEOUT_INPUT\r\n", None, Some("NEVER_TIMEOUT_INPUT"), Some(80))
+            .expect_err("queued write must time out");
+        assert!(
+            err_to.contains("busy") && err_to.contains("input not sent"),
+            "unexpected timeout error: {err_to}"
+        );
+
+        // 2. Queued write that is cancelled must return cancelled error, NEVER write stdin,
+        //    and let the next queued write advance once holder releases.
+        let cancel_q = Arc::new(AtomicBool::new(false));
+        let m_c = mgr.clone();
+        let id_c = id.clone();
+        let c_flag = cancel_q.clone();
+        let th_cancel = thread::spawn(move || {
+            m_c.write_opts_cancel(
+                &id_c,
+                "echo NEVER_CANCEL_INPUT\r\n",
+                None,
+                Some("NEVER_CANCEL_INPUT"),
+                Some(5_000),
+                Some(&c_flag),
+            )
+        });
+
+        let wait_q = Instant::now() + Duration::from_secs(2);
+        while lock_unpoisoned(&shared.0).consumer_queue.len() < 2 {
+            assert!(Instant::now() < wait_q, "cancelled writer never queued");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // Queue a third write behind the soon-to-be-cancelled write.
+        let m_next = mgr.clone();
+        let id_next = id.clone();
+        let th_next = thread::spawn(move || {
+            m_next.write_opts(&id_next, "echo NEXT_OK_99\r\n", None, Some("NEXT_OK_99"), Some(4_000))
+        });
+
+        let wait_q3 = Instant::now() + Duration::from_secs(2);
+        while lock_unpoisoned(&shared.0).consumer_queue.len() < 3 {
+            assert!(Instant::now() < wait_q3, "next writer never queued");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // Cancel the second queued writer, then release ticket 0.
+        cancel_q.store(true, Ordering::Relaxed);
+        let err_cancel = th_cancel
+            .join()
+            .unwrap()
+            .expect_err("cancelled queued write must error");
+        assert!(err_cancel.contains("cancelled"), "got: {err_cancel}");
+
+        drop(holder);
+        let next_out = th_next.join().unwrap().expect("next queued write must advance");
+        assert!(
+            next_out.contains("NEXT_OK_99") && !next_out.contains("wait_for timed out"),
+            "next write failed: {next_out}"
+        );
+        assert!(
+            !next_out.contains("NEVER_TIMEOUT_INPUT") && !next_out.contains("NEVER_CANCEL_INPUT"),
+            "timed-out or cancelled write leaked stdin to child:\n{next_out}"
+        );
+
+        // 3. If the active consumer is cancelled before consuming, buffered data must NOT be drained.
+        {
+            let mut st = lock_unpoisoned(&shared.0);
+            st.push_bytes(b"KEEP_AFTER_CANCEL\n");
+        }
+        let cancel_holder = Arc::new(AtomicBool::new(false));
+        let ch_bg = cancel_holder.clone();
+        let bg = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(30));
+            ch_bg.store(true, Ordering::Relaxed);
+        });
+        let res_cancelled = mgr.read_opts_cancel(
+            &id,
+            None,
+            Some("WILL_NOT_APPEAR_XYZ"),
+            Some(5_000),
+            Some(&cancel_holder),
+        );
+        bg.join().unwrap();
+        assert!(res_cancelled.is_err(), "expected cancelled read error");
+
+        let after_cancel = mgr.read_opts(&id, Some(0), None, None).expect("read after cancel");
+        assert!(
+            after_cancel.contains("KEEP_AFTER_CANCEL"),
+            "cancelled consumer drained unconsumed buffer:\n{after_cancel}"
+        );
+
+        let _ = mgr.kill(&id);
+    }
+
+    #[test]
+    fn kill_during_regex_snapshot_gap_avoids_deadlock_fake_hit_and_duplicate_tail() {
+        let mgr = Arc::new(SessionManager::new());
+        let started = mgr
+            .start_with_root_opts(
+                r#"cmd /Q /K "echo KR_READY""#,
+                None,
+                None,
+                Some("KR_READY"),
+                Some(5_000),
+            )
+            .expect("start cmd");
+        let id = started.split_whitespace().nth(1).unwrap().to_string();
+        let shared = {
+            let g = lock_unpoisoned(&mgr.sessions);
+            g.get(&id).unwrap().shared.clone()
+        };
+
+        // Drain prompt then push a marker that will match regex in the unlocked window.
+        let _ = mgr.read_opts(&id, Some(20), None, None);
+        {
+            let (lock, cvar) = &*shared;
+            let mut st = lock_unpoisoned(lock);
+            st.push_bytes(b"FINAL_TAIL_TOKEN\n");
+            cvar.notify_all();
+        }
+
+        let (tx_in_hook, rx_in_hook) = std::sync::mpsc::channel();
+        let (tx_resume, rx_resume) = std::sync::mpsc::channel();
+        let shared_a = shared.clone();
+        let th_a = thread::spawn(move || {
+            let spec = parse_wait_for("FINAL_TAIL_TOKEN").unwrap();
+            let dl = Instant::now() + Duration::from_secs(5);
+            let _guard = match acquire_consumer_turn(&shared_a, dl, None) {
+                ConsumerAcquire::Acquired(g) => g,
+                _ => panic!("thread A should acquire turn"),
+            };
+            let hook = || {
+                let _ = tx_in_hook.send(());
+                let _ = rx_resume.recv_timeout(Duration::from_secs(3));
+            };
+            wait_for_session_condition_inner(&shared_a, &spec, dl, None, None, Some(&hook))
+        });
+
+        rx_in_hook
+            .recv_timeout(Duration::from_secs(2))
+            .expect("thread A should enter post-snapshot window");
+
+        // Enqueue thread B behind thread A while thread A is paused in regex matching.
+        let m_b = mgr.clone();
+        let id_b = id.clone();
+        let th_b = thread::spawn(move || {
+            m_b.write_opts(&id_b, "echo SHOULD_NOT_RUN\r\n", None, Some("SHOULD_NOT_RUN"), Some(5_000))
+        });
+        let q_dl = Instant::now() + Duration::from_secs(2);
+        while lock_unpoisoned(&shared.0).consumer_queue.len() < 2 {
+            assert!(Instant::now() < q_dl, "thread B never queued");
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        // Kill while thread A is in the unlocked regex gap and thread B is queued.
+        let t0 = Instant::now();
+        let kill_out = mgr.kill(&id).expect("kill must succeed without deadlock");
+        let _ = tx_resume.send(());
+
+        let outcome_a = th_a.join().unwrap();
+        let res_b = th_b.join().unwrap();
+        assert!(t0.elapsed() < Duration::from_secs(3), "kill race took too long");
+
+        assert!(
+            matches!(outcome_a, WaitOutcome::Closed),
+            "thread A must report Closed rather than a blank/duplicate hit"
+        );
+        let err_b = res_b.expect_err("queued thread B must abort on kill");
+        assert!(err_b.contains("killed"), "unexpected thread B error: {err_b}");
+        assert!(
+            kill_out.contains("FINAL_TAIL_TOKEN"),
+            "kill must receive the final tail exactly once:\n{kill_out}"
+        );
+    }
+
+    #[test]
+    fn wait_for_dollar_anchor_matches_unterminated_prompt_without_newline() {
+        // Documented `$` semantics: `$` matches end-of-current-output even without a trailing
+        // newline, which interactive REPL prompts like `PS >` rely on.
+        let shared = Arc::new((Mutex::new(SessionOutputState::default()), Condvar::new()));
+        {
+            let mut st = lock_unpoisoned(&shared.0);
+            st.push_bytes(b"PS >");
+        }
+        let spec = parse_wait_for("^PS >$").unwrap();
+        let (out, _, _, matched) = wait_for_session_condition(&shared, &spec, 500, None, None);
+        assert!(matched, "expected ^PS >$ to match prompt without trailing newline");
+        assert_eq!(out, "PS >");
     }
 }
