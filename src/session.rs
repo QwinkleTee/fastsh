@@ -977,10 +977,23 @@ fn decode_window_with_boundary(
                 let invalid = err.utf8_error();
                 let mut bytes = err.into_bytes();
                 if invalid.error_len().is_none() {
-                    // Keep an unfinished UTF-8 suffix in the ring for the next snapshot.
-                    // It must not switch an otherwise UTF-8 stream to a code page.
-                    bytes.truncate(invalid.valid_up_to());
-                    return utf8(String::from_utf8(bytes).expect("validated UTF-8 prefix"));
+                    // The last 1–3 bytes may already be a complete, unterminated
+                    // code-page prompt. Only interpret that suffix as fallback;
+                    // the next snapshot can still complete the UTF-8 scalar.
+                    let end = invalid.valid_up_to();
+                    let suffix = bytes.split_off(end);
+                    let (mut text, mut boundary) =
+                        utf8(String::from_utf8(bytes).expect("validated UTF-8 prefix"));
+                    let (tail, source) =
+                        encoding::decode_bytes_smart_with_encoding(&suffix, pref, true);
+                    if let (SourceEncoding::Codepage(enc), 0) = (source, tail.invalid_sequences) {
+                        if split > end {
+                            let prefix = &suffix[..split - end];
+                            boundary = Some(end + decoded_prefix_len(enc, prefix));
+                        }
+                        text.push_str(&tail.text);
+                    }
+                    return (text, boundary);
                 }
                 bytes
             }
@@ -997,6 +1010,10 @@ fn decode_window_with_boundary(
         SourceEncoding::Utf16Be { bom } => (encoding_rs::UTF_16BE, usize::from(bom) * 2),
     };
     let prefix = &raw[skip.min(split)..split];
+    (full.text, Some(decoded_prefix_len(enc, prefix)))
+}
+
+fn decoded_prefix_len(enc: &'static encoding_rs::Encoding, prefix: &[u8]) -> usize {
     let mut decoder = enc.new_decoder_without_bom_handling();
     let capacity = decoder
         .max_utf8_buffer_length(prefix.len())
@@ -1004,7 +1021,7 @@ fn decode_window_with_boundary(
     let mut decoded = String::with_capacity(capacity);
     let (_, read, _) = decoder.decode_to_string(prefix, &mut decoded, false);
     debug_assert_eq!(read, prefix.len());
-    (full.text, Some(decoded.len()))
+    decoded.len()
 }
 
 #[cfg(test)]
@@ -2279,8 +2296,15 @@ mod tests {
         let old = "éSTALE";
         for pref in [Disabled, Explicit(encoding_rs::GBK)] {
             let mut raw = old.as_bytes().to_vec();
+            // E4 B8 alone is already a valid GBK prompt. After AD arrives
+            // all three bytes belong to one UTF-8 scalar in either mode.
+            let partial = if pref == Disabled {
+                "éSTALE"
+            } else {
+                "éSTALE涓"
+            };
             for (chunk, expected, fresh) in [
-                (&[0xe4, 0xb8][..], "éSTALE", false),
+                (&[0xe4, 0xb8][..], partial, false),
                 (&[0xad], "éSTALE中", false),
                 (b"STA", "éSTALE中STA", false),
                 (b"LE", "éSTALE中STALE", true),
@@ -2294,6 +2318,50 @@ mod tests {
                 assert_eq!(hit, fresh, "{text:?}");
             }
         }
+    }
+
+    #[test]
+    fn complete_codepage_prompts_match_without_a_following_chunk() {
+        use crate::encoding::FallbackPreference::Explicit;
+        use encoding_rs::{GBK, WINDOWS_1252};
+        for (enc, bytes, prompt) in [
+            (WINDOWS_1252, &[233][..], "é"),
+            (GBK, &[228, 184], "涓"),
+            (GBK, &[214, 208], "中"),
+        ] {
+            let WaitForSpec::Regex(marker) = parse_wait_for(prompt).unwrap() else {
+                unreachable!()
+            };
+            for old in ["", "STALE"] {
+                let raw = [old.as_bytes(), bytes].concat();
+                let (text, split) =
+                    decode_window_with_boundary(raw, Some(old.len()), Explicit(enc));
+                assert_eq!(text, format!("{old}{prompt}"));
+                assert_eq!(split, Some(old.len()));
+                assert!(regex_matches_with_min_pos(
+                    &marker,
+                    text.as_bytes(),
+                    0,
+                    split,
+                    || true
+                ));
+            }
+        }
+        // A split inside the ambiguous suffix may be inside a two-byte
+        // character (GBK) or just after a complete one (Windows-1252).
+        let raw = vec![228, 184];
+        assert_eq!(
+            decode_window_with_boundary(raw.clone(), Some(1), Explicit(GBK)),
+            ("涓".to_owned(), Some(0))
+        );
+        assert_eq!(
+            decode_window_with_boundary(raw, Some(1), Explicit(WINDOWS_1252)),
+            ("ä¸".to_owned(), Some("ä".len()))
+        );
+        assert_eq!(
+            decode_window_with_boundary(vec![228], Some(0), Explicit(GBK)),
+            (String::new(), Some(0))
+        );
     }
 
     #[test]
