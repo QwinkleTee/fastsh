@@ -109,13 +109,14 @@ impl SessionOutputState {
         }
     }
 
-    /// Extracts an incremental window starting up to `REGEX_SCAN_OVERLAP_BYTES` before `cursor`,
-    /// aligned to a UTF-8 char boundary and (when a newline exists in the overlap) to line start.
-    /// Returns `(text, prev_byte_or_nl, end_offset, generation)`.
-    fn snapshot_window_from(&self, cursor: u64) -> (String, u8, u64, u64) {
+    /// Extracts raw bytes for an incremental window starting up to `REGEX_SCAN_OVERLAP_BYTES`
+    /// before `cursor`, aligned to a UTF-8 char boundary and (when a newline exists in the
+    /// overlap) to line start.
+    /// Returns `(raw_bytes, window_start_offset, prev_byte_or_nl, end_offset, generation)`.
+    fn snapshot_window_raw_from(&self, cursor: u64) -> (Vec<u8>, u64, u8, u64, u64) {
         let end = self.end_offset();
         if self.buf.is_empty() || cursor >= end {
-            return (String::new(), b'\n', end, self.generation);
+            return (Vec::new(), end, b'\n', end, self.generation);
         }
         let raw_from = cursor
             .saturating_sub(REGEX_SCAN_OVERLAP_BYTES as u64)
@@ -159,12 +160,25 @@ impl SessionOutputState {
         } else {
             bytes.extend_from_slice(&b[start_idx - a.len()..]);
         }
+        let window_start_offset = self.base_offset.saturating_add(start_idx as u64);
+        (bytes, window_start_offset, prev_byte, end, self.generation)
+    }
+
+    /// Extracts an incremental window starting up to `REGEX_SCAN_OVERLAP_BYTES` before `cursor`,
+    /// aligned to a UTF-8 char boundary and (when a newline exists in the overlap) to line start.
+    /// Returns `(text, prev_byte_or_nl, end_offset, generation)`.
+    #[cfg(test)]
+    fn snapshot_window_from(&self, cursor: u64) -> (String, u8, u64, u64) {
+        let (bytes, _, prev_byte, end, gen) = self.snapshot_window_raw_from(cursor);
+        if bytes.is_empty() {
+            return (String::new(), prev_byte, end, gen);
+        }
         let pref = crate::encoding::fallback_preference_from_env_map(None);
         (
             crate::encoding::decode_vec_smart(bytes, pref, true).text,
             prev_byte,
             end,
-            self.generation,
+            gen,
         )
     }
 
@@ -922,6 +936,110 @@ fn wait_until_output_or_exit(
     (guard.drain_string(), guard.exited, guard.exit_code, true)
 }
 
+fn next_utf8_char_boundary(bytes: &[u8], pos: usize) -> usize {
+    if pos >= bytes.len() {
+        return bytes.len();
+    }
+    let mut next = pos + 1;
+    while next < bytes.len() && (bytes[next] & 0b1100_0000) == 0b1000_0000 {
+        next += 1;
+    }
+    next
+}
+
+fn decode_window_with_boundary(raw: Vec<u8>, raw_split: Option<usize>) -> (String, Option<usize>) {
+    let pref = crate::encoding::fallback_preference_from_env_map(None);
+    let Some(split) = raw_split else {
+        return (crate::encoding::decode_vec_smart(raw, pref, true).text, None);
+    };
+    if split == 0 {
+        return (crate::encoding::decode_vec_smart(raw, pref, true).text, Some(0));
+    }
+    let split = split.min(raw.len());
+    // Fast path: when no explicit fallback encoding is configured and the bytes are valid UTF-8,
+    // `decode_vec_smart` is zero-copy and raw byte offsets equal decoded byte offsets.
+    if !matches!(pref, crate::encoding::FallbackPreference::Explicit(_)) {
+        match String::from_utf8(raw) {
+            Ok(text) => {
+                let mut boundary = split;
+                while boundary > 0 && !text.is_char_boundary(boundary) {
+                    boundary -= 1;
+                }
+                return (text, Some(boundary));
+            }
+            Err(err) => {
+                let raw = err.into_bytes();
+                let prefix_bytes = raw[..split].to_vec();
+                let full = crate::encoding::decode_vec_smart(raw, pref, true).text;
+                let prefix = crate::encoding::decode_vec_smart(prefix_bytes, pref, true).text;
+                let mut boundary = 0usize;
+                for (fc, pc) in full.chars().zip(prefix.chars()) {
+                    if fc != pc {
+                        break;
+                    }
+                    boundary += fc.len_utf8();
+                }
+                return (full, Some(boundary));
+            }
+        }
+    }
+    let prefix_bytes = raw[..split].to_vec();
+    let full = crate::encoding::decode_vec_smart(raw, pref, true).text;
+    let prefix = crate::encoding::decode_vec_smart(prefix_bytes, pref, true).text;
+    let mut boundary = 0usize;
+    for (fc, pc) in full.chars().zip(prefix.chars()) {
+        if fc != pc {
+            break;
+        }
+        boundary += fc.len_utf8();
+    }
+    (full, Some(boundary))
+}
+
+fn regex_matches_with_min_pos(
+    matcher: &RegexMatcher,
+    haystack: &[u8],
+    search_from: usize,
+    min_new_pos: Option<usize>,
+) -> bool {
+    let Some(min_pos) = min_new_pos else {
+        return if search_from == 0 {
+            matcher.is_match(haystack).unwrap_or(false)
+        } else {
+            matcher
+                .find_at(haystack, search_from)
+                .ok()
+                .flatten()
+                .is_some()
+        };
+    };
+    let mut pos = search_from;
+    while pos <= haystack.len() {
+        let Ok(Some(m)) = matcher.find_at(haystack, pos) else {
+            return false;
+        };
+        let covers_new = if m.start() == m.end() {
+            m.start() >= min_pos
+        } else {
+            m.end() > min_pos
+        };
+        if covers_new {
+            return true;
+        }
+        if m.start() >= haystack.len() {
+            return false;
+        }
+        // Advance strictly past `m.start()` by one UTF-8 scalar so overlapping matches
+        // that extend into post-write output (e.g. `aba` across `aba` + `ba`) are not skipped.
+        let next_pos = next_utf8_char_boundary(haystack, m.start());
+        if next_pos <= pos {
+            return false;
+        }
+        pos = next_pos;
+    }
+    false
+}
+
 fn wait_for_session_condition(
     shared: &Arc<(Mutex<SessionOutputState>, Condvar)>,
     spec: &WaitForSpec,
@@ -1013,23 +1131,43 @@ fn wait_for_session_condition(
                 }
                 let current_gen = guard.generation;
                 if last_gen != Some(current_gen) {
-                    let (snap, prev_byte, end_offset, snap_gen) =
-                        guard.snapshot_window_from(scan_cursor);
+                    let (raw, window_start_offset, prev_byte, end_offset, snap_gen) =
+                        guard.snapshot_window_raw_from(scan_cursor);
                     last_gen = Some(snap_gen);
-                    if !snap.is_empty() {
+                    if !raw.is_empty() {
                         drop(guard);
-                        let cleaned = output::strip_ansi(&snap);
+                        let raw_split = start_cursor.map(|fixed_start| {
+                            if fixed_start <= window_start_offset {
+                                0
+                            } else {
+                                (fixed_start - window_start_offset).min(raw.len() as u64) as usize
+                            }
+                        });
+                        let (decoded, decoded_split) = decode_window_with_boundary(raw, raw_split);
+                        let (cleaned, cleaned_split) = match decoded_split {
+                            Some(split) => {
+                                let (c, s) = output::strip_ansi_with_offset(&decoded, split);
+                                (c, Some(s))
+                            }
+                            None => (output::strip_ansi(&decoded), None),
+                        };
                         let is_hit = if prev_byte == b'\n' {
-                            matcher.is_match(cleaned.as_bytes()).unwrap_or(false)
+                            regex_matches_with_min_pos(
+                                matcher,
+                                cleaned.as_bytes(),
+                                0,
+                                cleaned_split,
+                            )
                         } else {
                             let mut guarded = Vec::with_capacity(cleaned.len() + 1);
                             guarded.push(prev_byte);
                             guarded.extend_from_slice(cleaned.as_bytes());
-                            matcher
-                                .find_at(&guarded, 1)
-                                .ok()
-                                .flatten()
-                                .is_some()
+                            regex_matches_with_min_pos(
+                                matcher,
+                                &guarded,
+                                1,
+                                cleaned_split.map(|s| s + 1),
+                            )
                         };
                         if is_hit {
                             matched = true;
@@ -2064,5 +2202,341 @@ mod tests {
             Ok(_) => panic!("KEY=VAL with redirect must error cleanly"),
         };
         assert!(err.contains("KEY=VAL"), "got: {err}");
+    }
+
+    #[test]
+    fn write_wait_for_ignores_complete_pre_write_marker_after_new_output() {
+        let shared = Arc::new((
+            Mutex::new(SessionOutputState {
+                buf: VecDeque::new(),
+                base_offset: 0,
+                exited: false,
+                exit_code: None,
+                stdout_eof: false,
+                stderr_eof: false,
+                generation: 0,
+            }),
+            Condvar::new(),
+        ));
+        {
+            let mut st = lock_unpoisoned(&shared.0);
+            st.push_bytes(b"STALE_MARKER\n");
+        }
+        let start_cursor = lock_unpoisoned(&shared.0).end_offset();
+        {
+            let mut st = lock_unpoisoned(&shared.0);
+            st.push_bytes(b"FRESH_RESPONSE\n");
+        }
+        let spec = parse_wait_for("STALE_MARKER").unwrap();
+        let (out, _, _, matched) =
+            wait_for_session_condition(&shared, &spec, 60, Some(start_cursor), None);
+        assert!(
+            !matched,
+            "complete pre-write STALE_MARKER must NOT match after unrelated new output; out={out:?}"
+        );
+        assert!(out.contains("FRESH_RESPONSE"), "got: {out:?}");
+
+        // 1b. Pre-write marker with NO new output also must NOT match.
+        {
+            let mut st = lock_unpoisoned(&shared.0);
+            st.push_bytes(b"STALE_MARKER\n");
+        }
+        let cursor_no_new = lock_unpoisoned(&shared.0).end_offset();
+        let (_, _, _, matched_no_new) =
+            wait_for_session_condition(&shared, &spec, 50, Some(cursor_no_new), None);
+        assert!(!matched_no_new, "stale marker with no new output must not match");
+    }
+
+    #[test]
+    fn write_wait_for_matches_new_marker_after_stale_and_split_chunks_and_overlap() {
+        let make_shared = || {
+            Arc::new((
+                Mutex::new(SessionOutputState {
+                    buf: VecDeque::new(),
+                    base_offset: 0,
+                    exited: false,
+                    exit_code: None,
+                    stdout_eof: false,
+                    stderr_eof: false,
+                    generation: 0,
+                }),
+                Condvar::new(),
+            ))
+        };
+
+        // 1. Same window has pre-write STALE_MARKER followed by post-write STALE_MARKER -> MUST match.
+        let sh1 = make_shared();
+        {
+            let mut st = lock_unpoisoned(&sh1.0);
+            st.push_bytes(b"STALE_MARKER\n");
+        }
+        let c1 = lock_unpoisoned(&sh1.0).end_offset();
+        {
+            let mut st = lock_unpoisoned(&sh1.0);
+            st.push_bytes(b"NOISE\nSTALE_MARKER\n");
+        }
+        let spec = parse_wait_for("STALE_MARKER").unwrap();
+        let (out1, _, _, m1) = wait_for_session_condition(&sh1, &spec, 200, Some(c1), None);
+        assert!(m1, "fresh STALE_MARKER after stale one in same window must match");
+        assert!(out1.contains("NOISE\nSTALE_MARKER"), "got: {out1:?}");
+
+        // 2. Post-write token split across two chunks (`STA` then `LE_MARKER\n`) after a stale marker -> MUST match.
+        let sh2 = make_shared();
+        {
+            let mut st = lock_unpoisoned(&sh2.0);
+            st.push_bytes(b"STALE_MARKER\n");
+        }
+        let c2 = lock_unpoisoned(&sh2.0).end_offset();
+        let sh2_bg = sh2.clone();
+        let writer = thread::spawn(move || {
+            let push = |b: &[u8]| {
+                let (lock, cvar) = &*sh2_bg;
+                let mut g = lock_unpoisoned(lock);
+                g.push_bytes(b);
+                cvar.notify_all();
+            };
+            thread::sleep(Duration::from_millis(15));
+            push(b"STA");
+            thread::sleep(Duration::from_millis(20));
+            push(b"LE_MARKER\n");
+        });
+        let (out2, _, _, m2) = wait_for_session_condition(&sh2, &spec, 1_500, Some(c2), None);
+        writer.join().unwrap();
+        assert!(m2, "split post-write STA + LE_MARKER must match; out={out2:?}");
+
+        // 3. Overlapping match across start_cursor (`aba` pre-write + `ba` post-write for regex `aba`) -> MUST match.
+        let sh3 = make_shared();
+        {
+            let mut st = lock_unpoisoned(&sh3.0);
+            st.push_bytes(b"aba");
+        }
+        let c3 = lock_unpoisoned(&sh3.0).end_offset();
+        {
+            let mut st = lock_unpoisoned(&sh3.0);
+            st.push_bytes(b"ba\n");
+        }
+        let spec_aba = parse_wait_for("aba").unwrap();
+        let (_, _, _, m3) = wait_for_session_condition(&sh3, &spec_aba, 200, Some(c3), None);
+        assert!(m3, "overlapping match extending into post-write bytes must match");
+    }
+
+    #[test]
+    fn write_wait_for_stale_exclusion_handles_ansi_utf8_anchors_ring_eviction_and_read() {
+        let make_shared = || {
+            Arc::new((
+                Mutex::new(SessionOutputState {
+                    buf: VecDeque::new(),
+                    base_offset: 0,
+                    exited: false,
+                    exit_code: None,
+                    stdout_eof: false,
+                    stderr_eof: false,
+                    generation: 0,
+                }),
+                Condvar::new(),
+            ))
+        };
+
+        // 1. ANSI-wrapped stale marker + ANSI-wrapped unrelated post-write output -> must NOT match.
+        let sh_ansi = make_shared();
+        {
+            let mut st = lock_unpoisoned(&sh_ansi.0);
+            st.push_bytes(b"\x1b[32mSTALE_ANSI\x1b[0m\n");
+        }
+        let c_ansi = lock_unpoisoned(&sh_ansi.0).end_offset();
+        {
+            let mut st = lock_unpoisoned(&sh_ansi.0);
+            st.push_bytes(b"\x1b[31mFRESH_ANSI\x1b[0m\n");
+        }
+        let spec_ansi = parse_wait_for("STALE_ANSI").unwrap();
+        let (_, _, _, m_ansi) =
+            wait_for_session_condition(&sh_ansi, &spec_ansi, 50, Some(c_ansi), None);
+        assert!(!m_ansi, "ANSI-wrapped pre-write marker must not match");
+
+        // 1b. Split ANSI sequence across start_cursor (`OLD\n\x1b[32` pre + `mNEW_HIT\n` post) -> MUST match NEW_HIT, not OLD.
+        let sh_split_ansi = make_shared();
+        {
+            let mut st = lock_unpoisoned(&sh_split_ansi.0);
+            st.push_bytes(b"OLD_HIT\n\x1b[32");
+        }
+        let c_sa = lock_unpoisoned(&sh_split_ansi.0).end_offset();
+        {
+            let mut st = lock_unpoisoned(&sh_split_ansi.0);
+            st.push_bytes(b"mNEW_HIT\n");
+        }
+        let (_, _, _, m_old_sa) = wait_for_session_condition(
+            &sh_split_ansi,
+            &parse_wait_for("OLD_HIT").unwrap(),
+            50,
+            Some(c_sa),
+            None,
+        );
+        assert!(!m_old_sa, "OLD_HIT before split ANSI must not match");
+        {
+            let mut st = lock_unpoisoned(&sh_split_ansi.0);
+            st.push_bytes(b"OLD_HIT\n\x1b[32");
+        }
+        let c_sa2 = lock_unpoisoned(&sh_split_ansi.0).end_offset();
+        {
+            let mut st = lock_unpoisoned(&sh_split_ansi.0);
+            st.push_bytes(b"mNEW_HIT\n");
+        }
+        let (_, _, _, m_new_sa) = wait_for_session_condition(
+            &sh_split_ansi,
+            &parse_wait_for("NEW_HIT").unwrap(),
+            100,
+            Some(c_sa2),
+            None,
+        );
+        assert!(m_new_sa, "NEW_HIT after split ANSI must match");
+
+        // 2. Traditional Chinese UTF-8 pre-write marker vs post-write unrelated text.
+        let sh_utf8 = make_shared();
+        {
+            let mut st = lock_unpoisoned(&sh_utf8.0);
+            st.push_bytes("舊繁體標記\n".as_bytes());
+        }
+        let c_utf8 = lock_unpoisoned(&sh_utf8.0).end_offset();
+        {
+            let mut st = lock_unpoisoned(&sh_utf8.0);
+            st.push_bytes("新回應內容\n".as_bytes());
+        }
+        let spec_zh = parse_wait_for("舊繁體標記").unwrap();
+        let (_, _, _, m_zh_stale) =
+            wait_for_session_condition(&sh_utf8, &spec_zh, 50, Some(c_utf8), None);
+        assert!(!m_zh_stale, "stale Traditional Chinese marker must not match");
+
+        // 2b. `read` (`start_cursor = None`) MUST still match pre-existing buffered data.
+        {
+            let mut st = lock_unpoisoned(&sh_utf8.0);
+            st.push_bytes("舊繁體標記\n".as_bytes());
+        }
+        let (_, _, _, m_zh_read) =
+            wait_for_session_condition(&sh_utf8, &spec_zh, 100, None, None);
+        assert!(m_zh_read, "read (start_cursor=None) must still match pre-existing buffer");
+
+        // 3. Line-start `^` boundary preserved across start_cursor.
+        let sh_anchor = make_shared();
+        {
+            let mut st = lock_unpoisoned(&sh_anchor.0);
+            st.push_bytes(b"PREFIX_");
+        }
+        let c_anc = lock_unpoisoned(&sh_anchor.0).end_offset();
+        {
+            let mut st = lock_unpoisoned(&sh_anchor.0);
+            st.push_bytes(b"ANCHORED\n");
+        }
+        let spec_anc = parse_wait_for("^ANCHORED$").unwrap();
+        let (_, _, _, m_mid) =
+            wait_for_session_condition(&sh_anchor, &spec_anc, 50, Some(c_anc), None);
+        assert!(!m_mid, "^ANCHORED$ must not match when preceded by non-newline pre-write text");
+
+        {
+            let mut st = lock_unpoisoned(&sh_anchor.0);
+            st.push_bytes(b"OLD_LINE\n");
+        }
+        let c_anc2 = lock_unpoisoned(&sh_anchor.0).end_offset();
+        {
+            let mut st = lock_unpoisoned(&sh_anchor.0);
+            st.push_bytes(b"ANCHORED\n");
+        }
+        let (_, _, _, m_bol) =
+            wait_for_session_condition(&sh_anchor, &spec_anc, 100, Some(c_anc2), None);
+        assert!(m_bol, "^ANCHORED$ must match when pre-write ended with newline");
+
+        // 4. Ring-buffer eviction advances `base_offset` past `start_cursor` cleanly.
+        let sh_ring = make_shared();
+        {
+            let mut st = lock_unpoisoned(&sh_ring.0);
+            st.push_bytes_with_cap(b"STALE_RING\n", 64);
+        }
+        let c_ring = lock_unpoisoned(&sh_ring.0).end_offset();
+        {
+            let mut st = lock_unpoisoned(&sh_ring.0);
+            st.push_bytes_with_cap(&[b'x'; 80], 64);
+            st.push_bytes_with_cap(b"\nRING_FRESH\n", 64);
+            assert!(
+                st.base_offset > c_ring,
+                "expected base_offset ({}) > start_cursor ({c_ring})",
+                st.base_offset
+            );
+        }
+        let (_, _, _, m_ring) = wait_for_session_condition(
+            &sh_ring,
+            &parse_wait_for("RING_FRESH").unwrap(),
+            100,
+            Some(c_ring),
+            None,
+        );
+        assert!(m_ring, "post-eviction fresh token must match when base_offset > start_cursor");
+    }
+
+    #[test]
+    fn live_session_write_wait_for_ignores_stale_marker_and_matches_fresh() {
+        let mgr = SessionManager::new();
+        let started = mgr
+            .start_with_root_opts(
+                r#"cmd /Q /K "echo LIVE_READY""#,
+                None,
+                None,
+                Some("LIVE_READY"),
+                Some(5_000),
+            )
+            .expect("start cmd");
+        let id = started.split_whitespace().nth(1).unwrap().to_string();
+
+        // Write a marker without draining it, then wait until buffered.
+        mgr.write(&id, "echo STALE_LIVE_77\r\n").expect("write stale");
+        let dl = Instant::now() + Duration::from_secs(3);
+        loop {
+            let has_marker = {
+                let g = lock_unpoisoned(&mgr.sessions);
+                let sh = g.get(&id).unwrap().shared.clone();
+                drop(g);
+                let st = lock_unpoisoned(&sh.0);
+                st.snapshot_string().contains("STALE_LIVE_77")
+            };
+            if has_marker {
+                break;
+            }
+            assert!(Instant::now() < dl, "stale marker never arrived in buffer");
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        // Write unrelated response while waiting for STALE_LIVE_77 -> must time out!
+        let stale_reply = mgr
+            .write_opts(
+                &id,
+                "echo FRESH_OTHER_88\r\n",
+                None,
+                Some("STALE_LIVE_77"),
+                Some(350),
+            )
+            .expect("write_opts");
+        assert!(
+            stale_reply.contains("wait_for timed out"),
+            "expected wait_for timeout for stale pre-write marker, got:\n{stale_reply}"
+        );
+        assert!(
+            stale_reply.contains("FRESH_OTHER_88"),
+            "expected FRESH_OTHER_88 in output:\n{stale_reply}"
+        );
+
+        // Now actually produce STALE_LIVE_77 post-write -> must match promptly!
+        let fresh_reply = mgr
+            .write_opts(
+                &id,
+                "echo STALE_LIVE_77\r\n",
+                None,
+                Some("STALE_LIVE_77"),
+                Some(3_000),
+            )
+            .expect("fresh write_opts");
+        assert!(
+            !fresh_reply.contains("wait_for timed out") && fresh_reply.contains("STALE_LIVE_77"),
+            "expected fresh STALE_LIVE_77 match, got:\n{fresh_reply}"
+        );
+
+        let _ = mgr.kill(&id);
     }
 }

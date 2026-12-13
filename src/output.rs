@@ -142,13 +142,24 @@ pub fn save_overflow_file(text: &str) -> Result<PathBuf, std::io::Error> {
 
 /// Strips ANSI/VT CSI, OSC, DCS, APC, PM, SOS, and ISO-2022 escape sequences while preserving plain UTF-8 text.
 pub fn strip_ansi(input: &str) -> String {
+    strip_ansi_with_offset(input, 0).0
+}
+
+/// Strips ANSI escape sequences from `input` while mapping byte offset `split_byte` in `input`
+/// to the corresponding byte offset in the returned cleaned string.
+pub(crate) fn strip_ansi_with_offset(input: &str, split_byte: usize) -> (String, usize) {
+    let clamped_split = split_byte.min(input.len());
     if !input.as_bytes().contains(&0x1b) {
-        return input.to_string();
+        return (input.to_string(), clamped_split);
     }
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
+    let mut mapped_split: Option<usize> = None;
     let mut i = 0;
     while i < bytes.len() {
+        if mapped_split.is_none() && i >= clamped_split {
+            mapped_split = Some(out.len());
+        }
         if bytes[i] == 0x1b {
             if i + 1 >= bytes.len() {
                 break;
@@ -231,7 +242,14 @@ pub fn strip_ansi(input: &str) -> String {
             i += 1;
         }
     }
-    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+    let cleaned_split = mapped_split.unwrap_or(out.len());
+    let text =
+        String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+    let mut safe_split = cleaned_split.min(text.len());
+    while safe_split > 0 && !text.is_char_boundary(safe_split) {
+        safe_split -= 1;
+    }
+    (text, safe_split)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
