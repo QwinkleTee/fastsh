@@ -1002,10 +1002,22 @@ fn regex_matches_with_min_pos(
     search_from: usize,
     min_new_pos: Option<usize>,
 ) -> bool {
+    let mut _calls = 0usize;
+    regex_matches_with_min_pos_counted(matcher, haystack, search_from, min_new_pos, &mut _calls)
+}
+
+fn regex_matches_with_min_pos_counted(
+    matcher: &RegexMatcher,
+    haystack: &[u8],
+    search_from: usize,
+    min_new_pos: Option<usize>,
+    find_at_calls: &mut usize,
+) -> bool {
     let Some(min_pos) = min_new_pos else {
         return if search_from == 0 {
             matcher.is_match(haystack).unwrap_or(false)
         } else {
+            *find_at_calls += 1;
             matcher
                 .find_at(haystack, search_from)
                 .ok()
@@ -1013,8 +1025,21 @@ fn regex_matches_with_min_pos(
                 .is_some()
         };
     };
+    // First probe from `search_from` (1 call) so a cross-write match whose first occurrence spans
+    // >2 KiB (e.g. #96 multi-line `(?s)BEGIN.*END` across chunks) still succeeds in O(1). If an
+    // earlier match lies strictly pre-write, jump retries to at most `REGEX_SCAN_OVERLAP_BYTES`
+    // (2 KiB) before `min_pos` so total `find_at` calls stay strictly `<= REGEX_SCAN_OVERLAP_BYTES + 2`
+    // even on 16 KiB multi-line windows (`find_at` still consults bytes before `pos` for `^`/`\b`).
+    let mut window_floor = search_from.max(min_pos.saturating_sub(REGEX_SCAN_OVERLAP_BYTES));
+    while window_floor > search_from
+        && window_floor < haystack.len()
+        && (haystack[window_floor] & 0b1100_0000) == 0b1000_0000
+    {
+        window_floor -= 1;
+    }
     let mut pos = search_from;
     while pos <= haystack.len() {
+        *find_at_calls += 1;
         let Ok(Some(m)) = matcher.find_at(haystack, pos) else {
             return false;
         };
@@ -1030,8 +1055,9 @@ fn regex_matches_with_min_pos(
             return false;
         }
         // Advance strictly past `m.start()` by one UTF-8 scalar so overlapping matches
-        // that extend into post-write output (e.g. `aba` across `aba` + `ba`) are not skipped.
-        let next_pos = next_utf8_char_boundary(haystack, m.start());
+        // that extend into post-write output (e.g. `aba` across `aba` + `ba`) are not skipped,
+        // jumping to `window_floor` once a pre-write match earlier than 2 KiB is rejected.
+        let next_pos = next_utf8_char_boundary(haystack, m.start()).max(window_floor);
         if next_pos <= pos {
             return false;
         }
@@ -2538,5 +2564,129 @@ mod tests {
         );
 
         let _ = mgr.kill(&id);
+    }
+
+    #[test]
+    fn regex_matches_with_min_pos_bounds_find_at_calls_on_large_pre_write_window() {
+        let cap = REGEX_SCAN_OVERLAP_BYTES + 2;
+
+        // 1. 16 KiB pre-write ending in READY + unrelated post-write with `(?s).*READY`
+        //    (unguarded search_from=0 and guarded search_from=1).
+        let mut hay = "a".repeat(16 * 1024);
+        hay.push_str("READY\n");
+        let min_pos = hay.len();
+        hay.push_str("UNRELATED_POST_WRITE\n");
+        let m_dot = match parse_wait_for("(?s).*READY").unwrap() {
+            WaitForSpec::Regex(m) => m,
+            _ => unreachable!(),
+        };
+        let mut calls = 0usize;
+        let hit = regex_matches_with_min_pos_counted(&m_dot, hay.as_bytes(), 0, Some(min_pos), &mut calls);
+        assert!(!hit, "stale READY must not match");
+        assert!(
+            calls <= cap,
+            "unbounded scan on (?s).*READY: {calls} find_at calls (cap {cap})"
+        );
+
+        let mut guarded = Vec::with_capacity(hay.len() + 1);
+        guarded.push(b'x');
+        guarded.extend_from_slice(hay.as_bytes());
+        let mut calls_g = 0usize;
+        let hit_g = regex_matches_with_min_pos_counted(
+            &m_dot,
+            &guarded,
+            1,
+            Some(min_pos + 1),
+            &mut calls_g,
+        );
+        assert!(!hit_g, "guarded stale READY must not match");
+        assert!(
+            calls_g <= cap,
+            "unbounded guarded scan on (?s).*READY: {calls_g} find_at calls (cap {cap})"
+        );
+
+        // 2. 16 KiB pre-write spaces + READY with `\s*READY`.
+        let mut hay_ws = " ".repeat(16 * 1024);
+        hay_ws.push_str("READY\n");
+        let min_ws = hay_ws.len();
+        hay_ws.push_str("OTHER\n");
+        let m_ws = match parse_wait_for(r"\s*READY").unwrap() {
+            WaitForSpec::Regex(m) => m,
+            _ => unreachable!(),
+        };
+        let mut calls_ws = 0usize;
+        let hit_ws = regex_matches_with_min_pos_counted(
+            &m_ws,
+            hay_ws.as_bytes(),
+            0,
+            Some(min_ws),
+            &mut calls_ws,
+        );
+        assert!(!hit_ws, "stale ws+READY must not match");
+        assert!(
+            calls_ws <= cap,
+            "unbounded scan on \\s*READY: {calls_ws} find_at calls (cap {cap})"
+        );
+
+        // 3. Multi-byte UTF-8 crossing `min_pos - REGEX_SCAN_OVERLAP_BYTES` aligns safely on char boundary.
+        let mut hay_zh = "繁".repeat(3000); // 9000 bytes
+        hay_zh.push_str("READY\n");
+        let min_zh = hay_zh.len();
+        hay_zh.push_str("新資料\n");
+        let mut calls_zh = 0usize;
+        let hit_zh = regex_matches_with_min_pos_counted(
+            &m_dot,
+            hay_zh.as_bytes(),
+            0,
+            Some(min_zh),
+            &mut calls_zh,
+        );
+        assert!(!hit_zh, "stale UTF-8 READY must not match");
+        assert!(
+            calls_zh <= cap,
+            "unbounded UTF-8 scan: {calls_zh} find_at calls (cap {cap})"
+        );
+
+        // 4. Absolute worst-case regex `a` matching every byte of 16 KiB pre-write -> still <= cap.
+        let mut hay_all_a = "a".repeat(16 * 1024);
+        let min_a = hay_all_a.len();
+        hay_all_a.push('b');
+        let m_a = match parse_wait_for("a").unwrap() {
+            WaitForSpec::Regex(m) => m,
+            _ => unreachable!(),
+        };
+        let mut calls_a = 0usize;
+        let hit_a = regex_matches_with_min_pos_counted(
+            &m_a,
+            hay_all_a.as_bytes(),
+            0,
+            Some(min_a),
+            &mut calls_a,
+        );
+        assert!(!hit_a, "stale 'a' must not match");
+        assert!(
+            calls_a <= cap,
+            "worst-case single-byte regex exceeded cap: {calls_a} > {cap}"
+        );
+
+        // 5. Cross-write span >2 KiB with no earlier stale match still succeeds on the very first call.
+        let mut hay_span = "BEGIN_".to_string();
+        hay_span.push_str(&"z".repeat(2200));
+        let min_span = hay_span.len();
+        hay_span.push_str("_END");
+        let m_span = match parse_wait_for("BEGIN_.*_END").unwrap() {
+            WaitForSpec::Regex(m) => m,
+            _ => unreachable!(),
+        };
+        let mut calls_span = 0usize;
+        let hit_span = regex_matches_with_min_pos_counted(
+            &m_span,
+            hay_span.as_bytes(),
+            0,
+            Some(min_span),
+            &mut calls_span,
+        );
+        assert!(hit_span, "cross-write >2 KiB span without prior stale match must hit");
+        assert_eq!(calls_span, 1, "expected 1 find_at call for direct cross-write hit");
     }
 }
