@@ -3,7 +3,7 @@ use std::ffi::{OsStr, OsString};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, WaitTimeoutResult};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, TryLockError, WaitTimeoutResult};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -77,6 +77,8 @@ struct SessionOutputState {
     consumer_queue: VecDeque<u64>,
     next_consumer_id: u64,
     close_reason: CloseReason,
+    #[cfg(test)]
+    on_stdin_blocked: Option<std::sync::mpsc::Sender<()>>,
 }
 
 impl SessionOutputState {
@@ -377,6 +379,63 @@ fn acquire_consumer_turn(
         };
         let (ng, _) = wait_timeout_unpoisoned(cvar, guard, step);
         guard = ng;
+    }
+}
+
+fn write_busy(id: &str, cap_ms: u64) -> String {
+    format!(
+        "session '{id}' busy: timed out after {cap_ms}ms waiting for another read/write (input not sent); retry later, or omit wait_for/wait_ms/timeout_ms to send without waiting for output"
+    )
+}
+
+// A writer without an output ticket can still own stdin. Never block on that
+// mutex: poll only on contention, with neither the output nor sessions lock held.
+fn write_session_input(
+    id: &str,
+    input: &str,
+    stdin: &Mutex<Option<OwnedHandle>>,
+    shared: &(Mutex<SessionOutputState>, Condvar),
+    budget: Option<(Instant, u64)>,
+    cancel: Option<&AtomicBool>,
+) -> Result<u64, String> {
+    loop {
+        let writer = match stdin.try_lock() {
+            Ok(guard) => Some(guard),
+            Err(TryLockError::Poisoned(err)) => Some(err.into_inner()),
+            Err(TryLockError::WouldBlock) => None,
+        };
+        let state = lock_unpoisoned(&shared.0);
+        if is_cancelled(cancel) {
+            return Err("session request cancelled".to_string());
+        }
+        if state.is_closing() {
+            return Err(state.close_reason.error_message(id));
+        }
+        let mut retry = Duration::from_millis(5);
+        if let Some((deadline, cap_ms)) = budget {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            // An explicit zero allows exactly one uncontended attempt.
+            if remaining.is_zero() && (cap_ms != 0 || writer.is_none()) {
+                return Err(write_busy(id, cap_ms));
+            }
+            retry = retry.min(remaining);
+        }
+        if let Some(writer) = writer {
+            let handle = writer
+                .as_ref()
+                .ok_or_else(|| format!("session '{id}' stdin is closed"))?;
+            let cursor = state.end_offset();
+            drop(state);
+            // Once WriteFile starts we cannot promise to retract the input.
+            runner_win::write_all_handle(handle, input.as_bytes())?;
+            return Ok(cursor);
+        }
+        #[cfg(test)]
+        if let Some(tx) = &state.on_stdin_blocked {
+            let _ = tx.send(());
+        }
+        drop(state);
+        thread::sleep(retry);
     }
 }
 
@@ -1000,20 +1059,7 @@ impl SessionManager {
         // Fire-and-forget write (no wait_for/wait_ms/timeout_ms): bypass the output consumer
         // queue so a caller can send stdin to wake a concurrently blocked `read(wait_for)`.
         if wait_for.is_none() && wait_ms.is_none() && timeout_ms.is_none() {
-            if is_cancelled(cancel) {
-                return Err("session request cancelled".to_string());
-            }
-            let close_reason = lock_unpoisoned(&shared.0).close_reason;
-            if close_reason.is_closed() {
-                return Err(close_reason.error_message(id));
-            }
-            {
-                let stdin_guard = lock_unpoisoned(&stdin_arc);
-                let stdin_h = stdin_guard
-                    .as_ref()
-                    .ok_or_else(|| format!("session '{id}' stdin is closed"))?;
-                runner_win::write_all_handle(stdin_h, input.as_bytes())?;
-            }
+            write_session_input(id, input, &stdin_arc, &shared, None, cancel)?;
             let ms = t0.elapsed().as_millis();
             return Ok(format!(
                 "wrote {} bytes to session {id}\n[{ms}ms · session {id} · wrote {} bytes]",
@@ -1032,36 +1078,18 @@ impl SessionManager {
         let _consumer = match acquire_consumer_turn(&shared, deadline, cancel) {
             ConsumerAcquire::Cancelled => return Err("session request cancelled".to_string()),
             ConsumerAcquire::Closing(reason) => return Err(reason.error_message(id)),
-            ConsumerAcquire::TimedOut { .. } => {
-                return Err(format!(
-                    "session '{id}' busy: timed out after {cap_ms}ms waiting for another read/write (input not sent); retry later, or omit wait_for/wait_ms/timeout_ms to send without waiting"
-                ));
-            }
+            ConsumerAcquire::TimedOut { .. } => return Err(write_busy(id, cap_ms)),
             ConsumerAcquire::Acquired(guard) => guard,
         };
 
-        if is_cancelled(cancel) {
-            return Err("session request cancelled".to_string());
-        }
-        let start_cursor = {
-            let guard = lock_unpoisoned(&shared.0);
-            if guard.is_closing() {
-                return Err(guard.close_reason.error_message(id));
-            }
-            if cap_ms > 0 && Instant::now() >= deadline {
-                return Err(format!(
-                    "session '{id}' busy: timed out after {cap_ms}ms waiting for another read/write (input not sent); retry later, or omit wait_for/wait_ms/timeout_ms to send without waiting"
-                ));
-            }
-            guard.end_offset()
-        };
-        {
-            let stdin_guard = lock_unpoisoned(&stdin_arc);
-            let stdin_h = stdin_guard
-                .as_ref()
-                .ok_or_else(|| format!("session '{id}' stdin is closed"))?;
-            runner_win::write_all_handle(stdin_h, input.as_bytes())?;
-        }
+        let start_cursor = write_session_input(
+            id,
+            input,
+            &stdin_arc,
+            &shared,
+            Some((deadline, cap_ms)),
+            cancel,
+        )?;
 
         let wait_outcome = if let Some(spec) = wait_spec.as_ref() {
             wait_for_session_condition_deadline(&shared, spec, deadline, Some(start_cursor), cancel)
@@ -2724,6 +2752,148 @@ mod tests {
         let _ = mgr.kill(&id1);
         let _ = mgr.kill(&id2);
         let _ = mgr.kill(&id3);
+    }
+
+    #[test]
+    fn stdin_contention_respects_deadline_zero_wait_and_cancellation_without_delivery() {
+        use std::sync::mpsc::channel;
+
+        let mgr = Arc::new(SessionManager::new());
+        let started = mgr
+            .start_with_root_opts(
+                r#"cmd /Q /K "echo INPUT_READY""#,
+                None,
+                None,
+                Some("INPUT_READY"),
+                Some(5_000),
+            )
+            .unwrap();
+        let id = started.split_whitespace().nth(1).unwrap().to_owned();
+        let (stdin, shared) = {
+            let sessions = lock_unpoisoned(&mgr.sessions);
+            let session = &sessions[&id];
+            (session.stdin_write.clone(), session.shared.clone())
+        };
+        let bound = Duration::from_secs(2);
+        let held = lock_unpoisoned(&stdin);
+        for (wait_ms, pattern, should_cancel) in [
+            (Some(0), None, false),
+            (Some(80), None, false),
+            (None, Some("NEVER"), true),
+            (None, None, true),
+        ] {
+            let (blocked, waiting) = channel();
+            lock_unpoisoned(&shared.0).on_stdin_blocked = Some(blocked);
+            let cancel = Arc::new(AtomicBool::new(false));
+            let (tx, rx) = channel();
+            let worker = {
+                let (mgr, id, flag) = (mgr.clone(), id.clone(), cancel.clone());
+                thread::spawn(move || {
+                    let result = mgr.write_opts_cancel(
+                        &id,
+                        "echo FORBIDDEN_INPUT\r\n",
+                        wait_ms,
+                        pattern,
+                        None,
+                        Some(&flag),
+                    );
+                    tx.send(result).unwrap();
+                })
+            };
+            if wait_ms != Some(0) {
+                waiting
+                    .recv_timeout(bound)
+                    .expect("writer did not reach stdin");
+                if should_cancel {
+                    let state = lock_unpoisoned(&shared.0);
+                    assert_eq!(state.consumer_queue.is_empty(), pattern.is_none());
+                    cancel.store(true, Ordering::Release);
+                }
+            }
+            let err = rx
+                .recv_timeout(bound)
+                .expect("writer stuck on stdin")
+                .unwrap_err();
+            worker.join().unwrap();
+            if should_cancel {
+                assert!(err.contains("cancelled"), "{err}");
+            } else {
+                assert!(
+                    err.contains("busy") && err.contains("input not sent"),
+                    "{err}"
+                );
+            }
+            assert!(lock_unpoisoned(&shared.0).consumer_queue.is_empty());
+        }
+        drop(held);
+
+        // The zero-budget path must still send when both locks are free.
+        let immediate = mgr
+            .write_opts(&id, "echo IMMEDIATE_OK\r\n", Some(0), None, None)
+            .unwrap();
+        let tail = mgr
+            .write_opts(&id, "echo END_OK\r\n", None, Some("END_OK"), Some(2_000))
+            .unwrap();
+        let output = immediate + &tail;
+        assert!(
+            output.contains("IMMEDIATE_OK") && output.contains("END_OK"),
+            "{output}"
+        );
+        assert!(!output.contains("FORBIDDEN_INPUT"), "{output}");
+        mgr.kill(&id).unwrap();
+    }
+
+    #[test]
+    fn stdin_cursor_includes_output_arriving_during_contention() {
+        let mgr = SessionManager::new();
+        let started = mgr
+            .start_with_root_opts(
+                r#"cmd /Q /K "echo CURSOR_READY""#,
+                None,
+                None,
+                Some("CURSOR_READY"),
+                Some(5_000),
+            )
+            .unwrap();
+        let id = started.split_whitespace().nth(1).unwrap().to_owned();
+        let (stdin, shared) = {
+            let sessions = lock_unpoisoned(&mgr.sessions);
+            let session = &sessions[&id];
+            (session.stdin_write.clone(), session.shared.clone())
+        };
+        let held = lock_unpoisoned(&stdin);
+        let (blocked, waiting) = std::sync::mpsc::channel();
+        lock_unpoisoned(&shared.0).on_stdin_blocked = Some(blocked);
+        let worker = {
+            let (id, stdin, shared) = (id.clone(), stdin.clone(), shared.clone());
+            thread::spawn(move || {
+                let deadline = Instant::now() + Duration::from_secs(3);
+                write_session_input(
+                    &id,
+                    "echo AFTER_LOCK\r\n",
+                    &stdin,
+                    &shared,
+                    Some((deadline, 3_000)),
+                    None,
+                )
+            })
+        };
+        waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+        let boundary = {
+            let mut state = lock_unpoisoned(&shared.0);
+            state.push_bytes(b"BEFORE_LOCK\n");
+            state.end_offset()
+        };
+        drop(held);
+        assert_eq!(worker.join().unwrap().unwrap(), boundary);
+        let text = mgr
+            .read_opts(&id, None, Some("AFTER_LOCK"), Some(2_000))
+            .unwrap();
+        assert!(
+            text.contains("BEFORE_LOCK") && text.contains("AFTER_LOCK"),
+            "{text}"
+        );
+        mgr.kill(&id).unwrap();
     }
 
     #[test]
