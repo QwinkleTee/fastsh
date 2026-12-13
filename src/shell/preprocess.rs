@@ -722,9 +722,15 @@ pub fn preprocess_command(cmd: &str) -> String {
         // Handle command substitution `$( ... )` by tracking nested state
         if bytes[i..].starts_with(b"$(") {
             out.push_str("$(");
+            let dollar = i;
             i += 2;
             if let Some(ws) = word_start.take() {
-                let _ = ws;
+                // Append a placeholder byte to the prefix before `$(` so `$(...)`, `-e$(...)`,
+                // `--regexp=$(...)`, `-A$(...)`, etc. advance `LexState` identically to a literal value.
+                let mut synthetic = String::with_capacity(dollar - ws + 1);
+                synthetic.push_str(&cmd[ws..dollar]);
+                synthetic.push('x');
+                advance_lex_state(&mut state, &synthetic);
             }
             state_stack.push(state);
             state = LexState::default();

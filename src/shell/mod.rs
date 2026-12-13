@@ -5190,9 +5190,14 @@ mod tests {
             preprocess_command(r#"rg -- "s:\d+" C:\dir\f.txt"#),
             r#"rg -- "s:\d+" C:/dir/f.txt"#
         );
-        assert_eq!(
-            preprocess_command(r#"rg "\\srv\share" \\srv\share\f.txt"#),
-            r#"rg "\\srv\share" //srv/share/f.txt"#
+        let unc_out = preprocess_command(r#"rg "\\srv\share" \\srv\share\f.txt"#);
+        assert!(
+            !unc_out.contains("\"//srv"),
+            "pattern must not be UNC-rewritten: {unc_out}"
+        );
+        assert!(
+            unc_out.ends_with(" //srv/share/f.txt"),
+            "file path must still be rewritten: {unc_out}"
         );
         assert_eq!(
             preprocess_command(r#"rg -f C:\pats.txt C:\dir\f.txt"#),
@@ -5253,6 +5258,41 @@ mod tests {
         assert_eq!(
             preprocess_command(r#"echo "it's F:\a\b""#),
             r#"echo "it's F:/a/b""#
+        );
+
+        // Unquoted `$(...)` occupying pattern / script / program positions must still advance
+        // lex state so following file path arguments keep normal path rewriting.
+        assert_eq!(
+            preprocess_command(r#"rg $(cat pat.txt) C:\logs\a.log"#),
+            r#"rg $(cat pat.txt) C:/logs/a.log"#
+        );
+        assert_eq!(
+            preprocess_command(r#"rg -e$(cat p) C:\dir\f.txt"#),
+            r#"rg -e$(cat p) C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"rg --regexp=$(cat p) C:\dir\f.txt"#),
+            r#"rg --regexp=$(cat p) C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"grep -A$(echo 2) "s:\d" C:\dir\f.txt"#),
+            r#"grep -A$(echo 2) "s:\d" C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"grep -n $(echo foo) "C:\My Dir\f.txt""#),
+            r#"grep -n $(echo foo) "C:/My Dir/f.txt""#
+        );
+        assert_eq!(
+            preprocess_command(r#"sed $(echo s/a/b/) C:\dir\f.txt"#),
+            r#"sed $(echo s/a/b/) C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"awk $(echo 1) C:\dir\f.txt"#),
+            r#"awk $(echo 1) C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"rg $(cat p) /c/logs/a.log"#),
+            r#"rg $(cat p) C:/logs/a.log"#
         );
     }
 
