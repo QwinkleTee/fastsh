@@ -12,7 +12,7 @@ Strictly **3 tools** (zero `anyOf`/`oneOf`):
 | --- | --- | --- |
 | `run` | Single POSIX/bash command | `cmd`, `cwd?`, `timeout_ms?`, `compact?` (`false`), `max_output_bytes?` (`8800` Antigravity/unknown, `16384` Claude/Codex/Cursor) |
 | `run_batch` | Parallel (`cmds`) or DAG (`jobs`: `id`, `after`, `after_any`, `$OUT_<id>`, `$FILE_<id>`) | Default budget **`8,800 B`** (`%TEMP%\fastsh-out-*.txt` spill if exceeded) |
-| `session` | Background servers, watchers, REPLs | `action` (`start\|read\|write\|kill`), `id?`, `cmd?`, `cwd?`, `input?`, `wait_for?` (regex / `port:<N>`); `write(wait_for)` excludes matches ending strictly before the write (retrying past stale matches within the last 2 KiB before it), but greedy patterns spanning the write boundary (e.g. `(?s)A.*B`, `>\s*$`) can still match with stale prefix — wait for a unique post-write marker |
+| `session` | Background servers, watchers, REPLs | `action` (`start\|read\|write\|kill`), `id?`, `cmd?`, `cwd?`, `input?`, `wait_for?` (regex / `port:<N>`); `write(wait_for)` excludes nonempty matches ending at or before the write boundary. Zero-width matches must start at or after it. Retries look back up to 2 KiB. Patterns such as `(?s)A.*B` and `>\s*$` can span the boundary, so wait for a unique post-write marker |
 
 - **Batch independent work in 1 call** (`run_batch` with top-level `cwd` + `cmds`); keep `8,800 B` cap.
 - **Prefer zero-spawn built-ins over `python -c`:** `rg --counts`, `rg -E cp932`, `rg -N -I`, `fd -H --no-ignore -t f`, `fd ... | xargs wc -l | grep -v ' total$' | sort -rn`, `outline --match 'fn run_' src`, `slice a:1-80 b:20-90`, `awk`, `jq`, `sed`, `iconv`, `diff`, `sha256sum`, `compact`.

@@ -44,6 +44,7 @@ enum SessionLaunch {
     CmdRaw(String),
 }
 
+#[derive(Default)]
 struct SessionOutputState {
     buf: VecDeque<u8>,
     base_offset: u64,
@@ -947,65 +948,66 @@ fn next_utf8_char_boundary(bytes: &[u8], pos: usize) -> usize {
     next
 }
 
-fn decode_window_with_boundary(raw: Vec<u8>, raw_split: Option<usize>) -> (String, Option<usize>) {
-    let pref = crate::encoding::fallback_preference_from_env_map(None);
+fn decode_window_with_boundary(
+    raw: Vec<u8>,
+    raw_split: Option<usize>,
+    pref: crate::encoding::FallbackPreference,
+) -> (String, Option<usize>) {
+    use crate::encoding::{self, FallbackPreference, SourceEncoding};
     let Some(split) = raw_split else {
-        return (crate::encoding::decode_vec_smart(raw, pref, true).text, None);
+        return (encoding::decode_vec_smart(raw, pref, true).text, None);
     };
-    if split == 0 {
-        return (crate::encoding::decode_vec_smart(raw, pref, true).text, Some(0));
-    }
     let split = split.min(raw.len());
-    // Fast path: when no explicit fallback encoding is configured and the bytes are valid UTF-8,
-    // `decode_vec_smart` is zero-copy and raw byte offsets equal decoded byte offsets.
-    if !matches!(pref, crate::encoding::FallbackPreference::Explicit(_)) {
+    let utf8 = |text: String| {
+        // A scalar completed after the write belongs to the new side.
+        let mut boundary = split.min(text.len());
+        while !text.is_char_boundary(boundary) {
+            boundary -= 1;
+        }
+        (text, Some(boundary))
+    };
+    let explicit_utf16 =
+        matches!(pref, FallbackPreference::Explicit(enc) if encoding::is_utf16_encoding(enc));
+    let raw = if explicit_utf16 {
+        raw
+    } else {
         match String::from_utf8(raw) {
-            Ok(text) => {
-                let mut boundary = split;
-                while boundary > 0 && !text.is_char_boundary(boundary) {
-                    boundary -= 1;
-                }
-                return (text, Some(boundary));
-            }
+            Ok(text) => return utf8(text),
             Err(err) => {
-                let raw = err.into_bytes();
-                let prefix_bytes = raw[..split].to_vec();
-                let full = crate::encoding::decode_vec_smart(raw, pref, true).text;
-                let prefix = crate::encoding::decode_vec_smart(prefix_bytes, pref, true).text;
-                let mut boundary = 0usize;
-                for (fc, pc) in full.chars().zip(prefix.chars()) {
-                    if fc != pc {
-                        break;
-                    }
-                    boundary += fc.len_utf8();
+                let invalid = err.utf8_error();
+                let mut bytes = err.into_bytes();
+                if invalid.error_len().is_none() {
+                    // Keep an unfinished UTF-8 suffix in the ring for the next snapshot.
+                    // It must not switch an otherwise UTF-8 stream to a code page.
+                    bytes.truncate(invalid.valid_up_to());
+                    return utf8(String::from_utf8(bytes).expect("validated UTF-8 prefix"));
                 }
-                return (full, Some(boundary));
+                bytes
             }
         }
-    }
-    let prefix_bytes = raw[..split].to_vec();
-    let full = crate::encoding::decode_vec_smart(raw, pref, true).text;
-    let prefix = crate::encoding::decode_vec_smart(prefix_bytes, pref, true).text;
-    let mut boundary = 0usize;
-    for (fc, pc) in full.chars().zip(prefix.chars()) {
-        if fc != pc {
-            break;
-        }
-        boundary += fc.len_utf8();
-    }
-    (full, Some(boundary))
+    };
+
+    // Detect only on the full window. Replay the prefix with that exact encoding
+    // and last=false, so a partial code unit at the write is not flushed as U+FFFD.
+    let (full, source) = encoding::decode_bytes_smart_with_encoding(&raw, pref, true);
+    let (enc, skip) = match source {
+        SourceEncoding::Utf8 => (encoding_rs::UTF_8, 0),
+        SourceEncoding::Codepage(enc) => (enc, 0),
+        SourceEncoding::Utf16Le { bom } => (encoding_rs::UTF_16LE, usize::from(bom) * 2),
+        SourceEncoding::Utf16Be { bom } => (encoding_rs::UTF_16BE, usize::from(bom) * 2),
+    };
+    let prefix = &raw[skip.min(split)..split];
+    let mut decoder = enc.new_decoder_without_bom_handling();
+    let capacity = decoder
+        .max_utf8_buffer_length(prefix.len())
+        .expect("bounded session snapshot");
+    let mut decoded = String::with_capacity(capacity);
+    let (_, read, _) = decoder.decode_to_string(prefix, &mut decoded, false);
+    debug_assert_eq!(read, prefix.len());
+    (full.text, Some(decoded.len()))
 }
 
-fn regex_matches_with_min_pos(
-    matcher: &RegexMatcher,
-    haystack: &[u8],
-    search_from: usize,
-    min_new_pos: Option<usize>,
-) -> bool {
-    let mut _calls = 0usize;
-    regex_matches_with_min_pos_counted(matcher, haystack, search_from, min_new_pos, &mut _calls)
-}
-
+#[cfg(test)]
 fn regex_matches_with_min_pos_counted(
     matcher: &RegexMatcher,
     haystack: &[u8],
@@ -1013,16 +1015,24 @@ fn regex_matches_with_min_pos_counted(
     min_new_pos: Option<usize>,
     find_at_calls: &mut usize,
 ) -> bool {
+    regex_matches_with_min_pos(matcher, haystack, search_from, min_new_pos, || {
+        *find_at_calls += 1;
+        true
+    })
+}
+
+fn regex_matches_with_min_pos(
+    matcher: &RegexMatcher,
+    haystack: &[u8],
+    search_from: usize,
+    min_new_pos: Option<usize>,
+    mut can_probe: impl FnMut() -> bool,
+) -> bool {
     let Some(min_pos) = min_new_pos else {
         return if search_from == 0 {
             matcher.is_match(haystack).unwrap_or(false)
         } else {
-            *find_at_calls += 1;
-            matcher
-                .find_at(haystack, search_from)
-                .ok()
-                .flatten()
-                .is_some()
+            can_probe() && matcher.find_at(haystack, search_from).ok().flatten().is_some()
         };
     };
     // First probe from `search_from` (1 call) so a cross-write match whose first occurrence spans
@@ -1038,8 +1048,7 @@ fn regex_matches_with_min_pos_counted(
         window_floor -= 1;
     }
     let mut pos = search_from;
-    while pos <= haystack.len() {
-        *find_at_calls += 1;
+    while pos <= haystack.len() && can_probe() {
         let Ok(Some(m)) = matcher.find_at(haystack, pos) else {
             return false;
         };
@@ -1074,6 +1083,17 @@ fn wait_for_session_condition(
     cancel: Option<&AtomicBool>,
 ) -> (String, bool, Option<i32>, bool) {
     let deadline = Instant::now() + Duration::from_millis(cap_ms);
+    wait_for_session_condition_inner(shared, spec, deadline, start_cursor, cancel, None)
+}
+
+fn wait_for_session_condition_inner(
+    shared: &Arc<(Mutex<SessionOutputState>, Condvar)>,
+    spec: &WaitForSpec,
+    deadline: Instant,
+    start_cursor: Option<u64>,
+    cancel: Option<&AtomicBool>,
+    after_snapshot_hook: Option<&dyn Fn()>,
+) -> (String, bool, Option<i32>, bool) {
     let (lock, cvar) = &**shared;
 
     match spec {
@@ -1155,6 +1175,12 @@ fn wait_for_session_condition(
                     matched = false;
                     break;
                 }
+                // Allow the initial poll, but never take a late snapshot, even
+                // when every match attempt races with a new generation.
+                if last_gen.is_some() && Instant::now() >= deadline {
+                    matched = false;
+                    break;
+                }
                 let current_gen = guard.generation;
                 if last_gen != Some(current_gen) {
                     let (raw, window_start_offset, prev_byte, end_offset, snap_gen) =
@@ -1162,6 +1188,9 @@ fn wait_for_session_condition(
                     last_gen = Some(snap_gen);
                     if !raw.is_empty() {
                         drop(guard);
+                        if let Some(hook) = after_snapshot_hook {
+                            hook();
+                        }
                         let raw_split = start_cursor.map(|fixed_start| {
                             if fixed_start <= window_start_offset {
                                 0
@@ -1169,7 +1198,9 @@ fn wait_for_session_condition(
                                 (fixed_start - window_start_offset).min(raw.len() as u64) as usize
                             }
                         });
-                        let (decoded, decoded_split) = decode_window_with_boundary(raw, raw_split);
+                        let pref = crate::encoding::fallback_preference_from_env_map(None);
+                        let (decoded, decoded_split) =
+                            decode_window_with_boundary(raw, raw_split, pref);
                         let (cleaned, cleaned_split) = match decoded_split {
                             Some(split) => {
                                 let (c, s) = output::strip_ansi_with_offset(&decoded, split);
@@ -1177,12 +1208,20 @@ fn wait_for_session_condition(
                             }
                             None => (output::strip_ansi(&decoded), None),
                         };
+                        // A stale, overlapping pattern can cost thousands of find_at
+                        // calls in one snapshot. Check the budget between probes.
+                        let mut first = true;
+                        let can_probe = || {
+                            !is_cancelled(cancel)
+                                && (std::mem::take(&mut first) || Instant::now() < deadline)
+                        };
                         let is_hit = if prev_byte == b'\n' {
                             regex_matches_with_min_pos(
                                 matcher,
                                 cleaned.as_bytes(),
                                 0,
                                 cleaned_split,
+                                can_probe,
                             )
                         } else {
                             let mut guarded = Vec::with_capacity(cleaned.len() + 1);
@@ -1193,6 +1232,7 @@ fn wait_for_session_condition(
                                 &guarded,
                                 1,
                                 cleaned_split.map(|s| s + 1),
+                                can_probe,
                             )
                         };
                         if is_hit {
@@ -2228,6 +2268,95 @@ mod tests {
             Ok(_) => panic!("KEY=VAL with redirect must error cleanly"),
         };
         assert!(err.contains("KEY=VAL"), "got: {err}");
+    }
+
+    #[test]
+    fn split_utf8_does_not_reclassify_an_old_marker_under_fallback() {
+        use crate::encoding::FallbackPreference::{Disabled, Explicit};
+        let WaitForSpec::Regex(marker) = parse_wait_for("STALE").unwrap() else {
+            unreachable!()
+        };
+        let old = "éSTALE";
+        for pref in [Disabled, Explicit(encoding_rs::GBK)] {
+            let mut raw = old.as_bytes().to_vec();
+            for (chunk, expected, fresh) in [
+                (&[0xe4, 0xb8][..], "éSTALE", false),
+                (&[0xad], "éSTALE中", false),
+                (b"STA", "éSTALE中STA", false),
+                (b"LE", "éSTALE中STALE", true),
+            ] {
+                raw.extend_from_slice(chunk);
+                let (text, boundary) =
+                    decode_window_with_boundary(raw.clone(), Some(old.len()), pref);
+                assert_eq!(boundary, Some(old.len()));
+                assert_eq!(text, expected);
+                let hit = regex_matches_with_min_pos(&marker, text.as_bytes(), 0, boundary, || true);
+                assert_eq!(hit, fresh, "{text:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn fallback_boundary_tracks_decoder_state_and_partial_code_units() {
+        use crate::encoding::FallbackPreference::{Disabled, Explicit};
+        let gbk = Explicit(encoding_rs::GBK);
+        // The prefix alone is valid UTF-8. The full input requires GBK.
+        let raw = b"\xc3\xa9STALE\xd6\xd0";
+        for offset in [7, 8] {
+            let (text, boundary) = decode_window_with_boundary(raw.to_vec(), Some(offset), gbk);
+            assert_eq!(text, "茅STALE中");
+            assert_eq!(boundary, Some("茅STALE".len()));
+        }
+        let (text, split) =
+            decode_window_with_boundary("éSTALE中".as_bytes().to_vec(), Some(9), gbk);
+        assert_eq!(text, "éSTALE中");
+        assert_eq!(split, Some("éSTALE".len()));
+
+        let mut wide = vec![0xff, 0xfe];
+        wide.extend("中STALE😀".encode_utf16().flat_map(u16::to_le_bytes));
+        let (text, split) =
+            decode_window_with_boundary(wide.clone(), Some(wide.len() - 2), Disabled);
+        assert_eq!(text, "中STALE😀");
+        assert_eq!(split, Some("中STALE".len()));
+    }
+
+    #[test]
+    fn generation_change_does_not_allow_a_post_deadline_snapshot() {
+        let shared = Arc::new((Mutex::new(SessionOutputState::default()), Condvar::new()));
+        let cursor = {
+            let mut state = lock_unpoisoned(&shared.0);
+            state.push_bytes(b"READY");
+            let cursor = state.end_offset();
+            state.push_bytes(b"noise");
+            cursor
+        };
+        let spec = parse_wait_for("(?s).*READY").unwrap();
+        let deadline = Instant::now() + Duration::from_millis(20);
+        let snapshots = std::cell::Cell::new(0);
+        let hook = || {
+            snapshots.set(snapshots.get() + 1);
+            if snapshots.get() == 1 {
+                lock_unpoisoned(&shared.0).push_bytes(b"x");
+                thread::sleep(deadline.saturating_duration_since(Instant::now()));
+                assert!(Instant::now() >= deadline);
+                lock_unpoisoned(&shared.0).push_bytes(b"LATE_READY");
+            }
+        };
+        let (text, _, _, matched) = wait_for_session_condition_inner(
+            &shared,
+            &spec,
+            deadline,
+            Some(cursor),
+            None,
+            Some(&hook),
+        );
+        assert!(text.contains("LATE_READY"));
+        assert!(!matched);
+        assert_eq!(snapshots.get(), 1);
+
+        // An immediate read still gets one poll of the already-buffered data.
+        lock_unpoisoned(&shared.0).push_bytes(b"READY");
+        assert!(wait_for_session_condition(&shared, &spec, 0, None, None).3);
     }
 
     #[test]

@@ -813,7 +813,7 @@ fn is_valid_utf8_prefix(bytes: &[u8], complete: bool) -> bool {
     }
 }
 
-fn is_utf16_encoding(enc: &'static Encoding) -> bool {
+pub(crate) fn is_utf16_encoding(enc: &'static Encoding) -> bool {
     enc == UTF_16LE || enc == UTF_16BE
 }
 
