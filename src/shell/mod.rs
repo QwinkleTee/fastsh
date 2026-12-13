@@ -5296,9 +5296,36 @@ mod tests {
         );
     }
 
+    #[test]
+    fn unquoted_substitution_resumes_the_outer_word_and_path_policy() {
+        for word in [
+            r#"$(printf pre)"s:\d+""#,
+            r#"$(printf p)$(printf re)"s:\d+""#,
+            r#"pre$(printf f)'ix'"s:\d+""#,
+            r#"-e$(printf pre)"s:\d+""#,
+            r#"--regexp=$(printf pre)"s:\d+""#,
+        ] {
+            assert_eq!(
+                preprocess_command(&format!(r#"rg {word} C:\dir\f.txt"#)),
+                format!("rg {word} C:/dir/f.txt")
+            );
+        }
+        assert_eq!(
+            preprocess_command(r#"rg -g$(printf my).rs "s:\d+" C:\logs\a.rs"#),
+            r#"rg -g$(printf my).rs "s:\d+" C:/logs/a.rs"#
+        );
+        assert_eq!(
+            preprocess_command(r#"rg $(cat $(printf C:\p.txt))"s:\d+" > C:\out.txt"#),
+            r#"rg $(cat $(printf C:/p.txt))"s:\d+" > C:/out.txt"#
+        );
+    }
+
     #[tokio::test]
     async fn regex_and_script_patterns_execute_without_windows_path_corruption() {
         let cases: &[(&str, i32, &str)] = &[
+            (r#"echo pres:123 | rg $(printf pre)"s:\d+""#, 0, "pres:123"),
+            (r#"echo preS:/ddd | rg $(printf pre)"s:\d+""#, 1, ""),
+            (r#"echo "s:123" | rg -g$(printf my).rs "s:\d+""#, 0, "s:123"),
             (r#"echo "s:123" | rg "s:\d+""#, 0, "s:123"),
             (r#"echo "S:/ddd" | rg "s:\d+""#, 1, ""),
             (r#"echo "s:123" | grep -E "s:\d+""#, 0, "s:123"),

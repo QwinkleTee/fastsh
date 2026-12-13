@@ -621,7 +621,7 @@ pub fn preprocess_command(cmd: &str) -> String {
     let mut out = String::with_capacity(cmd.len() + 8);
     let mut i = 0usize;
     let mut state = LexState::default();
-    let mut state_stack: Vec<LexState> = Vec::new();
+    let mut state_stack = Vec::new();
     let mut word_start: Option<usize> = None;
     let mut path_policy = PathRewritePolicy::Normal;
 
@@ -662,14 +662,18 @@ pub fn preprocess_command(cmd: &str) -> String {
             if b == b'(' {
                 out.push('(');
                 i += 1;
-                state_stack.push(state);
+                state_stack.push((state, None, PathRewritePolicy::Normal));
                 state = LexState::default();
                 continue;
             }
             if b == b')' {
                 out.push(')');
                 i += 1;
-                state = state_stack.pop().unwrap_or_default();
+                (state, word_start, path_policy) = state_stack.pop().unwrap_or((
+                    LexState::default(),
+                    None,
+                    PathRewritePolicy::Normal,
+                ));
                 continue;
             }
             if matches!(b, b'>' | b'<') {
@@ -719,20 +723,13 @@ pub fn preprocess_command(cmd: &str) -> String {
             }
         }
 
-        // Handle command substitution `$( ... )` by tracking nested state
+        // A substitution and its adjacent fragments form one outer word. Let the
+        // inner command classify its own arguments, then resume the original
+        // word and advance the outer role only at its actual delimiter.
         if bytes[i..].starts_with(b"$(") {
             out.push_str("$(");
-            let dollar = i;
             i += 2;
-            if let Some(ws) = word_start.take() {
-                // Append a placeholder byte to the prefix before `$(` so `$(...)`, `-e$(...)`,
-                // `--regexp=$(...)`, `-A$(...)`, etc. advance `LexState` identically to a literal value.
-                let mut synthetic = String::with_capacity(dollar - ws + 1);
-                synthetic.push_str(&cmd[ws..dollar]);
-                synthetic.push('x');
-                advance_lex_state(&mut state, &synthetic);
-            }
-            state_stack.push(state);
+            state_stack.push((state, word_start.take(), path_policy));
             state = LexState::default();
             path_policy = PathRewritePolicy::Normal;
             continue;
