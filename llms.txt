@@ -15,8 +15,8 @@
 - `fastsh run <cmd> [--cwd <dir>] [--timeout-ms <ms>]`: Run a single command in-process or externally
 - `fastsh batch [cmds...] [--cwd <dir>] [--max-concurrency <n>] [--timeout-ms <ms>] [--stdin]`: Run parallel commands
 - `fastsh doctor`: Benchmark built-ins, PS 5.1 baseline, `rg` cache, filesystem, and search config
-- `fastsh install [--dry-run] [--root <dir>] [--with-rules] [--no-hooks] [--only <id,...>]`: Install binary + Start Menu `fastsh.lnk`, patch MCP configs (`.fastsh.bak`), and optionally add `always_on` rules + `PreToolUse` hooks
-- `fastsh uninstall [--dry-run]`: Remove MCP entries, rules, `fastsh` hooks, and `fastsh.lnk`
+- `fastsh install [--dry-run] [--root <dir>] [--with-rules] [--no-hooks] [--only <id,...>]`: Install binary + Start Menu `fastsh.lnk`, patch MCP configs (`.fastsh.bak`; Antigravity 2.0 detects App `.gemini/antigravity`, `agy` CLI `.gemini/antigravity-cli`, and IDE `.gemini/antigravity-ide` via `~/.gemini/config/mcp_config.json` with `"tools"` `eager: true` for `mcp_fastsh_*` while preserving legacy `.gemini/antigravity/mcp_config.json`), and optionally add `always_on` rules, `~/.gemini/config/skills/fastsh/SKILL.md` (`/fastsh`), + `PreToolUse` hooks
+- `fastsh uninstall [--dry-run]`: Remove MCP entries, rules, skills (including legacy Antigravity `global_workflows/fastsh.md`), `fastsh` hooks, and `fastsh.lnk`
 - `fastsh update [--check]`: Explicitly check for and apply SHA-256-verified GitHub release updates (never runs automatically)
 - `fastsh hook <antigravity|claude-code|zcode>`: Evaluate `PreToolUse` JSON stdin (`# allow-shell` or `FASTSH_DISABLE_HOOK=1` bypasses)
 - `fastsh stats [--window 24h|7d|all] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--json]`: Print summary from `%LOCALAPPDATA%\fastsh\metrics.jsonl`
