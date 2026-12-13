@@ -5149,4 +5149,139 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn preprocess_preserves_regex_and_script_patterns_while_rewriting_paths() {
+        // Pattern / script / program positions must keep drive-like and UNC-like tokens verbatim,
+        // while file paths, -f/--file paths, redirect targets, and `echo` keep existing rewrites.
+        assert_eq!(
+            preprocess_command(r#"rg "s:\d+" C:\dir\f.txt"#),
+            r#"rg "s:\d+" C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"rg "s:\d+" "C:\My Dir\f.txt""#),
+            r#"rg "s:\d+" "C:/My Dir/f.txt""#
+        );
+        assert_eq!(
+            preprocess_command(r#"rg --regexp="x:\w+" C:\dir\f.txt"#),
+            r#"rg --regexp="x:\w+" C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"rg -e "s:\d+" -e "k:\s+" C:\dir\f.txt"#),
+            r#"rg -e "s:\d+" -e "k:\s+" C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"rg -ne"s:\d+" C:\dir\f.txt"#),
+            r#"rg -ne"s:\d+" C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"rg -E utf-8 "s:\d+" C:\dir\f.txt"#),
+            r#"rg -E utf-8 "s:\d+" C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"grep -E "s:\d+" C:\dir\f.txt"#),
+            r#"grep -E "s:\d+" C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"grep -nE "s:\d+" C:\dir\f.txt"#),
+            r#"grep -nE "s:\d+" C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"rg -- "s:\d+" C:\dir\f.txt"#),
+            r#"rg -- "s:\d+" C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"rg "\\srv\share" \\srv\share\f.txt"#),
+            r#"rg "\\srv\share" //srv/share/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"rg -f C:\pats.txt C:\dir\f.txt"#),
+            r#"rg -f C:/pats.txt C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"rg --file=C:\pats.txt C:\dir\f.txt"#),
+            r#"rg --file=C:/pats.txt C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"rg "s:\d+" > C:\out.txt"#),
+            r#"rg "s:\d+" > C:/out.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"rg > C:\out.txt "s:\d+" C:\dir\f.txt"#),
+            r#"rg > C:/out.txt "s:\d+" C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"sed -E "s/key=s:\d+/hit/" C:\dir\f.txt"#),
+            r#"sed -E "s/key=s:\d+/hit/" C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"sed -i '' "s/key=s:\d+/hit/" C:\dir\f.txt"#),
+            r#"sed -i '' "s/key=s:\d+/hit/" C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"sed -i.bak "s/key=s:\d+/hit/" C:\dir\f.txt"#),
+            r#"sed -i.bak "s/key=s:\d+/hit/" C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"sed --expression="s/key=s:\d+/hit/" C:\dir\f.txt"#),
+            r#"sed --expression="s/key=s:\d+/hit/" C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"sed -ne"s/key=s:\d+/hit/p" C:\dir\f.txt"#),
+            r#"sed -ne"s/key=s:\d+/hit/p" C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"sed -f C:\script.sed C:\dir\f.txt"#),
+            r#"sed -f C:/script.sed C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"sed "s/k:\d+/x/" C:\dir\f.txt"#),
+            r#"sed "s/k:\d+/x/" C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"awk "/key=s:\d+/ {print}" C:\dir\f.txt"#),
+            r#"awk "/key=s:\d+/ {print}" C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"awk '/key=s:\d+/ {print}' C:\dir\f.txt"#),
+            r#"awk '/key=s:\d+/ {print}' C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"awk -f C:\prog.awk C:\dir\f.txt"#),
+            r#"awk -f C:/prog.awk C:/dir/f.txt"#
+        );
+        assert_eq!(
+            preprocess_command(r#"echo "it's F:\a\b""#),
+            r#"echo "it's F:/a/b""#
+        );
+    }
+
+    #[tokio::test]
+    async fn regex_and_script_patterns_execute_without_windows_path_corruption() {
+        let cases: &[(&str, i32, &str)] = &[
+            (r#"echo "s:123" | rg "s:\d+""#, 0, "s:123"),
+            (r#"echo "S:/ddd" | rg "s:\d+""#, 1, ""),
+            (r#"echo "s:123" | grep -E "s:\d+""#, 0, "s:123"),
+            (r#"echo "s:123" | rg -E utf-8 "s:\d+""#, 0, "s:123"),
+            (r#"echo "s:123" | rg -ne"s:\d+""#, 0, "1:s:123"),
+            (r#"echo "key=s:123" | sed -E "s/key=s:\d+/hit/""#, 0, "hit"),
+            (r#"echo "key=s:123" | awk "/key=s:\d+/ {print}""#, 0, "key=s:123"),
+        ];
+        for (cmd, want_code, want_out) in cases {
+            let res = run_command(cmd, None, Some(5_000))
+                .await
+                .unwrap_or_else(|e| panic!("cmd failed `{cmd}`: {e}"));
+            assert_eq!(
+                res.exit_code, *want_code,
+                "exit code mismatch for `{cmd}`: stdout={:?} stderr={:?}",
+                res.stdout, res.stderr
+            );
+            assert_eq!(
+                res.stdout.trim(),
+                *want_out,
+                "stdout mismatch for `{cmd}`: stderr={:?}",
+                res.stderr
+            );
+        }
+    }
 }

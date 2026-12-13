@@ -51,11 +51,28 @@ enum GrepNextArg {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+enum PathRewritePolicy {
+    Normal,
+    SuppressMsys,
+    SuppressAll,
+}
+
+impl PathRewritePolicy {
+    fn suppress_msys(self) -> bool {
+        !matches!(self, Self::Normal)
+    }
+
+    fn suppress_win(self) -> bool {
+        matches!(self, Self::SuppressAll)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum CmdRole {
     ExpectCmd { env_wrapper: bool },
     Sed { need_script: bool, next_arg: SedNextArg, end_of_opts: bool, after_bare_i: bool },
     Awk { need_prog: bool, next_arg: AwkNextArg, end_of_opts: bool },
-    Grep { need_pat: bool, next_arg: GrepNextArg, end_of_opts: bool },
+    Grep { is_rg: bool, need_pat: bool, next_arg: GrepNextArg, end_of_opts: bool },
     LiteralArgs,
     Other,
 }
@@ -146,39 +163,130 @@ fn unquote_simple_word(token: &str) -> String {
     out
 }
 
-fn should_suppress_msys_path(state: &LexState, word_preview: Option<&str>) -> bool {
+fn is_grep_value_short_flag(is_rg: bool, ch: char) -> bool {
+    matches!(ch, 'g' | 't' | 'T' | 'A' | 'B' | 'C' | 'm' | 'd') || (is_rg && ch == 'E')
+}
+
+fn path_rewrite_policy(state: &LexState, word_preview: Option<&str>) -> PathRewritePolicy {
     if state.expect_redirect_target {
-        return false;
+        return PathRewritePolicy::Normal;
     }
-    let is_opt = word_preview.is_some_and(|w| w.starts_with('-') && w != "-" && w != "--");
+    let word = word_preview.map(unquote_simple_word).unwrap_or_default();
     match state.role {
-        CmdRole::Sed { need_script, next_arg, end_of_opts, .. } => {
+        CmdRole::Sed {
+            need_script,
+            next_arg,
+            end_of_opts,
+            after_bare_i,
+        } => {
             if next_arg == SedNextArg::Script {
-                true
-            } else if next_arg == SedNextArg::File {
-                false
+                return PathRewritePolicy::SuppressAll;
+            }
+            if next_arg == SedNextArg::File {
+                return PathRewritePolicy::Normal;
+            }
+            if !end_of_opts {
+                if word == "--" {
+                    return PathRewritePolicy::Normal;
+                }
+                if word.starts_with("--") {
+                    return if word.starts_with("--expression=") {
+                        PathRewritePolicy::SuppressAll
+                    } else {
+                        PathRewritePolicy::Normal
+                    };
+                }
+                if word.starts_with('-') && word.len() > 1 {
+                    let rest = &word[1..];
+                    for (idx, ch) in rest.char_indices() {
+                        if ch == 'e' {
+                            return if idx + ch.len_utf8() < rest.len() {
+                                PathRewritePolicy::SuppressAll
+                            } else {
+                                PathRewritePolicy::Normal
+                            };
+                        }
+                        if matches!(ch, 'f' | 'i') {
+                            return PathRewritePolicy::Normal;
+                        }
+                    }
+                    return PathRewritePolicy::Normal;
+                }
+            }
+            if after_bare_i && (word.is_empty() || word.starts_with('.')) {
+                return PathRewritePolicy::Normal;
+            }
+            if need_script {
+                PathRewritePolicy::SuppressAll
             } else {
-                need_script && (end_of_opts || !is_opt)
+                PathRewritePolicy::Normal
             }
         }
-        CmdRole::Awk { need_prog, next_arg, end_of_opts } => {
+        CmdRole::Awk {
+            need_prog,
+            next_arg,
+            end_of_opts,
+        } => {
             if next_arg != AwkNextArg::None {
-                false
+                return PathRewritePolicy::Normal;
+            }
+            if !end_of_opts && (word == "--" || (word.starts_with('-') && word.len() > 1)) {
+                return PathRewritePolicy::Normal;
+            }
+            if need_prog {
+                PathRewritePolicy::SuppressAll
             } else {
-                need_prog && (end_of_opts || !is_opt)
+                PathRewritePolicy::Normal
             }
         }
-        CmdRole::Grep { need_pat, next_arg, end_of_opts } => {
+        CmdRole::Grep {
+            is_rg,
+            need_pat,
+            next_arg,
+            end_of_opts,
+        } => {
             if next_arg == GrepNextArg::Pattern {
-                true
-            } else if next_arg == GrepNextArg::OtherArg {
-                false
+                return PathRewritePolicy::SuppressAll;
+            }
+            if next_arg == GrepNextArg::OtherArg {
+                return PathRewritePolicy::Normal;
+            }
+            if !end_of_opts {
+                if word == "--" {
+                    return PathRewritePolicy::Normal;
+                }
+                if word.starts_with("--") {
+                    return if word.starts_with("--regexp=") {
+                        PathRewritePolicy::SuppressAll
+                    } else {
+                        PathRewritePolicy::Normal
+                    };
+                }
+                if word.starts_with('-') && word.len() > 1 {
+                    let rest = &word[1..];
+                    for (idx, ch) in rest.char_indices() {
+                        if ch == 'e' {
+                            return if idx + ch.len_utf8() < rest.len() {
+                                PathRewritePolicy::SuppressAll
+                            } else {
+                                PathRewritePolicy::Normal
+                            };
+                        }
+                        if ch == 'f' || is_grep_value_short_flag(is_rg, ch) {
+                            return PathRewritePolicy::Normal;
+                        }
+                    }
+                    return PathRewritePolicy::Normal;
+                }
+            }
+            if need_pat {
+                PathRewritePolicy::SuppressAll
             } else {
-                need_pat && (end_of_opts || !is_opt)
+                PathRewritePolicy::Normal
             }
         }
-        CmdRole::LiteralArgs => true,
-        _ => false,
+        CmdRole::LiteralArgs => PathRewritePolicy::SuppressMsys,
+        CmdRole::ExpectCmd { .. } | CmdRole::Other => PathRewritePolicy::Normal,
     }
 }
 
@@ -223,7 +331,14 @@ fn advance_lex_state(state: &mut LexState, raw_word: &str) {
                     next_arg: AwkNextArg::None,
                     end_of_opts: false,
                 },
-                "rg" | "grep" => CmdRole::Grep {
+                "rg" => CmdRole::Grep {
+                    is_rg: true,
+                    need_pat: true,
+                    next_arg: GrepNextArg::None,
+                    end_of_opts: false,
+                },
+                "grep" => CmdRole::Grep {
+                    is_rg: false,
                     need_pat: true,
                     next_arg: GrepNextArg::None,
                     end_of_opts: false,
@@ -353,6 +468,7 @@ fn advance_lex_state(state: &mut LexState, raw_word: &str) {
             *need_prog = false;
         }
         CmdRole::Grep {
+            is_rg,
             need_pat,
             next_arg,
             end_of_opts,
@@ -403,7 +519,7 @@ fn advance_lex_state(state: &mut LexState, raw_word: &str) {
                         }
                         *need_pat = false;
                         break;
-                    } else if matches!(ch, 'g' | 't' | 'T' | 'E' | 'A' | 'B' | 'C' | 'm' | 'd') {
+                    } else if is_grep_value_short_flag(*is_rg, ch) {
                         if idx + 1 == rest.len() {
                             *next_arg = GrepNextArg::OtherArg;
                         }
@@ -507,7 +623,7 @@ pub fn preprocess_command(cmd: &str) -> String {
     let mut state = LexState::default();
     let mut state_stack: Vec<LexState> = Vec::new();
     let mut word_start: Option<usize> = None;
-    let mut suppress_msys = false;
+    let mut path_policy = PathRewritePolicy::Normal;
 
     while i < bytes.len() {
         let b = bytes[i];
@@ -572,7 +688,7 @@ pub fn preprocess_command(cmd: &str) -> String {
             }
 
             let preview = scan_word_preview(cmd, i);
-            suppress_msys = should_suppress_msys_path(&state, Some(preview));
+            path_policy = path_rewrite_policy(&state, Some(preview));
             word_start = Some(i);
         }
 
@@ -581,7 +697,7 @@ pub fn preprocess_command(cmd: &str) -> String {
             if let Some(ws) = word_start.take() {
                 advance_lex_state(&mut state, &cmd[ws..i]);
             }
-            suppress_msys = false;
+            path_policy = PathRewritePolicy::Normal;
             continue;
         }
 
@@ -612,7 +728,7 @@ pub fn preprocess_command(cmd: &str) -> String {
             }
             state_stack.push(state);
             state = LexState::default();
-            suppress_msys = false;
+            path_policy = PathRewritePolicy::Normal;
             continue;
         }
 
@@ -668,13 +784,14 @@ pub fn preprocess_command(cmd: &str) -> String {
                 let at_dq_boundary = bytes[i - 1] == b'"'
                     || matches!(bytes[i - 1], b' ' | b'\t' | b'=' | b',' | b';');
 
-                if at_dq_boundary && match_unc_start(bytes, i, true) {
+                if !path_policy.suppress_win() && at_dq_boundary && match_unc_start(bytes, i, true) {
                     out.push_str("//");
                     i = rewrite_windows_path_segment(cmd, i + 2, true, &mut out);
                     continue;
                 }
 
-                if at_dq_boundary
+                if !path_policy.suppress_win()
+                    && at_dq_boundary
                     && bytes[i].is_ascii_alphabetic()
                     && i + 2 < bytes.len()
                     && bytes[i + 1] == b':'
@@ -688,7 +805,7 @@ pub fn preprocess_command(cmd: &str) -> String {
                     continue;
                 }
 
-                if matches!(bytes[i - 1], b'"' | b'=') && !suppress_msys {
+                if matches!(bytes[i - 1], b'"' | b'=') && !path_policy.suppress_msys() {
                     if bytes[i..].starts_with(b"/dev/null") {
                         let after = bytes.get(i + 9).copied();
                         if matches!(after, None | Some(b'"' | b' ' | b'\t' | b'\n' | b'\r')) {
@@ -740,13 +857,13 @@ pub fn preprocess_command(cmd: &str) -> String {
                 b' ' | b'\t' | b'\n' | b'\r' | b'=' | b'>' | b'<' | b'(' | b';' | b',' | b'|' | b'&'
             );
 
-        if at_boundary && match_unc_start(bytes, i, false) {
+        if !path_policy.suppress_win() && at_boundary && match_unc_start(bytes, i, false) {
             out.push_str("//");
             i = rewrite_windows_path_segment(cmd, i + 2, false, &mut out);
             continue;
         }
 
-        if at_boundary && !suppress_msys && bytes[i..].starts_with(b"/dev/null") {
+        if at_boundary && !path_policy.suppress_msys() && bytes[i..].starts_with(b"/dev/null") {
             let after = bytes.get(i + 9).copied();
             if after.is_none()
                 || matches!(
@@ -761,7 +878,7 @@ pub fn preprocess_command(cmd: &str) -> String {
         }
 
         if at_boundary
-            && !suppress_msys
+            && !path_policy.suppress_msys()
             && b == b'/'
             && i + 2 < bytes.len()
             && bytes[i + 1].is_ascii_alphabetic()
@@ -776,7 +893,8 @@ pub fn preprocess_command(cmd: &str) -> String {
             continue;
         }
 
-        if at_boundary
+        if !path_policy.suppress_win()
+            && at_boundary
             && b.is_ascii_alphabetic()
             && i + 2 < bytes.len()
             && bytes[i + 1] == b':'
