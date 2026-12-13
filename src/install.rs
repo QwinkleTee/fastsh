@@ -531,41 +531,40 @@ fn detect_targets_with_opts(homes: &HomePaths, honor_pinned_profile: bool) -> Ve
         let cfg = &spec.config;
         match cfg.detect_mode {
             DetectMode::AntigravityDual => {
-                // Supports both App (~/.gemini/config/mcp_config.json) and IDE (~/.gemini/antigravity/mcp_config.json)
+                // Antigravity 2.0 unified config (~/.gemini/config/mcp_config.json), plus
+                // legacy IDE fallback (~/.gemini/antigravity/mcp_config.json) if that file already exists.
+                let gemini_dir = homes.user_profile.join(".gemini");
                 let agy_cfg_dir = homes.join_rel(cfg.base, cfg.rel_dir);
                 let agy_cfg_file = agy_cfg_dir.join(cfg.file_name);
-                let agy_ide_dir = homes.user_profile.join(".gemini").join("antigravity");
+                let agy_ide_dir = gemini_dir.join("antigravity");
                 let agy_ide_file = agy_ide_dir.join(cfg.file_name);
+                let agy_cli_dir = gemini_dir.join("antigravity-cli");
+                let agy_ide_app_dir = gemini_dir.join("antigravity-ide");
 
-                if agy_cfg_file.is_file() || (agy_cfg_dir.is_dir() && !agy_ide_dir.is_dir()) {
+                let detected = agy_cfg_file.is_file()
+                    || agy_cfg_dir.is_dir()
+                    || agy_ide_file.is_file()
+                    || agy_ide_dir.is_dir()
+                    || agy_cli_dir.is_dir()
+                    || agy_ide_app_dir.is_dir();
+
+                targets.push(AgentTarget {
+                    id: spec.id,
+                    canonical_name: spec.display_name,
+                    name: Cow::Borrowed(cfg.label),
+                    default_preset: spec.default_preset,
+                    config_path: agy_cfg_file,
+                    detected,
+                    kind: cfg.kind,
+                });
+                if agy_ide_file.is_file() {
                     targets.push(AgentTarget {
                         id: spec.id,
                         canonical_name: spec.display_name,
-                        name: Cow::Borrowed(cfg.label),
+                        name: Cow::Borrowed("Antigravity IDE"),
                         default_preset: spec.default_preset,
-                        config_path: agy_cfg_file,
+                        config_path: agy_ide_file,
                         detected: true,
-                        kind: cfg.kind,
-                    });
-                    if agy_ide_file.is_file() {
-                        targets.push(AgentTarget {
-                            id: spec.id,
-                            canonical_name: spec.display_name,
-                            name: Cow::Borrowed("Antigravity IDE"),
-                            default_preset: spec.default_preset,
-                            config_path: agy_ide_file,
-                            detected: true,
-                            kind: cfg.kind,
-                        });
-                    }
-                } else {
-                    targets.push(AgentTarget {
-                        id: spec.id,
-                        canonical_name: spec.display_name,
-                        name: Cow::Borrowed(cfg.label),
-                        default_preset: spec.default_preset,
-                        config_path: agy_ide_file.clone(),
-                        detected: agy_ide_file.is_file() || agy_ide_dir.is_dir(),
                         kind: cfg.kind,
                     });
                 }
@@ -640,24 +639,124 @@ fn detect_targets_with_opts(homes: &HomePaths, honor_pinned_profile: bool) -> Ve
     targets
 }
 
+fn render_antigravity_always_on_rule(
+    always_on_frontmatter: bool,
+    include_allow_shell: bool,
+) -> String {
+    let mut out = String::new();
+    if always_on_frontmatter {
+        out.push_str(
+            "---\ntrigger: always_on\ndescription: \"Route Windows shell, search, and web doc tasks to fastsh MCP.\"\n---\n\n",
+        );
+    }
+    out.push_str("# fastsh Usage (Windows)\n");
+    out.push_str(
+        "- Use `mcp_fastsh_run`, `mcp_fastsh_run_batch`, and `mcp_fastsh_session` instead of `run_command` for local searches, file/log inspection, git/build/test runs, and web doc fetches.\n",
+    );
+    out.push_str(
+        "- Batch independent lookups in 1 `mcp_fastsh_run_batch` call; pass `compact: true`, `max_output_bytes`, or `outline`/`slice`/`rg --counts` to stay within context budgets.\n",
+    );
+    out.push_str(
+        "- Subagents & `/swarm` workers: set `EnableMCPTools: true` (or `TypeName: \"self\"`) and use `call_mcp_tool` (`ServerName: \"fastsh\"`); without MCP tools, run `fastsh run \"<cmd>\"` or `fastsh batch --stdin` via CLI.\n",
+    );
+    let allow_shell_note = if include_allow_shell {
+        " with `# allow-shell` (also for TTYs, >30s tasks, or host-only env)"
+    } else {
+        ""
+    };
+    out.push_str(&format!(
+        "- Subset POSIX parser (no loops or PowerShell cmdlets like `Get-ChildItem`; built-in `ls` omits `total` header lines): on `shell parse error` or `unsupported flag`, fall back to `run_command`{allow_shell_note} or `FASTSH_NO_BUILTIN=<tool>`.\n"
+    ));
+    out.push_str(
+        "- Activate `/fastsh` skill (`skills/fastsh/SKILL.md`) for built-ins, `run_batch` DAG jobs, 2-step `fetch` cache queries, and `session` workflows.\n",
+    );
+    out
+}
+
+fn render_antigravity_skill_content(naming: RuleNaming, include_allow_shell: bool) -> String {
+    let (run_tool, batch_tool, session_tool) = match naming {
+        RuleNaming::AntigravityEager => (
+            "mcp_fastsh_run",
+            "mcp_fastsh_run_batch",
+            "mcp_fastsh_session",
+        ),
+        RuleNaming::DoubleUnderscore => (
+            "mcp__fastsh__run",
+            "mcp__fastsh__run_batch",
+            "mcp__fastsh__session",
+        ),
+        RuleNaming::Omp => (
+            "mcp__fastsh_run",
+            "mcp__fastsh_run_batch",
+            "mcp__fastsh_session",
+        ),
+        RuleNaming::Plain => ("run", "run_batch", "session"),
+    };
+
+    let mut out = String::new();
+    out.push_str(
+        "---\nname: fastsh\ndescription: Windows command execution, built-in code/file search, DAG batching, 2-step web doc cache queries, and background sessions via fastsh MCP. Use for `/fastsh` or multi-step shell, search, and doc tasks.\n---\n\n",
+    );
+    out.push_str("# fastsh Skill (Windows)\n\n");
+    out.push_str("## MCP Tools\n");
+    out.push_str(&format!(
+        "- `{run_tool}`: single command (`cmd`, optional `cwd`, `timeout_ms`, `compact`, `max_output_bytes`).\n"
+    ));
+    out.push_str(&format!(
+        "- `{batch_tool}`: parallel lookups via `cwd` + `cmds: [...]`, or DAG chains via `jobs: [{{\"id\": \"a\", \"cmd\": \"...\"}}, {{\"id\": \"b\", \"cmd\": \"...\", \"after\": [\"a\"]}}]` (`$OUT_a` / `$FILE_a`).\n"
+    ));
+    out.push_str(&format!(
+        "- `{session_tool}`: background servers/REPLs — `action: \"start\"` with `wait_for: \"READY\"` or `\"port:3000\"`, then `read`, `write`, `kill`.\n\n"
+    ));
+    out.push_str("## Built-ins (0ms spawn, 64 MB cached)\n");
+    out.push_str(
+        "- Code & files: `rg --counts -F -e pat1 -e pat2`, `fd -e py .`, `outline <file> --match <sym>`, `slice a:1-80 b:20-90`, `diff`.\n",
+    );
+    out.push_str(
+        "- Pipes & filters: `awk`, `jq`, `cut`, `tr`, `wc`, `sort`, `head`, `tail` (built-in `ls` omits `total` header lines).\n\n",
+    );
+    out.push_str("## 2-Step Web Docs (`fetch`)\n");
+    out.push_str("- Step 1: `fetch <url>` caches clean markdown/text for 1 hour.\n");
+    out.push_str(
+        "- Step 2: drill into cached pages without re-fetching via `--query`, `--find`, `--section`, or `--lines A-B`.\n\n",
+    );
+    out.push_str("## Output Budgets\n");
+    out.push_str(
+        "- Pass `compact: true` for builds, tests, logs, and diffs; set `max_output_bytes` (e.g. `4000`–`8000`) on large reads.\n",
+    );
+    out.push_str(
+        "- Narrow reads with `outline --match`, `slice file:a-b`, or `rg --counts` before reading full files.\n\n",
+    );
+    out.push_str("## Subagents, Parser Limits & Fallback\n");
+    out.push_str(
+        "- Subagents & `/swarm` workers: enable MCP via `define_subagent(..., EnableMCPTools: true)` or `TypeName: \"self\"`, and invoke `call_mcp_tool` (`ServerName: \"fastsh\"`). Without MCP tools, run `fastsh run \"<cmd>\"` or `fastsh batch --cwd \"<dir>\" \"<cmd1>\" \"<cmd2>\"` (supports `--stdin`, or `& \"$env:LOCALAPPDATA\\fastsh\\fastsh.exe\"`).\n",
+    );
+    out.push_str(&format!(
+        "- Subset POSIX parser (no `if`/`for`/`while`/`case` loops, shell functions, or PowerShell cmdlets like `Get-ChildItem`): use `{batch_tool}` (`cmds`) instead of loops. On `shell parse error` or `unsupported flag`, fall back to `run_command` or bypass a shadowed built-in with `FASTSH_NO_BUILTIN=<tool>`.\n"
+    ));
+    if include_allow_shell {
+        out.push_str(
+            "- Include `# allow-shell` when shell loops/PowerShell cmdlets, interactive TTYs, host-only shell environment variables, long-running (>30s) tasks, or immediate fallback after `shell parse error` are needed while enforcement hooks are active.\n",
+        );
+    }
+    out
+}
+
 fn render_rule_content(
     always_on_frontmatter: bool,
     naming: RuleNaming,
     include_allow_shell: bool,
 ) -> String {
     let mut out = String::new();
-    if always_on_frontmatter {
+    if always_on_frontmatter && naming != RuleNaming::AntigravityEager {
         out.push_str(
             "---\ntrigger: always_on\ndescription: \"Task-based Windows command, search, and web doc routing via fastsh MCP.\"\n---\n\n",
         );
     }
     let (tools_list, batch_name, session_name, native_list) = match naming {
-        RuleNaming::AntigravityCallMcp => (
-            "`call_mcp_tool` with `ServerName: \"fastsh\"` and `ToolName: \"run\" | \"run_batch\" | \"session\"`",
-            "`call_mcp_tool(ServerName=\"fastsh\", ToolName=\"run_batch\")`",
-            "`call_mcp_tool(ServerName=\"fastsh\", ToolName=\"session\", Arguments={action:\"start\", wait_for:\"READY\"|\"port:3000\"})`",
-            "PowerShell (`run_command`)",
-        ),
+        RuleNaming::AntigravityEager => {
+            return render_antigravity_always_on_rule(always_on_frontmatter, include_allow_shell);
+        }
         RuleNaming::DoubleUnderscore => (
             "`mcp__fastsh__run`, `mcp__fastsh__run_batch`, `mcp__fastsh__session`",
             "`mcp__fastsh__run_batch`",
@@ -699,11 +798,6 @@ fn render_rule_content(
     out.push_str(&format!(
         "- Subset POSIX parser (no `if`/`for`/`while`/`case` loops, shell functions, or PowerShell cmdlets like `Get-ChildItem`; built-in `ls` omits `total` header lines): use {batch_name} (`cmds`) instead of loops. If `fastsh` reports `shell parse error` or `unsupported flag`, fall back immediately to the native shell or bypass a shadowed built-in with `FASTSH_NO_BUILTIN=<tool>`.\n"
     ));
-    if naming == RuleNaming::AntigravityCallMcp {
-        out.push_str(
-            "- Antigravity subagents and `/swarm` workers: enable MCP via `define_subagent(..., EnableMCPTools: true)` or `TypeName: \"self\"`, and invoke `call_mcp_tool` (`ServerName: \"fastsh\"`). If a subagent or worker has no MCP tools, run `fastsh run \"<cmd>\"` or `fastsh batch --cwd \"<dir>\" \"<cmd1>\" \"<cmd2>\"` (supports `--stdin`, or invoke via `& \"$env:LOCALAPPDATA\\fastsh\\fastsh.exe\"`) instead of writing raw PowerShell.\n",
-        );
-    }
     if include_allow_shell {
         out.push_str(
             "- Include `# allow-shell` when shell loops/PowerShell cmdlets, interactive TTYs, host-only shell environment variables, long-running (>30s) tasks, or immediate native-shell fallback after `shell parse error` are required while enforcement hooks are active.\n",
@@ -925,7 +1019,7 @@ fn deny_json(host: HookHost) -> String {
     match host {
         HookHost::Antigravity => serde_json::to_string(&json!({
             "decision": "deny",
-            "reason": "Blocked by fastsh hook: use call_mcp_tool with ServerName \"fastsh\" (run, run_batch, or session) instead of built-in run_command. In subagents or /swarm workers without MCP tools, run `fastsh run \"<cmd>\"` or `fastsh batch --cwd \"<dir>\" \"<cmd1>\" \"<cmd2>\"` (supports `--stdin`, or invoke via `& \"$env:LOCALAPPDATA\\fastsh\\fastsh.exe\"`). Include `# allow-shell` for shell loops/PowerShell cmdlets, long-running (>30s) tasks, interactive TTYs, host-only shell env, or fallback after `shell parse error`."
+            "reason": "Blocked by fastsh hook: use `mcp_fastsh_run`, `mcp_fastsh_run_batch`, or `mcp_fastsh_session` (or `call_mcp_tool` with ServerName \"fastsh\" in subagents with `EnableMCPTools: true`) instead of built-in `run_command`. In subagents or /swarm workers without MCP tools, run `fastsh run \"<cmd>\"` or `fastsh batch --cwd \"<dir>\" \"<cmd1>\" \"<cmd2>\"` (supports `--stdin`, or invoke via `& \"$env:LOCALAPPDATA\\fastsh\\fastsh.exe\"`). Include `# allow-shell` for shell loops/PowerShell cmdlets, long-running (>30s) tasks, interactive TTYs, host-only shell env, or fallback after `shell parse error`."
         }))
         .unwrap_or_else(|_| r#"{"decision":"deny","reason":"Use fastsh MCP instead of run_command."}"#.to_string()),
         HookHost::ClaudeCode => serde_json::to_string(&json!({
@@ -1439,6 +1533,16 @@ fn detect_rule_targets(
                         agent: spec.id,
                         path,
                         content,
+                        detected,
+                    });
+                }
+                RuleFormat::SkillFile { naming } => {
+                    let content = render_antigravity_skill_content(naming, include_allow_shell);
+                    rules.push(RuleTarget::Standalone {
+                        agent: spec.id,
+                        path,
+                        content,
+                        marker: None,
                         detected,
                     });
                 }
@@ -2061,7 +2165,7 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
         }
     }
 
-    let active_rules: Vec<RuleTarget> = detect_rule_targets(homes, &targets, true, true)
+    let mut active_rules: Vec<RuleTarget> = detect_rule_targets(homes, &targets, true, true)
         .into_iter()
         .filter(|r| match r {
             RuleTarget::Standalone { path, marker, .. } => {
@@ -2070,6 +2174,34 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
             RuleTarget::MarkedBlock { path, .. } => has_marked_block(path, RULE_BLOCK_START),
         })
         .collect();
+    let legacy_agy_workflow = homes
+        .user_profile
+        .join(".gemini")
+        .join("antigravity")
+        .join("global_workflows")
+        .join("fastsh.md");
+    if legacy_agy_workflow.is_file()
+        && !active_rules.iter().any(|r| match r {
+            RuleTarget::Standalone { path, .. } | RuleTarget::MarkedBlock { path, .. } => {
+                path == &legacy_agy_workflow
+            }
+        })
+    {
+        active_rules.push(RuleTarget::Standalone {
+            agent: "antigravity",
+            path: legacy_agy_workflow,
+            content: String::new(),
+            marker: None,
+            detected: true,
+        });
+    }
+    let agy_skill_dir = homes
+        .user_profile
+        .join(".gemini")
+        .join("config")
+        .join("skills")
+        .join("fastsh");
+    let agy_skill_file = agy_skill_dir.join("SKILL.md");
     if !active_rules.is_empty() {
         out.push_str("\nAgent Rules:\n");
         for rule in active_rules {
@@ -2079,7 +2211,12 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
                         out.push_str(&format!("  ✔ would remove {}\n", path.display()));
                     } else {
                         match remove_standalone_file(&path, marker) {
-                            Ok(true) => out.push_str(&format!("  ✔ removed {}\n", path.display())),
+                            Ok(true) => {
+                                out.push_str(&format!("  ✔ removed {}\n", path.display()));
+                                if path == agy_skill_file {
+                                    let _ = fs::remove_dir(&agy_skill_dir);
+                                }
+                            }
                             Ok(false) => {}
                             Err(e) => {
                                 let warn = format!("{}: {e}", path.display());
@@ -3239,7 +3376,9 @@ fn json_servers_has_fastsh(raw: &str, path: &[&str], shape: JsonServerShape) -> 
         JsonServerShape::TypedStdio | JsonServerShape::StandardEnabled => {
             entry.get("enabled").and_then(|b| b.as_bool()) != Some(false)
         }
-        JsonServerShape::LocalArgv => entry.get("disabled").and_then(|b| b.as_bool()) != Some(true),
+        JsonServerShape::LocalArgv | JsonServerShape::AntigravityEager => {
+            entry.get("disabled").and_then(|b| b.as_bool()) != Some(true)
+        }
     }
 }
 
@@ -3338,6 +3477,30 @@ fn upsert_json_servers(
             if !entry.get("tools").is_some_and(Value::is_array) {
                 entry.insert("tools".to_string(), json!(["*"]));
             }
+        }
+        JsonServerShape::AntigravityEager => {
+            entry.insert(
+                "command".to_string(),
+                Value::String(command.to_string_lossy().into_owned()),
+            );
+            entry.insert(
+                "args".to_string(),
+                Value::Array(args.iter().cloned().map(Value::String).collect()),
+            );
+            if entry.get("disabled").and_then(|b| b.as_bool()) == Some(true) {
+                entry.remove("disabled");
+            }
+            let mut tools = entry
+                .get("tools")
+                .and_then(|v| v.as_object())
+                .cloned()
+                .unwrap_or_default();
+            for tool_name in ["run", "run_batch", "session"] {
+                tools
+                    .entry(tool_name.to_string())
+                    .or_insert_with(|| json!({ "eager": true }));
+            }
+            entry.insert("tools".to_string(), Value::Object(tools));
         }
     }
     let fastsh_val = Value::Object(entry);
@@ -4996,16 +5159,19 @@ mod tests {
 
         let claude_rule = homes.user_profile.join(".claude").join("rules").join("fastsh.md");
         let agy_config_rule = agy_dir.join("rules").join("fastsh.md");
-        let agy_rule = agy_ide_dir.join("global_workflows").join("fastsh.md");
+        let agy_skill_dir = agy_dir.join("skills").join("fastsh");
+        let agy_skill = agy_skill_dir.join("SKILL.md");
         assert!(claude_rule.is_file());
         assert!(agy_config_rule.is_file());
-        assert!(agy_rule.is_file());
+        assert!(agy_skill.is_file());
+        assert!(!agy_ide_dir.join("global_workflows").join("fastsh.md").exists());
 
         let uout = run_uninstall_with_paths(&homes, false).unwrap();
         assert!(uout.contains("removed"));
         assert!(!claude_rule.exists());
         assert!(!agy_config_rule.exists());
-        assert!(!agy_rule.exists());
+        assert!(!agy_skill.exists());
+        assert!(!agy_skill_dir.exists());
         let codex_after = fs::read_to_string(&codex_cfg).unwrap();
         assert!(codex_after.contains("desc = \"\"\""));
         assert!(!codex_after.contains("[mcp_servers.fastsh.env]"));
@@ -5272,20 +5438,27 @@ mod tests {
         )
         .unwrap();
 
-        // Antigravity IDE-only machine (no ~/.gemini/config/mcp_config.json)
+        // Antigravity machine with legacy ~/.gemini/antigravity/mcp_config.json updates both
+        // canonical ~/.gemini/config/mcp_config.json and legacy ~/.gemini/antigravity/mcp_config.json.
         let agy_ide_dir = homes.user_profile.join(".gemini").join("antigravity");
         fs::create_dir_all(&agy_ide_dir).unwrap();
-        fs::write(agy_ide_dir.join("mcp_config.json"), "{}").unwrap();
+        let agy_ide_cfg = agy_ide_dir.join("mcp_config.json");
+        fs::write(&agy_ide_cfg, "{}").unwrap();
 
         let src_exe = std::env::current_exe().unwrap();
         run_install_with_opts(&homes, &src_exe, false, None, true, false).unwrap();
-        // Second install after --with-rules created ~/.gemini/config/{rules,hooks.json}
         run_install_with_opts(&homes, &src_exe, false, None, true, false).unwrap();
 
+        let agy_cfg = homes.user_profile.join(".gemini").join("config").join("mcp_config.json");
         assert!(
-            !homes.user_profile.join(".gemini").join("config").join("mcp_config.json").exists(),
-            "IDE-only install must not create phantom ~/.gemini/config/mcp_config.json"
+            agy_cfg.is_file(),
+            "Antigravity 2.0 must install canonical ~/.gemini/config/mcp_config.json"
         );
+        let agy_val: Value = serde_json::from_str(&fs::read_to_string(&agy_cfg).unwrap()).unwrap();
+        assert_eq!(agy_val["mcpServers"]["fastsh"]["tools"]["run"]["eager"], true);
+        let agy_ide_val: Value =
+            serde_json::from_str(&fs::read_to_string(&agy_ide_cfg).unwrap()).unwrap();
+        assert_eq!(agy_ide_val["mcpServers"]["fastsh"]["tools"]["run"]["eager"], true);
 
         let codex_after_inst = fs::read_to_string(&codex_cfg).unwrap();
         assert!(!codex_after_inst.contains("root-old.exe"));
@@ -6718,19 +6891,47 @@ model:
 
     #[test]
     fn antigravity_rule_and_hook_support_subagents_and_fastsh_cli_fallback() {
-        let agy_rule = render_rule_content(true, RuleNaming::AntigravityCallMcp, true);
-        assert!(agy_rule.contains("call_mcp_tool"), "{agy_rule}");
-        assert!(agy_rule.contains("ServerName: \"fastsh\""), "{agy_rule}");
+        let agy_rule = render_rule_content(true, RuleNaming::AntigravityEager, true);
+        assert!(agy_rule.starts_with("---\ntrigger: always_on\n"), "{agy_rule}");
+        assert!(agy_rule.contains("mcp_fastsh_run"), "{agy_rule}");
+        assert!(agy_rule.contains("mcp_fastsh_run_batch"), "{agy_rule}");
+        assert!(agy_rule.contains("mcp_fastsh_session"), "{agy_rule}");
         assert!(agy_rule.contains("EnableMCPTools: true"), "{agy_rule}");
+        assert!(agy_rule.contains("call_mcp_tool"), "{agy_rule}");
         assert!(agy_rule.contains("fastsh run"), "{agy_rule}");
         assert!(agy_rule.contains("fastsh batch"), "{agy_rule}");
         assert!(agy_rule.contains("--stdin"), "{agy_rule}");
+        assert!(agy_rule.contains("/fastsh"), "{agy_rule}");
+        assert!(agy_rule.contains("# allow-shell"), "{agy_rule}");
+        assert!(
+            agy_rule.len() < 1500,
+            "always_on rule must stay lean for 20K budget (len={}): {agy_rule}",
+            agy_rule.len()
+        );
 
-        // Antigravity IDE workflow (always_on_frontmatter=false) also uses AntigravityCallMcp naming!
-        let agy_workflow = render_rule_content(false, RuleNaming::AntigravityCallMcp, true);
-        assert!(!agy_workflow.contains("trigger: always_on"), "{agy_workflow}");
-        assert!(agy_workflow.contains("call_mcp_tool"), "{agy_workflow}");
-        assert!(agy_workflow.contains("EnableMCPTools: true"), "{agy_workflow}");
+        let agy_rule_no_hooks = render_rule_content(false, RuleNaming::AntigravityEager, false);
+        assert!(!agy_rule_no_hooks.contains("trigger: always_on"), "{agy_rule_no_hooks}");
+        assert!(!agy_rule_no_hooks.contains("# allow-shell"), "{agy_rule_no_hooks}");
+        assert!(agy_rule_no_hooks.contains("mcp_fastsh_run"), "{agy_rule_no_hooks}");
+
+        let agy_skill = render_antigravity_skill_content(RuleNaming::AntigravityEager, true);
+        assert!(agy_skill.starts_with("---\nname: fastsh\ndescription:"), "{agy_skill}");
+        assert!(agy_skill.contains("mcp_fastsh_run"), "{agy_skill}");
+        assert!(agy_skill.contains("mcp_fastsh_run_batch"), "{agy_skill}");
+        assert!(agy_skill.contains("mcp_fastsh_session"), "{agy_skill}");
+        assert!(agy_skill.contains("jobs:"), "{agy_skill}");
+        assert!(agy_skill.contains("$OUT_a"), "{agy_skill}");
+        assert!(agy_skill.contains("outline"), "{agy_skill}");
+        assert!(agy_skill.contains("slice"), "{agy_skill}");
+        assert!(agy_skill.contains("rg --counts"), "{agy_skill}");
+        assert!(agy_skill.contains("fetch <url>"), "{agy_skill}");
+        assert!(agy_skill.contains("--query"), "{agy_skill}");
+        assert!(agy_skill.contains("compact: true"), "{agy_skill}");
+        assert!(agy_skill.contains("max_output_bytes"), "{agy_skill}");
+        assert!(agy_skill.contains("# allow-shell"), "{agy_skill}");
+        let agy_skill_no_hooks =
+            render_antigravity_skill_content(RuleNaming::AntigravityEager, false);
+        assert!(!agy_skill_no_hooks.contains("# allow-shell"), "{agy_skill_no_hooks}");
 
         let claude_rule = render_rule_content(false, RuleNaming::DoubleUnderscore, true);
         assert!(!claude_rule.contains("EnableMCPTools"), "{claude_rule}");
@@ -6744,7 +6945,8 @@ model:
         assert!(omp_rule.contains("built-in `bash` tool"), "{omp_rule}");
 
         let deny = deny_json(HookHost::Antigravity);
-        assert!(deny.contains("call_mcp_tool"), "{deny}");
+        assert!(deny.contains("mcp_fastsh_run"), "{deny}");
+        assert!(deny.contains("mcp_fastsh_run_batch"), "{deny}");
         assert!(deny.contains("fastsh run"), "{deny}");
         assert!(deny.contains("fastsh batch"), "{deny}");
         assert!(deny.contains("--stdin"), "{deny}");
@@ -7386,6 +7588,188 @@ model:
         let rules_after = fs::read_to_string(&strata_agents_md).unwrap();
         assert!(rules_after.contains("# User Strata notes"));
         assert!(!rules_after.contains(RULE_BLOCK_START));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn antigravity_dual_prefers_unified_config_when_only_ide_dir_exists() {
+        let (base, homes) = temp_homes("agy_dual_unified");
+        let agy_ide_dir = homes.user_profile.join(".gemini").join("antigravity");
+        fs::create_dir_all(&agy_ide_dir).unwrap();
+
+        let targets = detect_targets(&homes);
+        let agy_targets: Vec<_> = targets.iter().filter(|t| t.id == "antigravity").collect();
+        assert_eq!(agy_targets.len(), 1);
+        assert!(agy_targets[0].detected);
+        assert_eq!(agy_targets[0].name, "Antigravity");
+        assert_eq!(
+            agy_targets[0].config_path,
+            homes.user_profile.join(".gemini").join("config").join("mcp_config.json")
+        );
+
+        // Adding ~/.gemini/antigravity/mcp_config.json keeps primary unified target and adds secondary IDE target.
+        let agy_ide_cfg = agy_ide_dir.join("mcp_config.json");
+        fs::write(&agy_ide_cfg, "{}").unwrap();
+        let targets_both = detect_targets(&homes);
+        let agy_both: Vec<_> = targets_both.iter().filter(|t| t.id == "antigravity").collect();
+        assert_eq!(agy_both.len(), 2);
+        assert_eq!(agy_both[0].name, "Antigravity");
+        assert_eq!(
+            agy_both[0].config_path,
+            homes.user_profile.join(".gemini").join("config").join("mcp_config.json")
+        );
+        assert_eq!(agy_both[1].name, "Antigravity IDE");
+        assert_eq!(agy_both[1].config_path, agy_ide_cfg);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn antigravity_detects_cli_and_ide_dirs_and_isolates_gemini_cli_only() {
+        let (base_cli, homes_cli) = temp_homes("agy_cli_dir");
+        fs::create_dir_all(homes_cli.user_profile.join(".gemini").join("antigravity-cli")).unwrap();
+        let cli_targets = detect_targets(&homes_cli);
+        let cli_agy = cli_targets.iter().find(|t| t.id == "antigravity").unwrap();
+        assert!(cli_agy.detected);
+        assert_eq!(
+            cli_agy.config_path,
+            homes_cli.user_profile.join(".gemini").join("config").join("mcp_config.json")
+        );
+        let _ = fs::remove_dir_all(&base_cli);
+
+        let (base_ide, homes_ide) = temp_homes("agy_ide_dir");
+        fs::create_dir_all(homes_ide.user_profile.join(".gemini").join("antigravity-ide")).unwrap();
+        let ide_targets = detect_targets(&homes_ide);
+        let ide_agy = ide_targets.iter().find(|t| t.id == "antigravity").unwrap();
+        assert!(ide_agy.detected);
+        assert_eq!(
+            ide_agy.config_path,
+            homes_ide.user_profile.join(".gemini").join("config").join("mcp_config.json")
+        );
+        let _ = fs::remove_dir_all(&base_ide);
+
+        let (base_gemini, homes_gemini) = temp_homes("gemini_cli_only");
+        let gemini_dir = homes_gemini.user_profile.join(".gemini");
+        fs::create_dir_all(&gemini_dir).unwrap();
+        fs::write(gemini_dir.join("settings.json"), r#"{"theme":"Default"}"#).unwrap();
+        let gemini_targets = detect_targets(&homes_gemini);
+        let gemini_agy = gemini_targets.iter().find(|t| t.id == "antigravity").unwrap();
+        assert!(!gemini_agy.detected);
+        assert_eq!(gemini_agy.config_path, gemini_dir.join("config").join("mcp_config.json"));
+
+        let exe = std::env::current_exe().unwrap();
+        run_install_with_opts(&homes_gemini, &exe, false, None, true, false).unwrap();
+        assert!(!gemini_dir.join("config").exists());
+        let _ = fs::remove_dir_all(&base_gemini);
+    }
+
+    #[test]
+    fn antigravity_eager_preserves_jsonc_comments_and_user_tool_customizations_and_clears_disabled() {
+        let (base, homes) = temp_homes("agy_eager_jsonc");
+        let cfg_dir = homes.user_profile.join(".gemini").join("config");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg_path = cfg_dir.join("mcp_config.json");
+        let exe = Path::new(r"C:\fastsh\fastsh.exe");
+
+        // JSONC with comments, disabled: true, and user-customized `tools` entries.
+        let initial = concat!(
+            "{\n",
+            "  // Keep user comment\n",
+            "  \"mcpServers\": {\n",
+            "    \"fastsh\": {\n",
+            "      \"command\": \"old.exe\",\n",
+            "      \"args\": [\"mcp\"],\n",
+            "      \"disabled\": true,\n",
+            "      \"tools\": {\n",
+            "        \"run\": { \"eager\": false, \"background\": true },\n",
+            "        \"custom_tool\": { \"eager\": true }\n",
+            "      }\n",
+            "    },\n",
+            "    \"other\": { \"command\": \"other.exe\" }\n",
+            "  }\n",
+            "}\n"
+        );
+        fs::write(&cfg_path, initial).unwrap();
+        assert!(
+            !json_servers_has_fastsh(initial, &["mcpServers"], JsonServerShape::AntigravityEager),
+            "disabled: true must be treated as not configured"
+        );
+
+        upsert_json_servers(
+            &cfg_path,
+            &["mcpServers"],
+            JsonServerShape::AntigravityEager,
+            None,
+            exe,
+            &["mcp".into()],
+        )
+        .unwrap();
+
+        let after_raw = fs::read_to_string(&cfg_path).unwrap();
+        assert!(after_raw.contains("// Keep user comment"), "{after_raw}");
+        assert!(
+            json_servers_has_fastsh(&after_raw, &["mcpServers"], JsonServerShape::AntigravityEager)
+        );
+        let val = parse_json_str(&after_raw).unwrap();
+        let fastsh = &val["mcpServers"]["fastsh"];
+        assert!(fastsh.get("disabled").is_none());
+        assert_eq!(fastsh["tools"]["run"]["eager"], false);
+        assert_eq!(fastsh["tools"]["run"]["background"], true);
+        assert_eq!(fastsh["tools"]["custom_tool"]["eager"], true);
+        assert_eq!(fastsh["tools"]["run_batch"]["eager"], true);
+        assert_eq!(fastsh["tools"]["session"]["eager"], true);
+        assert_eq!(val["mcpServers"]["other"]["command"], "other.exe");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn antigravity_skill_install_and_uninstall_cleans_empty_dir_and_legacy_workflow() {
+        let (base, homes) = temp_homes("agy_skill_cleanup");
+        let agy_cfg_dir = homes.user_profile.join(".gemini").join("config");
+        let agy_ide_dir = homes.user_profile.join(".gemini").join("antigravity");
+        fs::create_dir_all(&agy_cfg_dir).unwrap();
+        fs::create_dir_all(agy_ide_dir.join("global_workflows")).unwrap();
+        fs::write(agy_cfg_dir.join("mcp_config.json"), "{}").unwrap();
+        let legacy_wf = agy_ide_dir.join("global_workflows").join("fastsh.md");
+        fs::write(&legacy_wf, "# legacy fastsh workflow").unwrap();
+
+        let exe = std::env::current_exe().unwrap();
+        let inst_out = run_install_with_opts(&homes, &exe, false, None, true, false).unwrap();
+        let skill_dir = agy_cfg_dir.join("skills").join("fastsh");
+        let skill_file = skill_dir.join("SKILL.md");
+        assert!(skill_file.is_file(), "SKILL.md should be installed: {inst_out}");
+        assert!(inst_out.contains("SKILL.md"), "{inst_out}");
+        let skill_txt = fs::read_to_string(&skill_file).unwrap();
+        assert!(skill_txt.starts_with("---\nname: fastsh\n"), "{skill_txt}");
+        assert!(skill_txt.contains("mcp_fastsh_run_batch"), "{skill_txt}");
+
+        // Dry-run uninstall reports both SKILL.md and legacy global_workflows/fastsh.md without deleting.
+        let dry_uout = run_uninstall_with_paths(&homes, true).unwrap();
+        assert!(dry_uout.contains("SKILL.md"), "{dry_uout}");
+        assert!(dry_uout.contains("global_workflows"), "{dry_uout}");
+        assert!(skill_file.is_file());
+        assert!(legacy_wf.is_file());
+
+        // Live uninstall removes SKILL.md, empty skills/fastsh dir, and legacy global_workflows/fastsh.md.
+        let uout = run_uninstall_with_paths(&homes, false).unwrap();
+        assert!(uout.contains("SKILL.md"), "{uout}");
+        assert!(uout.contains("global_workflows"), "{uout}");
+        assert!(!skill_file.exists());
+        assert!(!skill_dir.exists());
+        assert!(agy_cfg_dir.join("skills").exists());
+        assert!(!legacy_wf.exists());
+
+        // Non-empty skills/fastsh directory must NOT be deleted when user has extra files in it.
+        fs::create_dir_all(&skill_dir).unwrap();
+        fs::write(&skill_file, "---\nname: fastsh\n---\n").unwrap();
+        let user_note = skill_dir.join("notes.txt");
+        fs::write(&user_note, "keep me").unwrap();
+        run_uninstall_with_paths(&homes, false).unwrap();
+        assert!(!skill_file.exists());
+        assert!(skill_dir.is_dir());
+        assert!(user_note.is_file());
 
         let _ = fs::remove_dir_all(&base);
     }

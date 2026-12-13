@@ -12,6 +12,9 @@ pub enum JsonServerShape {
     /// `{ "type": "local", "command": "<exe>", "args": [...], "tools": ["*"] }`.
     /// An existing user-customized `tools` array is preserved on re-install.
     CopilotLocal,
+    /// `{ "command": "<exe>", "args": [...], "tools": { "run": {"eager": true}, "run_batch": {"eager": true}, "session": {"eager": true} } }`.
+    /// Existing user-configured entries in `tools` are preserved on re-install.
+    AntigravityEager,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,8 +122,8 @@ pub enum RuntimeEnvRule {
 /// Tool-name style used when rendering fastsh usage rules for a host.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuleNaming {
-    /// Antigravity's `call_mcp_tool` invocation convention.
-    AntigravityCallMcp,
+    /// Antigravity 2.0 eager MCP tools surfaced directly as `mcp_fastsh_run`, `mcp_fastsh_run_batch`, `mcp_fastsh_session`.
+    AntigravityEager,
     /// Host surfaces fastsh tools as `mcp__fastsh__run` (Claude Code, DSH, Pi).
     DoubleUnderscore,
     /// Oh-My-Pi's MCP bridge mints `mcp__<server>_<tool>` names (`mcp__fastsh_run`).
@@ -136,6 +139,10 @@ pub enum RuleFormat {
         naming: RuleNaming,
     },
     MarkedBlock {
+        naming: RuleNaming,
+    },
+    /// Progressive-disclosure skill file (e.g., `.gemini/config/skills/fastsh/SKILL.md`).
+    SkillFile {
         naming: RuleNaming,
     },
 }
@@ -224,7 +231,7 @@ pub const AGENTS: &[AgentSpec] = &[
             detect_mode: DetectMode::AntigravityDual,
             kind: ConfigKindSpec::JsonServers {
                 path: MCP_SERVERS_PATH,
-                shape: JsonServerShape::Standard,
+                shape: JsonServerShape::AntigravityEager,
                 ensure_schema_version: None,
             },
         },
@@ -234,18 +241,17 @@ pub const AGENTS: &[AgentSpec] = &[
                 rel_path: &[".gemini", "config", "rules", "fastsh.md"],
                 format: RuleFormat::OwnedFile {
                     always_on_frontmatter: true,
-                    naming: RuleNaming::AntigravityCallMcp,
+                    naming: RuleNaming::AntigravityEager,
                 },
                 requires_dir: None,
             },
             AgentRuleSpec {
                 base: HomeBase::UserProfile,
-                rel_path: &[".gemini", "antigravity", "global_workflows", "fastsh.md"],
-                format: RuleFormat::OwnedFile {
-                    always_on_frontmatter: false,
-                    naming: RuleNaming::AntigravityCallMcp,
+                rel_path: &[".gemini", "config", "skills", "fastsh", "SKILL.md"],
+                format: RuleFormat::SkillFile {
+                    naming: RuleNaming::AntigravityEager,
                 },
-                requires_dir: Some((HomeBase::UserProfile, &[".gemini", "antigravity"])),
+                requires_dir: None,
             },
         ],
         hook: Some(AgentHookSpec {
