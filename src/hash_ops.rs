@@ -1,16 +1,18 @@
-//! Native Windows CNG (`bcrypt.dll`) cryptographic hashing built-ins
+//! Native Windows CNG, macOS CommonCrypto and Linux OpenSSL hashing built-ins
 //! (`md5sum`, `sha1sum`, `sha256sum`, `sha384sum`, `sha512sum`) and shared
 //! SHA-256 verification helper for `fastsh update`.
 
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
+#[cfg(windows)]
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use deno_task_shell::{ExecuteResult, ShellCommand, ShellCommandContext, ShellPipeReader};
 use futures::future::LocalBoxFuture;
 use futures::FutureExt;
+#[cfg(windows)]
 use windows_sys::Win32::Security::Cryptography::{
     BCryptCloseAlgorithmProvider, BCryptCreateHash, BCryptDestroyHash, BCryptFinishHash,
     BCryptHashData, BCryptOpenAlgorithmProvider, BCRYPT_ALG_HANDLE, BCRYPT_HASH_HANDLE,
@@ -22,6 +24,7 @@ use crate::args::{FlagSpec, ParseOptions, PosixArgParser};
 use crate::shell::{arg_strings, ExecCtx, PathAccess};
 
 const HASH_CHUNK_BYTES: usize = 64 * 1024;
+#[cfg(any(windows, target_os = "macos"))]
 const MAX_DIGEST_BYTES: usize = 64;
 
 pub(crate) const HASH_FLAGS: &[FlagSpec] = &[
@@ -88,6 +91,7 @@ impl HashAlgo {
         }
     }
 
+    #[cfg(windows)]
     fn bcrypt_id(self) -> windows_sys::core::PCWSTR {
         match self {
             Self::Md5 => BCRYPT_MD5_ALGORITHM,
@@ -99,8 +103,10 @@ impl HashAlgo {
     }
 }
 
+#[cfg(windows)]
 struct AlgHandle(BCRYPT_ALG_HANDLE);
 
+#[cfg(windows)]
 impl AlgHandle {
     fn open(algo: HashAlgo) -> io::Result<Self> {
         let mut h: BCRYPT_ALG_HANDLE = null_mut();
@@ -116,6 +122,7 @@ impl AlgHandle {
     }
 }
 
+#[cfg(windows)]
 impl Drop for AlgHandle {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -126,8 +133,10 @@ impl Drop for AlgHandle {
     }
 }
 
+#[cfg(windows)]
 struct HashHandle(BCRYPT_HASH_HANDLE);
 
+#[cfg(windows)]
 impl HashHandle {
     fn create(alg: &AlgHandle) -> io::Result<Self> {
         let mut h: BCRYPT_HASH_HANDLE = null_mut();
@@ -171,12 +180,141 @@ impl HashHandle {
     }
 }
 
+#[cfg(windows)]
 impl Drop for HashHandle {
     fn drop(&mut self) {
         if !self.0.is_null() {
             unsafe {
                 BCryptDestroyHash(self.0);
             }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+use common_crypto::{AlgHandle, HashHandle};
+
+#[cfg(target_os = "macos")]
+mod common_crypto {
+    use super::{encode_hex_lower, io, HashAlgo, MAX_DIGEST_BYTES};
+    use std::ffi::{c_int, c_void};
+
+    // CommonCrypto/CommonDigest.h: CC_SHA512_CTX is the largest and most aligned
+    // of these contexts, with 2 count, 8 hash and 16 buffer words of 64 bits each.
+    type Context = [u64; 2 + 8 + 16];
+
+    #[link(name = "System")]
+    unsafe extern "C" {
+        fn CC_MD5_Init(ctx: *mut Context) -> c_int;
+        fn CC_MD5_Update(ctx: *mut Context, data: *const c_void, len: u32) -> c_int;
+        fn CC_MD5_Final(out: *mut u8, ctx: *mut Context) -> c_int;
+        fn CC_SHA1_Init(ctx: *mut Context) -> c_int;
+        fn CC_SHA1_Update(ctx: *mut Context, data: *const c_void, len: u32) -> c_int;
+        fn CC_SHA1_Final(out: *mut u8, ctx: *mut Context) -> c_int;
+        fn CC_SHA256_Init(ctx: *mut Context) -> c_int;
+        fn CC_SHA256_Update(ctx: *mut Context, data: *const c_void, len: u32) -> c_int;
+        fn CC_SHA256_Final(out: *mut u8, ctx: *mut Context) -> c_int;
+        fn CC_SHA384_Init(ctx: *mut Context) -> c_int;
+        fn CC_SHA384_Update(ctx: *mut Context, data: *const c_void, len: u32) -> c_int;
+        fn CC_SHA384_Final(out: *mut u8, ctx: *mut Context) -> c_int;
+        fn CC_SHA512_Init(ctx: *mut Context) -> c_int;
+        fn CC_SHA512_Update(ctx: *mut Context, data: *const c_void, len: u32) -> c_int;
+        fn CC_SHA512_Final(out: *mut u8, ctx: *mut Context) -> c_int;
+    }
+
+    pub(super) struct AlgHandle {
+        init: unsafe extern "C" fn(*mut Context) -> c_int,
+        update: unsafe extern "C" fn(*mut Context, *const c_void, u32) -> c_int,
+        finish: unsafe extern "C" fn(*mut u8, *mut Context) -> c_int,
+    }
+
+    impl AlgHandle {
+        pub(super) fn open(algo: HashAlgo) -> io::Result<Self> {
+            let api = |init, update, finish| Self {
+                init,
+                update,
+                finish,
+            };
+            Ok(match algo {
+                HashAlgo::Md5 => api(CC_MD5_Init, CC_MD5_Update, CC_MD5_Final),
+                HashAlgo::Sha1 => api(CC_SHA1_Init, CC_SHA1_Update, CC_SHA1_Final),
+                HashAlgo::Sha256 => api(CC_SHA256_Init, CC_SHA256_Update, CC_SHA256_Final),
+                HashAlgo::Sha384 => api(CC_SHA384_Init, CC_SHA384_Update, CC_SHA384_Final),
+                HashAlgo::Sha512 => api(CC_SHA512_Init, CC_SHA512_Update, CC_SHA512_Final),
+            })
+        }
+    }
+
+    pub(super) struct HashHandle<'a> {
+        alg: &'a AlgHandle,
+        ctx: Context,
+    }
+
+    impl<'a> HashHandle<'a> {
+        pub(super) fn create(alg: &'a AlgHandle) -> io::Result<Self> {
+            let mut handle = Self {
+                alg,
+                ctx: Context::default(),
+            };
+            // CommonDigest.h guarantees Init/Update/Final always return 1.
+            unsafe { (alg.init)(&mut handle.ctx) };
+            Ok(handle)
+        }
+
+        pub(super) fn update(&mut self, data: &[u8]) -> io::Result<()> {
+            for chunk in data.chunks(u32::MAX as usize) {
+                unsafe {
+                    (self.alg.update)(&mut self.ctx, chunk.as_ptr().cast(), chunk.len() as u32)
+                };
+            }
+            Ok(())
+        }
+
+        pub(super) fn finish(mut self, digest_len: usize) -> io::Result<String> {
+            let mut out = [0; MAX_DIGEST_BYTES];
+            unsafe { (self.alg.finish)(out.as_mut_ptr(), &mut self.ctx) };
+            Ok(encode_hex_lower(&out[..digest_len]))
+        }
+    }
+}
+
+// Linux native-tls already links OpenSSL. Use the same EVP implementation
+// for the checksum built-ins instead of spawning platform utilities.
+#[cfg(target_os = "linux")]
+use linux_crypto::{AlgHandle, HashHandle};
+
+#[cfg(target_os = "linux")]
+mod linux_crypto {
+    use super::{encode_hex_lower, io, HashAlgo};
+    use openssl::hash::{Hasher, MessageDigest};
+
+    pub(super) struct AlgHandle(MessageDigest);
+    impl AlgHandle {
+        pub(super) fn open(algo: HashAlgo) -> io::Result<Self> {
+            Ok(Self(match algo {
+                HashAlgo::Md5 => MessageDigest::md5(),
+                HashAlgo::Sha1 => MessageDigest::sha1(),
+                HashAlgo::Sha256 => MessageDigest::sha256(),
+                HashAlgo::Sha384 => MessageDigest::sha384(),
+                HashAlgo::Sha512 => MessageDigest::sha512(),
+            }))
+        }
+    }
+
+    pub(super) struct HashHandle(Hasher);
+    impl HashHandle {
+        pub(super) fn create(alg: &AlgHandle) -> io::Result<Self> {
+            Hasher::new(alg.0).map(Self).map_err(io::Error::other)
+        }
+        pub(super) fn update(&mut self, data: &[u8]) -> io::Result<()> {
+            self.0.update(data).map_err(io::Error::other)
+        }
+        pub(super) fn finish(mut self, digest_len: usize) -> io::Result<String> {
+            let bytes = self.0.finish().map_err(io::Error::other)?;
+            if bytes.len() != digest_len {
+                return Err(io::Error::other("unexpected digest length"));
+            }
+            Ok(encode_hex_lower(&bytes))
         }
     }
 }
@@ -191,6 +329,7 @@ fn encode_hex_lower(bytes: &[u8]) -> String {
     out
 }
 
+#[derive(Debug)]
 enum StreamHashErr {
     Aborted,
     Io(io::Error),
@@ -231,18 +370,18 @@ fn hash_file_with_alg(
     hash_reader(alg, algo, file, abort_flag)
 }
 
-/// Computes lowercase hex SHA-256 of a file using native Windows CNG (`bcrypt.dll`).
-#[allow(dead_code)]
-pub(crate) fn sha256_file(path: &Path) -> io::Result<String> {
+/// Hash a staged Windows update through its still-exclusive handle.
+#[cfg(windows)]
+pub(crate) fn sha256_reader(reader: impl Read) -> io::Result<String> {
     let alg = AlgHandle::open(HashAlgo::Sha256)?;
-    match hash_file_with_alg(&alg, HashAlgo::Sha256, path, None) {
+    match hash_reader(&alg, HashAlgo::Sha256, reader, None) {
         Ok(hex) => Ok(hex),
         Err(StreamHashErr::Io(e)) => Err(e),
         Err(StreamHashErr::Aborted) => Err(io::Error::new(io::ErrorKind::Interrupted, "aborted")),
     }
 }
 
-/// Computes lowercase hex SHA-256 of an in-memory byte slice using native Windows CNG.
+/// Computes lowercase hex SHA-256 of an in-memory byte slice using the native digest provider.
 #[allow(dead_code)]
 pub(crate) fn sha256_bytes(data: &[u8]) -> io::Result<String> {
     let alg = AlgHandle::open(HashAlgo::Sha256)?;
@@ -341,17 +480,21 @@ fn parse_checksum_line(line: &str, algo: HashAlgo) -> Option<(&str, String)> {
         Some(r) => (true, r),
         None => (false, trimmed),
     };
-    if rest.len() <= expected_hex_len + 2 {
+    if rest.len() < expected_hex_len + 2 {
         return None;
     }
     let bytes = rest.as_bytes();
-    let hex_part = &rest[..expected_hex_len];
-    if !is_hex_digest(hex_part, expected_hex_len) {
+    if !bytes[..expected_hex_len]
+        .iter()
+        .all(|b| b.is_ascii_hexdigit())
+    {
         return None;
     }
-    // Standard GNU has two spaces or space + '*', and tolerate single tab/space separators
+    let hex_part = &rest[..expected_hex_len];
+    // Standard GNU has two spaces or space + '*', and tolerate single tab separator
     // followed by a non-empty filename.
-    let file_part = if bytes[expected_hex_len] == b' '
+    let file_part = if bytes.len() > expected_hex_len + 2
+        && bytes[expected_hex_len] == b' '
         && matches!(bytes[expected_hex_len + 1], b' ' | b'*')
     {
         &rest[expected_hex_len + 2..]
@@ -400,8 +543,7 @@ fn run_check_mode(
         let mut raw_list = Vec::new();
         let read_res: Result<(), String> = if list_src == "-" {
             if let Some(st) = stdin.take() {
-                PipeReader(st)
-                    .read_to_end(&mut raw_list)
+                crate::capture::read_piped_input(&mut PipeReader(st), &mut raw_list)
                     .map(|_| ())
                     .map_err(|e| format!("{cmd}: -: {e}"))
             } else {
@@ -690,7 +832,7 @@ mod tests {
     use crate::shell::{run_command, run_command_with_root};
 
     #[test]
-    fn cng_known_rfc_and_fips_test_vectors() {
+    fn known_rfc_and_fips_test_vectors() {
         let alg_md5 = AlgHandle::open(HashAlgo::Md5).unwrap();
         let alg_sha1 = AlgHandle::open(HashAlgo::Sha1).unwrap();
         let alg_sha256 = AlgHandle::open(HashAlgo::Sha256).unwrap();
@@ -731,6 +873,21 @@ mod tests {
             sha256_bytes(b"a\r\nb\x00").unwrap(),
             sha256_bytes(b"a\nb\x00").unwrap()
         );
+    }
+
+    #[test]
+    fn streams_million_a_test_vectors() {
+        for (algo, expected) in [
+            (HashAlgo::Md5, "7707d6ae4e027c70eea2a935c2296f21"),
+            (HashAlgo::Sha1, "34aa973cd4c4daa4f61eeb2bdbad27316534016f"),
+            (HashAlgo::Sha256, "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"),
+            (HashAlgo::Sha384, "9d0e1809716474cb086e834e310a4a1ced149e9c00f248527972cec5704c2a5b07b8b3dc38ecc4ebae97ddd87f3d8985"),
+            (HashAlgo::Sha512, "e718483d0ce769644e2e42c7bc15b4638e1f98b13b2044285632a803afa973ebde0ff244877ea60a4cb0432ce577c31beb009c5c2c49aa2e4eadb217ad8cc09b"),
+        ] {
+            let alg = AlgHandle::open(algo).unwrap();
+            let reader = io::repeat(b'a').take(1_000_000);
+            assert_eq!(hash_reader(&alg, algo, reader, None).unwrap(), expected);
+        }
     }
 
     #[tokio::test]
@@ -813,5 +970,20 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_file(&outside);
+    }
+
+    #[test]
+    fn parse_checksum_line_utf8_boundary_and_short_tab_filename() {
+        // Multi-byte UTF-8 char straddling offset 32 must not panic.
+        let mut bad = "a".repeat(31);
+        bad.push_str("é  file.txt");
+        assert!(parse_checksum_line(&bad, HashAlgo::Md5).is_none());
+
+        // 1-byte filename with tab separator must be accepted.
+        let hex = "d41d8cd98f00b204e9800998ecf8427e";
+        let line = format!("{hex}\ta");
+        let parsed = parse_checksum_line(&line, HashAlgo::Md5).expect("tab + 1-byte filename");
+        assert_eq!(parsed.0, hex);
+        assert_eq!(parsed.1, "a");
     }
 }

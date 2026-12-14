@@ -1,3 +1,5 @@
+mod omp;
+
 use std::borrow::Cow;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -35,6 +37,7 @@ fn strip_bom(s: &str) -> &str {
 pub struct HomePaths {
     pub user_profile: PathBuf,
     pub appdata: PathBuf,
+    #[cfg(windows)]
     pub local_appdata: PathBuf,
     pub xdg_config: PathBuf,
     pub hermes_home: PathBuf,
@@ -48,6 +51,8 @@ pub struct HomePaths {
     pub pi_agent_home: PathBuf,
     /// Oh-My-Pi agent directory: `PI_CONFIG_DIR` (default `.omp`) + optional `OMP_PROFILE` -> `.../agent`.
     pub omp_agent_home: PathBuf,
+    /// Enabled only for positively identified 19.x or explicit opt-in.
+    omp_essential: bool,
     /// OpenClaw state directory: `OPENCLAW_STATE_DIR` (with `~` expansion), else
     /// `<OPENCLAW_HOME|%USERPROFILE%>\.openclaw-<OPENCLAW_PROFILE>` for a named profile, else `...\.openclaw`.
     pub openclaw_home: PathBuf,
@@ -198,6 +203,7 @@ fn resolve_omp_agent_home(
     user_profile: &Path,
     pi_config_dir: Option<&str>,
     omp_profile: Option<&str>,
+    agent_override: Option<&Path>,
 ) -> PathBuf {
     let config_dir = pi_config_dir
         .map(str::trim)
@@ -210,31 +216,29 @@ fn resolve_omp_agent_home(
         })
         .unwrap_or(".omp");
 
-    let valid_profile = omp_profile.map(str::trim).filter(|p| {
-        if p.is_empty()
-            || *p == "default"
-            || *p == "."
-            || *p == ".."
-            || p.ends_with('.')
-            || p.len() > 64
-        {
-            return false;
-        }
-        let mut chars = p.bytes();
-        let Some(first) = chars.next() else {
-            return false;
-        };
-        if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
-            return false;
-        }
-        chars.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
-    });
-
     let base = user_profile.join(config_dir);
-    match valid_profile {
-        Some(profile) => base.join("profiles").join(profile).join("agent"),
-        None => base.join("agent"),
+    let profile = omp_profile.unwrap_or_default().trim();
+    if profile.is_empty() || profile == "default" {
+        return match agent_override {
+            Some(dir) if dir.is_absolute() => dir.to_path_buf(),
+            Some(_) => PathBuf::new(),
+            None => base.join("agent"),
+        };
     }
+    // A named OMP profile never inherits Pi's default directory override.
+    // Invalid input must not silently fall back to a different profile.
+    let stem = profile.split('.').next().unwrap_or_default();
+    let mut chars = profile.bytes();
+    if profile.len() > 64
+        || profile.ends_with('.')
+        || matches!(stem, "con" | "prn" | "aux" | "nul")
+        || matches!(stem.as_bytes(), [b'c', b'o', b'm', b'0'..=b'9'] | [b'l', b'p', b't', b'0'..=b'9'])
+        || !chars.next().is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        || !chars.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return PathBuf::new();
+    }
+    base.join("profiles").join(profile).join("agent")
 }
 
 fn resolve_env_home(user_profile: &Path, env_val: Option<&str>, default_dir: &str) -> PathBuf {
@@ -310,14 +314,14 @@ fn resolve_claude_dirs(user_profile: &Path, claude_config_dir_env: Option<&str>)
 }
 
 fn expand_tilde_env(raw: &str, user_profile: &Path) -> Option<PathBuf> {
-    let t = raw.trim();
-    if t.is_empty() {
+    let t = if cfg!(windows) { raw.trim() } else { raw };
+    if t.trim().is_empty() {
         return None;
     }
     if t == "~" {
         return Some(user_profile.to_path_buf());
     }
-    if let Some(rest) = t.strip_prefix("~/").or_else(|| t.strip_prefix("~\\")) {
+    if let Some(rest) = t.strip_prefix("~/").or_else(|| if cfg!(windows) { t.strip_prefix("~\\") } else { None }) {
         return Some(if rest.is_empty() {
             user_profile.to_path_buf()
         } else {
@@ -327,22 +331,79 @@ fn expand_tilde_env(raw: &str, user_profile: &Path) -> Option<PathBuf> {
     Some(PathBuf::from(t))
 }
 
-impl HomePaths {
-    pub fn from_env() -> Result<Self, String> {
-        let user_profile = std::env::var_os("USERPROFILE")
+pub(crate) fn user_home() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("USERPROFILE")
+            .filter(|p| !p.is_empty())
             .or_else(|| std::env::var_os("HOME"))
             .map(PathBuf::from)
-            .ok_or_else(|| "cannot determine USERPROFILE".to_string())?;
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::home_dir().filter(|p| p.is_absolute())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn application_support(home: &Path) -> PathBuf {
+    home.join("Library/Application Support")
+}
+
+#[cfg(target_os = "linux")]
+fn xdg_path(name: &str, home: &Path, default: &str) -> PathBuf {
+    std::env::var_os(name)
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| home.join(default))
+}
+
+pub(crate) fn fastsh_data_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    let base = std::env::var("LOCALAPPDATA")
+        .ok()
+        .filter(|p| !p.trim().is_empty())
+        .map(PathBuf::from);
+    #[cfg(target_os = "macos")]
+    let base = user_home().map(|home| application_support(&home));
+    #[cfg(target_os = "linux")]
+    let base = user_home().map(|home| xdg_path("XDG_STATE_HOME", &home, ".local/state"));
+    base.map(|path| path.join("fastsh"))
+}
+
+impl HomePaths {
+    fn installed_binary(&self) -> PathBuf {
+        #[cfg(windows)]
+        {
+            self.local_appdata.join("fastsh").join("fastsh.exe")
+        }
+        #[cfg(not(windows))]
+        {
+            self.user_profile.join(".local/bin/fastsh")
+        }
+    }
+
+    pub fn from_env() -> Result<Self, String> {
+        let user_profile = user_home().ok_or_else(|| "cannot determine home directory".to_string())?;
+        #[cfg(windows)]
         let appdata = std::env::var_os("APPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(|| user_profile.join("AppData").join("Roaming"));
+        #[cfg(target_os = "macos")]
+        let appdata = application_support(&user_profile);
+        #[cfg(windows)]
         let local_appdata = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
             .unwrap_or_else(|| user_profile.join("AppData").join("Local"));
+        #[cfg(not(target_os = "linux"))]
         let xdg_config = std::env::var("XDG_CONFIG_HOME")
             .ok()
             .and_then(|v| expand_tilde_env(&v, &user_profile))
             .unwrap_or_else(|| user_profile.join(".config"));
+        #[cfg(target_os = "linux")]
+        let xdg_config = xdg_path("XDG_CONFIG_HOME", &user_profile, ".config");
+        #[cfg(target_os = "linux")]
+        let appdata = xdg_config.clone();
         let hermes_home = std::env::var("HERMES_HOME")
             .ok()
             .and_then(|v| expand_tilde_env(&v, &user_profile))
@@ -361,16 +422,18 @@ impl HomePaths {
         let claude_config_dir_env = std::env::var("CLAUDE_CONFIG_DIR").ok();
         let (claude_json_dir, claude_config_dir) =
             resolve_claude_dirs(&user_profile, claude_config_dir_env.as_deref());
-        let pi_agent_home = std::env::var("PI_CODING_AGENT_DIR")
+        let agent_override = std::env::var("PI_CODING_AGENT_DIR")
             .ok()
-            .and_then(|v| expand_tilde_env(&v, &user_profile))
+            .and_then(|v| expand_tilde_env(&v, &user_profile));
+        let pi_agent_home = agent_override.clone()
             .unwrap_or_else(|| user_profile.join(".pi").join("agent"));
         let pi_config_dir = std::env::var("PI_CONFIG_DIR").ok();
-        let omp_profile = std::env::var("OMP_PROFILE").ok();
+        let omp_profile = std::env::var("OMP_PROFILE").ok().or_else(|| std::env::var("PI_PROFILE").ok());
         let omp_agent_home = resolve_omp_agent_home(
             &user_profile,
             pi_config_dir.as_deref(),
             omp_profile.as_deref(),
+            agent_override.as_deref(),
         );
         let openclaw_home = resolve_openclaw_home(
             &user_profile,
@@ -422,6 +485,7 @@ impl HomePaths {
         Ok(Self {
             user_profile,
             appdata,
+            #[cfg(windows)]
             local_appdata,
             xdg_config,
             hermes_home,
@@ -430,6 +494,7 @@ impl HomePaths {
             claude_config_dir,
             pi_agent_home,
             omp_agent_home,
+            omp_essential: false,
             openclaw_home,
             openclaw_workspace,
             openclaw_config_path,
@@ -441,6 +506,19 @@ impl HomePaths {
             strata_home,
             dsh_profile,
         })
+    }
+
+    // OMP may export PI_CODING_AGENT_DIR pointing at its own profile.
+    // Don't let Pi's generic JSON writer/remover also claim that file.
+    fn shared_pi_profile(&self) -> bool {
+        if self.omp_agent_home.as_os_str().is_empty() {
+            return false;
+        }
+        crate::shell::paths_equal_ci(&self.omp_agent_home, &self.pi_agent_home)
+            || matches!(
+                (fs::canonicalize(&self.omp_agent_home), fs::canonicalize(&self.pi_agent_home)),
+                (Ok(omp), Ok(pi)) if crate::shell::paths_equal_ci(&omp, &pi)
+            )
     }
 
     fn resolve_base(&self, base: HomeBase) -> &Path {
@@ -528,6 +606,9 @@ fn detect_targets_with_opts(homes: &HomePaths, honor_pinned_profile: bool) -> Ve
     let mut targets = Vec::new();
 
     for spec in AGENTS {
+        if spec.id == omp::ID && homes.omp_agent_home.as_os_str().is_empty() {
+            continue;
+        }
         let cfg = &spec.config;
         match cfg.detect_mode {
             DetectMode::AntigravityDual => {
@@ -647,16 +728,21 @@ fn render_rule_content(
 ) -> String {
     let mut out = String::new();
     if always_on_frontmatter {
+        #[cfg(unix)]
+        out.push_str(
+            "---\ntrigger: always_on\ndescription: \"Task-based command, search, and web doc routing via fastsh MCP.\"\n---\n\n",
+        );
+        #[cfg(windows)]
         out.push_str(
             "---\ntrigger: always_on\ndescription: \"Task-based Windows command, search, and web doc routing via fastsh MCP.\"\n---\n\n",
         );
     }
     let (tools_list, batch_name, session_name, native_list) = match naming {
         RuleNaming::AntigravityCallMcp => (
-            "`call_mcp_tool` with `ServerName: \"fastsh\"` and `ToolName: \"run\" | \"run_batch\" | \"session\"`",
+            "`mcp_fastsh_run` for `run` when advertised; for lazy tools use `call_mcp_tool` with `ServerName: \"fastsh\"` and `ToolName: \"run\" | \"run_batch\" | \"session\"`",
             "`call_mcp_tool(ServerName=\"fastsh\", ToolName=\"run_batch\")`",
             "`call_mcp_tool(ServerName=\"fastsh\", ToolName=\"session\", Arguments={action:\"start\", wait_for:\"READY\"|\"port:3000\"})`",
-            "PowerShell (`run_command`)",
+            if cfg!(windows) { "PowerShell (`run_command`)" } else { "the native shell (`run_command`)" },
         ),
         RuleNaming::DoubleUnderscore => (
             "`mcp__fastsh__run`, `mcp__fastsh__run_batch`, `mcp__fastsh__session`",
@@ -664,10 +750,16 @@ fn render_rule_content(
             "`mcp__fastsh__session(action=\"start\", wait_for=\"READY\"|\"port:3000\")`",
             "built-in `bash`/`powershell`/`pwsh`",
         ),
-        RuleNaming::Omp => (
-            "`mcp__fastsh_run`, `mcp__fastsh_run_batch`, `mcp__fastsh_session`",
+        RuleNaming::OmpNative => (
+            "`mcp__fastsh_run`, `mcp__fastsh_run_batch`, `mcp__fastsh_session` when available",
             "`mcp__fastsh_run_batch`",
             "`mcp__fastsh_session(action=\"start\", wait_for=\"READY\"|\"port:3000\")`",
+            "the built-in `bash` tool for ordinary shell commands",
+        ),
+        RuleNaming::Omp => (
+            "`fastsh_run`, `fastsh_run_batch`, `fastsh_session`",
+            "`fastsh_run_batch`",
+            "`fastsh_session(action=\"start\", wait_for=\"READY\"|\"port:3000\")`",
             "the built-in `bash` tool",
         ),
         RuleNaming::Plain => (
@@ -677,7 +769,7 @@ fn render_rule_content(
             "PowerShell or Bash",
         ),
     };
-    out.push_str("# fastsh Usage (Windows)\n");
+    out.push_str(if cfg!(windows) { "# fastsh Usage (Windows)\n" } else { "# fastsh Usage\n" });
     out.push_str(&format!(
         "- Use `fastsh` MCP ({tools_list}) instead of {native_list} for local code/file searches, log/JSON inspection, multi-step checks, git/build/test runs, and web fetches.\n"
     ));
@@ -700,8 +792,13 @@ fn render_rule_content(
         "- Subset POSIX parser (no `if`/`for`/`while`/`case` loops, shell functions, or PowerShell cmdlets like `Get-ChildItem`; built-in `ls` omits `total` header lines): use {batch_name} (`cmds`) instead of loops. If `fastsh` reports `shell parse error` or `unsupported flag`, fall back immediately to the native shell or bypass a shadowed built-in with `FASTSH_NO_BUILTIN=<tool>`.\n"
     ));
     if naming == RuleNaming::AntigravityCallMcp {
+        #[cfg(unix)]
         out.push_str(
-            "- Antigravity subagents and `/swarm` workers: enable MCP via `define_subagent(..., EnableMCPTools: true)` or `TypeName: \"self\"`, and invoke `call_mcp_tool` (`ServerName: \"fastsh\"`). If a subagent or worker has no MCP tools, run `fastsh run \"<cmd>\"` or `fastsh batch --cwd \"<dir>\" \"<cmd1>\" \"<cmd2>\"` (supports `--stdin`, or invoke via `& \"$env:LOCALAPPDATA\\fastsh\\fastsh.exe\"`) instead of writing raw PowerShell.\n",
+            "- Antigravity subagents and `/swarm` workers can use `define_subagent(..., EnableMCPTools: true)`. Without MCP use `fastsh run \"<cmd>\"` or `fastsh batch --cwd \"<dir>\" \"<cmd1>\" \"<cmd2>\"` (supports `--stdin`).\n",
+        );
+        #[cfg(windows)]
+        out.push_str(
+            "- Antigravity subagents and `/swarm` workers: enable MCP via `define_subagent(..., EnableMCPTools: true)` or `TypeName: \"self\"`, and use the advertised fastsh tools above. If a subagent or worker has no MCP tools, run `fastsh run \"<cmd>\"` or `fastsh batch --cwd \"<dir>\" \"<cmd1>\" \"<cmd2>\"` (supports `--stdin`, or invoke via `& \"$env:LOCALAPPDATA\\fastsh\\fastsh.exe\"`) instead of writing raw PowerShell.\n",
         );
     }
     if include_allow_shell {
@@ -711,6 +808,26 @@ fn render_rule_content(
     }
     out
 }
+
+// Advisory only. Neither client needs a hook or a tool-loading override.
+const CODEX_USAGE_RULE: &str = "\
+# fastsh Usage
+- Use `fastsh` MCP (`run`, `run_batch`, `session`) when available and suitable for local searches, file inspection, builds, and tests.
+- If the tools are not listed, look up `fastsh` with tool search when available. Use an allowed native tool for unsupported commands or if fastsh is unavailable.
+- Batch independent checks with `run_batch`, limit long output with `compact: true` and `max_output_bytes`, and reserve `session` for background tasks.
+- Follow user and project instructions, sandbox restrictions, and approval requirements. Never switch tools to bypass a denial.
+";
+
+// Cursor documents .mdc files as project rules. Its global User Rules are
+// managed in settings. The MCP --root fence is not consent to edit a project.
+const CURSOR_PROJECT_RULE: &str = "\
+---
+alwaysApply: true
+---
+
+- Prefer fastsh MCP when available and suitable: `run` for local searches and checks, `run_batch` for independent checks, and `session` for background tasks.
+- Follow user and project instructions, sandbox restrictions, and approval requirements. If fastsh is unavailable or unsuitable, use another permitted tool. Never switch tools to bypass a denial.
+";
 
 const RULE_BLOCK_START: &str = "<!-- fastsh:start -->";
 const RULE_BLOCK_END: &str = "<!-- fastsh:end -->";
@@ -811,19 +928,18 @@ export default function fastshGuard(pi: PiApi) {
 "##;
 
 const OMP_GUARD_TS: &str = r##"// Managed by fastsh (`fastsh install --with-rules`). Remove with `fastsh uninstall`.
-// Oh-My-Pi variant: OMP's MCP bridge names tools `mcp__fastsh_run` (single underscore), and its
+// Oh-My-Pi: the managed extension provides essential tools alongside bash. OMP's
 // built-in `bash` tool owns capabilities fastsh cannot express (pty sessions, managed services,
 // notify subscriptions, internal `scheme://` paths) that must stay reachable.
 type OmpApi = {
   on(event: "tool_call", handler: (event: { toolName?: string; input?: Record<string, unknown> }) => unknown): void;
   getActiveTools?: () => string[];
-  getAllTools?: () => Array<{ name: string }>;
+  getAllTools?: () => { name: string; mcpServerName?: string; mcpToolName?: string }[];
 };
 
 const SHELL_TOOLS = ["bash", "powershell", "pwsh"];
-// OMP mints MCP tool names as `mcp__<server>_<tool>`; accept any underscore run so both the OMP
-// form (`mcp__fastsh_run`) and the Pi-style legacy form (`mcp__fastsh__run`) match.
-const FASTSH_RUN_RE = /^mcp_+fastsh_+run$/;
+// Match the managed essential tool and the two known legacy MCP spellings.
+const RUN_NAMES = ["fastsh_run", "mcp__fastsh_run", "mcp__fastsh__run"];
 const ALLOW_TOKENS = [
   "# allow-shell",
   "fastsh_allow_shell",
@@ -843,13 +959,32 @@ function envFlagEnabled(name: string): boolean {
   return Boolean(v && v !== "0" && v !== "false" && v !== "no" && v !== "off");
 }
 
-function fastshActive(omp: OmpApi): boolean {
+function registered(omp: OmpApi, name: string, tool: string): boolean {
+  return !!omp.getAllTools?.().some(t =>
+    t.name === name && t.mcpServerName === "fastsh" && t.mcpToolName === tool);
+}
+
+function activeRun(omp: OmpApi): string | undefined {
   try {
-    if (typeof omp.getActiveTools === "function") {
-      return omp.getActiveTools().some((name) => FASTSH_RUN_RE.test(name));
+    const active = omp.getActiveTools?.();
+    return RUN_NAMES.find(name => active?.includes(name) && registered(omp, name, "run"));
+  } catch {
+    return undefined;
+  }
+}
+
+// OMP can surface native discoverable tools inside bash. Recognize only the
+// registered command by itself, --help or a single literal JSON object. Do
+// not exempt arbitrary prefixes, additional commands or shell expressions.
+function nativeCommand(omp: OmpApi, cmd: string): boolean {
+  const m = /^(mcp__fastsh__?(run|run_batch|session))(?:[ \t]+(?:--help|-j[ \t]+'([^'\r\n]+)'))?$/.exec(cmd);
+  if (!m) return false;
+  try {
+    if (m[3]) {
+      const args = JSON.parse(m[3]);
+      if (!args || typeof args !== "object" || Array.isArray(args)) return false;
     }
-    return typeof omp.getAllTools === "function"
-      && omp.getAllTools().some((tool) => FASTSH_RUN_RE.test(tool.name));
+    return registered(omp, m[1], m[2]);
   } catch {
     return false;
   }
@@ -859,7 +994,8 @@ export default function fastshGuard(omp: OmpApi) {
   omp.on("tool_call", (event) => {
     if (!event.toolName || !SHELL_TOOLS.includes(event.toolName)) return;
     if (envFlagEnabled("FASTSH_DISABLE_HOOK")) return;
-    if (!fastshActive(omp)) return;
+    const run = activeRun(omp);
+    if (!run) return;
     const input = event.input ?? {};
     if (input.run_in_background || input.runInBackground) return;
     if (input.pty === true) return;
@@ -874,12 +1010,13 @@ export default function fastshGuard(omp: OmpApi) {
     if (typeof input.name === "string" && input.name.trim()) return;
     const cmd = String(input.command ?? input.cmd ?? "").trim();
     if (!cmd) return;
+    if (event.toolName === "bash" && nativeCommand(omp, cmd)) return;
     const low = cmd.toLowerCase();
     if (ALLOW_TOKENS.some((token) => low.includes(token))) return;
     return {
       block: true,
       reason:
-        "Blocked by fastsh guard: use fastsh MCP (`mcp__fastsh_run`, `mcp__fastsh_run_batch`, or `mcp__fastsh_session`) instead of the built-in `bash` tool. Include `# allow-shell` for shell loops/PowerShell cmdlets, interactive TTY sessions, long-running (>30s) tasks, fallback after `shell parse error`, or internal `scheme://` paths fastsh cannot handle.",
+        "Blocked by fastsh guard: use " + run + ", " + run + "_batch, or " + run.replace(/run$/, "session") + " instead of the built-in `bash` tool. Include `# allow-shell` for shell loops/PowerShell cmdlets, interactive TTY sessions, long-running (>30s) tasks, fallback after `shell parse error`, or internal `scheme://` paths fastsh cannot handle.",
     };
   });
 }
@@ -922,29 +1059,13 @@ fn allow_json(host: HookHost) -> String {
 }
 
 fn deny_json(host: HookHost) -> String {
+    // Constant one-line responses: no fallible serialization or allow fallback.
     match host {
-        HookHost::Antigravity => serde_json::to_string(&json!({
-            "decision": "deny",
-            "reason": "Blocked by fastsh hook: use call_mcp_tool with ServerName \"fastsh\" (run, run_batch, or session) instead of built-in run_command. In subagents or /swarm workers without MCP tools, run `fastsh run \"<cmd>\"` or `fastsh batch --cwd \"<dir>\" \"<cmd1>\" \"<cmd2>\"` (supports `--stdin`, or invoke via `& \"$env:LOCALAPPDATA\\fastsh\\fastsh.exe\"`). Include `# allow-shell` for shell loops/PowerShell cmdlets, long-running (>30s) tasks, interactive TTYs, host-only shell env, or fallback after `shell parse error`."
-        }))
-        .unwrap_or_else(|_| r#"{"decision":"deny","reason":"Use fastsh MCP instead of run_command."}"#.to_string()),
-        HookHost::ClaudeCode => serde_json::to_string(&json!({
-            "hookSpecificOutput": {
-                "hookEventName": "PreToolUse",
-                "permissionDecision": "deny",
-                "permissionDecisionReason": "Blocked by fastsh hook: use fastsh MCP (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, or `mcp__fastsh__session`) instead of built-in Bash/PowerShell. Include `# allow-shell` (or `run_in_background: true`) for shell loops/PowerShell cmdlets, long-running (>30s) tasks, interactive TTYs, or fallback after `shell parse error`."
-            }
-        }))
-        .unwrap_or_else(|_| "{}".to_string()),
-        HookHost::Zcode => serde_json::to_string(&json!({
-            "hookSpecificOutput": {
-                "hookEventName": "PreToolUse",
-                "permissionDecision": "deny",
-                "permissionDecisionReason": "Blocked by fastsh hook: use fastsh MCP (run, run_batch, or session) instead of built-in Bash. Include `# allow-shell` (or `run_in_background: true`) for shell loops/PowerShell cmdlets, long-running (>30s) tasks, interactive TTYs, or fallback after `shell parse error`."
-            }
-        }))
-        .unwrap_or_else(|_| "{}".to_string()),
+        HookHost::Antigravity => r##"{"decision":"deny","reason":"Blocked by fastsh hook: for POSIX searches/reads/builds, use mcp_fastsh_run when advertised or call_mcp_tool with ServerName \"fastsh\" for lazy tools (run, run_batch, or session). Do NOT wrap `cmd /c` or `powershell` inside `fastsh run` — for PowerShell cmdlets, `cmd /c`, shell loops, long-running (>30s) tasks, interactive TTYs, or fallback after `shell parse error`, keep using `run_command` with `# allow-shell` in the command. In subagents or /swarm workers without MCP tools, run `fastsh run \"<cmd>\"` or `fastsh batch --cwd \"<dir>\" \"<cmd1>\" \"<cmd2>\"` (supports `--stdin`)."}"##,
+        HookHost::ClaudeCode => r##"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Blocked by fastsh hook: use fastsh MCP (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, or `mcp__fastsh__session`) instead of built-in Bash/PowerShell. Include `# allow-shell` (or `run_in_background: true`) for shell loops/PowerShell cmdlets, long-running (>30s) tasks, interactive TTYs, or fallback after `shell parse error`."}}"##,
+        HookHost::Zcode => r##"{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"Blocked by fastsh hook: use fastsh MCP (run, run_batch, or session) instead of built-in Bash. Include `# allow-shell` (or `run_in_background: true`) for shell loops/PowerShell cmdlets, long-running (>30s) tasks, interactive TTYs, or fallback after `shell parse error`."}}"##,
     }
+    .to_owned()
 }
 
 #[cfg(test)]
@@ -1271,9 +1392,16 @@ fn evaluate_pre_tool_use_hook_with_homes(
     deny_json(host)
 }
 
-pub fn evaluate_pre_tool_use_hook(host: HookHost, stdin_json: &str) -> String {
-    let homes = HomePaths::from_env().ok();
-    evaluate_pre_tool_use_hook_with_homes(host, stdin_json, homes.as_ref())
+fn evaluate_hook_reader(
+    host: HookHost,
+    reader: &mut dyn std::io::Read,
+    homes: Option<&HomePaths>,
+) -> Result<String, String> {
+    let mut input = Vec::new();
+    crate::capture::read_piped_input(reader, &mut input)
+        .map_err(|e| format!("could not read hook input: {e}"))?;
+    // Preserve valid fields when a host emits a malformed byte inside a JSON string.
+    Ok(evaluate_pre_tool_use_hook_with_homes(host, &String::from_utf8_lossy(&input), homes))
 }
 
 pub fn hook_fallback_json(host_raw: &str) -> String {
@@ -1288,9 +1416,8 @@ fn run_hook_from_reader(
     reader: &mut dyn std::io::Read,
 ) -> Result<String, String> {
     let host = HookHost::parse(host_raw)?;
-    let mut input = String::new();
-    let _ = reader.read_to_string(&mut input);
-    Ok(evaluate_pre_tool_use_hook(host, &input))
+    let homes = HomePaths::from_env().ok();
+    evaluate_hook_reader(host, reader, homes.as_ref())
 }
 
 pub fn run_hook(host_raw: &str) -> Result<String, String> {
@@ -1332,6 +1459,9 @@ fn is_target_configured(t: &AgentTarget) -> bool {
     let Ok(raw) = fs::read_to_string(&t.config_path) else {
         return false;
     };
+    if t.id == omp::ID {
+        return omp::configured(&t.config_path, &raw);
+    }
     match t.kind {
         ConfigKindSpec::JsonServers { path, shape, .. } => {
             json_servers_has_fastsh(&raw, path, shape)
@@ -1348,7 +1478,15 @@ pub fn inspect_agent_status() -> Vec<AgentStatus> {
         return Vec::new();
     };
     let mut out: Vec<AgentStatus> = Vec::new();
+    let shared = homes.shared_pi_profile().then(|| omp::profile(&homes));
     for t in detect_targets(&homes) {
+        if let Some(owner) = shared {
+            if (t.id == omp::ID && owner != omp::Profile::Omp)
+                || (t.id == "pi" && owner != omp::Profile::Pi)
+            {
+                continue;
+            }
+        }
         let configured = is_target_configured(&t);
         if let Some(existing) = out.iter_mut().find(|a| a.id == t.id) {
             existing.detected |= t.detected;
@@ -1404,7 +1542,7 @@ fn detect_rule_targets(
 ) -> Vec<RuleTarget> {
     let mut rules = Vec::new();
     for spec in AGENTS {
-        if spec.rules.is_empty() {
+        if spec.rules.is_empty() || (spec.id == omp::ID && homes.omp_agent_home.as_os_str().is_empty()) {
             continue;
         }
         let ready = is_mcp_ready(targets, spec.id, dry_run);
@@ -1434,7 +1572,16 @@ fn detect_rule_targets(
                     });
                 }
                 RuleFormat::MarkedBlock { naming } => {
-                    let content = render_rule_content(false, naming, include_allow_shell);
+                    let naming = if naming == RuleNaming::Omp && !homes.omp_essential {
+                        RuleNaming::OmpNative
+                    } else {
+                        naming
+                    };
+                    let content = if spec.id == "codex" {
+                        CODEX_USAGE_RULE.to_owned()
+                    } else {
+                        render_rule_content(false, naming, include_allow_shell)
+                    };
                     rules.push(RuleTarget::MarkedBlock {
                         agent: spec.id,
                         path,
@@ -1476,6 +1623,9 @@ impl HookTarget {
 fn detect_hook_targets(homes: &HomePaths, targets: &[AgentTarget], dry_run: bool) -> Vec<HookTarget> {
     let mut hooks = Vec::new();
     for spec in AGENTS {
+        if spec.id == omp::ID && homes.omp_agent_home.as_os_str().is_empty() {
+            continue;
+        }
         let Some(hook) = spec.hook else {
             continue;
         };
@@ -1530,11 +1680,6 @@ fn detect_hook_targets(homes: &HomePaths, targets: &[AgentTarget], dry_run: bool
     hooks
 }
 
-#[allow(dead_code)]
-pub fn run_install(dry_run: bool, root: Option<&str>) -> Result<String, String> {
-    run_install_opts(dry_run, root, false, false, None, None)
-}
-
 pub fn run_install_opts(
     dry_run: bool,
     root: Option<&str>,
@@ -1542,8 +1687,33 @@ pub fn run_install_opts(
     no_hooks: bool,
     only: Option<&[String]>,
     profile: Option<&str>,
+    omp_essential: bool,
 ) -> Result<String, String> {
+    if omp_essential && !only.is_some_and(|ids| ids.iter().any(|id| id == omp::ID)) {
+        return Err("--omp-essential requires --only oh-my-pi and Oh My Pi 19.x".into());
+    }
+    // An empty selection installs only the binary. Unix user profiles must be
+    // explicitly selected, and Unix installs never add enforcement hooks.
+    #[cfg(unix)]
+    let only = {
+        if only.is_none() && with_rules {
+            return Err("--with-rules requires an explicit --only <agent> on Unix".into());
+        }
+        Some(only.unwrap_or_default())
+    };
     let mut homes = HomePaths::from_env()?;
+    if only.is_some_and(|ids| ids.iter().any(|id| id == omp::ID))
+        && homes.omp_agent_home.as_os_str().is_empty()
+    {
+        return Err("invalid OMP profile or non-absolute PI_CODING_AGENT_DIR".into());
+    }
+    homes.omp_essential = omp_essential;
+    #[cfg(windows)]
+    if !omp_essential && only.is_none_or(|ids| ids.iter().any(|id| id == omp::ID))
+        && homes.omp_agent_home.is_dir()
+    {
+        homes.omp_essential = omp::standalone_v19(&homes.local_appdata);
+    }
     if let Some(raw_profile) = profile {
         let valid = validate_dsh_profile_name(raw_profile)
             .ok_or_else(|| format!("invalid --profile '{raw_profile}'"))?;
@@ -1565,7 +1735,7 @@ pub fn run_install_opts(
         dry_run,
         resolved_root.as_deref(),
         with_rules,
-        no_hooks,
+        no_hooks || cfg!(unix),
         only,
     )
 }
@@ -1575,8 +1745,8 @@ pub fn run_uninstall(dry_run: bool) -> Result<String, String> {
     run_uninstall_with_paths(&homes, dry_run)
 }
 
-#[allow(dead_code)]
-pub fn run_install_with_paths(
+#[cfg(test)]
+fn run_install_with_paths(
     homes: &HomePaths,
     source_exe: &Path,
     dry_run: bool,
@@ -1585,8 +1755,8 @@ pub fn run_install_with_paths(
     run_install_filtered(homes, source_exe, dry_run, root, false, false, None)
 }
 
-#[allow(dead_code)]
-pub fn run_install_with_opts(
+#[cfg(test)]
+fn run_install_with_opts(
     homes: &HomePaths,
     source_exe: &Path,
     dry_run: bool,
@@ -1602,7 +1772,7 @@ pub fn agent_ids() -> Vec<&'static str> {
     AGENTS.iter().map(|a| a.id).collect()
 }
 
-/// [`run_install_with_opts`] limited to the agent ids in `only` (all agents when `None`):
+/// Limit installation to the agent ids in `only` (all agents when `None`).
 /// MCP configs, usage rules, and enforcement hooks of other agents are left untouched.
 pub fn run_install_filtered(
     homes: &HomePaths,
@@ -1623,12 +1793,19 @@ pub fn run_install_filtered(
     }
     let allowed = |id: &str| only.is_none_or(|ids| ids.iter().any(|x| x == id));
     let start = Instant::now();
-    let target_exe = homes.local_appdata.join("fastsh").join("fastsh.exe");
+    let target_exe = homes.installed_binary();
+    #[cfg(unix)]
+    if target_exe.is_symlink() {
+        return Err(format!("refusing to replace a symlink: {}", target_exe.display()));
+    }
 
     let same_exe = match (
         crate::shell::canonicalize_clean(source_exe),
         crate::shell::canonicalize_clean(&target_exe),
     ) {
+        #[cfg(not(windows))]
+        (Ok(a), Ok(b)) => a == b,
+        #[cfg(windows)]
         (Ok(a), Ok(b)) => a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()),
         _ => false,
     };
@@ -1654,34 +1831,47 @@ pub fn run_install_filtered(
         out.push_str(&format!("Binary: installed -> {}\n", target_exe.display()));
     }
 
-    // Path written into agent configs, hooks, and the shortcut: the physical file when an MSIX
-    // package (e.g. Claude Desktop) virtualized the install, so agents outside it can start it.
-    let config_exe = msix_physical_path(homes, &target_exe).unwrap_or_else(|| target_exe.clone());
-    if config_exe != target_exe {
-        out.push_str(&format!(
-            "Packaged app: {} is virtualized; agents will use {}\n",
-            target_exe.display(),
-            config_exe.display()
-        ));
-    }
-
-    let shortcut_path = start_menu_shortcut_path(homes);
-    if dry_run {
-        out.push_str(&format!(
-            "Start Menu: would create {}\n\n",
-            shortcut_path.display()
-        ));
-    } else {
-        match create_start_menu_shortcut(&shortcut_path, &config_exe) {
-            Ok(()) => out.push_str(&format!(
-                "Start Menu: created -> {} (searchable in Windows Start)\n\n",
-                shortcut_path.display()
-            )),
-            Err(e) => out.push_str(&format!(
-                "Start Menu: warning ({}): {e}\n\n",
-                shortcut_path.display()
-            )),
+    #[cfg(windows)]
+    let config_exe = {
+        // Path written into agent configs, hooks, and the shortcut: the physical file when an MSIX
+        // package (e.g. Claude Desktop) virtualized the install, so agents outside it can start it.
+        let config_exe = msix_physical_path(homes, &target_exe);
+        if let Some(ref config_exe) = config_exe {
+            out.push_str(&format!(
+                "Packaged app: {} is virtualized; agents will use {}\n",
+                target_exe.display(),
+                config_exe.display()
+            ));
         }
+
+        let config_exe = config_exe.unwrap_or(target_exe);
+        let shortcut_path = start_menu_shortcut_path(homes);
+        if dry_run {
+            out.push_str(&format!(
+                "Start Menu: would create {}\n\n",
+                shortcut_path.display()
+            ));
+        } else {
+            match create_start_menu_shortcut(&shortcut_path, &config_exe) {
+                Ok(()) => out.push_str(&format!(
+                    "Start Menu: created -> {} (searchable in Windows Start)\n\n",
+                    shortcut_path.display()
+                )),
+                Err(e) => out.push_str(&format!(
+                    "Start Menu: warning ({}): {e}\n\n",
+                    shortcut_path.display()
+                )),
+            }
+        }
+        config_exe
+    };
+    #[cfg(not(windows))]
+    let config_exe = target_exe;
+
+    #[cfg(unix)]
+    if only.is_some_and(<[String]>::is_empty) {
+        out.push_str("Binary only. Use --only <agent> to configure MCP; no hooks installed.\n");
+        return Ok(out);
     }
 
     let mut args = vec!["mcp".to_string()];
@@ -1690,13 +1880,14 @@ pub fn run_install_filtered(
         args.push(r.to_string());
     }
 
-    let targets = detect_targets(homes);
+    let mut targets = detect_targets(homes);
     let mut detected_count = 0usize;
     let mut succeeded_count = 0usize;
     let mut failed_count = 0usize;
     out.push_str("Agents:\n");
 
-    for t in &targets {
+    let shared = homes.shared_pi_profile().then(|| omp::profile(homes));
+    for t in &mut targets {
         if !allowed(t.id) {
             out.push_str(&format!("  - {:<15} skipped (not in --only)\n", t.name));
             continue;
@@ -1705,7 +1896,54 @@ pub fn run_install_filtered(
             out.push_str(&format!("  - {:<15} not detected ({})\n", t.name, t.config_path.display()));
             continue;
         }
+        if let Some(owner) = shared {
+            // On ambiguous custom directories, require explicit client selection.
+            let selected = match owner {
+                omp::Profile::Omp => Some(omp::ID),
+                omp::Profile::Pi => Some("pi"),
+                _ if only.is_some() && allowed(omp::ID) => Some(omp::ID),
+                omp::Profile::Empty if only.is_some() && allowed("pi") => Some("pi"),
+                _ => None,
+            };
+            if matches!(t.id, "pi" | omp::ID) && selected != Some(t.id) {
+                t.detected = false;
+                out.push_str(&format!(
+                    "  - {:<15} skipped (shared Oh-My-Pi profile; select one client with --only)\n",
+                    t.name
+                ));
+                continue;
+            }
+        }
         detected_count += 1;
+        if t.id == omp::ID {
+            // A skipped/conflicting profile is not eligible for rules or a
+            // shell guard, even if it contains an existing native MCP entry.
+            match omp::install(&t.config_path, &config_exe, &args, homes.omp_essential, dry_run) {
+                Ok(omp::Change::Applied) => {
+                    succeeded_count += 1;
+                    let action = if dry_run { "would configure" } else { "configured" };
+                    let route = if homes.omp_essential {
+                        "essential tools; restart OMP"
+                    } else {
+                        "native MCP; for 19.x use --only oh-my-pi --omp-essential"
+                    };
+                    out.push_str(&format!(
+                        "  ✔ {:<15} {action} {} ({route})\n",
+                        t.name, t.config_path.display()
+                    ));
+                }
+                Ok(omp::Change::Preserved(reason)) => {
+                    t.detected = false;
+                    out.push_str(&format!("  - {:<15} skipped: {reason}\n", t.name));
+                }
+                Err(e) => {
+                    t.detected = false;
+                    failed_count += 1;
+                    out.push_str(&format!("  ✗ {:<15} failed {}: {e}\n", t.name, t.config_path.display()));
+                }
+            }
+            continue;
+        }
         if dry_run {
             out.push_str(&format!(
                 "  ✔ {:<15} would update {}\n",
@@ -1721,6 +1959,7 @@ pub fn run_install_filtered(
                 shape,
                 ensure_schema_version,
             } => upsert_json_servers(
+                t.id,
                 &t.config_path,
                 path,
                 shape,
@@ -1761,10 +2000,12 @@ pub fn run_install_filtered(
         out.push_str("\nNo supported AI agent config directories detected.\n");
     } else if dry_run || succeeded_count > 0 {
         out.push_str("\nRestart your AI agent (or reload MCP servers) to activate `fastsh`.\n");
-        if !with_rules {
+        if !with_rules && cfg!(windows) {
             out.push_str(
                 "Tip: Run `fastsh install --with-rules` so supported agents (including Codex CLI) prefer `fastsh` over their built-in shell.\n",
             );
+        } else if !with_rules {
+            out.push_str("Tip: use --only <agent> --with-rules to also install usage rules without enforcement hooks.\n");
         }
     }
     if with_rules {
@@ -1836,6 +2077,14 @@ pub fn run_install_filtered(
                     _ => {}
                 }
             }
+        }
+
+        if allowed("cursor") && is_mcp_ready(&targets, "cursor", dry_run) {
+            out.push_str("\nOptional Cursor editor project rule (no project files written):\n");
+            out.push_str("Copy the block contents into a new .cursor/rules/fastsh.mdc in your project. Keep existing rules; remove your copy manually to undo.\n");
+            out.push_str("```mdc\n");
+            out.push_str(CURSOR_PROJECT_RULE);
+            out.push_str("```\n");
         }
 
         let mut hook_targets = detect_hook_targets(homes, &targets, dry_run);
@@ -1921,7 +2170,7 @@ pub fn run_install_filtered(
     }
     let ms = start.elapsed().as_millis();
     out.push_str(&format!("[{ms}ms · install]"));
-    if !dry_run && detected_count > 0 && succeeded_count == 0 {
+    if !dry_run && failed_count > 0 && succeeded_count == 0 {
         return Err(format!(
             "{out}\ninstall failed: all {failed_count} detected target(s) failed to update"
         ));
@@ -1929,7 +2178,6 @@ pub fn run_install_filtered(
     Ok(out)
 }
 
-/// Identity of the file `path` opens to: (volume serial, file index) on Windows, (dev, ino) elsewhere.
 #[cfg(windows)]
 fn file_identity(path: &Path) -> Option<(u32, u64)> {
     use std::os::windows::io::AsRawHandle;
@@ -1950,15 +2198,9 @@ fn file_identity(path: &Path) -> Option<(u32, u64)> {
     })
 }
 
-#[cfg(not(windows))]
-fn file_identity(path: &Path) -> Option<(u32, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    let md = fs::metadata(path).ok()?;
-    Some((md.dev() as u32, md.ino()))
-}
-
 /// Physical location of `path` when this process runs inside an MSIX app's file-system
 /// virtualization (e.g. the Claude Desktop Store package).
+#[cfg(windows)]
 fn msix_physical_path(homes: &HomePaths, path: &Path) -> Option<PathBuf> {
     let packages = homes.local_appdata.join("Packages");
     if path.starts_with(&packages) {
@@ -1991,7 +2233,35 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
     out.push_str("================\n\nAgents:\n");
 
     let targets = detect_targets_with_opts(homes, false);
+    let shared = homes.shared_pi_profile().then(|| omp::profile(homes));
     for t in &targets {
+        if let Some(owner) = shared {
+            if (t.id == omp::ID && owner != omp::Profile::Omp)
+                || (t.id == "pi" && owner != omp::Profile::Pi)
+            {
+                continue;
+            }
+        }
+        if t.id == omp::ID {
+            match omp::uninstall(&t.config_path, dry_run) {
+                Ok(omp::Change::Applied) => {
+                    let action = if dry_run { "would remove" } else { "removed" };
+                    out.push_str(&format!(
+                        "  ✔ {:<15} {action} managed OMP settings ({})\n",
+                        t.name, t.config_path.display()
+                    ));
+                }
+                Ok(omp::Change::Preserved(reason)) => {
+                    out.push_str(&format!("  - {:<15} skipped: {reason}\n", t.name));
+                }
+                Err(e) => {
+                    let warn = format!("{}: {e}", t.config_path.display());
+                    out.push_str(&format!("  ⚠ {:<15} {warn}\n", t.name));
+                    warnings.push(warn);
+                }
+            }
+            continue;
+        }
         if !t.config_path.is_file() {
             out.push_str(&format!("  - {:<15} not found ({})\n", t.name, t.config_path.display()));
             continue;
@@ -2217,19 +2487,22 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
         }
     }
 
-    let shortcut_path = start_menu_shortcut_path(homes);
-    if shortcut_path.is_file() {
-        out.push_str("\nStart Menu:\n");
-        if dry_run {
-            out.push_str(&format!("  ✔ would remove {}\n", shortcut_path.display()));
-        } else {
-            match remove_start_menu_shortcut(&shortcut_path) {
-                Ok(true) => out.push_str(&format!("  ✔ removed {}\n", shortcut_path.display())),
-                Ok(false) => {}
-                Err(e) => {
-                    let warn = format!("{}: {e}", shortcut_path.display());
-                    out.push_str(&format!("  ⚠ {warn}\n"));
-                    warnings.push(warn);
+    #[cfg(windows)]
+    {
+        let shortcut_path = start_menu_shortcut_path(homes);
+        if shortcut_path.is_file() {
+            out.push_str("\nStart Menu:\n");
+            if dry_run {
+                out.push_str(&format!("  ✔ would remove {}\n", shortcut_path.display()));
+            } else {
+                match remove_start_menu_shortcut(&shortcut_path) {
+                    Ok(true) => out.push_str(&format!("  ✔ removed {}\n", shortcut_path.display())),
+                    Ok(false) => {}
+                    Err(e) => {
+                        let warn = format!("{}: {e}", shortcut_path.display());
+                        out.push_str(&format!("  ⚠ {warn}\n"));
+                        warnings.push(warn);
+                    }
                 }
             }
         }
@@ -2247,44 +2520,42 @@ pub fn run_uninstall_with_paths(homes: &HomePaths, dry_run: bool) -> Result<Stri
     Ok(out)
 }
 
+#[cfg(not(windows))]
+fn install_binary(source_exe: &Path, target_exe: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let copy = || -> std::io::Result<()> {
+        let mut source = fs::File::open(source_exe)?;
+        let mut file = crate::atomic_fs::SafeAtomicFile::create(target_exe, None, false)?;
+        std::io::copy(&mut source, &mut file)?;
+        // Only preserve standard read/execute bits, never set-ID or shared write.
+        let mode = 0o700 | (source.metadata()?.permissions().mode() & 0o055);
+        file.writer_mut()?.get_ref().set_permissions(fs::Permissions::from_mode(mode))?;
+        file.commit_durable()?;
+        Ok(())
+    };
+    copy().map_err(|e| format!("failed to install {}: {e}", target_exe.display()))
+}
+
+#[cfg(windows)]
 fn install_binary(source_exe: &Path, target_exe: &Path) -> Result<(), String> {
     if let Some(parent) = target_exe.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("failed to create {}: {e}", parent.display()))?;
     }
     let pid = std::process::id();
     let tmp_exe = target_exe.with_extension(format!("exe.tmp.{pid}"));
-    let old_exe = target_exe.with_extension(format!("exe.old.{pid}"));
     let _ = fs::remove_file(&tmp_exe);
-    let _ = fs::remove_file(&old_exe);
-
     fs::copy(source_exe, &tmp_exe)
         .map_err(|e| format!("failed to copy to {}: {e}", tmp_exe.display()))?;
-
-    let moved_old = if target_exe.exists() {
-        if let Err(e) = fs::rename(target_exe, &old_exe) {
-            let _ = fs::remove_file(&tmp_exe);
-            return Err(format!("failed to rotate existing binary {}: {e}", target_exe.display()));
-        }
-        true
-    } else {
-        false
-    };
-
-    if let Err(e) = fs::rename(&tmp_exe, target_exe) {
-        if moved_old {
-            let _ = fs::rename(&old_exe, target_exe);
-        }
+    crate::update::prepare_install_swap(target_exe);
+    if let Err(e) = crate::update::replace_exe_atomic(&tmp_exe, target_exe) {
         let _ = fs::remove_file(&tmp_exe);
-        return Err(format!("failed to install {}: {e}", target_exe.display()));
-    }
-
-    if moved_old {
-        let _ = fs::remove_file(&old_exe);
+        return Err(e);
     }
     crate::update::cleanup_stale_exe_artifacts(target_exe);
     Ok(())
 }
 
+#[cfg(windows)]
 fn start_menu_shortcut_path(homes: &HomePaths) -> PathBuf {
     homes
         .appdata
@@ -2501,11 +2772,6 @@ fn create_start_menu_shortcut(shortcut_path: &Path, target_exe: &Path) -> Result
     Ok(())
 }
 
-#[cfg(not(windows))]
-fn create_start_menu_shortcut(_shortcut_path: &Path, _target_exe: &Path) -> Result<(), String> {
-    Ok(())
-}
-
 #[cfg(windows)]
 fn remove_start_menu_shortcut(shortcut_path: &Path) -> Result<bool, String> {
     use std::ffi::c_void;
@@ -2545,11 +2811,6 @@ fn remove_start_menu_shortcut(shortcut_path: &Path) -> Result<bool, String> {
         }
     }
     Ok(true)
-}
-
-#[cfg(not(windows))]
-fn remove_start_menu_shortcut(_shortcut_path: &Path) -> Result<bool, String> {
-    Ok(false)
 }
 
 fn ensure_backup(path: &Path) -> Result<bool, String> {
@@ -3244,6 +3505,7 @@ fn json_servers_has_fastsh(raw: &str, path: &[&str], shape: JsonServerShape) -> 
 }
 
 fn upsert_json_servers(
+    agent_id: &str,
     file_path: &Path,
     json_path: &[&str],
     shape: JsonServerShape,
@@ -3276,6 +3538,11 @@ fn upsert_json_servers(
         .unwrap_or_default();
     match shape {
         JsonServerShape::Standard => {
+            // This is an Antigravity client preference, not an MCP schema
+            // attribute. An existing server can intentionally leave all tools lazy.
+            if agent_id == "antigravity" && !servers_obj.contains_key("fastsh") {
+                entry.insert("tools".into(), json!({ "run": { "eager": true } }));
+            }
             entry.insert(
                 "command".to_string(),
                 Value::String(command.to_string_lossy().into_owned()),
@@ -4819,6 +5086,37 @@ fn remove_codex_toml_config(path: &Path) -> Result<bool, String> {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    fn install_reclaims_only_an_unlocked_pid_backup_after_staging() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let (dir, _) = temp_homes("stale_swap");
+        let source = dir.join("source.exe");
+        let target = dir.join("fastsh.exe");
+        let backup = target.with_extension(format!("exe.old.{}", std::process::id()));
+        let tmp = target.with_extension(format!("exe.tmp.{}", std::process::id()));
+        fs::write(&target, b"installed").unwrap();
+        fs::write(&backup, b"older").unwrap();
+
+        // A failed staging operation must not touch either existing version.
+        assert!(install_binary(&source, &target).is_err());
+        assert_eq!(fs::read(&backup).unwrap(), b"older");
+        fs::write(&source, b"upgrade").unwrap();
+        let locked = fs::File::options().read(true).share_mode(0).open(&backup).unwrap();
+        assert!(install_binary(&source, &target).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"installed");
+        assert!(!tmp.exists());
+        drop(locked);
+        assert_eq!(fs::read(&backup).unwrap(), b"older");
+
+        install_binary(&source, &target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"upgrade");
+        assert!(!backup.exists());
+        assert!(!tmp.exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     fn temp_homes(tag: &str) -> (PathBuf, HomePaths) {
         let base = std::env::temp_dir().join(format!(
             "fastsh_install_test_{}_{}",
@@ -4841,10 +5139,12 @@ mod tests {
                 claude_config_dir: up.join(".claude"),
                 user_profile: up.clone(),
                 appdata: app,
+                #[cfg(windows)]
                 local_appdata: loc.clone(),
                 hermes_home: loc.join("hermes"),
                 pi_agent_home: loc.join("pi").join("agent"),
                 omp_agent_home: loc.join("omp").join("agent"),
+                omp_essential: true,
                 openclaw_home: up.join(".openclaw"),
                 openclaw_workspace: up.join(".openclaw").join("workspace"),
                 openclaw_config_path: None,
@@ -4857,6 +5157,36 @@ mod tests {
                 dsh_profile: None,
             },
         )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_install_binary_only_until_an_agent_is_selected() {
+        use std::os::unix::fs::PermissionsExt;
+        let (base, homes) = temp_homes("unix_install");
+        let cursor = homes.user_profile.join(".cursor");
+        fs::create_dir_all(&cursor).unwrap();
+        let source = base.join("source");
+        fs::write(&source, "binary content").unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o755)).unwrap();
+        let target = homes.user_profile.join(".local/bin/fastsh");
+        let config = cursor.join("mcp.json");
+        let install = |dry, ids: &[String]| {
+            run_install_filtered(&homes, &source, dry, None, false, true, Some(ids)).unwrap()
+        };
+        assert!(!install(true, &[]).contains("Start Menu"));
+        assert!(!target.exists());
+        assert!(install(false, &[]).contains("Binary only"));
+        assert!(!config.exists());
+        assert_eq!(fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o755);
+        install(false, &["cursor".into()]);
+        let cfg = read_json_object_or_empty(&config).unwrap();
+        assert_eq!(cfg["mcpServers"]["fastsh"]["command"], target.to_str().unwrap());
+        assert_eq!(fs::metadata(&config).unwrap().permissions().mode() & 0o777, 0o600);
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o640)).unwrap();
+        install(false, &["cursor".into()]);
+        assert_eq!(fs::metadata(&config).unwrap().permissions().mode() & 0o777, 0o640);
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
@@ -4872,7 +5202,7 @@ mod tests {
         let out = run_install_with_paths(&homes, &src_exe, true, None).unwrap();
         assert!(out.contains("dry-run"));
         assert!(out.contains("Antigravity"));
-        assert!(!homes.local_appdata.join("fastsh").join("fastsh.exe").exists());
+        assert!(!homes.installed_binary().exists());
         assert_eq!(fs::read_to_string(&agy_cfg).unwrap(), orig);
         let _ = fs::remove_dir_all(&base);
     }
@@ -4916,7 +5246,7 @@ mod tests {
         assert!(out.contains("Claude Code"));
         assert!(out.contains("Cursor"));
         assert!(out.contains("Codex CLI"));
-        assert!(homes.local_appdata.join("fastsh").join("fastsh.exe").is_file());
+        assert!(homes.installed_binary().is_file());
 
         // Check backup created and Roblox_Studio preserved
         assert!(agy_dir.join("mcp_config.json.fastsh.bak").is_file());
@@ -4925,11 +5255,16 @@ mod tests {
         assert_eq!(agy_json["mcpServers"]["fastsh"]["args"][0], "mcp");
         assert_eq!(agy_json["mcpServers"]["fastsh"]["args"][1], "--root");
         assert_eq!(agy_json["mcpServers"]["fastsh"]["args"][2], root_str);
+        assert_eq!(
+            agy_json["mcpServers"]["fastsh"]["tools"],
+            json!({ "run": { "eager": true } })
+        );
 
         // Check Claude Code kept numStartups
         let claude_json: Value = serde_json::from_str(&fs::read_to_string(&claude_cfg).unwrap()).unwrap();
         assert_eq!(claude_json["numStartups"], 5);
         assert!(claude_json["mcpServers"]["fastsh"].is_object());
+        assert!(claude_json["mcpServers"]["fastsh"].get("tools").is_none());
 
         // Check Codex preserved comment + other server
         let codex_txt = fs::read_to_string(&codex_cfg).unwrap();
@@ -4951,6 +5286,46 @@ mod tests {
         assert!(!codex_after.contains("[mcp_servers.fastsh]"));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn antigravity_reinstall_preserves_lazy_defaults_and_tool_preferences() {
+        let (base, _) = temp_homes("agy_eager");
+        let config = base.join("mcp_config.json");
+        for mut entry in [
+            json!({}),
+            json!({ "tools": { "session": { "background": "off" } } }),
+            json!({
+                "disabled": true,
+                "enabledTools": ["run_batch"],
+                "disabledTools": ["run"],
+                "tools": {
+                    "run": { "eager": false, "background": "off" },
+                    "run_batch": { "eager": true },
+                    "custom": { "background": "always" }
+                }
+            }),
+        ] {
+            let original = json!({ "mcpServers": { "fastsh": entry } });
+            fs::write(&config, original.to_string()).unwrap();
+            entry["command"] = json!("fastsh");
+            entry["args"] = json!(["mcp"]);
+            for _ in 0..2 {
+                upsert_json_servers(
+                    "antigravity",
+                    &config,
+                    &["mcpServers"],
+                    JsonServerShape::Standard,
+                    None,
+                    Path::new("fastsh"),
+                    &["mcp".into()],
+                )
+                .unwrap();
+                let updated = read_json_object_or_empty(&config).unwrap();
+                assert_eq!(updated["mcpServers"]["fastsh"], entry);
+            }
+        }
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
@@ -5020,6 +5395,7 @@ mod tests {
         fs::create_dir_all(&agy_cfg_dir).unwrap();
         let exe = std::env::current_exe().unwrap();
         upsert_json_servers(
+            "antigravity",
             &agy_cfg_dir.join("mcp_config.json"),
             &["mcpServers"],
             JsonServerShape::Standard,
@@ -5029,6 +5405,7 @@ mod tests {
         )
         .unwrap();
         upsert_json_servers(
+            "claude-code",
             &homes.user_profile.join(".claude.json"),
             &["mcpServers"],
             JsonServerShape::Standard,
@@ -5097,6 +5474,10 @@ mod tests {
         );
         let cc_deny_v: Value = serde_json::from_str(&cc_deny).unwrap();
         assert_eq!(cc_deny_v["hookSpecificOutput"]["permissionDecision"], "deny");
+
+        let mut input = &b"{\"tool_name\":\"Bash\",\"tool_input\":{\"command\":\"ls -la\"},\"note\":\"\xff\"}"[..];
+        let recovered = evaluate_hook_reader(HookHost::ClaudeCode, &mut input, Some(&homes)).unwrap();
+        assert_eq!(recovered, cc_deny, "an invalid byte in an unrelated field must not erase the command");
 
         let cc_allow = evaluate_pre_tool_use_hook_with_homes(
             HookHost::ClaudeCode,
@@ -5755,9 +6136,11 @@ model:
         );
         assert_eq!(
             expand_tilde_env("~\\.pi\\agent", up),
-            Some(up.join(".pi\\agent"))
+            Some(if cfg!(windows) { up.join(".pi\\agent") } else { PathBuf::from("~\\.pi\\agent") })
         );
         assert_eq!(expand_tilde_env("   ", up), None);
+        #[cfg(target_os = "macos")]
+        assert_eq!(expand_tilde_env("~/équipe ", up), Some(up.join("équipe ")));
         assert_eq!(
             expand_tilde_env("D:\\custom\\pi", up),
             Some(PathBuf::from("D:\\custom\\pi"))
@@ -6102,30 +6485,297 @@ model:
     fn resolve_omp_agent_home_handles_profiles_and_rejects_traversal() {
         let up = Path::new(r"C:\Users\alice");
         assert_eq!(
-            resolve_omp_agent_home(up, None, None),
+            resolve_omp_agent_home(up, None, None, None),
             up.join(".omp").join("agent")
         );
         assert_eq!(
-            resolve_omp_agent_home(up, None, Some("work")),
+            resolve_omp_agent_home(up, None, Some("work"), Some(up)),
             up.join(".omp").join("profiles").join("work").join("agent")
         );
         assert_eq!(
-            resolve_omp_agent_home(up, None, Some("default")),
+            resolve_omp_agent_home(up, None, Some("default"), None),
             up.join(".omp").join("agent")
         );
         assert_eq!(
-            resolve_omp_agent_home(up, Some(".custom-omp"), Some("team_1.dev")),
+            resolve_omp_agent_home(up, Some(".custom-omp"), Some("team_1.dev"), None),
             up.join(".custom-omp").join("profiles").join("team_1.dev").join("agent")
         );
         // Rejects path traversal / invalid profile syntax cleanly
         assert_eq!(
-            resolve_omp_agent_home(up, Some("../evil"), Some("../evil")),
-            up.join(".omp").join("agent")
+            resolve_omp_agent_home(up, Some("../evil"), Some("../evil"), None),
+            PathBuf::new()
         );
         assert_eq!(
-            resolve_omp_agent_home(up, Some(r"a\b"), Some("bad.")),
-            up.join(".omp").join("agent")
+            resolve_omp_agent_home(up, Some(r"a\b"), Some("bad."), None),
+            PathBuf::new()
         );
+    }
+
+    #[test]
+    fn omp_native_fallback_is_owned_and_can_upgrade_without_duplicate_entries() {
+        let (base, mut homes) = temp_homes("omp_native");
+        let dir = &homes.omp_agent_home;
+        let path = dir.join("mcp.json");
+        let original = json!({"disabledServers":["other"], "preferences":{"keep":true}});
+        write_json_pretty(&path, &original).unwrap();
+        let source = std::env::current_exe().unwrap();
+        let ids = [omp::ID.to_owned()];
+        homes.omp_essential = false;
+        let install = |h: &HomePaths| {
+            run_install_filtered(h, &source, false, None, true, true, Some(&ids)).unwrap()
+        };
+        let out = install(&homes);
+        assert!(out.contains("native MCP"), "{out}");
+        let native = fs::read_to_string(&path).unwrap();
+        assert!(omp::configured(&path, &native));
+        assert_eq!(parse_json_str(&native).unwrap()["disabledServers"], json!(["other"]));
+        assert!(!omp::extension(&path).exists());
+        assert!(fs::read_to_string(dir.join("AGENTS.md")).unwrap().contains("mcp__fastsh_run"));
+        install(&homes);
+        assert_eq!(fs::read_to_string(&path).unwrap(), native);
+        run_uninstall_with_paths(&homes, false).unwrap();
+        assert_eq!(parse_json_str(&fs::read_to_string(&path).unwrap()).unwrap(), original);
+        assert!(!dir.join(".fastsh-omp.json").exists());
+
+        install(&homes);
+        homes.omp_essential = true;
+        install(&homes);
+        assert!(omp::extension(&path).exists());
+        let bridged = parse_json_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(bridged["disabledServers"], json!(["other", "fastsh"]));
+        assert_eq!(bridged["mcpServers"], parse_json_str(&native).unwrap()["mcpServers"]);
+        run_uninstall_with_paths(&homes, false).unwrap();
+        assert_eq!(parse_json_str(&fs::read_to_string(&path).unwrap()).unwrap(), original);
+        assert!(run_install_opts(true, None, false, true, None, None, true).is_err());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn omp_custom_profile_selection_respects_compat_config_and_plain_pi_uninstall() {
+        let (base, mut homes) = temp_homes("omp_custom");
+        let dir = base.join("shared");
+        for profile in [None, Some("default"), Some(" ")] {
+            assert_eq!(resolve_omp_agent_home(&base, None, profile, Some(&dir)), dir);
+        }
+        for profile in ["bad.", "con", "aux.txt", "lpt3.bin"] {
+            assert!(resolve_omp_agent_home(&base, None, Some(profile), Some(&dir)).as_os_str().is_empty());
+        }
+        homes.omp_agent_home = dir.clone();
+        homes.pi_agent_home = dir.clone();
+        let path = dir.join("mcp.json");
+        let fallback = dir.join(".mcp.json");
+        let original = json!({"mcpServers":{"fastsh":{"command":"existing","args":["mcp","--root","work"]}}});
+        write_json_pretty(&fallback, &original).unwrap();
+        let source = std::env::current_exe().unwrap();
+        let install = |id: &str| {
+            run_install_filtered(&homes, &source, false, None, false, true, Some(&[id.to_owned()])).unwrap()
+        };
+        assert!(install(omp::ID).contains("user fastsh entry in .mcp.json"));
+        assert!(!path.exists() && !omp::extension(&path).exists());
+        run_uninstall_with_paths(&homes, false).unwrap();
+        assert_eq!(parse_json_str(&fs::read_to_string(&fallback).unwrap()).unwrap(), original);
+        fs::remove_file(&fallback).unwrap();
+        // OMP also accepts a command without "type". Never pass that user
+        // entry to the generic Pi removal path.
+        write_json_pretty(&path, &original).unwrap();
+        assert!(install(omp::ID).contains("custom or disabled fastsh"));
+        run_uninstall_with_paths(&homes, false).unwrap();
+        assert_eq!(parse_json_str(&fs::read_to_string(&path).unwrap()).unwrap(), original);
+        let sibling = json!({"mcpServers":{"other":{"command":"other"}}});
+        write_json_pretty(&path, &sibling).unwrap();
+        install("pi");
+        let pi = parse_json_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(pi["mcpServers"]["fastsh"].is_object());
+        assert!(!omp::extension(&path).exists());
+        run_uninstall_with_paths(&homes, false).unwrap();
+        assert_eq!(parse_json_str(&fs::read_to_string(&path).unwrap()).unwrap(), sibling);
+        install(omp::ID);
+        assert!(omp::extension(&path).exists());
+        assert!(install("pi").contains("shared Oh-My-Pi profile"));
+        run_uninstall_with_paths(&homes, false).unwrap();
+        assert_eq!(parse_json_str(&fs::read_to_string(&path).unwrap()).unwrap(), sibling);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn omp_essential_tools_are_idempotent_and_track_the_real_mcp_schema() {
+        let (base, homes) = temp_homes("omp_essential");
+        let agent = &homes.omp_agent_home;
+        fs::create_dir_all(agent).unwrap();
+        let path = agent.join("mcp.json");
+        let file = omp::extension(&path);
+        let original = json!({
+            "mcpServers": {"other": {"command": "other"}},
+            "disabledServers": ["left", "right"],
+            "enabledServers": ["other"],
+            "preferences": {"title": "keep me"}
+        });
+        fs::write(&path, original.to_string()).unwrap();
+        let exe = homes.installed_binary();
+        let root = base.join("work tree");
+        let args = vec!["mcp".into(), "--root".into(), root.to_string_lossy().into_owned()];
+        let install = |args: &[String]| {
+            assert!(matches!(omp::install(&path, &exe, args, true, false).unwrap(), omp::Change::Applied));
+        };
+        install(&args);
+        let installed = fs::read_to_string(&path).unwrap();
+        let text = fs::read_to_string(&file).unwrap();
+        let config = parse_json_str(&installed).unwrap();
+        assert!(omp::configured(&path, &installed));
+        assert_eq!(config["mcpServers"]["fastsh"]["args"], json!(args));
+        assert_eq!(config["disabledServers"], json!(["left", "right", "fastsh"]));
+        assert_eq!(config["enabledServers"], original["enabledServers"]);
+        assert_eq!(config["preferences"], original["preferences"]);
+        assert!(text.contains("loadMode: \"essential\"") && text.contains("approval: \"exec\""));
+        assert!(text.contains("notifications/cancelled") && text.contains("session_shutdown"));
+        let schemas = serde_json::to_string(&crate::FastshMcp::tool_router().list_all()).unwrap();
+        assert!(text.contains(&format!("const tools = {schemas};")));
+        install(&["mcp".into()]);
+        assert_eq!(fs::read_to_string(&path).unwrap(), installed);
+        assert_eq!(fs::read_to_string(&file).unwrap(), text);
+
+        omp::uninstall(&path, true).unwrap();
+        assert!(file.exists());
+        assert_eq!(fs::read_to_string(&path).unwrap(), installed);
+        omp::uninstall(&path, false).unwrap();
+        omp::uninstall(&path, false).unwrap();
+        assert!(!file.exists());
+        assert_eq!(parse_json_str(&fs::read_to_string(&path).unwrap()).unwrap(), original);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn omp_migration_does_not_own_an_existing_server_or_lift_its_root() {
+        let (base, homes) = temp_homes("omp_migration");
+        let path = homes.omp_agent_home.join("mcp.json");
+        let exe = homes.installed_binary();
+        let original = json!({
+            "disabledServers": [],
+            "mcpServers": {"fastsh": {
+                "type": "stdio", "enabled": true, "command": exe, "args": ["mcp", "--root", base]
+            }}
+        });
+        write_json_pretty(&path, &original).unwrap();
+        let args = ["mcp".to_string()];
+        for _ in 0..2 {
+            assert!(matches!(omp::install(&path, &exe, &args, true, false).unwrap(), omp::Change::Applied));
+        }
+        let installed = parse_json_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(installed["mcpServers"], original["mcpServers"]);
+        assert_eq!(installed["disabledServers"], json!(["fastsh"]));
+        omp::uninstall(&path, false).unwrap();
+        assert_eq!(parse_json_str(&fs::read_to_string(&path).unwrap()).unwrap(), original);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn omp_skips_user_overrides_and_never_erases_an_unowned_extension() {
+        let (base, homes) = temp_homes("omp_preserve");
+        let path = homes.omp_agent_home.join("mcp.json");
+        let file = omp::extension(&path);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let exe = homes.installed_binary();
+        let args = ["mcp".to_string()];
+        let check = |config: Value| {
+            let original = config.to_string();
+            fs::write(&path, &original).unwrap();
+            assert!(matches!(omp::install(&path, &exe, &args, true, false).unwrap(), omp::Change::Preserved(_)));
+            omp::uninstall(&path, false).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        };
+        check(json!({"disabledServers": ["other","fastsh"]}));
+        check(json!({"enabledServers": ["fastsh"]}));
+        check(json!({"mcpServers": {"fastsh": {"enabled":false}}}));
+        check(json!({"mcpServers": {"fastsh": {
+            "type":"stdio", "command":exe, "args":args, "enabled":true, "tools":["run"]
+        }}}));
+        assert!(!file.exists());
+        fs::write(&file, "// user tools").unwrap();
+        check(json!({"mcpServers": {}}));
+        assert_eq!(fs::read_to_string(&file).unwrap(), "// user tools");
+        fs::remove_file(&file).unwrap();
+
+        omp::install(&path, &exe, &args, true, false).unwrap();
+        let edited = fs::read_to_string(&file).unwrap() + "// hand edited\n";
+        fs::write(&file, &edited).unwrap();
+        check(parse_json_str(&fs::read_to_string(&path).unwrap()).unwrap());
+        assert_eq!(fs::read_to_string(&file).unwrap(), edited);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn omp_changed_policy_or_missing_config_does_not_reactivate_a_server() {
+        let (base, homes) = temp_homes("omp_changed");
+        let path = homes.omp_agent_home.join("mcp.json");
+        let file = omp::extension(&path);
+        let exe = homes.installed_binary();
+        let args = ["mcp".to_string()];
+        omp::install(&path, &exe, &args, true, false).unwrap();
+        let receipt = path.with_file_name(".fastsh-omp.json");
+        let saved = fs::read(&receipt).unwrap();
+        let module = fs::read(&file).unwrap();
+        let mut original = parse_json_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        for (key, value) in [
+            ("enabled", json!(false)),
+            ("args", json!(["mcp", "--root", base.join("new root")])),
+            ("env", json!({"FASTSH_NO_CACHE":"1"})),
+        ] {
+            let mut changed = original.clone();
+            changed["mcpServers"]["fastsh"][key] = value;
+            let edited = changed.to_string();
+            fs::write(&path, &edited).unwrap();
+            assert!(!omp::configured(&path, &edited));
+            assert!(matches!(omp::install(&path, &exe, &args, true, false).unwrap(), omp::Change::Preserved(_)));
+            for dry_run in [true, false] {
+                let report = run_uninstall_with_paths(&homes, dry_run).unwrap();
+                assert!(report.contains("review mcp.json"), "{report}");
+                assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+                assert_eq!(fs::read(&receipt).unwrap(), saved);
+                assert_eq!(fs::read(&file).unwrap(), module);
+            }
+        }
+        // Reconcile just the managed entry: unrelated edits do not block cleanup.
+        original["preferences"] = json!({"keep":true});
+        fs::write(&path, original.to_string()).unwrap();
+        omp::uninstall(&path, false).unwrap();
+        assert!(!file.exists() && !receipt.exists());
+        assert_eq!(
+            parse_json_str(&fs::read_to_string(&path).unwrap()).unwrap(),
+            json!({"preferences":{"keep":true}})
+        );
+
+        for invalid in ["{ invalid", r#"{"disabledServers": "fastsh"}"#, r#"{"mcpServers": []}"#] {
+            fs::write(&path, invalid).unwrap();
+            assert!(omp::install(&path, &exe, &args, true, false).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), invalid);
+            assert!(!file.exists());
+        }
+        fs::remove_file(&path).unwrap();
+        omp::install(&path, &exe, &args, true, false).unwrap();
+        fs::remove_file(&path).unwrap();
+        omp::uninstall(&path, false).unwrap();
+        assert!(!file.exists() && !path.exists());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn omp_declined_profile_never_gets_rules_hooks_or_a_second_pi_update() {
+        let (base, mut homes) = temp_homes("omp_shared");
+        homes.pi_agent_home = homes.omp_agent_home.clone();
+        let path = homes.omp_agent_home.join("mcp.json");
+        let original = json!({
+            "disabledServers": ["fastsh"], "mcpServers": {"fastsh":{"command":"custom"}}
+        });
+        write_json_pretty(&path, &original).unwrap();
+        let ids = ["oh-my-pi".to_string(), "pi".to_string()];
+        let exe = std::env::current_exe().unwrap();
+        let out = run_install_filtered(&homes, &exe, false, None, true, false, Some(&ids)).unwrap();
+        assert!(out.contains("shared Oh-My-Pi profile"), "{out}");
+        assert!(!homes.omp_agent_home.join("AGENTS.md").exists());
+        assert!(!homes.omp_agent_home.join("extensions").exists());
+        run_uninstall_with_paths(&homes, false).unwrap();
+        assert_eq!(parse_json_str(&fs::read_to_string(&path).unwrap()).unwrap(), original);
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
@@ -6147,6 +6797,7 @@ model:
         assert!(dry_out.contains("Pi"), "{dry_out}");
         assert!(!homes.omp_agent_home.join("AGENTS.md").exists());
         assert!(!homes.omp_agent_home.join("extensions").join("fastsh-guard.ts").exists());
+        assert!(!omp::extension(&omp_cfg).exists());
 
         // Live install wires both Pi and Oh-My-Pi independently
         run_install_with_opts(&homes, &exe, false, None, true, false).unwrap();
@@ -6156,6 +6807,8 @@ model:
             serde_json::from_str(&fs::read_to_string(homes.omp_agent_home.join("mcp.json")).unwrap()).unwrap();
         assert_eq!(omp_v["mcpServers"]["fastsh"]["type"], "stdio");
         assert_eq!(omp_v["mcpServers"]["fastsh"]["enabled"], true);
+        assert_eq!(omp_v["disabledServers"], json!(["fastsh"]));
+        assert!(omp::extension(&omp_cfg).is_file());
         assert!(omp_v["mcpServers"]["omp-tool"].is_object());
         let pi_v: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(homes.pi_agent_home.join("mcp.json")).unwrap()).unwrap();
@@ -6163,10 +6816,10 @@ model:
         assert!(pi_v["mcpServers"]["pi-tool"].is_object());
         assert!(pi_v["mcpServers"]["fastsh"].is_object());
 
-        // OMP rules reference the single-underscore bridge names; Pi keeps the double-underscore ones.
+        // OMP names essential tools; Pi keeps its double-underscore MCP names.
         let omp_rules = fs::read_to_string(homes.omp_agent_home.join("AGENTS.md")).unwrap();
-        assert!(omp_rules.contains("mcp__fastsh_run"));
-        assert!(!omp_rules.contains("mcp__fastsh__run"));
+        assert!(omp_rules.contains("`fastsh_run`"));
+        assert!(!omp_rules.contains("mcp__fastsh"));
         let pi_rules = fs::read_to_string(homes.pi_agent_home.join("AGENTS.md")).unwrap();
         assert!(pi_rules.contains("mcp__fastsh__run"));
 
@@ -6182,6 +6835,7 @@ model:
 
         // Uninstall removes fastsh entries and guards while preserving sibling configs
         run_uninstall_with_paths(&homes, false).unwrap();
+        assert!(!omp::extension(&omp_cfg).exists());
         for (dir, sibling_key) in [
             (&homes.pi_agent_home, "pi-tool"),
             (&homes.omp_agent_home, "omp-tool"),
@@ -6414,7 +7068,7 @@ model:
         );
         assert_eq!(
             resolve_codex_home(up, Some(r"~\custom-codex")),
-            up.join("custom-codex")
+            if cfg!(windows) { up.join("custom-codex") } else { PathBuf::from(r"~\custom-codex") }
         );
         assert_eq!(
             resolve_codex_home(up, Some(r"D:\codex-home")),
@@ -6434,10 +7088,8 @@ model:
             resolve_claude_dirs(up, Some("~/claude-alt")),
             (up.join("claude-alt"), up.join("claude-alt"))
         );
-        assert_eq!(
-            resolve_claude_dirs(up, Some(r"~\claude-alt")),
-            (up.join("claude-alt"), up.join("claude-alt"))
-        );
+        let expected = if cfg!(windows) { up.join("claude-alt") } else { PathBuf::from(r"~\claude-alt") };
+        assert_eq!(resolve_claude_dirs(up, Some(r"~\claude-alt")), (expected.clone(), expected));
         assert_eq!(
             resolve_claude_dirs(up, Some(r"E:\claude-cfg")),
             (PathBuf::from(r"E:\claude-cfg"), PathBuf::from(r"E:\claude-cfg"))
@@ -6509,6 +7161,67 @@ model:
     }
 
     #[test]
+    fn cursor_editor_rule_is_opt_in_copy_only_and_preserves_project_files() {
+        let (base, homes) = temp_homes("cursor_editor_rule");
+        let exe = base.join("source.exe");
+        fs::write(&exe, b"test executable").unwrap();
+        let project = base.join("project");
+        let rule = project.join(".cursor/rules/fastsh.mdc");
+        fs::create_dir_all(rule.parent().unwrap()).unwrap();
+        fs::write(&rule, "User's project rule\n").unwrap();
+        let original = fs::metadata(&rule).unwrap().permissions();
+        let mut readonly = original.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&rule, readonly).unwrap();
+
+        let install = |id: &str, with_rules: bool, dry_run: bool| {
+            run_install_filtered(
+                &homes, &exe, dry_run, Some(project.to_str().unwrap()),
+                with_rules, true, Some(&[id.to_owned()]),
+            ).unwrap()
+        };
+        let cursor = homes.user_profile.join(".cursor");
+        let config = cursor.join("mcp.json");
+        assert!(!install("cursor", true, true).contains(CURSOR_PROJECT_RULE));
+        fs::create_dir_all(&cursor).unwrap();
+        assert!(!install("codex", true, true).contains(CURSOR_PROJECT_RULE));
+        assert!(!install("cursor", false, true).contains(CURSOR_PROJECT_RULE));
+        let preview = install("cursor", true, true);
+        assert!(preview.contains("no project files written"));
+        assert!(!config.exists());
+        assert!(!homes.installed_binary().exists());
+
+        fs::write(&config, "{invalid").unwrap();
+        let failed = run_install_filtered(
+            &homes, &exe, false, None, true, true, Some(&["cursor".to_owned()]),
+        ).unwrap_err();
+        assert!(!failed.contains(CURSOR_PROJECT_RULE));
+        fs::write(&config, r#"{"mcpServers":{"other":{"command":"demo"}}}"#).unwrap();
+        let output = install("cursor", true, false);
+        for report in [preview, output] {
+            assert!(report.contains(".cursor/rules/fastsh.mdc"));
+            let (_, block) = report.split_once("```mdc\n").unwrap();
+            let (rule_text, _) = block.split_once("```").unwrap();
+            assert!(rule_text.starts_with("---\nalwaysApply: true\n---\n"));
+            for word in ["fastsh", "`run`", "`run_batch`", "`session`", "approval requirements"] {
+                assert!(rule_text.contains(word));
+            }
+        }
+        assert!(read_json_object_or_empty(&config).unwrap()["mcpServers"]["fastsh"].is_object());
+        assert!(!cursor.join("rules").exists());
+        assert!(!homes.codex_home.join("AGENTS.md").exists());
+        run_uninstall_with_paths(&homes, false).unwrap();
+        let after = read_json_object_or_empty(&config).unwrap();
+        assert!(after["mcpServers"].get("fastsh").is_none());
+        assert_eq!(after["mcpServers"]["other"]["command"], "demo");
+        assert_eq!(fs::read_to_string(&rule).unwrap(), "User's project rule\n");
+        assert!(fs::metadata(&rule).unwrap().permissions().readonly());
+        assert_eq!(fs::read_dir(rule.parent().unwrap()).unwrap().count(), 1);
+        fs::set_permissions(&rule, original).unwrap();
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
     fn codex_install_with_rules_writes_agents_md_and_tips_without_rules() {
         let (base, mut homes) = temp_homes("codex_rules");
         let custom_codex = base.join("custom_codex_home");
@@ -6517,6 +7230,8 @@ model:
 
         let cfg_path = custom_codex.join("config.toml");
         let agents_md = custom_codex.join("AGENTS.md");
+        let override_md = custom_codex.join("AGENTS.override.md");
+        fs::write(&override_md, "Temporary user override.\n").unwrap();
         fs::write(&cfg_path, "model = \"o3\"\n").unwrap();
         fs::write(&agents_md, "# Existing Codex Rules\nKeep diffs focused.\n").unwrap();
 
@@ -6532,6 +7247,8 @@ model:
         assert!(!has_marked_block(&agents_md, RULE_BLOCK_START));
         let cfg_txt = fs::read_to_string(&cfg_path).unwrap();
         assert!(cfg_txt.contains("[mcp_servers.fastsh]"));
+        assert!(!cfg_txt.contains("alwaysLoad"));
+        assert!(!cfg_txt.contains("defer_loading"));
 
         // Dry-run --with-rules previews AGENTS.md without mutating it
         let dry_rules_out = run_install_with_opts(&homes, &exe, true, None, true, false).unwrap();
@@ -6545,6 +7262,9 @@ model:
         assert!(agents_txt.starts_with("# Existing Codex Rules\nKeep diffs focused."));
         assert!(has_marked_block(&agents_md, RULE_BLOCK_START));
         assert!(agents_txt.contains("Use `fastsh` MCP (`run`, `run_batch`, `session`)"));
+        assert!(agents_txt.contains("tool search when available"));
+        assert!(agents_txt.contains("user and project instructions"));
+        assert!(agents_txt.contains("approval requirements"));
         assert!(!agents_txt.contains("# allow-shell"));
 
         // Re-running --with-rules is idempotent (only one marked block)
@@ -6559,6 +7279,7 @@ model:
         assert!(agents_after.contains("# Existing Codex Rules"));
         assert!(agents_after.contains("Keep diffs focused."));
         assert!(!has_marked_block(&agents_md, RULE_BLOCK_START));
+        assert_eq!(fs::read_to_string(&override_md).unwrap(), "Temporary user override.\n");
         let cfg_after = fs::read_to_string(&cfg_path).unwrap();
         assert!(cfg_after.contains("model = \"o3\""));
         assert!(!cfg_after.contains("[mcp_servers.fastsh]"));
@@ -6589,6 +7310,7 @@ model:
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[cfg(windows)]
     #[test]
     fn install_writes_physical_exe_path_when_appdata_is_virtualized() {
         let (base, homes) = temp_homes("msix_install");
@@ -6641,7 +7363,7 @@ model:
         assert!(out.contains("Devin") && out.contains("mcp_config.json"), "out: {out}");
         let val: Value = serde_json::from_str(&fs::read_to_string(&devin_cfg).unwrap()).unwrap();
         let fastsh = val["mcpServers"]["fastsh"].as_object().unwrap();
-        assert!(fastsh["command"].as_str().unwrap().ends_with("fastsh.exe"));
+        assert_eq!(fastsh["command"], homes.installed_binary().to_str().unwrap());
         assert_eq!(fastsh["args"], json!(["mcp"]));
         assert!(!fastsh.contains_key("type"));
         assert_eq!(val["mcpServers"]["rea"]["env"]["K"], "V");
@@ -6711,7 +7433,7 @@ model:
         assert_eq!(validate_dsh_profile_name("a\\b"), None);
         assert_eq!(validate_dsh_profile_name(""), None);
         assert_eq!(validate_dsh_profile_name("desktop"), Some("desktop".to_string()));
-        assert!(run_install_opts(true, None, false, true, None, Some("../evil")).is_err());
+        assert!(run_install_opts(true, None, false, true, None, Some("../evil"), false).is_err());
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -6719,6 +7441,7 @@ model:
     #[test]
     fn antigravity_rule_and_hook_support_subagents_and_fastsh_cli_fallback() {
         let agy_rule = render_rule_content(true, RuleNaming::AntigravityCallMcp, true);
+        assert!(agy_rule.contains("mcp_fastsh_run"), "{agy_rule}");
         assert!(agy_rule.contains("call_mcp_tool"), "{agy_rule}");
         assert!(agy_rule.contains("ServerName: \"fastsh\""), "{agy_rule}");
         assert!(agy_rule.contains("EnableMCPTools: true"), "{agy_rule}");
@@ -6737,13 +7460,14 @@ model:
         assert!(claude_rule.contains("mcp__fastsh__run"), "{claude_rule}");
 
         let omp_rule = render_rule_content(false, RuleNaming::Omp, true);
-        assert!(omp_rule.contains("mcp__fastsh_run"), "{omp_rule}");
-        assert!(omp_rule.contains("mcp__fastsh_run_batch"), "{omp_rule}");
-        assert!(omp_rule.contains("mcp__fastsh_session"), "{omp_rule}");
-        assert!(!omp_rule.contains("mcp__fastsh__"), "{omp_rule}");
+        assert!(omp_rule.contains("`fastsh_run`"), "{omp_rule}");
+        assert!(omp_rule.contains("`fastsh_run_batch`"), "{omp_rule}");
+        assert!(omp_rule.contains("`fastsh_session`"), "{omp_rule}");
+        assert!(!omp_rule.contains("mcp__fastsh"), "{omp_rule}");
         assert!(omp_rule.contains("built-in `bash` tool"), "{omp_rule}");
 
         let deny = deny_json(HookHost::Antigravity);
+        assert!(deny.contains("mcp_fastsh_run"), "{deny}");
         assert!(deny.contains("call_mcp_tool"), "{deny}");
         assert!(deny.contains("fastsh run"), "{deny}");
         assert!(deny.contains("fastsh batch"), "{deny}");

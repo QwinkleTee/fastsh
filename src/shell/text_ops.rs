@@ -1,16 +1,15 @@
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
-use deno_task_shell::{
-    ExecuteResult, ShellCommand, ShellCommandContext, ShellPipeReader, ShellPipeWriter,
-};
+use deno_task_shell::{ExecuteResult, ShellCommand, ShellCommandContext};
 use futures::future::LocalBoxFuture;
 use futures::FutureExt;
 use grep_matcher::{Captures, Matcher};
 use grep_regex::RegexMatcherBuilder;
 
 use crate::args::{FlagSpec, ParseOptions, PosixArgParser};
-use crate::atomic_fs::write_atomic_safe;
+use crate::atomic_fs::{write_atomic_safe, SafeAtomicFile};
 use crate::diff::{self, DiffOp};
 use crate::workspace_cache;
 
@@ -18,7 +17,8 @@ use super::fence::{
     check_path_within_root_access, raw_implies_dir_target, validate_safe_write_path_components,
     ExecCtx, PathAccess,
 };
-use super::fs_ops::{arg_strings, read_text_inputs};
+use super::fs_ops::{arg_strings, read_text_inputs, PipeReadAdapter};
+use super::{ShellPipeWriterAdapter, ShellWriteLine as _};
 
 // ============================================================================
 // Built-in: `sort`
@@ -46,11 +46,11 @@ impl ShellCommand for SortCommand {
         async move {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
-            let stdin = context.stdin;
-            let mut stdout = context.stdout;
-            let mut stderr = context.stderr;
+            let mut stdin = PipeReadAdapter(context.stdin);
+            let mut stdout = ShellPipeWriterAdapter(context.stdout);
+            let mut stderr = ShellPipeWriterAdapter(context.stderr);
             let code = tokio::task::spawn_blocking(move || {
-                run_sort_sync(&args, &cwd, &ctx, stdin, &mut stdout, &mut stderr)
+                run_sort_sync(&args, &cwd, &ctx, &mut stdin, &mut stdout, &mut stderr)
             })
             .await
             .unwrap_or(2);
@@ -356,7 +356,7 @@ fn compare_key_val(
     let ord = if spec.human || spec.numeric {
         ka.num.total_cmp(&kb.num)
     } else if spec.ignore_case {
-        sa.to_ascii_lowercase().cmp(&sb.to_ascii_lowercase())
+        super::fs_ops::cmp_ascii_ci(sa, sb)
     } else {
         sa.cmp(sb)
     };
@@ -367,13 +367,13 @@ fn compare_key_val(
     }
 }
 
-pub(super) fn run_sort_sync(
+pub(super) fn run_sort_sync<R: Read + ?Sized, W: Write + ?Sized>(
     args: &[String],
     cwd: &Path,
     ctx: &ExecCtx,
-    stdin: ShellPipeReader,
-    stdout: &mut ShellPipeWriter,
-    stderr: &mut ShellPipeWriter,
+    stdin: &mut R,
+    stdout: &mut W,
+    stderr: &mut W,
 ) -> i32 {
     let parsed = match PosixArgParser::parse("sort", SORT_FLAGS, args, ParseOptions::default()) {
         Ok(p) => p,
@@ -414,7 +414,7 @@ pub(super) fn run_sort_sync(
     }
 
     let files = parsed.into_positionals();
-    let lines = match read_text_inputs(&files, cwd, ctx, &stdin, "sort", stderr) {
+    let lines = match read_text_inputs(&files, cwd, ctx, stdin, "sort", stderr) {
         Ok(l) => l,
         Err(c) => return c,
     };
@@ -449,9 +449,7 @@ pub(super) fn run_sort_sync(
             }
         }
         let tie = if global_spec.ignore_case && !has_explicit_keys {
-            a.line
-                .to_ascii_lowercase()
-                .cmp(&b.line.to_ascii_lowercase())
+            super::fs_ops::cmp_ascii_ci(&a.line, &b.line)
         } else {
             a.line.cmp(&b.line)
         };
@@ -514,11 +512,11 @@ impl ShellCommand for UniqCommand {
         async move {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
-            let stdin = context.stdin;
-            let mut stdout = context.stdout;
-            let mut stderr = context.stderr;
+            let mut stdin = PipeReadAdapter(context.stdin);
+            let mut stdout = ShellPipeWriterAdapter(context.stdout);
+            let mut stderr = ShellPipeWriterAdapter(context.stderr);
             let code = tokio::task::spawn_blocking(move || {
-                run_uniq_sync(&args, &cwd, &ctx, stdin, &mut stdout, &mut stderr)
+                run_uniq_sync(&args, &cwd, &ctx, &mut stdin, &mut stdout, &mut stderr)
             })
             .await
             .unwrap_or(2);
@@ -528,13 +526,13 @@ impl ShellCommand for UniqCommand {
     }
 }
 
-pub(super) fn run_uniq_sync(
+pub(super) fn run_uniq_sync<R: Read + ?Sized, W: Write + ?Sized>(
     args: &[String],
     cwd: &Path,
     ctx: &ExecCtx,
-    stdin: ShellPipeReader,
-    stdout: &mut ShellPipeWriter,
-    stderr: &mut ShellPipeWriter,
+    stdin: &mut R,
+    stdout: &mut W,
+    stderr: &mut W,
 ) -> i32 {
     let parsed = match PosixArgParser::parse("uniq", UNIQ_FLAGS, args, ParseOptions::default()) {
         Ok(p) => p,
@@ -555,7 +553,7 @@ pub(super) fn run_uniq_sync(
 
     let input_files: Vec<String> = files.iter().take(1).cloned().collect();
     let output_file = files.get(1).filter(|s| s.as_str() != "-").cloned();
-    let lines = match read_text_inputs(&input_files, cwd, ctx, &stdin, "uniq", stderr) {
+    let lines = match read_text_inputs(&input_files, cwd, ctx, stdin, "uniq", stderr) {
         Ok(l) => l,
         Err(c) => return c,
     };
@@ -641,11 +639,11 @@ impl ShellCommand for SedCommand {
         async move {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
-            let stdin = context.stdin;
-            let mut stdout = context.stdout;
-            let mut stderr = context.stderr;
+            let mut stdin = PipeReadAdapter(context.stdin);
+            let mut stdout = ShellPipeWriterAdapter(context.stdout);
+            let mut stderr = ShellPipeWriterAdapter(context.stderr);
             let code = tokio::task::spawn_blocking(move || {
-                run_sed_sync(&args, &cwd, &ctx, stdin, &mut stdout, &mut stderr)
+                run_sed_sync(&args, &cwd, &ctx, &mut stdin, &mut stdout, &mut stderr)
             })
             .await
             .unwrap_or(2);
@@ -1165,13 +1163,69 @@ fn apply_sed_sub(
     (String::from_utf8_lossy(&out).into_owned(), true)
 }
 
-pub(super) fn run_sed_sync(
+enum SedEditError {
+    Cancelled,
+    Target(std::io::Error),
+    Backup(std::io::Error),
+}
+
+fn commit_sed_edit(
+    target: &Path,
+    edited: &[u8],
+    backup: Option<(&Path, &[u8])>,
+    root: Option<&Path>,
+    cancelled: impl Fn() -> bool,
+) -> Result<(), SedEditError> {
+    let stage = |path: &Path, bytes: &[u8]| -> std::io::Result<SafeAtomicFile> {
+        let mut file = SafeAtomicFile::create(path, root, true)?;
+        file.write_all(bytes)?;
+        file.flush()?;
+        Ok(file)
+    };
+    if cancelled() {
+        return Err(SedEditError::Cancelled);
+    }
+    #[cfg(windows)]
+    {
+        // Windows otherwise discovers a read-only target only at rename.
+        let meta = std::fs::symlink_metadata(target).map_err(SedEditError::Target)?;
+        if !meta.is_file() || meta.permissions().readonly() || super::fence::is_reparse_or_symlink(&meta) {
+            return Err(SedEditError::Target(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied, "target is read-only or not a regular file",
+            )));
+        }
+    }
+    let replacement = stage(target, edited).map_err(SedEditError::Target)?;
+    let staged_backup = if let Some((path, original)) = backup {
+        if cancelled() {
+            return Err(SedEditError::Cancelled);
+        }
+        Some(stage(path, original).map_err(SedEditError::Backup)?)
+    } else {
+        None
+    };
+    if cancelled() {
+        return Err(SedEditError::Cancelled);
+    }
+
+    // Commit point: both files are flushed. Each rename is atomic, not the
+    // pair. Once the backup is published, finish the edit even if cancelled.
+    let saved = staged_backup.map(SafeAtomicFile::commit).transpose().map_err(SedEditError::Backup)?;
+    replacement.commit().map(|_| ()).map_err(|e| {
+        SedEditError::Target(match saved {
+            Some(path) => std::io::Error::new(e.kind(), format!("{e}; original saved in '{}'", path.display())),
+            None => e,
+        })
+    })
+}
+
+pub(super) fn run_sed_sync<R: Read + ?Sized, W: Write + ?Sized>(
     args: &[String],
     cwd: &Path,
     ctx: &ExecCtx,
-    stdin: ShellPipeReader,
-    stdout: &mut ShellPipeWriter,
-    stderr: &mut ShellPipeWriter,
+    stdin: &mut R,
+    stdout: &mut W,
+    stderr: &mut W,
 ) -> i32 {
     let parsed = match PosixArgParser::parse("sed", SED_FLAGS, args, ParseOptions::default()) {
         Ok(p) => p,
@@ -1217,7 +1271,7 @@ pub(super) fn run_sed_sync(
         }
     }
 
-    let apply_lines = |lines: Vec<String>, eol: &str, trailing_nl: bool| -> String {
+    let apply_lines = |lines: Vec<String>, in_place_print_eol: Option<&str>| -> String {
         let total = lines.len();
         let mut out = String::new();
         let mut range_active = vec![false; rules.len()];
@@ -1231,6 +1285,18 @@ pub(super) fn run_sed_sync(
         for (idx, raw_line) in lines.into_iter().enumerate() {
             let lnum = idx + 1;
             let mut line = raw_line;
+            // Only -i keeps terminators in the input. Strip them before matching
+            // and carry each line's own ending through substitutions and deletes.
+            let (eol, terminated) = match in_place_print_eol {
+                None => ("\n", true),
+                Some(_) if line.ends_with("\r\n") => ("\r\n", true),
+                Some(_) if line.ends_with('\n') => ("\n", true),
+                // Explicit p still prints a separator; default output does not.
+                Some(fallback) => (fallback, false),
+            };
+            if in_place_print_eol.is_some() && terminated {
+                line.truncate(line.len() - eol.len());
+            }
             let mut deleted = false;
             let mut quit = false;
             for (rule_idx, rule) in rules.iter().enumerate() {
@@ -1274,7 +1340,7 @@ pub(super) fn run_sed_sync(
             }
             if !deleted && !suppress_default {
                 out.push_str(&line);
-                if lnum < total || trailing_nl {
+                if terminated {
                     out.push_str(eol);
                 }
             }
@@ -1290,8 +1356,12 @@ pub(super) fn run_sed_sync(
             let _ = stderr.write_line("sed: -i requires at least one file");
             return 2;
         }
+        let aborted = || ctx.stats.abort_flag.load(Ordering::Acquire);
         let mut code = 0;
         for f in &files {
+            if aborted() {
+                return 124;
+            }
             if raw_implies_dir_target(f) {
                 let _ = stderr.write_line(&format!("sed: {f}: Is a directory"));
                 code = 2;
@@ -1327,10 +1397,9 @@ pub(super) fn run_sed_sync(
                         continue;
                     }
                     let raw = decoded.text;
-                    let eol = if raw.contains("\r\n") { "\r\n" } else { "\n" };
-                    let trailing_nl = raw.is_empty() || raw.ends_with('\n');
-                    let lines: Vec<String> = raw.lines().map(|l| l.to_string()).collect();
-                    let updated = apply_lines(lines, eol, trailing_nl);
+                    let print_eol = if raw.contains("\r\n") { "\r\n" } else { "\n" };
+                    let lines = raw.split_inclusive('\n').map(str::to_owned).collect();
+                    let updated = apply_lines(lines, Some(print_eol));
                     let encoded = match crate::encoding::encode_text_for_source(&updated, src_enc) {
                         Ok(b) => b,
                         Err(msg) => {
@@ -1339,7 +1408,7 @@ pub(super) fn run_sed_sync(
                             continue;
                         }
                     };
-                    if !backup_ext.is_empty() {
+                    let backup_path = if !backup_ext.is_empty() {
                         let mut bak_os = clean.as_os_str().to_os_string();
                         bak_os.push(&backup_ext);
                         let bak_cand = PathBuf::from(bak_os);
@@ -1356,19 +1425,26 @@ pub(super) fn run_sed_sync(
                             }
                             None => bak_cand,
                         };
-                        if let Err(e) =
-                            write_atomic_safe(&bak_path, &raw_bytes, ctx.root.as_deref(), true)
-                        {
+                        Some(bak_path)
+                    } else {
+                        None
+                    };
+                    let backup = backup_path.as_deref().map(|path| (path, raw_bytes.as_slice()));
+                    match commit_sed_edit(&clean, &encoded, backup, ctx.root.as_deref(), aborted) {
+                        Ok(()) => {}
+                        Err(SedEditError::Cancelled) => return 124,
+                        Err(SedEditError::Backup(e)) => {
                             let _ = stderr.write_line(&format!("sed: {f}{backup_ext}: {e}"));
                             code = 2;
-                            continue;
                         }
-                    }
-                    if let Err(e) =
-                        write_atomic_safe(&clean, &encoded, ctx.root.as_deref(), true)
-                    {
-                        let _ = stderr.write_line(&format!("sed: {f}: {e}"));
-                        code = if e.kind() == std::io::ErrorKind::PermissionDenied { 1 } else { 2 };
+                        Err(SedEditError::Target(e)) => {
+                            let _ = stderr.write_line(&format!("sed: {f}: {e}"));
+                            code = if e.kind() == std::io::ErrorKind::PermissionDenied {
+                                1
+                            } else {
+                                2
+                            };
+                        }
                     }
                 }
                 Err(e) => {
@@ -1380,12 +1456,12 @@ pub(super) fn run_sed_sync(
         return code;
     }
 
-    let lines = match read_text_inputs(&files, cwd, ctx, &stdin, "sed", stderr) {
+    let lines = match read_text_inputs(&files, cwd, ctx, stdin, "sed", stderr) {
         Ok(l) => l,
         Err(c) => return c,
     };
 
-    let out = apply_lines(lines, "\n", true);
+    let out = apply_lines(lines, None);
     if !out.is_empty() {
         let _ = stdout.write_all(out.as_bytes());
     }
@@ -1418,11 +1494,11 @@ impl ShellCommand for DiffCommand {
         async move {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
-            let stdin = context.stdin;
-            let mut stdout = context.stdout;
-            let mut stderr = context.stderr;
+            let mut stdin = PipeReadAdapter(context.stdin);
+            let mut stdout = ShellPipeWriterAdapter(context.stdout);
+            let mut stderr = ShellPipeWriterAdapter(context.stderr);
             let code = tokio::task::spawn_blocking(move || {
-                run_diff_sync(&args, &cwd, &ctx, stdin, &mut stdout, &mut stderr)
+                run_diff_sync(&args, &cwd, &ctx, &mut stdin, &mut stdout, &mut stderr)
             })
             .await
             .unwrap_or(2);
@@ -1615,13 +1691,13 @@ fn format_unified_hunks(
     out
 }
 
-pub(super) fn run_diff_sync(
+pub(super) fn run_diff_sync<R: Read + ?Sized, W: Write + ?Sized>(
     args: &[String],
     cwd: &Path,
     ctx: &ExecCtx,
-    stdin: ShellPipeReader,
-    stdout: &mut ShellPipeWriter,
-    stderr: &mut ShellPipeWriter,
+    stdin: &mut R,
+    stdout: &mut W,
+    stderr: &mut W,
 ) -> i32 {
     let parsed = match PosixArgParser::parse("diff", DIFF_FLAGS, args, ParseOptions::default()) {
         Ok(p) => p,
@@ -1653,10 +1729,10 @@ pub(super) fn run_diff_sync(
         return 0;
     }
 
-    let read_diff_input = |p: &str, stderr: &mut ShellPipeWriter| -> Result<DiffFileLines, i32> {
+    let mut read_diff_input = |p: &str, stderr: &mut W| -> Result<DiffFileLines, i32> {
         if p == "-" {
             let mut buf = Vec::new();
-            if let Err(e) = stdin.clone().pipe_to(&mut buf) {
+            if let Err(e) = crate::capture::read_piped_input(stdin, &mut buf) {
                 let _ = stderr.write_line(&format!("diff: {p}: {e}"));
                 return Err(2);
             }
@@ -1725,4 +1801,139 @@ pub(super) fn run_diff_sync(
     ));
     let _ = stdout.write_all(out.as_bytes());
     1
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::shell::run_command;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn cancelled_sed_in_place_leaves_source_and_backup_untouched() {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir()
+            .join(format!("fastsh_sed_cancel_{}_{nonce}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let file = dir.join("input.txt");
+        fs::write(&file, b"old\r\n").unwrap();
+        let ctx = super::ExecCtx {
+            stats: Default::default(),
+            root: None,
+            abort_event: None,
+            allowed_read_files: Default::default(),
+        };
+        ctx.stats.abort_flag.store(true, std::sync::atomic::Ordering::Release);
+        let code = super::run_sed_sync(
+            &["-i.bak".into(), "s/old/new/".into(), "input.txt".into()],
+            &dir,
+            &ctx,
+            &mut std::io::empty(),
+            &mut std::io::sink(),
+            &mut std::io::sink(),
+        );
+        assert_eq!(code, 124);
+        assert_eq!(fs::read(&file).unwrap(), b"old\r\n");
+        assert!(!dir.join("input.txt.bak").exists());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sed_staging_failure_and_late_cancellation_preserve_existing_backup() {
+        use super::{commit_sed_edit, SedEditError};
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir()
+            .join(format!("fastsh_sed_staging_{}_{nonce}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let target = dir.join("input.txt");
+        let backup = dir.join("input.txt.bak");
+        let original = b"old\r\n";
+        fs::write(&target, original).unwrap();
+        fs::write(&backup, b"existing").unwrap();
+        let unchanged = || {
+            assert_eq!(fs::read(&target).unwrap(), original);
+            assert_eq!(fs::read(&backup).unwrap(), b"existing");
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        };
+        let args = Some((backup.as_path(), original.as_slice()));
+        let permissions = fs::metadata(&target).unwrap().permissions();
+        let mut readonly = permissions.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&target, readonly).unwrap();
+        let failed = commit_sed_edit(&target, b"new", args, None, || false);
+        fs::set_permissions(&target, permissions).unwrap();
+        assert!(matches!(failed, Err(SedEditError::Target(_))));
+        unchanged();
+
+        // Signal cancellation once both temporary siblings exist, not before staging.
+        let cancelled = commit_sed_edit(&target, b"new", args, None, || {
+            fs::read_dir(&dir).unwrap().count() == 4
+        });
+        assert!(matches!(cancelled, Err(SedEditError::Cancelled)));
+        unchanged();
+        let blocked = commit_sed_edit(&target, b"new", Some((&dir, original)), None, || false);
+        assert!(matches!(blocked, Err(SedEditError::Backup(_))));
+        unchanged();
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn sed_in_place_preserves_each_line_ending_and_backup_bytes() {
+        let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir()
+            .join(format!("fastsh_sed_eol_{}_{nonce}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let cwd = dir.to_string_lossy();
+        let file = dir.join("mixed.txt");
+
+        let before = b"\xef\xbb\xbfalpha\nold\r\n\nlast\r";
+        fs::write(&file, before).unwrap();
+        let noop = run_command("sed -i 's/absent/new/' mixed.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(noop.exit_code, 0, "{}", noop.stderr);
+        assert_eq!(fs::read(&file).unwrap(), before);
+
+        let edit = run_command("sed -i.bak 's/^old$/new/' mixed.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(edit.exit_code, 0, "{}", edit.stderr);
+        assert_eq!(fs::read(&file).unwrap(), b"\xef\xbb\xbfalpha\nnew\r\n\nlast\r");
+        assert_eq!(fs::read(dir.join("mixed.txt.bak")).unwrap(), before);
+
+        for (script, input, expected) in [
+            ("2d", "a\nb\r\nc\n\n", "a\nc\n\n"),
+            ("2p", "a\nb\r\nc", "a\nb\r\nb\r\nc"),
+            ("3p", "a\nb\r\nc", "a\nb\r\nc\r\nc"),
+            ("s/b/B/p", "a\r\nb\nc", "a\r\nB\nB\nc"),
+            ("s/old/new/", "a\rold\rc", "a\rnew\rc"),
+            ("s/missing/new/", "", ""),
+        ] {
+            fs::write(&file, input).unwrap();
+            let cmd = format!("sed -i '{script}' mixed.txt");
+            let out = run_command(&cmd, Some(&cwd), None).await.unwrap();
+            assert_eq!(out.exit_code, 0, "{cmd}: {}", out.stderr);
+            assert_eq!(fs::read(&file).unwrap(), expected.as_bytes(), "{cmd}");
+        }
+
+        let utf16 = |s: &str| {
+            std::iter::once(0xfeff)
+                .chain(s.encode_utf16())
+                .flat_map(u16::to_le_bytes)
+                .collect::<Vec<_>>()
+        };
+        fs::write(&file, utf16("first\nold\r\nlast")).unwrap();
+        let edit = run_command("sed -i 's/old/new/' mixed.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(edit.exit_code, 0, "{}", edit.stderr);
+        assert_eq!(fs::read(&file).unwrap(), utf16("first\nnew\r\nlast"));
+        let plain = run_command("sed 's/new/text/' mixed.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(plain.exit_code, 0, "{}", plain.stderr);
+        assert_eq!(plain.stdout, "first\ntext\nlast\n");
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

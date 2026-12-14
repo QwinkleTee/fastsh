@@ -1,0 +1,76 @@
+name: Native Unix CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-unix-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  unix:
+    name: ${{ matrix.asset }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            target: aarch64-apple-darwin
+            asset: fastsh-macos-arm64
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            asset: fastsh-macos-x86_64
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            asset: fastsh-linux-x86_64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            asset: fastsh-linux-arm64
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Set up native toolchain
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component clippy
+          rustc -vV
+          uname -sm
+      - name: Unit and integration tests
+        run: cargo test --locked --no-fail-fast
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Build native release
+        run: cargo build --release --locked
+      - name: Verify architecture and package
+        run: python3 scripts/package-unix.py "${{ matrix.target }}"
+      - name: Validate archive and test the executable from the archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == Linux ]]; then
+            (cd dist && sha256sum -c SHA256SUMS.txt)
+          else
+            (cd dist && shasum -a 256 -c SHA256SUMS.txt)
+          fi
+          mkdir verify
+          tar -xzf "dist/${{ matrix.asset }}.tar.gz" -C verify
+          test -x verify/fastsh
+          cmp target/release/fastsh verify/fastsh
+          python3 -u scripts/verify-unix.py verify/fastsh
+      - name: Upload verified package
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          if-no-files-found: error
+          path: |
+            dist/${{ matrix.asset }}.tar.gz
+            dist/SHA256SUMS.txt
+            dist/BUILD.json

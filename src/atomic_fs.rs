@@ -37,6 +37,25 @@ impl SafeAtomicFile {
         invalidate_cache: bool,
         buf_cap: usize,
     ) -> io::Result<Self> {
+        Self::stage(dst, root, invalidate_cache, buf_cap, false)
+    }
+
+    /// Only cp -f may replace an existing read-only regular file. Never
+    /// borrow the old inode's permissions while copying data into the sibling.
+    #[cfg(unix)]
+    pub(crate) fn stage_forced_copy(dst: &Path, root: Option<&Path>) -> io::Result<Self> {
+        Self::stage(dst, root, false, DEFAULT_BUF_CAP, true)
+    }
+
+    fn stage(
+        dst: &Path,
+        root: Option<&Path>,
+        invalidate_cache: bool,
+        buf_cap: usize,
+        forced_copy: bool,
+    ) -> io::Result<Self> {
+        #[cfg(windows)]
+        debug_assert!(!forced_copy);
         if dst.as_os_str().is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -103,6 +122,23 @@ impl SafeAtomicFile {
             .unwrap_or_default()
             .as_millis();
 
+        #[cfg(unix)]
+        let existing_mode = match fs::symlink_metadata(&resolved_dst) {
+            // Never apply a link's mode to the staging file or replace a special file.
+            Ok(meta) if !meta.is_file() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "refusing an atomic write to a symlink or non-regular file",
+                ));
+            }
+            Ok(_) if forced_copy => None,
+            Ok(meta) if meta.permissions().readonly() => {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "target is read-only"));
+            }
+            Ok(meta) => Some(std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o777),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
         let mut last_err: Option<io::Error> = None;
         let base_prefix = if base.len() > 120 {
             let mut end = 120;
@@ -124,19 +160,25 @@ impl SafeAtomicFile {
             let tmp_name = format!("{base_prefix}.tmp.{pid}-{ms}-{seq}");
             let tmp_path = resolved_dst.with_file_name(tmp_name);
 
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)
-            {
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+            match opts.open(&tmp_path) {
                 Ok(file) => {
-                    return Ok(Self {
+                    let staged = Self {
                         dst_path: resolved_dst,
                         tmp_path,
                         writer: Some(BufWriter::with_capacity(buf_cap, file)),
                         invalidate_cache,
                         committed: false,
-                    });
+                    };
+                    #[cfg(unix)]
+                    if let Some(mode) = existing_mode {
+                        let file = staged.writer.as_ref().expect("new writer").get_ref();
+                        file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(mode))?;
+                    }
+                    return Ok(staged);
                 }
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                     last_err = Some(e);
@@ -248,7 +290,7 @@ fn is_raw_dir_path(dst: &Path) -> bool {
 }
 
 fn is_transient_win_lock(err: &io::Error) -> bool {
-    matches!(err.raw_os_error(), Some(5 | 32 | 33))
+    cfg!(windows) && matches!(err.raw_os_error(), Some(5 | 32 | 33))
 }
 
 #[cfg(windows)]
@@ -339,6 +381,22 @@ mod tests {
         count
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn unix_symlinks_are_rejected_before_staging() {
+        let dir = TempTestDir::new("nonregular");
+        let original = dir.path.join("original");
+        fs::write(&original, b"unchanged").unwrap();
+        let link = dir.path.join("link");
+        std::os::unix::fs::symlink(&original, &link).unwrap();
+        let err = SafeAtomicFile::create(&link, None, false).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        let err = SafeAtomicFile::stage_forced_copy(&link, None).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(count_tmp_files(&dir.path), 0);
+        assert_eq!(fs::read(&original).unwrap(), b"unchanged");
+    }
+
     #[test]
     fn rejects_directory_and_invalid_targets_without_temp_files() {
         let dir = TempTestDir::new("dir_reject");
@@ -378,7 +436,7 @@ mod tests {
             .expect("trailing slash path must fail");
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
 
-        let missing_trailing = PathBuf::from(format!("{}\\new_sub\\", dir.path.display()));
+        let missing_trailing = dir.path.join(format!("new_sub{}", std::path::MAIN_SEPARATOR));
         let err = SafeAtomicFile::create(&missing_trailing, None, false)
             .err()
             .expect("missing trailing backslash path must fail");
@@ -386,6 +444,29 @@ mod tests {
         assert!(!dir.path.join("new_sub").exists());
 
         assert_eq!(count_tmp_files(&dir.path), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn forced_copy_is_private_until_publication_and_does_not_change_old_links() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempTestDir::new("copy_readonly");
+        let dst = dir.path.join("dst");
+        let alias = dir.path.join("other");
+        fs::write(&dst, b"old").unwrap();
+        fs::hard_link(&dst, &alias).unwrap();
+        fs::set_permissions(&dst, fs::Permissions::from_mode(0o444)).unwrap();
+        let err = SafeAtomicFile::create(&dst, None, false).err().unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        {
+            let mut staged = SafeAtomicFile::stage_forced_copy(&dst, Some(&dir.path)).unwrap();
+            staged.write_all(b"uncommitted").unwrap();
+            assert_eq!(fs::metadata(&staged.tmp_path).unwrap().permissions().mode() & 0o077, 0);
+            assert_eq!(fs::metadata(&alias).unwrap().permissions().mode() & 0o777, 0o444);
+        }
+        assert_eq!(count_tmp_files(&dir.path), 0);
+        assert_eq!(fs::read(&dst).unwrap(), b"old");
+        assert_eq!(fs::read(&alias).unwrap(), b"old");
     }
 
     #[test]
@@ -490,13 +571,13 @@ mod tests {
     fn write_atomic_rejects_ads_device_and_fast_fails_readonly() {
         let dir = TempTestDir::new("ads_dev_ro");
         let ads = dir.path.join("note.txt:hidden");
-        assert!(write_atomic_safe(&ads, b"x", None, false).is_err());
+        assert_eq!(write_atomic_safe(&ads, b"x", None, false).is_err(), cfg!(windows));
 
         let dev = dir.path.join("NUL.txt");
-        assert!(write_atomic_safe(&dev, b"x", None, false).is_err());
+        assert_eq!(write_atomic_safe(&dev, b"x", None, false).is_err(), cfg!(windows));
 
         let con = dir.path.join("CON");
-        assert!(write_atomic_safe(&con, b"x", None, false).is_err());
+        assert_eq!(write_atomic_safe(&con, b"x", None, false).is_err(), cfg!(windows));
 
         let durable = dir.path.join("durable.json");
         write_atomic_durable(&durable, b"{\"ok\":true}", None, false)

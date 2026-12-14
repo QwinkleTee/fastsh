@@ -4,7 +4,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use deno_task_shell::{ExecuteResult, ShellCommand, ShellCommandContext, ShellPipeReader, ShellPipeWriter};
+use deno_task_shell::{ExecuteResult, ShellCommand, ShellCommandContext};
 use futures::future::LocalBoxFuture;
 use futures::FutureExt;
 use grep_matcher::Matcher;
@@ -16,7 +16,11 @@ use serde_json::Number;
 
 use crate::args::{FlagSpec, ParseOptions, PosixArgParser};
 use crate::shell::search::{WalkConfig, WorkspaceWalk};
-use crate::shell::{arg_strings, canonicalize_clean, format_path_display, ExecCtx, PathAccess};
+use crate::shell::{
+    arg_strings, canonicalize_clean, format_path_display, ExecCtx, PathAccess, SegmentPump,
+    ShellPipeWriterAdapter, ShellWriteLine as _,
+};
+use crate::encoding::PipeReaderAdapter;
 use crate::workspace_cache;
 
 const MAX_JQ_DEPTH: usize = 64;
@@ -328,11 +332,11 @@ impl ShellCommand for JqCommand {
         async move {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
-            let stdin = context.stdin;
-            let mut stdout = context.stdout;
-            let mut stderr = context.stderr;
+            let mut stdin = PipeReaderAdapter(context.stdin);
+            let mut stdout = ShellPipeWriterAdapter(context.stdout);
+            let mut stderr = ShellPipeWriterAdapter(context.stderr);
             let code = tokio::task::spawn_blocking(move || {
-                run_jq_sync(&args, &cwd, &ctx, stdin, &mut stdout, &mut stderr)
+                run_jq_sync(&args, &cwd, &ctx, &mut stdin, &mut stdout, &mut stderr)
             })
             .await
             .unwrap_or(2);
@@ -354,13 +358,190 @@ pub(crate) const JQ_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
-pub(crate) fn run_jq_sync(
+const JQ_UNSUPPORTED_IDENTS: &[&str] = &[
+    "reduce", "foreach", "try", "catch", "def", "as", "label", "break", "import", "include",
+    "module", "sub", "gsub", "match", "capture", "scan", "splits", "walk", "while", "until",
+    "recurse", "paths", "leaf_paths", "getpath", "setpath", "delpaths", "del", "range", "limit",
+    "isempty", "indices", "index", "rindex", "ltrimstr", "rtrimstr", "tojson", "fromjson",
+    "transpose", "combinations", "floor", "ceil", "round", "fabs", "sqrt", "pow", "env", "input",
+    "inputs", "debug", "error", "builtins", "nth", "in",
+];
+
+const JQ_UNSUPPORTED_FORMATTERS: &[&str] = &[
+    "base64", "base64d", "uri", "csv", "tsv", "sh", "html", "text", "json",
+];
+
+fn jq_scan_string_unsupported(src: &[u8], i: &mut usize, depth: usize) -> Option<String> {
+    *i += 1; // opening quote
+    while *i < src.len() {
+        match src[*i] {
+            b'"' => {
+                *i += 1;
+                return None;
+            }
+            b'\\' if src.get(*i + 1) == Some(&b'(') => {
+                *i += 2;
+                if let Some(f) = jq_scan_unsupported_range(src, i, depth + 1, true) {
+                    return Some(f);
+                }
+            }
+            b'\\' => *i += 2,
+            _ => *i += 1,
+        }
+    }
+    None
+}
+
+fn jq_scan_unsupported_range(
+    src: &[u8],
+    i: &mut usize,
+    depth: usize,
+    in_interp: bool,
+) -> Option<String> {
+    if depth > MAX_JQ_DEPTH {
+        return None;
+    }
+    let mut paren_depth = usize::from(in_interp);
+    while *i < src.len() {
+        let c = src[*i];
+        match c {
+            b'#' => {
+                while *i < src.len() && src[*i] != b'\n' {
+                    *i += 1;
+                }
+            }
+            b'"' => {
+                if let Some(f) = jq_scan_string_unsupported(src, i, depth) {
+                    return Some(f);
+                }
+            }
+            b'(' if in_interp => {
+                paren_depth += 1;
+                *i += 1;
+            }
+            b')' if in_interp => {
+                paren_depth -= 1;
+                *i += 1;
+                if paren_depth == 0 {
+                    return None;
+                }
+            }
+            b'@' => {
+                let start = *i + 1;
+                let mut j = start;
+                while j < src.len() && (src[j].is_ascii_alphanumeric() || src[j] == b'_') {
+                    j += 1;
+                }
+                if j > start {
+                    if let Ok(name) = std::str::from_utf8(&src[start..j]) {
+                        if JQ_UNSUPPORTED_FORMATTERS.contains(&name) {
+                            return Some(format!("@{name}"));
+                        }
+                    }
+                    *i = j;
+                } else {
+                    *i += 1;
+                }
+            }
+            b'$' => {
+                let start = *i + 1;
+                if src
+                    .get(start)
+                    .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+                {
+                    let mut j = start;
+                    while j < src.len() && (src[j].is_ascii_alphanumeric() || src[j] == b'_') {
+                        j += 1;
+                    }
+                    if let Ok(name) = std::str::from_utf8(&src[start..j]) {
+                        return Some(format!("${name}"));
+                    }
+                    *i = j;
+                } else {
+                    *i += 1;
+                }
+            }
+            b';' => return Some(";".into()),
+            b'|' | b'+' | b'-' | b'*' | b'/' | b'%' | b'=' | b'!' | b'<' | b'>' => {
+                if src[*i..].starts_with(b"//=") {
+                    return Some("//=".into());
+                }
+                match src.get(*i + 1) {
+                    Some(b'=') if matches!(c, b'|' | b'+' | b'-' | b'*' | b'/' | b'%') => {
+                        return Some(
+                            std::str::from_utf8(&src[*i..*i + 2])
+                                .unwrap_or("=")
+                                .to_string(),
+                        );
+                    }
+                    Some(b'=') if matches!(c, b'=' | b'!' | b'<' | b'>') => {
+                        *i += 2;
+                    }
+                    _ => {
+                        if c == b'=' {
+                            return Some("=".into());
+                        }
+                        *i += 1;
+                    }
+                }
+            }
+            _ if c.is_ascii_alphabetic() || c == b'_' => {
+                let start = *i;
+                while *i < src.len() && (src[*i].is_ascii_alphanumeric() || src[*i] == b'_') {
+                    *i += 1;
+                }
+                if let Ok(ident) = std::str::from_utf8(&src[start..*i]) {
+                    let prev = if start > 0 { Some(src[start - 1]) } else { None };
+                    let mut k = *i;
+                    while k < src.len() && src[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    let next = src.get(k).copied();
+                    if prev != Some(b'.')
+                        && next != Some(b':')
+                        && JQ_UNSUPPORTED_IDENTS.contains(&ident)
+                    {
+                        return Some(ident.to_string());
+                    }
+                }
+            }
+            _ => *i += 1,
+        }
+    }
+    None
+}
+
+/// Returns `Some(reason)` only for flags/features the builtin jq does not
+/// support but external jq handles. User syntax errors must return `None`
+/// so they surface as builtin errors (exit 3), never as external fallback.
+pub(crate) fn check_jq_unsupported_expr(args: &[String]) -> Option<String> {
+    let parsed = match PosixArgParser::parse("jq", JQ_SPECS, args, ParseOptions::default()) {
+        Ok(p) => p,
+        Err(e) => {
+            return if e.contains("unsupported flag") {
+                Some(e)
+            } else {
+                None
+            };
+        }
+    };
+    if parsed.has("help") {
+        return None;
+    }
+    let filter = parsed.into_positionals().into_iter().next()?;
+    let bytes = filter.as_bytes();
+    let mut i = 0;
+    jq_scan_unsupported_range(bytes, &mut i, 0, false)
+        .map(|feat| format!("jq: unsupported feature '{feat}'"))
+}
+
+pub(crate) fn run_jq_sync<R: std::io::Read + ?Sized, W: std::io::Write + ?Sized>(
     args: &[String],
     cwd: &Path,
     ctx: &ExecCtx,
-    stdin: ShellPipeReader,
-    stdout: &mut ShellPipeWriter,
-    stderr: &mut ShellPipeWriter,
+    stdin: &mut R,
+    stdout: &mut W,
+    stderr: &mut W,
 ) -> i32 {
     let parsed = match PosixArgParser::parse("jq", JQ_SPECS, args, ParseOptions::default()) {
         Ok(p) => p,
@@ -415,7 +596,7 @@ pub(crate) fn run_jq_sync(
             }
             let raw_bytes = if t == "-" {
                 let mut b = Vec::new();
-                if let Err(e) = stdin.clone().pipe_to(&mut b) {
+                if let Err(e) = crate::capture::read_piped_input(stdin, &mut b) {
                     let _ = stderr.write_line(&format!("jq: {e}"));
                     return 2;
                 }
@@ -491,7 +672,7 @@ pub(crate) fn run_jq_sync(
         }
     }
 
-    let mut out = String::new();
+    let mut out = Vec::new();
     let mut last_truthy = false;
     for v in &mut results {
         if ctx.stats.abort_flag.load(Ordering::Relaxed) {
@@ -503,21 +684,24 @@ pub(crate) fn run_jq_sync(
         last_truthy = !matches!(v, Value::Null | Value::Bool(false));
         if raw_out {
             if let Value::String(s) = v {
-                out.push_str(s);
-                out.push('\n');
+                out.extend_from_slice(s.as_bytes());
+                out.push(b'\n');
                 continue;
             }
         }
-        let s = if compact {
-            serde_json::to_string(&*v).unwrap_or_default()
+        let encoded = if compact {
+            serde_json::to_writer(&mut out, &*v)
         } else {
-            serde_json::to_string_pretty(&*v).unwrap_or_default()
+            serde_json::to_writer_pretty(&mut out, &*v)
         };
-        out.push_str(&s);
-        out.push('\n');
+        if let Err(e) = encoded {
+            let _ = stderr.write_line(&format!("jq: {e}"));
+            return 5;
+        }
+        out.push(b'\n');
     }
     if !out.is_empty() {
-        let _ = stdout.write_all(out.as_bytes());
+        let _ = stdout.write_all(&out);
     }
     if exit_status && (!last_truthy || results.is_empty()) {
         1
@@ -543,6 +727,13 @@ enum JqExpr {
     ArrayCtor(Option<Box<JqExpr>>),
     ObjCtor(Vec<(JqKey, JqExpr)>),
     IfElse(Box<JqExpr>, Box<JqExpr>, Box<JqExpr>),
+    StrInterp(Vec<JqStrPart>),
+}
+
+#[derive(Clone, Debug)]
+enum JqStrPart {
+    Lit(String),
+    Expr(JqExpr),
 }
 
 #[derive(Clone, Debug)]
@@ -593,6 +784,13 @@ impl Drop for JqExpr {
                     stack.push(std::mem::replace(t.as_mut(), JqExpr::Empty));
                     stack.push(std::mem::replace(e.as_mut(), JqExpr::Empty));
                 }
+                JqExpr::StrInterp(parts) => {
+                    for p in std::mem::take(parts) {
+                        if let JqStrPart::Expr(e) = p {
+                            stack.push(e);
+                        }
+                    }
+                }
             }
         }
         let mut stack = Vec::new();
@@ -604,6 +802,12 @@ impl Drop for JqExpr {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+enum JqStrPartRaw {
+    Lit(String),
+    Expr(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
 enum JqTokKind {
     Dot,
     Ident(String),
@@ -611,6 +815,7 @@ enum JqTokKind {
     UInt(u64),
     Float(f64),
     Str(String),
+    StrInterp(Vec<JqStrPartRaw>),
     Pipe,
     Comma,
     Colon,
@@ -641,6 +846,89 @@ struct JqTok {
     ws_before: bool,
 }
 
+fn decode_jq_str_chunk(chunk: &str) -> Result<String, String> {
+    serde_json::from_str::<String>(&format!("\"{chunk}\""))
+        .map_err(|e| format!("jq: invalid string literal: {e}"))
+}
+
+/// Scans a `\(...)` interpolation body starting just after `\(`; returns its raw
+/// source and the index just past the matching `)`.
+fn scan_jq_interp_expr(src: &str, start: usize, depth: usize) -> Result<(String, usize), String> {
+    if depth > MAX_JQ_DEPTH {
+        return Err("jq: filter nesting exceeds maximum depth".into());
+    }
+    let bytes = src.as_bytes();
+    let mut paren_depth = 1usize;
+    let mut i = start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'#' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'"' => {
+                let (_, next) = scan_jq_string_literal(src, i, depth + 1)?;
+                i = next;
+            }
+            b'(' => {
+                paren_depth += 1;
+                i += 1;
+            }
+            b')' => {
+                paren_depth -= 1;
+                i += 1;
+                if paren_depth == 0 {
+                    return Ok((src[start..i - 1].to_string(), i));
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    Err("jq: unterminated string interpolation".into())
+}
+
+/// Scans a jq string starting at `src[start] == '"'`; returns its token kind
+/// (plain `Str` when no unescaped `\(` appears) and the index past the closing quote.
+fn scan_jq_string_literal(src: &str, start: usize, depth: usize) -> Result<(JqTokKind, usize), String> {
+    if depth > MAX_JQ_DEPTH {
+        return Err("jq: filter nesting exceeds maximum depth".into());
+    }
+    let bytes = src.as_bytes();
+    let mut parts: Vec<JqStrPartRaw> = Vec::new();
+    let mut chunk_start = start + 1;
+    let mut has_interp = false;
+    let mut i = start + 1;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                if has_interp {
+                    if chunk_start < i {
+                        parts.push(JqStrPartRaw::Lit(decode_jq_str_chunk(&src[chunk_start..i])?));
+                    }
+                    return Ok((JqTokKind::StrInterp(parts), i + 1));
+                }
+                let s = serde_json::from_str::<String>(&src[start..=i])
+                    .map_err(|e| format!("jq: invalid string literal: {e}"))?;
+                return Ok((JqTokKind::Str(s), i + 1));
+            }
+            b'\\' if bytes.get(i + 1) == Some(&b'(') => {
+                if chunk_start < i {
+                    parts.push(JqStrPartRaw::Lit(decode_jq_str_chunk(&src[chunk_start..i])?));
+                }
+                has_interp = true;
+                let (raw, next) = scan_jq_interp_expr(src, i + 2, depth)?;
+                parts.push(JqStrPartRaw::Expr(raw));
+                i = next;
+                chunk_start = i;
+            }
+            b'\\' => i += 2,
+            _ => i += 1,
+        }
+    }
+    Err("jq: unterminated string literal".into())
+}
+
 fn tokenize_jq(src: &str) -> Result<Vec<JqTok>, String> {
     let mut toks = Vec::new();
     let bytes = src.as_bytes();
@@ -666,31 +954,12 @@ fn tokenize_jq(src: &str) -> Result<Vec<JqTok>, String> {
         ws_before = false;
 
         if ch == '"' {
-            let start = i;
-            i += 1;
-            let mut esc = false;
-            let mut closed = false;
-            while i < bytes.len() {
-                let c = src[i..].chars().next().unwrap();
-                i += c.len_utf8();
-                if esc {
-                    esc = false;
-                } else if c == '\\' {
-                    esc = true;
-                } else if c == '"' {
-                    closed = true;
-                    break;
-                }
-            }
-            if !closed {
-                return Err("jq: unterminated string literal".into());
-            }
-            let s = serde_json::from_str::<String>(&src[start..i])
-                .map_err(|e| format!("jq: invalid string literal: {e}"))?;
+            let (kind, next) = scan_jq_string_literal(src, i, 0)?;
             toks.push(JqTok {
-                kind: JqTokKind::Str(s),
+                kind,
                 ws_before: cur_ws,
             });
+            i = next;
             continue;
         }
 
@@ -910,25 +1179,68 @@ impl JqParser {
     }
 
     #[inline(never)]
-    fn parse_dot(&mut self) -> (JqExpr, usize) {
-        let node = if let Some(next_tok) = self.peek() {
+    fn parse_str_interp(
+        &mut self,
+        parts: Vec<JqStrPartRaw>,
+        depth: usize,
+    ) -> Result<(JqExpr, usize), String> {
+        let mut out = Vec::with_capacity(parts.len());
+        let mut max_child_h = 0usize;
+        for part in parts {
+            match part {
+                JqStrPartRaw::Lit(s) => out.push(JqStrPart::Lit(s)),
+                JqStrPartRaw::Expr(raw) => {
+                    if raw.trim().is_empty() {
+                        return Err("jq: empty interpolation expression".into());
+                    }
+                    let toks = tokenize_jq(&raw)?;
+                    if toks.is_empty() {
+                        return Err("jq: empty interpolation expression".into());
+                    }
+                    let mut sub = JqParser { toks, pos: 0 };
+                    let (expr, h) = sub.parse_expr(0, true, depth + 1)?;
+                    if sub.pos != sub.toks.len() {
+                        return Err("jq: syntax error in filter".into());
+                    }
+                    max_child_h = max_child_h.max(h);
+                    out.push(JqStrPart::Expr(expr));
+                }
+            }
+        }
+        Ok((
+            JqExpr::StrInterp(out),
+            Self::check_height(1 + max_child_h)?,
+        ))
+    }
+
+    #[inline(never)]
+    fn parse_dot(&mut self, depth: usize) -> Result<(JqExpr, usize), String> {
+        let (node, height) = if let Some(next_tok) = self.peek() {
             if !next_tok.ws_before {
                 match &next_tok.kind {
                     JqTokKind::Ident(name) | JqTokKind::Str(name) => {
                         let name = name.clone();
                         self.pos += 1;
                         let opt = self.eat(&JqTokKind::Question);
-                        JqExpr::Field(name, opt)
+                        (JqExpr::Field(name, opt), 1)
                     }
-                    _ => JqExpr::Identity,
+                    JqTokKind::StrInterp(parts) => {
+                        let parts = parts.clone();
+                        self.pos += 1;
+                        let (expr, h) = self.parse_str_interp(parts, depth)?;
+                        let opt = self.eat(&JqTokKind::Question);
+                        let h = Self::check_height(1 + h)?;
+                        (JqExpr::Index(Box::new(expr), opt), h)
+                    }
+                    _ => (JqExpr::Identity, 1),
                 }
             } else {
-                JqExpr::Identity
+                (JqExpr::Identity, 1)
             }
         } else {
-            JqExpr::Identity
+            (JqExpr::Identity, 1)
         };
-        (node, 1)
+        Ok((node, height))
     }
 
     #[inline(never)]
@@ -989,6 +1301,16 @@ impl JqParser {
                             max_child_h = max_child_h.max(1);
                             (JqKey::Static(name.clone()), JqExpr::Field(name, false))
                         }
+                    }
+                    JqTokKind::StrInterp(parts) => {
+                        let (k_expr, k_h) = self.parse_str_interp(parts, depth)?;
+                        self.expect(
+                            &JqTokKind::Colon,
+                            "jq: expected ':' after interpolated object key",
+                        )?;
+                        let (v_expr, v_h) = self.parse_expr(0, false, depth + 1)?;
+                        max_child_h = max_child_h.max(k_h).max(v_h);
+                        (JqKey::Dynamic(k_expr), v_expr)
                     }
                     _ => return Err("jq: expected object key".into()),
                 };
@@ -1126,24 +1448,31 @@ impl JqParser {
     }
 
     #[inline(never)]
-    fn parse_postfix_dot(&mut self) -> Result<JqExpr, String> {
+    fn parse_postfix_dot(&mut self, depth: usize) -> Result<(JqExpr, usize), String> {
         let field_tok = self.next().ok_or_else(|| "jq: trailing '.' in path".to_string())?;
         if field_tok.ws_before {
             return Err("jq: unexpected whitespace after '.'".into());
         }
-        let name = match field_tok.kind {
-            JqTokKind::Ident(n) | JqTokKind::Str(n) => n,
-            _ => return Err("jq: expected field name after '.'".into()),
-        };
-        let opt = self.eat(&JqTokKind::Question);
-        Ok(JqExpr::Field(name, opt))
+        match field_tok.kind {
+            JqTokKind::Ident(n) | JqTokKind::Str(n) => {
+                let opt = self.eat(&JqTokKind::Question);
+                Ok((JqExpr::Field(n, opt), 1))
+            }
+            JqTokKind::StrInterp(parts) => {
+                let (expr, h) = self.parse_str_interp(parts, depth)?;
+                let opt = self.eat(&JqTokKind::Question);
+                let h = Self::check_height(1 + h)?;
+                Ok((JqExpr::Index(Box::new(expr), opt), h))
+            }
+            _ => Err("jq: expected field name after '.'".into()),
+        }
     }
 
     #[inline(never)]
     fn parse_non_paren(&mut self, depth: usize) -> Result<(JqExpr, usize), String> {
         let tok = self.next().ok_or_else(|| "jq: unexpected end of filter".to_string())?;
         match tok.kind {
-            JqTokKind::Dot => Ok(self.parse_dot()),
+            JqTokKind::Dot => self.parse_dot(depth),
             JqTokKind::Minus => self.parse_neg(depth),
             JqTokKind::LBrack => self.parse_array_ctor(depth),
             JqTokKind::LBrace => self.parse_obj_ctor(depth),
@@ -1154,6 +1483,7 @@ impl JqParser {
                 Ok((JqExpr::Literal(Value::Number(num)), 1))
             }
             JqTokKind::Str(s) => Ok((JqExpr::Literal(Value::String(s)), 1)),
+            JqTokKind::StrInterp(parts) => self.parse_str_interp(parts, depth),
             JqTokKind::Ident(name) if name == "if" => self.parse_if_expr(depth),
             JqTokKind::Ident(name) => self.parse_ident_expr(name, depth),
             _ => Err("jq: syntax error in filter".into()),
@@ -1183,12 +1513,12 @@ impl JqParser {
                 }
                 JqTokKind::Dot if !next_tok.ws_before => {
                     self.pos += 1;
-                    let stage = self.parse_postfix_dot()?;
+                    let (stage, stage_h) = self.parse_postfix_dot(depth)?;
                     if matches!(expr, JqExpr::Identity) {
                         expr = stage;
-                        expr_h = 1;
+                        expr_h = stage_h;
                     } else {
-                        expr_h = Self::check_height(1 + expr_h.max(1))?;
+                        expr_h = Self::check_height(1 + expr_h.max(stage_h))?;
                         expr = JqExpr::Pipe(Box::new(expr), Box::new(stage));
                     }
                 }
@@ -1239,6 +1569,13 @@ fn parse_jq_expr(raw: &str) -> Result<JqExpr, String> {
 
 fn jq_truthy(v: &Value) -> bool {
     !matches!(v, Value::Null | Value::Bool(false))
+}
+
+fn jq_value_to_string(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        _ => serde_json::to_string(v).expect("jq values have JSON-compatible types and string keys"),
+    }
 }
 
 fn jq_num_to_i128(n: &Number) -> Option<i128> {
@@ -1565,6 +1902,44 @@ fn eval_jq_depth(
         JqExpr::Identity => Ok(vec![input.clone()]),
         JqExpr::Empty => Ok(Vec::new()),
         JqExpr::Literal(v) => Ok(vec![v.clone()]),
+        JqExpr::StrInterp(parts) => {
+            let mut acc = vec![String::new()];
+            for part in parts {
+                match part {
+                    JqStrPart::Lit(s) => {
+                        for a in &mut acc {
+                            a.push_str(s);
+                        }
+                    }
+                    JqStrPart::Expr(sub) => {
+                        let vals = eval_jq_depth(sub, input, depth + 1, abort)?;
+                        if vals.is_empty() {
+                            return Ok(Vec::new());
+                        }
+                        if vals.len() == 1 {
+                            let s = jq_value_to_string(&vals[0]);
+                            for a in &mut acc {
+                                a.push_str(&s);
+                            }
+                        } else {
+                            let mut next = Vec::with_capacity(acc.len() * vals.len());
+                            for a in &acc {
+                                for v in &vals {
+                                    if abort.load(Ordering::Relaxed) {
+                                        return Err("jq: aborted".into());
+                                    }
+                                    let mut s = a.clone();
+                                    s.push_str(&jq_value_to_string(v));
+                                    next.push(s);
+                                }
+                            }
+                            acc = next;
+                        }
+                    }
+                }
+            }
+            Ok(acc.into_iter().map(Value::String).collect())
+        }
         JqExpr::Neg(sub) => {
             let vals = eval_jq_depth(sub, input, depth + 1, abort)?;
             let mut out = Vec::with_capacity(vals.len());
@@ -1857,10 +2232,7 @@ fn eval_jq_depth(
             "values" => Ok(if input.is_null() { Vec::new() } else { vec![input.clone()] }),
             "type" => Ok(vec![Value::String(jq_type_name(input).into())]),
             "not" => Ok(vec![Value::Bool(!jq_truthy(input))]),
-            "tostring" => Ok(vec![Value::String(match input {
-                Value::String(s) => s.clone(),
-                _ => serde_json::to_string(input).unwrap_or_default(),
-            })]),
+            "tostring" => Ok(vec![Value::String(jq_value_to_string(input))]),
             "tonumber" => match input {
                 Value::Number(_) => Ok(vec![input.clone()]),
                 Value::String(s) => {
@@ -2619,7 +2991,7 @@ fn is_kotlin_declaration(line: &str) -> bool {
 }
 
 fn is_markdown_heading(line: &str) -> bool {
-    let trimmed = line.trim_start();
+    let trimmed = line.trim_start_matches(' ');
     if line.len() - trimmed.len() > 3 || !trimmed.starts_with('#') {
         return false;
     }
@@ -2804,7 +3176,7 @@ pub(crate) fn run_outline_sync(
                 globs: &[],
                 types: &[],
             };
-            let outcome = match WorkspaceWalk::collect_files(&walk_cfg, ctx, true, false) {
+            let outcome = match WorkspaceWalk::collect_files(&walk_cfg, ctx) {
                 Ok(o) => o,
                 Err(msg) => return (1, String::new(), format!("outline: {msg}\n")),
             };
@@ -2890,29 +3262,13 @@ pub(crate) fn run_outline_sync(
         let disp = format_path_display(cwd, &file);
         let mut file_matched_outline = false;
         let is_md = is_markdown_ext(&ext);
-        let mut md_fence: Option<(u8, usize)> = None;
+        let mut md_fence = crate::digest::FenceTracker::default();
         for (idx, line) in text.lines().enumerate() {
             if ctx.stats.abort_flag.load(Ordering::Relaxed) {
                 return (124, out, String::new());
             }
-            if is_md {
-                let t = line.trim_start();
-                if let Some((fc, flen)) = md_fence {
-                    let run = t.bytes().take_while(|&b| b == fc).count();
-                    if run >= flen && t[run..].trim().is_empty() {
-                        md_fence = None;
-                    }
-                    continue;
-                }
-                if let Some(&first) = t.as_bytes().first() {
-                    if matches!(first, b'`' | b'~') {
-                        let run = t.bytes().take_while(|&b| b == first).count();
-                        if run >= 3 {
-                            md_fence = Some((first, run));
-                            continue;
-                        }
-                    }
-                }
+            if is_md && md_fence.feed_line(line) {
+                continue;
             }
             if is_outline_line(&ext, line) {
                 file_matched_outline = true;
@@ -3009,7 +3365,7 @@ impl ShellCommand for SliceCommand {
     }
 }
 
-fn parse_slice_spec(spec: &str, default_ctx: usize) -> Option<(&str, usize, usize)> {
+fn parse_slice_spec(spec: &str, default_ctx: usize) -> Option<(&str, Vec<(usize, usize)>)> {
     // Handles Windows paths like `C:/foo/bar.rs:10-20` by scanning from the right!
     let colon = spec.rfind(':')?;
     let path_part = &spec[..colon];
@@ -3017,27 +3373,193 @@ fn parse_slice_spec(spec: &str, default_ctx: usize) -> Option<(&str, usize, usiz
     if range_part.is_empty() || path_part.is_empty() {
         return None;
     }
-    if let Some((a, b)) = range_part.split_once('-') {
-        let s = a.trim().parse::<usize>().ok()?.max(1);
-        let e = if b.trim().is_empty() {
-            s.saturating_add(50)
-        } else {
-            b.trim().parse::<usize>().ok()?.max(s)
-        };
-        Some((path_part, s, e))
-    } else {
-        let center = range_part.trim().parse::<usize>().ok()?.max(1);
-        Some((
-            path_part,
-            center.saturating_sub(default_ctx).max(1),
-            center.saturating_add(default_ctx),
-        ))
+    let ranges = range_part
+        .split(',')
+        .map(|part| {
+            let part = part.trim();
+            if part.is_empty() {
+                return None;
+            }
+            if let Some((a, b)) = part.split_once('-') {
+                let s = a.trim().parse::<usize>().ok()?.max(1);
+                let e = if b.trim().is_empty() {
+                    s.saturating_add(50)
+                } else {
+                    b.trim().parse::<usize>().ok()?.max(s)
+                };
+                Some((s, e))
+            } else {
+                let center = part.parse::<usize>().ok()?.max(1);
+                Some((
+                    center.saturating_sub(default_ctx).max(1),
+                    center.saturating_add(default_ctx),
+                ))
+            }
+        })
+        .collect::<Option<Vec<_>>>()?;
+    (!ranges.is_empty()).then_some((path_part, ranges))
+}
+
+fn merge_slice_ranges(ranges: &mut Vec<(usize, usize)>) {
+    ranges.sort_unstable_by_key(|(start, _)| *start);
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges.drain(..) {
+        if let Some((_, last_end)) = merged.last_mut() {
+            if start <= (*last_end).saturating_add(1) {
+                *last_end = (*last_end).max(end);
+                continue;
+            }
+        }
+        merged.push((start, end));
     }
+    *ranges = merged;
+}
+
+fn render_slice_file_streaming(
+    file_str: &str,
+    ranges: &[(usize, usize)],
+    full: &Path,
+    show_nums: bool,
+    dedent: bool,
+    max_cols: Option<usize>,
+    ctx: &ExecCtx,
+) -> Result<String, String> {
+    let bytes = workspace_cache::global()
+        .read_file_verified(full)
+        .map_err(|e| format!("slice: {file_str}: {e}"))?;
+    let pref = ctx.fallback_preference();
+    let (enc_mode, fallback_enc) = crate::encoding::streaming_encoding_plan(pref);
+    let preserve_bom = matches!(pref, crate::encoding::FallbackPreference::Unset);
+    let count_lossy = matches!(pref, crate::encoding::FallbackPreference::Unset);
+    let mut line_count = 0usize;
+    let mut selected: Vec<(usize, String)> = Vec::new();
+    let mut range_idx = 0usize;
+    {
+        let mut on_seg = |seg: &[u8], terminated: bool| {
+            line_count += 1;
+            while range_idx < ranges.len() && line_count > ranges[range_idx].1 {
+                range_idx += 1;
+            }
+            if range_idx < ranges.len() && line_count >= ranges[range_idx].0 {
+                let line_cow = crate::encoding::line_segment_lossy(seg, terminated);
+                let clean = line_cow.trim_end_matches('\r');
+                selected.push((line_count, clean.to_string()));
+            }
+        };
+        let mut pump = SegmentPump::new(&mut on_seg, preserve_bom, count_lossy);
+        let bom = preserve_bom && bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
+        pump.begin_target(bom);
+        crate::encoding::for_each_decoded_slice_line_terminated(
+            &bytes,
+            enc_mode,
+            fallback_enc,
+            true,
+            |seg, terminated| pump.segment(seg, terminated),
+        );
+        pump.finish_target();
+        pump.finish_all(ctx);
+    }
+
+    let valid_ranges: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter_map(|&(start, end)| (start <= line_count).then_some((start, end.min(line_count))))
+        .collect();
+    if valid_ranges.is_empty() {
+        let range_label = ranges
+            .iter()
+            .map(|(start, end)| format!("{start}-{end}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        return Ok(format!(
+            "==> {file_str}:{range_label} (of {line_count}, past EOF) <==\n"
+        ));
+    }
+
+    let range_label = valid_ranges
+        .iter()
+        .map(|(start, end)| format!("{start}-{end}"))
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut out = format!("==> {file_str}:{range_label} (of {line_count}) <==\n");
+
+    let dedents: Vec<&str> = if dedent {
+        let mut dedents = Vec::with_capacity(valid_ranges.len());
+        let mut selected_index = 0usize;
+        for &(start, end) in &valid_ranges {
+            let mut common_indent: Option<&str> = None;
+            while selected_index < selected.len() && selected[selected_index].0 <= end {
+                let (selected_line_number, ref line) = selected[selected_index];
+                if selected_line_number >= start && !line.trim().is_empty() {
+                    let indent_len = line.trim_start_matches([' ', '\t']).len();
+                    let indent = &line[..line.len() - indent_len];
+                    common_indent = Some(match common_indent {
+                        Some(common) => {
+                            let common_len = common
+                                .bytes()
+                                .zip(indent.bytes())
+                                .take_while(|(a, b)| a == b)
+                                .count();
+                            &common[..common_len]
+                        }
+                        None => indent,
+                    });
+                }
+                selected_index += 1;
+            }
+            dedents.push(common_indent.unwrap_or(""));
+        }
+        dedents
+    } else {
+        vec![""; valid_ranges.len()]
+    };
+
+    let mut current_range = 0usize;
+    let mut previous_range = None;
+    for (line_number, line) in &selected {
+        while current_range < valid_ranges.len() && *line_number > valid_ranges[current_range].1 {
+            current_range += 1;
+        }
+        if current_range >= valid_ranges.len() {
+            break;
+        }
+        if previous_range.is_some_and(|previous| previous != current_range) {
+            out.push('\n');
+        }
+        let line = line
+            .strip_prefix(dedents[current_range])
+            .unwrap_or(line.as_str());
+        let (line, truncated) = match max_cols {
+            Some(limit) if line.chars().count() > limit => {
+                if limit == 0 {
+                    ("", true)
+                } else {
+                    let end = line
+                        .char_indices()
+                        .nth(limit - 1)
+                        .map_or(line.len(), |(index, _)| index);
+                    (&line[..end], true)
+                }
+            }
+            _ => (line, false),
+        };
+        if show_nums {
+            out.push_str(&format!("{line_number}: "));
+        }
+        out.push_str(line);
+        if truncated && max_cols != Some(0) {
+            out.push('…');
+        }
+        out.push('\n');
+        previous_range = Some(current_range);
+    }
+    Ok(out)
 }
 
 const SLICE_SPECS: &[FlagSpec] = &[
     FlagSpec::usize_range("context", Some('C'), Some("context"), 0, usize::MAX),
     FlagSpec::flag("no_line_number", Some('N'), Some("no-line-number")),
+    FlagSpec::flag("dedent", None, Some("dedent")),
+    FlagSpec::usize_range("max_cols", None, Some("max-cols"), 0, usize::MAX),
     FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
@@ -3055,7 +3577,7 @@ pub(crate) fn run_slice_sync(
             0,
             PosixArgParser::format_usage(
                 "slice",
-                "[OPTIONS] <file:start-end | file:line> [...]",
+                "[OPTIONS] <file:start-end[,start-end] | file:line> [...]",
                 "View line ranges from one or more files.",
                 SLICE_SPECS,
             ),
@@ -3064,27 +3586,44 @@ pub(crate) fn run_slice_sync(
     }
     let context = parsed.last_usize("context").unwrap_or(10);
     let show_nums = !parsed.has("no_line_number");
+    let dedent = parsed.has("dedent");
+    let max_cols = parsed.last_usize("max_cols");
     let specs = parsed.into_positionals();
 
     if specs.is_empty() {
         return (
             1,
             String::new(),
-            "slice: usage: slice <file:start-end | file:line> [...]\n".to_string(),
+            "slice: usage: slice <file:start-end[,start-end] | file:line> [...]\n".to_string(),
         );
     }
 
-    let mut out = String::new();
+    let mut requests: Vec<(&str, Vec<(usize, usize)>)> = Vec::new();
     let mut err = String::new();
     let mut code = 0;
-    for (idx, raw) in specs.iter().enumerate() {
-        let Some((file_str, start_l, end_l)) = parse_slice_spec(raw, context) else {
+    for raw in &specs {
+        let Some((file_str, mut ranges)) = parse_slice_spec(raw, context) else {
             err.push_str(&format!(
-                "slice: invalid spec '{raw}' (expected file:start-end or file:line)\n"
+                "slice: invalid spec '{raw}' (expected file:start-end[,start-end] or file:line)\n"
             ));
             code = 1;
             continue;
         };
+        if let Some(index) = requests
+            .iter()
+            .position(|(existing_file, _)| *existing_file == file_str)
+        {
+            requests[index].1.append(&mut ranges);
+        } else {
+            requests.push((file_str, ranges));
+        }
+    }
+    for (_, ranges) in &mut requests {
+        merge_slice_ranges(ranges);
+    }
+
+    let mut out = String::new();
+    for (file_str, ranges) in requests {
         let full = match ctx.resolve_path(cwd, file_str, PathAccess::Read) {
             Ok(p) => p,
             Err(msg) => {
@@ -3093,37 +3632,15 @@ pub(crate) fn run_slice_sync(
                 continue;
             }
         };
-        match workspace_cache::global().read_file_verified(&full) {
-            Ok(bytes) => {
-                if idx > 0 {
+        match render_slice_file_streaming(file_str, &ranges, &full, show_nums, dedent, max_cols, ctx) {
+            Ok(file_out) => {
+                if !out.is_empty() {
                     out.push('\n');
                 }
-                let decoded =
-                    crate::encoding::decode_bytes_smart(&bytes, ctx.fallback_preference(), true);
-                ctx.record_lossy_replacements(decoded.invalid_sequences);
-                let text = decoded.text;
-                let lines: Vec<&str> = text.lines().collect();
-                if lines.is_empty() || start_l > lines.len() {
-                    out.push_str(&format!(
-                        "==> {file_str}:{start_l}-{end_l} (of {}, past EOF) <==\n",
-                        lines.len()
-                    ));
-                    continue;
-                }
-                let s = start_l;
-                let e = end_l.min(lines.len());
-                out.push_str(&format!("==> {file_str}:{s}-{e} (of {}) <==\n", lines.len()));
-                for lnum in s..=e {
-                    let line = lines[lnum - 1].trim_end_matches('\r');
-                    if show_nums {
-                        out.push_str(&format!("{lnum}: {line}\n"));
-                    } else {
-                        out.push_str(&format!("{line}\n"));
-                    }
-                }
+                out.push_str(&file_out);
             }
-            Err(e) => {
-                err.push_str(&format!("slice: {file_str}: {e}\n"));
+            Err(msg) => {
+                err.push_str(&format!("{msg}\n"));
                 code = 1;
             }
         }
@@ -3176,6 +3693,124 @@ mod tests {
     }
 
     #[test]
+    fn jq_string_interpolation() {
+        let no_abort = AtomicBool::new(false);
+        let ev = |filter: &str, doc: &Value| {
+            eval_jq(&parse_jq_expr(filter).unwrap(), doc, &no_abort).unwrap()
+        };
+        let doc: Value = serde_json::json!({"a": 5, "b": "x", "id": 7, "v": "ok", "x": {"y": 9}, "obj": {"k_7": 1, "id": 7}, "k_7": "dyn"}).into();
+
+        // Basic and multi-part interpolation.
+        assert_eq!(ev(r#""v=\(.a)""#, &doc), vec![serde_json::json!("v=5")]);
+        assert_eq!(ev(r#""\(.a):\(.b)""#, &doc), vec![serde_json::json!("5:x")]);
+
+        // All JSON types render like tostring (strings unquoted).
+        let typed: Value = serde_json::json!({"n": null, "t": true, "f": false, "i": 3, "fl": 1.5, "s": "str", "arr": [1, 2], "o": {"x": 1}}).into();
+        assert_eq!(ev(r#""\(.n)""#, &typed), vec![serde_json::json!("null")]);
+        assert_eq!(ev(r#""\(.t)""#, &typed), vec![serde_json::json!("true")]);
+        assert_eq!(ev(r#""\(.f)""#, &typed), vec![serde_json::json!("false")]);
+        assert_eq!(ev(r#""\(.i)""#, &typed), vec![serde_json::json!("3")]);
+        assert_eq!(ev(r#""\(.fl)""#, &typed), vec![serde_json::json!("1.5")]);
+        assert_eq!(ev(r#""\(.s)""#, &typed), vec![serde_json::json!("str")]);
+        assert_eq!(ev(r#""\(.arr)""#, &typed), vec![serde_json::json!("[1,2]")]);
+        assert_eq!(ev(r#""\(.o)""#, &typed), vec![serde_json::json!("{\"x\":1}")]);
+
+        // Escapes decode; `\\(` is a literal backslash + paren, not interpolation.
+        assert_eq!(
+            ev(r#""line1\n\(.a)\t\"q\"\\""#, &doc),
+            vec![serde_json::json!("line1\n5\t\"q\"\\")]
+        );
+        assert_eq!(ev(r#""\\(.a)""#, &doc), vec![serde_json::json!(r#"\(.a)"#)]);
+
+        // Nested parens, inner string holding a paren, comment inside
+        // interpolation, and nested interpolation.
+        assert_eq!(ev(r#""\((.a + 1) * 2)""#, &doc), vec![serde_json::json!("12")]);
+        assert_eq!(ev(r#""\(.a | "x)y")""#, &doc), vec![serde_json::json!("x)y")]);
+        assert_eq!(ev("\"\\(.a # )\n)\"", &doc), vec![serde_json::json!("5")]);
+        assert_eq!(
+            ev(r#""outer=\(.x | "inner=\(.y)")""#, &doc),
+            vec![serde_json::json!("outer=inner=9")]
+        );
+
+        // Cartesian product and empty.
+        assert_eq!(
+            ev(r#""\(1,2)-\(3,4)""#, &Value::Null),
+            vec![
+                serde_json::json!("1-3"),
+                serde_json::json!("1-4"),
+                serde_json::json!("2-3"),
+                serde_json::json!("2-4")
+            ]
+        );
+        assert!(ev(r#""\(empty)""#, &doc).is_empty());
+
+        // Dynamic object key and dynamic field access (incl. postfix).
+        assert_eq!(ev(r#"{"k_\(.id)": .v}"#, &doc), vec![serde_json::json!({"k_7": "ok"})]);
+        assert_eq!(ev(r#"."k_\(.id)""#, &doc), vec![serde_json::json!("dyn")]);
+        assert_eq!(ev(r#".obj."k_\(.id)""#, &doc), vec![serde_json::json!(1)]);
+
+        // Errors stay builtin: unterminated, empty, bad inner syntax, over-deep.
+        assert!(parse_jq_expr(r#""\(.a""#).is_err());
+        assert!(parse_jq_expr(r#""\()""#).is_err());
+        assert!(parse_jq_expr(r#""\(.a +)""#).is_err());
+        let deep = format!("\"{}{}{}\"", "\\(".repeat(80), ".a", ")".repeat(80));
+        assert!(parse_jq_expr(&deep).is_err());
+
+        let ctx = ExecCtx {
+            stats: Arc::new(crate::shell::ExecStats::default()),
+            root: None,
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        };
+        let mut stdin = std::io::Cursor::new(Vec::new());
+        let mut out: Vec<u8> = Vec::new();
+        let mut err: Vec<u8> = Vec::new();
+        let code = run_jq_sync(
+            &[r#""\(.a"#.to_string()],
+            std::path::Path::new("."),
+            &ctx,
+            &mut stdin,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 3);
+        assert!(String::from_utf8_lossy(&err).contains("unterminated"));
+    }
+
+    #[test]
+    fn jq_unsupported_expr_whitelist() {
+        let has = |args: &[&str]| {
+            check_jq_unsupported_expr(
+                &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
+            )
+            .is_some()
+        };
+        // Hits: unsupported flags and known-unsupported features.
+        assert!(has(&["--arg", "x", "1", "."]));
+        assert!(has(&["-j", "."]));
+        assert!(has(&["reduce .[] as $x (0; . + $x)"]));
+        assert!(has(&["try .a catch .b"]));
+        assert!(has(&[r#"sub("a"; "b")"#]));
+        assert!(has(&["@csv"]));
+        assert!(has(&["$x"]));
+        assert!(has(&[".a |= . + 1"]));
+        assert!(has(&[".a = 1"]));
+        assert!(has(&[r#""\(.a | @csv)""#]));
+        // Misses: field lookalikes, interpolation bodies, syntax errors.
+        assert!(!has(&[".try"]));
+        assert!(!has(&[".sub"]));
+        assert!(!has(&["{reduce: 1}"]));
+        assert!(!has(&["{ reduce : .reduce }"]));
+        assert!(!has(&[r#""\(.a)""#]));
+        assert!(!has(&[".a +"]));
+        assert!(!has(&["\"\\(.a"]));
+        assert!(!has(&["totally_bogus_fn"]));
+        assert!(!has(&["--help"]));
+        assert!(!has(&[".a == 1"]));
+        assert!(!has(&[".a | tostring"]));
+    }
+
+    #[test]
     fn outline_max_lines_zero_and_slice_past_eof() {
         let base = std::env::temp_dir().join(format!("fastsh_code_tests_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
@@ -3206,6 +3841,30 @@ mod tests {
         let (sc, sout, serr) = run_slice_sync(&["m.rs:10-20".into()], &base, &ctx);
         assert_eq!(sc, 0, "err: {serr}");
         assert!(sout.contains("past EOF"));
+
+        // Streaming slice edges: CRLF lines, no trailing newline, empty file,
+        // and a UTF-8 BOM kept on line 1 exactly like the decoded path.
+        fs::write(base.join("crlf.txt"), b"a\r\nb\r\nc").unwrap();
+        let (sc, sout, serr) = run_slice_sync(&["crlf.txt:1-9".into()], &base, &ctx);
+        assert_eq!(sc, 0, "err: {serr}");
+        assert_eq!(sout, "==> crlf.txt:1-3 (of 3) <==\n1: a\n2: b\n3: c\n");
+
+        fs::write(base.join("empty.txt"), b"").unwrap();
+        let (sc, sout, serr) = run_slice_sync(&["empty.txt:1-2".into()], &base, &ctx);
+        assert_eq!(sc, 0, "err: {serr}");
+        assert_eq!(sout, "==> empty.txt:1-2 (of 0, past EOF) <==\n");
+
+        let mut bom = vec![0xEF, 0xBB, 0xBF];
+        bom.extend_from_slice(b"a\nb\n");
+        fs::write(base.join("bom.txt"), &bom).unwrap();
+        let (sc, sout, serr) = run_slice_sync(&["bom.txt:1-1".into()], &base, &ctx);
+        assert_eq!(sc, 0, "err: {serr}");
+        assert_eq!(sout, "==> bom.txt:1-1 (of 2) <==\n1: \u{FEFF}a\n");
+
+        fs::write(base.join("bomonly.txt"), [0xEF, 0xBB, 0xBF]).unwrap();
+        let (sc, sout, serr) = run_slice_sync(&["bomonly.txt:1-1".into()], &base, &ctx);
+        assert_eq!(sc, 0, "err: {serr}");
+        assert_eq!(sout, "==> bomonly.txt:1-1 (of 1) <==\n1: \u{FEFF}\n");
 
         // jq i64::MIN % -1 must not panic
         let mod_expr = parse_jq_expr("-9223372036854775808 % -1").unwrap();
@@ -3274,6 +3933,93 @@ mod tests {
     }
 
     #[test]
+    fn slice_degenerate_utf16_bom_edges() {
+        // A lone UTF-16LE BOM counted as one raw line on the pre-streaming
+        // path. It must not read as past EOF. A BOM plus plain ASCII bytes
+        // stays raw too. Real UTF-16LE text still decodes.
+        let base = std::env::temp_dir().join(format!("fastsh_slice_bom16_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let ctx = ExecCtx {
+            stats: Arc::new(crate::shell::ExecStats::default()),
+            root: None,
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        };
+        ctx.set_fallback_pref(crate::encoding::FallbackPreference::Unset);
+
+        fs::write(base.join("only.txt"), [0xFF, 0xFE]).unwrap();
+        let (sc, sout, serr) = run_slice_sync(&["only.txt:1-1".into()], &base, &ctx);
+        assert_eq!(sc, 0, "err: {serr}");
+        assert_eq!(sout, "==> only.txt:1-1 (of 1) <==\n1: \u{FFFD}\u{FFFD}\n");
+
+        fs::write(base.join("abc.txt"), [0xFF, 0xFE, b'a', b'b', b'c']).unwrap();
+        let (sc, sout, serr) = run_slice_sync(&["abc.txt:1-1".into()], &base, &ctx);
+        assert_eq!(sc, 0, "err: {serr}");
+        assert_eq!(sout, "==> abc.txt:1-1 (of 1) <==\n1: \u{FFFD}\u{FFFD}abc\n");
+
+        let mut real = vec![0xFF, 0xFE];
+        for u in "a\nb\nc\n".encode_utf16() {
+            real.extend_from_slice(&u.to_le_bytes());
+        }
+        fs::write(base.join("real.txt"), &real).unwrap();
+        let (sc, sout, serr) = run_slice_sync(&["real.txt:1-2".into()], &base, &ctx);
+        assert_eq!(sc, 0, "err: {serr}");
+        assert_eq!(sout, "==> real.txt:1-2 (of 3) <==\n1: a\n2: b\n");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn slice_utf16_bom_decoded_nul_stays_raw() {
+        // A UTF-16 BOM body that decodes cleanly but contains U+0000 failed
+        // the pre-streaming probe in decode_utf16_if_text. It passed text_mode
+        // false there, so the decoded NUL rejected the fallback. The body
+        // stayed raw and split on byte 0A. Production slice passes text_mode
+        // true, so the Auto BOM gate must still pass false to match.
+        // Expected output is pinned from the baseline binary bytes.
+        let base = std::env::temp_dir().join(format!("fastsh_slice_bom16_nul_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let ctx = ExecCtx {
+            stats: Arc::new(crate::shell::ExecStats::default()),
+            root: None,
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        };
+        ctx.set_fallback_pref(crate::encoding::FallbackPreference::Unset);
+
+        // LE: FF FE 61 00 00 00 62 00 0A 00 (a, U+0000, b, LF in UTF-16LE).
+        // Raw: line 1 is FF FE 61 00 00 00 62 00, line 2 is 00.
+        fs::write(
+            base.join("le.txt"),
+            [0xFF, 0xFE, 0x61, 0x00, 0x00, 0x00, 0x62, 0x00, 0x0A, 0x00],
+        )
+        .unwrap();
+        let (sc, sout, serr) = run_slice_sync(&["le.txt:1-2".into()], &base, &ctx);
+        assert_eq!(sc, 0, "err: {serr}");
+        assert_eq!(
+            sout,
+            "==> le.txt:1-2 (of 2) <==\n1: \u{FFFD}\u{FFFD}a\u{0}\u{0}\u{0}b\u{0}\n2: \u{0}\n"
+        );
+
+        // BE: FE FF 00 61 00 00 00 62 00 0A. Raw: one line before byte 0A.
+        fs::write(
+            base.join("be.txt"),
+            [0xFE, 0xFF, 0x00, 0x61, 0x00, 0x00, 0x00, 0x62, 0x00, 0x0A],
+        )
+        .unwrap();
+        let (sc, sout, serr) = run_slice_sync(&["be.txt:1-2".into()], &base, &ctx);
+        assert_eq!(sc, 0, "err: {serr}");
+        assert_eq!(
+            sout,
+            "==> be.txt:1-1 (of 1) <==\n1: \u{FFFD}\u{FFFD}\u{0}a\u{0}\u{0}\u{0}b\u{0}\n"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn outline_strips_utf8_bom_on_line_one_and_jq_respects_abort() {
         let base = std::env::temp_dir().join(format!("fastsh_code_bom_abort_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
@@ -3299,6 +4045,27 @@ mod tests {
         assert!(eval_jq(&expr, &doc, &aborted).is_err());
 
         let _ = fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn jq_outputs_pretty_compact_and_raw_streams_without_changing_framing() {
+        let ctx = ExecCtx {
+            stats: Arc::new(crate::shell::ExecStats::default()),
+            root: None,
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        };
+        for (args, expected) in [
+            (vec![".".into()], "{\n  \"x\": 1\n}\n\"界\"\n"),
+            (vec!["-c".into(), ".".into()], "{\"x\":1}\n\"界\"\n"),
+            (vec!["-cr".into(), ".".into()], "{\"x\":1}\n界\n"),
+        ] {
+            let mut input = "{\"x\":1}\n\"界\"\n".as_bytes();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = run_jq_sync(&args, Path::new("."), &ctx, &mut input, &mut out, &mut err);
+            assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
+            assert_eq!(out, expected.as_bytes());
+            assert!(err.is_empty());
+        }
     }
 
     #[tokio::test]
@@ -3760,5 +4527,70 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn markdown_outline_handles_inline_triple_backticks_and_tabs() {
+        let dir = std::env::temp_dir().join(format!(
+            "fastsh_md_outline_fix_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("doc.md"),
+            "# Intro\n```code``` inline span\n\t# tab indented not heading\n## Section Two\n",
+        )
+        .unwrap();
+        let cwd_s = dir.to_string_lossy().into_owned();
+        let r = crate::shell::run_command("outline doc.md", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(r.exit_code, 0);
+        assert!(r.stdout.contains("# Intro"), "out={}", r.stdout);
+        assert!(r.stdout.contains("## Section Two"), "out={}", r.stdout);
+        assert!(!r.stdout.contains("tab indented"), "tab heading leaked: {}", r.stdout);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn slice_merges_ranges_dedents_and_truncates_utf8_safely() {
+        assert_eq!(
+            parse_slice_spec("C:/tmp/m.rs:1-2,5", 1),
+            Some(("C:/tmp/m.rs", vec![(1, 2), (4, 6)]))
+        );
+        assert!(parse_slice_spec("m.rs:1-2,", 10).is_none());
+
+        let base =
+            std::env::temp_dir().join(format!("fastsh_slice_tests_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(
+            base.join("m.rs"),
+            "    éabcdef\n    other\nskip\n    last\n",
+        )
+        .unwrap();
+        let ctx = ExecCtx {
+            stats: Arc::new(crate::shell::ExecStats::default()),
+            root: None,
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        };
+        let args = vec![
+            "--dedent".into(),
+            "--max-cols".into(),
+            "5".into(),
+            "m.rs:1-2,2-2".into(),
+            "m.rs:4-4".into(),
+        ];
+        let (code, out, err) = run_slice_sync(&args, &base, &ctx);
+
+        assert_eq!(code, 0, "err: {err}");
+        assert_eq!(out.matches("==>").count(), 1);
+        assert_eq!(
+            out,
+            "==> m.rs:1-2,4-4 (of 4) <==\n1: éabc…\n2: other\n\n4: last\n"
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 }

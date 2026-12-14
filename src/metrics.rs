@@ -6,7 +6,7 @@ use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 use std::time::Instant;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -16,7 +16,8 @@ use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{ERROR_LOCK_VIOLATION, HANDLE};
 #[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::{
-    LockFileEx, UnlockFileEx, LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
+    GetFileInformationByHandle, LockFileEx, UnlockFileEx, BY_HANDLE_FILE_INFORMATION,
+    LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY,
 };
 #[cfg(windows)]
 use windows_sys::Win32::System::IO::OVERLAPPED;
@@ -73,6 +74,91 @@ pub struct MetricEvent {
     pub slowest_ms: u64,
     #[serde(default)]
     pub slowest_op: Option<String>,
+    /// Classification is per job, before arguments are discarded. Legacy events
+    /// have no candidate counts; never infer them from the verb alone.
+    #[serde(default, skip_serializing_if = "ExternalSummary::is_empty")]
+    pub ext: ExternalSummary,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ExternalSummary {
+    #[serde(default)]
+    repl: ReplacementCounts,
+}
+
+// Typed keys keep paths, URLs and arbitrary command text out of the ledger.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct ReplacementCounts {
+    #[serde(rename = "where:which", skip_serializing_if = "is_zero")]
+    which: u32,
+    #[serde(rename = "findstr:rg", skip_serializing_if = "is_zero")]
+    rg: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+// Windows `where` can find ordinary files; `which` only resolves commands.
+// Accept simple executable names or an already-known external tool, not any filename.
+fn where_tool(tool: &str) -> bool {
+    let lower = tool.to_ascii_lowercase();
+    match lower.split_once('.') {
+        Some((stem, ext)) => !stem.is_empty() && matches!(ext, "exe" | "com" | "bat" | "cmd"),
+        None => {
+            is_known_op_verb(&lower)
+                && !is_in_process_builtin_op(&lower)
+                && !is_shell_preamble_op(&lower)
+        }
+    }
+}
+
+impl ExternalSummary {
+    fn is_empty(&self) -> bool {
+        self.repl == ReplacementCounts::default()
+    }
+
+    // Only suggest alternatives for successful, standalone literal forms.
+    // The shell may skip segments of a compound command; don't guess which ran.
+    fn record(&mut self, cmd: &str, out: &RunOutput) {
+        if !out.used_external || out.failed() {
+            return;
+        }
+        let mut words = cmd.split_ascii_whitespace();
+        let Some(exe) = words.next() else { return };
+        let (name, suffix) = exe.split_once('.').unwrap_or((exe, "exe"));
+        if !suffix.eq_ignore_ascii_case("exe") {
+            return;
+        }
+        let args = (words.next(), words.next());
+        if words.next().is_some() {
+            return;
+        }
+        let plain = |s: &str| {
+            !s.starts_with('-')
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        };
+        let (count, builtin) = match args {
+            (Some(tool), None)
+                if name.eq_ignore_ascii_case("where") && plain(tool) && where_tool(tool) =>
+            {
+                (&mut self.repl.which, "which")
+            }
+            (Some(word), Some(file))
+                if name.eq_ignore_ascii_case("findstr")
+                    && word.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                    && plain(file) =>
+            {
+                (&mut self.repl.rg, "rg")
+            }
+            _ => return,
+        };
+        if !cmd.contains(['\r', '\n']) && crate::shell::is_builtin_enabled(builtin) {
+            *count += 1;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -617,23 +703,26 @@ pub fn metrics_enabled() -> bool {
     }
     #[cfg(not(test))]
     {
-        !crate::install::env_flag_enabled("FASTSH_NO_METRICS")
+        static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ENABLED.get_or_init(|| !crate::install::env_flag_enabled("FASTSH_NO_METRICS"))
     }
 }
 
 pub fn metrics_path() -> PathBuf {
+    static PATH_CACHE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    PATH_CACHE.get_or_init(metrics_path_uncached).clone()
+}
+
+fn metrics_path_uncached() -> PathBuf {
     if let Ok(p) = std::env::var("FASTSH_METRICS_PATH") {
         let trimmed = p.trim();
         if !trimmed.is_empty() {
             return PathBuf::from(trimmed);
         }
     }
-    if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        if !local.trim().is_empty() {
-            return PathBuf::from(local).join("fastsh").join("metrics.jsonl");
-        }
-    }
-    std::env::temp_dir().join("fastsh").join("metrics.jsonl")
+    crate::install::fastsh_data_dir()
+        .unwrap_or_else(|| std::env::temp_dir().join("fastsh"))
+        .join("metrics.jsonl")
 }
 
 pub fn record_event(event: &MetricEvent) {
@@ -807,7 +896,7 @@ fn crosses_rotate_boundary(prev: u64, count: u64) -> bool {
     prev.is_multiple_of(64) || (prev / 64) != (prev.saturating_add(count).saturating_sub(1) / 64)
 }
 
-const LEDGER_LOCK_TIMEOUT: Duration = Duration::from_millis(200);
+const LEDGER_LOCK_TIMEOUT: Duration = Duration::from_millis(1_500);
 
 struct LedgerLockGuard {
     #[cfg_attr(not(windows), allow(dead_code))]
@@ -839,6 +928,14 @@ fn ledger_lock_path(path: &Path) -> PathBuf {
     ))
 }
 
+fn ledger_open_options() -> OpenOptions {
+    let mut options = OpenOptions::new();
+    options.create(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+}
+
 fn acquire_ledger_lock(path: &Path, exclusive: bool) -> Option<LedgerLockGuard> {
     acquire_ledger_lock_with_timeout(path, exclusive, LEDGER_LOCK_TIMEOUT)
 }
@@ -854,41 +951,56 @@ fn acquire_ledger_lock_with_timeout(
         }
     }
     let lock_path = ledger_lock_path(path);
-    let file = OpenOptions::new()
-        .create(true)
+    let file = ledger_open_options()
         .read(true)
         .write(true)
         .truncate(false)
         .open(&lock_path)
         .ok()?;
-    #[cfg(windows)]
+    if lock_handle(&file, exclusive, timeout) {
+        Some(LedgerLockGuard { file })
+    } else {
+        None
+    }
+}
+
+fn lock_handle(file: &File, exclusive: bool, timeout: Duration) -> bool {
+    #[cfg(any(windows, unix))]
     {
-        let flags =
-            LOCKFILE_FAIL_IMMEDIATELY | if exclusive { LOCKFILE_EXCLUSIVE_LOCK } else { 0 };
         let deadline = Instant::now() + timeout;
         let mut backoff_ms = 2u64;
         loop {
-            let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
-            let ok = unsafe {
-                LockFileEx(
-                    file.as_raw_handle() as HANDLE,
-                    flags,
-                    0,
-                    u32::MAX,
-                    u32::MAX,
-                    &mut ov,
-                )
+            #[cfg(windows)]
+            let locked = {
+                let flags =
+                    LOCKFILE_FAIL_IMMEDIATELY | if exclusive { LOCKFILE_EXCLUSIVE_LOCK } else { 0 };
+                let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+                unsafe {
+                    LockFileEx(file.as_raw_handle() as HANDLE, flags, 0, u32::MAX, u32::MAX, &mut ov) != 0
+                }
             };
-            if ok != 0 {
-                return Some(LedgerLockGuard { file });
+            #[cfg(unix)]
+            let locked = {
+                use std::os::fd::AsRawFd;
+                let op = if exclusive { libc::LOCK_EX } else { libc::LOCK_SH };
+                // The guard owns this fd. Closing it releases the advisory lock.
+                unsafe { libc::flock(file.as_raw_fd(), op | libc::LOCK_NB) == 0 }
+            };
+            if locked {
+                return true;
             }
             let err = std::io::Error::last_os_error();
+            #[cfg(windows)]
             if err.raw_os_error() != Some(ERROR_LOCK_VIOLATION as i32) {
-                return None;
+                return false;
+            }
+            #[cfg(unix)]
+            if !matches!(err.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted) {
+                return false;
             }
             let now = Instant::now();
             if now >= deadline {
-                return None;
+                return false;
             }
             let sleep_dur =
                 Duration::from_millis(backoff_ms).min(deadline.saturating_duration_since(now));
@@ -896,10 +1008,32 @@ fn acquire_ledger_lock_with_timeout(
             backoff_ms = (backoff_ms * 2).min(10);
         }
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, unix)))]
     {
-        let _ = (exclusive, timeout);
-        Some(LedgerLockGuard { file })
+        let _ = (file, exclusive, timeout);
+        true
+    }
+}
+
+fn unlock_handle(file: &File) {
+    #[cfg(windows)]
+    {
+        let mut ov: OVERLAPPED = unsafe { std::mem::zeroed() };
+        let _ = unsafe {
+            UnlockFileEx(
+                file.as_raw_handle() as HANDLE,
+                0,
+                u32::MAX,
+                u32::MAX,
+                &mut ov,
+            )
+        };
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        // Unlike temporary ledger guards, the background writer keeps this file open.
+        unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) };
     }
 }
 
@@ -910,7 +1044,7 @@ fn append_bytes_and_maybe_rotate(path: &Path, bytes: &[u8], count: u64) {
     let Some(_lock) = acquire_ledger_lock(path, true) else {
         return;
     };
-    let opened = match OpenOptions::new().create(true).append(true).open(path) {
+    let opened = match ledger_open_options().append(true).open(path) {
         Ok(f) => Ok(f),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
             if let Some(parent) = path.parent() {
@@ -918,7 +1052,7 @@ fn append_bytes_and_maybe_rotate(path: &Path, bytes: &[u8], count: u64) {
                     let _ = fs::create_dir_all(parent);
                 }
             }
-            OpenOptions::new().create(true).append(true).open(path)
+            ledger_open_options().append(true).open(path)
         }
         Err(err) => Err(err),
     };
@@ -943,9 +1077,200 @@ fn append_bytes_and_maybe_rotate(path: &Path, bytes: &[u8], count: u64) {
     }
 }
 
-fn flush_pending_batch(pending_path: &mut Option<PathBuf>, buf: &mut Vec<u8>, count: &mut u64) {
+enum FlushOutcome {
+    Written,
+    /// Some bytes landed but the write failed partway. The caller must not
+    /// replay the buffer through the fallback path or lines would duplicate.
+    PartialLanded,
+    /// Nothing landed (open or lock failure, or error before the first byte).
+    /// The caller may retry through the fallback append path.
+    NotWritten,
+}
+
+/// Writes until `bytes` is exhausted or an error occurs, returning how many
+/// bytes were accepted and whether an error stopped the write.
+fn write_counted<W: Write + ?Sized>(w: &mut W, bytes: &[u8]) -> (usize, bool) {
+    let mut landed = 0usize;
+    let mut err = false;
+    while landed < bytes.len() {
+        match w.write(&bytes[landed..]) {
+            Ok(0) => {
+                err = true;
+                break;
+            }
+            Ok(n) => landed += n,
+            Err(_) => {
+                err = true;
+                break;
+            }
+        }
+    }
+    (landed, err)
+}
+
+#[cfg(windows)]
+fn windows_file_identity(f: &File) -> Option<(u32, u32, u32)> {
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(f.as_raw_handle() as HANDLE, &mut info) };
+    if ok != 0 {
+        Some((
+            info.dwVolumeSerialNumber,
+            info.nFileIndexHigh,
+            info.nFileIndexLow,
+        ))
+    } else {
+        None
+    }
+}
+
+fn ledger_path_identity_matches(ledger: &File, path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        match OpenOptions::new().read(true).open(path) {
+            Ok(path_file) => {
+                if let (Some(a), Some(b)) = (
+                    windows_file_identity(ledger),
+                    windows_file_identity(&path_file),
+                ) {
+                    return a == b;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    // File identity survives same-sized replacement even on coarse timestamps.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        matches!((ledger.metadata(), fs::metadata(path)), (Ok(a), Ok(b)) if a.dev() == b.dev() && a.ino() == b.ino())
+    }
+    #[cfg(windows)]
+    // Fallback: live metadata from both handles must agree.
+    match (ledger.metadata(), fs::metadata(path)) {
+        (Ok(a), Ok(b)) => {
+            a.len() == b.len()
+                && a.modified().ok() == b.modified().ok()
+                && a.created().ok() == b.created().ok()
+        }
+        _ => false,
+    }
+}
+
+struct WriterHandles {
+    path: PathBuf,
+    lock_file: File,
+    ledger: Option<File>,
+}
+
+impl WriterHandles {
+    fn open(path: &Path) -> Option<Self> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = fs::create_dir_all(parent);
+            }
+        }
+        let lock_file = ledger_open_options()
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(ledger_lock_path(path))
+            .ok()?;
+        let ledger = ledger_open_options()
+            .append(true)
+            .open(path)
+            .ok();
+        Some(Self {
+            path: path.to_path_buf(),
+            lock_file,
+            ledger,
+        })
+    }
+
+    fn flush(&mut self, bytes: &[u8], count: u64) -> FlushOutcome {
+        if bytes.is_empty() || count == 0 {
+            return FlushOutcome::Written;
+        }
+        if self.ledger.is_none() {
+            self.ledger = ledger_open_options().append(true).open(&self.path).ok();
+        }
+        let Some(_) = self.ledger.as_mut() else {
+            return FlushOutcome::NotWritten;
+        };
+        if !lock_handle(&self.lock_file, true, LEDGER_LOCK_TIMEOUT) {
+            return FlushOutcome::NotWritten;
+        }
+        // Revalidate the held handle against the path under the lock: another
+        // process may have rotated by rename-replace, detaching our handle
+        // onto the old file. Drop and reopen on mismatch or missing path.
+        if !ledger_path_identity_matches(self.ledger.as_ref().expect("checked above"), &self.path)
+        {
+            self.ledger = ledger_open_options().append(true).open(&self.path).ok();
+            if self.ledger.is_none() {
+                unlock_handle(&self.lock_file);
+                return FlushOutcome::NotWritten;
+            }
+        }
+        let ledger = self.ledger.as_mut().expect("checked above");
+        let (landed, write_err) = write_counted(ledger, bytes);
+        let fully_written = !write_err && landed == bytes.len();
+        let prev = ROTATE_TICK.fetch_add(count, Ordering::Relaxed);
+        let needs_rotate_check = fully_written
+            && crosses_rotate_boundary(prev, count)
+            && ledger
+                .metadata()
+                .map(|m| m.len() > MAX_LEDGER_BYTES)
+                .unwrap_or(true);
+        if needs_rotate_check {
+            // Close the ledger handle so rotation can replace the file,
+            // while the lock stays held on the lock file throughout.
+            self.ledger = None;
+            maybe_rotate_ledger(&self.path.clone());
+            self.ledger = ledger_open_options().append(true).open(&self.path).ok();
+        }
+        unlock_handle(&self.lock_file);
+        if write_err {
+            if landed > 0 {
+                // Partial bytes landed: caller must not replay the buffer.
+                self.ledger = None;
+                FlushOutcome::PartialLanded
+            } else {
+                FlushOutcome::NotWritten
+            }
+        } else {
+            FlushOutcome::Written
+        }
+    }
+}
+
+fn flush_pending_batch(
+    pending_path: &mut Option<PathBuf>,
+    buf: &mut Vec<u8>,
+    count: &mut u64,
+    handles: &mut Option<WriterHandles>,
+) {
     if let Some(path) = pending_path.take() {
-        append_bytes_and_maybe_rotate(&path, buf, *count);
+        let outcome = match handles.as_mut() {
+            Some(h) if h.path == path => h.flush(buf, *count),
+            _ => {
+                *handles = WriterHandles::open(&path);
+                match handles.as_mut() {
+                    Some(h) => h.flush(buf, *count),
+                    None => FlushOutcome::NotWritten,
+                }
+            }
+        };
+        match outcome {
+            FlushOutcome::Written => {}
+            FlushOutcome::PartialLanded => {
+                // Bytes already landed in the ledger: replaying the full
+                // buffer through the fallback would duplicate them.
+                *handles = None;
+            }
+            FlushOutcome::NotWritten => {
+                *handles = None;
+                append_bytes_and_maybe_rotate(&path, buf, *count);
+            }
+        }
     }
     buf.clear();
     *count = 0;
@@ -953,6 +1278,7 @@ fn flush_pending_batch(pending_path: &mut Option<PathBuf>, buf: &mut Vec<u8>, co
 
 fn run_writer_loop(mut rx: tokio::sync::mpsc::Receiver<WriterCommand>) {
     let mut pending_path: Option<PathBuf> = None;
+    let mut handles: Option<WriterHandles> = None;
     let mut buf: Vec<u8> = Vec::with_capacity(4096);
     let mut count: u64 = 0;
 
@@ -964,7 +1290,7 @@ fn run_writer_loop(mut rx: tokio::sync::mpsc::Receiver<WriterCommand>) {
                 WriterCommand::Record { path, event } => {
                     if let Ok(line) = serde_json::to_string(&event) {
                         if pending_path.as_ref().is_some_and(|p| p != &path) {
-                            flush_pending_batch(&mut pending_path, &mut buf, &mut count);
+                            flush_pending_batch(&mut pending_path, &mut buf, &mut count, &mut handles);
                         }
                         if pending_path.is_none() {
                             pending_path = Some(path);
@@ -976,7 +1302,7 @@ fn run_writer_loop(mut rx: tokio::sync::mpsc::Receiver<WriterCommand>) {
                 }
                 #[cfg(test)]
                 WriterCommand::Flush(ack) => {
-                    flush_pending_batch(&mut pending_path, &mut buf, &mut count);
+                    flush_pending_batch(&mut pending_path, &mut buf, &mut count, &mut handles);
                     let _ = ack.send(());
                 }
             }
@@ -986,7 +1312,7 @@ fn run_writer_loop(mut rx: tokio::sync::mpsc::Receiver<WriterCommand>) {
             }
             current = rx.try_recv().ok();
         }
-        flush_pending_batch(&mut pending_path, &mut buf, &mut count);
+        flush_pending_batch(&mut pending_path, &mut buf, &mut count, &mut handles);
     }
 }
 
@@ -1042,7 +1368,10 @@ fn maybe_rotate_ledger(path: &Path) {
         }
         if let Ok(line_str) = std::str::from_utf8(trimmed) {
             if serde_json::from_str::<MetricEvent>(line_str).is_ok() {
-                if kept_rev.len() < ROTATE_KEEP_LINES {
+                if kept_rev.is_empty()
+                    || (kept_rev.len() < ROTATE_KEEP_LINES
+                        && kept_bytes + trimmed.len() < MAX_LEDGER_BYTES as usize)
+                {
                     kept_bytes = kept_bytes.saturating_add(trimmed.len() + 1);
                     kept_rev.push(trimmed);
                 } else {
@@ -1063,6 +1392,110 @@ fn maybe_rotate_ledger(path: &Path) {
     let _ = crate::atomic_fs::write_atomic_safe(path, &trimmed_out, None, false);
 }
 
+pub struct LedgerWindowRead {
+    pub events: Vec<MetricEvent>,
+    pub total_events: u64,
+    pub all_clients: HashSet<String>,
+}
+
+fn extract_ts_ms(line: &[u8]) -> Option<u64> {
+    let key = b"\"ts\"";
+    let start = line.windows(key.len()).position(|w| w == key)? + key.len();
+    let mut i = start;
+    while i < line.len() && matches!(line[i], b':' | b' ' | b'\t') {
+        i += 1;
+    }
+    let mut value: u64 = 0;
+    let mut any = false;
+    while i < line.len() && line[i].is_ascii_digit() {
+        value = value.checked_mul(10)?.checked_add((line[i] - b'0') as u64)?;
+        any = true;
+        i += 1;
+    }
+    if any { Some(value) } else { None }
+}
+
+fn extract_client_str(line: &[u8]) -> Option<String> {
+    let key = b"\"client\"";
+    let start = line.windows(key.len()).position(|w| w == key)? + key.len();
+    let mut i = start;
+    while i < line.len() && matches!(line[i], b':' | b' ' | b'\t') {
+        i += 1;
+    }
+    if line.get(i) != Some(&b'"') {
+        return None;
+    }
+    i += 1;
+    let begin = i;
+    while i < line.len() {
+        match line[i] {
+            b'"' => return std::str::from_utf8(&line[begin..i]).ok().map(ToOwned::to_owned),
+            b'\\' => return None,
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// Streams the ledger once, fully deserializing only lines with `ts >= min_ts`.
+/// Older lines contribute just the total count and client name (cheap field
+/// scans), which is everything the snapshot needs from the full ledger.
+pub fn read_events_from_path_window(path: &Path, min_ts: u64) -> LedgerWindowRead {
+    use std::io::{BufRead, BufReader};
+    let mut out = LedgerWindowRead {
+        events: Vec::new(),
+        total_events: 0,
+        all_clients: HashSet::new(),
+    };
+    if !path.exists() && !ledger_lock_path(path).exists() {
+        return out;
+    }
+    let _lock = acquire_ledger_lock(path, false);
+    let Ok(file) = File::open(path) else {
+        return out;
+    };
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut raw: Vec<u8> = Vec::with_capacity(512);
+    loop {
+        raw.clear();
+        match reader.read_until(b'\n', &mut raw) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => break,
+        }
+        let line = trim_ascii_slice(&raw);
+        if line.is_empty() {
+            continue;
+        }
+        let ts = extract_ts_ms(line);
+        // Validate the entire line, even for fields newer than our schema.
+        // On a full parse the event already owns its client: do not scan and
+        // allocate that field a second time.
+        let parse = || {
+            let text = std::str::from_utf8(line).ok()?;
+            serde_json::from_str::<MetricEvent>(text).ok()
+        };
+        if ts.is_some_and(|t| t < min_ts) {
+            out.total_events += 1;
+            if let Some(client) = extract_client_str(line).or_else(|| parse().map(|ev| ev.client)) {
+                out.all_clients.insert(client);
+            }
+        } else if let Some(ev) = parse() {
+            out.total_events += 1;
+            out.all_clients.insert(ev.client.clone());
+            out.events.push(ev);
+        } else if ts.is_some() {
+            // Keep historical counts for timestamped but torn or malformed rows.
+            out.total_events += 1;
+            if let Some(client) = extract_client_str(line) {
+                out.all_clients.insert(client);
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
 pub fn read_events_from_path(path: &Path) -> Vec<MetricEvent> {
     if !path.exists() && !ledger_lock_path(path).exists() {
         return Vec::new();
@@ -1128,7 +1561,9 @@ pub use crate::agents::normalize_client;
 pub(crate) use crate::agents::resolve_mcp_client_with_env;
 
 pub fn resolve_mcp_client(raw: &str) -> String {
-    crate::agents::resolve_mcp_client_with_env(raw, std::env::vars())
+    crate::agents::resolve_mcp_client_with_env(raw, std::env::vars_os().filter_map(|(k, v)| {
+        Some((k.into_string().ok()?, v.into_string().ok()?))
+    }))
 }
 
 fn client_display_name(id: &str) -> String {
@@ -1244,23 +1679,11 @@ fn sanitize_project_with_home(cwd: Option<&str>, user_home: Option<&str>) -> Str
 }
 
 pub fn sanitize_project(cwd: Option<&str>) -> String {
-    let home = std::env::var("USERPROFILE")
-        .ok()
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| std::env::var("HOME").ok().filter(|s| !s.trim().is_empty()));
+    static USER_HOME: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let home = USER_HOME.get_or_init(|| {
+        crate::install::user_home().and_then(|home| home.to_str().map(str::to_owned))
+    });
     sanitize_project_with_home(cwd, home.as_deref())
-}
-
-fn is_env_assignment_tok(tok: &str) -> bool {
-    if let Some((name, _)) = tok.split_once('=') {
-        !name.is_empty()
-            && !name.starts_with('-')
-            && name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_')
-    } else {
-        false
-    }
 }
 
 fn is_in_process_builtin_op(verb: &str) -> bool {
@@ -1392,7 +1815,7 @@ fn is_known_op_verb(verb: &str) -> bool {
             "fastsh"
                 | "curl"
                 | "wget"
-            // Shell setup verbs & command wrappers (see `is_shell_preamble_op` / `is_command_wrapper`)
+            // Shell setup verbs and command wrappers
             | "alias"
             | "declare"
             | "local"
@@ -1476,6 +1899,7 @@ fn is_known_op_verb(verb: &str) -> bool {
             | "cmd"
             | "dir"
             | "docker"
+            | "findstr"
             | "gcloud"
             | "helm"
             | "kubectl"
@@ -1508,388 +1932,34 @@ fn is_known_op_verb(verb: &str) -> bool {
     )
 }
 
-fn clean_verb(raw: &str) -> Option<String> {
-    let stripped_quotes = raw.trim_matches(['"', '\'', '`', '(', ')', '{', '}']);
-    if stripped_quotes.is_empty()
-        || stripped_quotes.contains("://")
-        || stripped_quotes.starts_with('$')
-        || stripped_quotes.starts_with('<')
-        || stripped_quotes.starts_with('>')
-        || stripped_quotes.starts_with('-')
-    {
-        return None;
-    }
-    let leaf = stripped_quotes
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(stripped_quotes);
-    let mut low = leaf.to_ascii_lowercase();
-    for ext in [".exe", ".cmd", ".bat", ".ps1"] {
-        if low.ends_with(ext) && low.len() > ext.len() {
-            low.truncate(low.len() - ext.len());
-            break;
-        }
-    }
-    let clean: String = low
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
-        .take(20)
-        .collect();
-    if clean.is_empty() || clean.starts_with('-') {
-        None
-    } else if is_known_op_verb(&clean) {
-        Some(clean)
-    } else {
-        Some("cmd".to_string())
-    }
-}
-
-fn split_unquoted_commands(cmd: &str) -> Vec<String> {
-    let chars: Vec<char> = cmd.chars().collect();
-    let mut segs = Vec::new();
-    let mut cur = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut i = 0;
-
-    while i < chars.len() {
-        let c = chars[i];
-        if in_single {
-            cur.push(c);
-            if c == '\'' {
-                in_single = false;
-            }
-            i += 1;
+/// Keep at most four unique allowlisted operations. On a silent exit 1,
+/// keep looking past that display cap and classify by the last syntactic
+/// verb, before deduplication. This is attribution, not an execution trace:
+/// a shell short-circuit may skip the last segment.
+fn command_metrics(cmd: &str, out: Option<&RunOutput>) -> (Vec<String>, bool) {
+    let mut ops = Vec::new();
+    let mut failed = out.is_none_or(RunOutput::failed);
+    let inspect_tail = out.is_some_and(|o| {
+        o.exit_code == 1 && !o.timed_out && o.stderr.trim().is_empty()
+    });
+    for stage in crate::command_analysis::stages(cmd) {
+        let Some(head) = crate::command_analysis::head(stage) else {
             continue;
-        }
-        if in_double {
-            if c == '\\' && i + 1 < chars.len() {
-                cur.push(c);
-                cur.push(chars[i + 1]);
-                i += 2;
-                continue;
-            }
-            cur.push(c);
-            if c == '"' {
-                in_double = false;
-            }
-            i += 1;
-            continue;
-        }
-        match c {
-            '\\' if i + 1 < chars.len() => {
-                cur.push(c);
-                cur.push(chars[i + 1]);
-                i += 2;
-            }
-            '\'' => {
-                in_single = true;
-                cur.push(c);
-                i += 1;
-            }
-            '"' => {
-                in_double = true;
-                cur.push(c);
-                i += 1;
-            }
-            '#' if cur.is_empty()
-                || cur
-                    .chars()
-                    .last()
-                    .is_some_and(|p| p.is_whitespace() || matches!(p, '(' | '{')) =>
-            {
-                while i < chars.len() && chars[i] != '\n' {
-                    i += 1;
-                }
-            }
-            '|' | ';' | '\n' => {
-                if !cur.trim().is_empty() {
-                    segs.push(std::mem::take(&mut cur));
-                } else {
-                    cur.clear();
-                }
-                if c == '|' && i + 1 < chars.len() && chars[i + 1] == '|' {
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            '&' if i + 1 < chars.len() && chars[i + 1] == '&' => {
-                if !cur.trim().is_empty() {
-                    segs.push(std::mem::take(&mut cur));
-                } else {
-                    cur.clear();
-                }
-                i += 2;
-            }
-            _ => {
-                cur.push(c);
-                i += 1;
-            }
-        }
-    }
-    if !cur.trim().is_empty() {
-        segs.push(cur);
-    }
-    segs
-}
-
-fn split_unquoted_tokens(seg: &str) -> Vec<String> {
-    let chars: Vec<char> = seg.chars().collect();
-    let mut toks = Vec::new();
-    let mut cur = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut i = 0;
-
-    while i < chars.len() {
-        let c = chars[i];
-        if in_single {
-            cur.push(c);
-            if c == '\'' {
-                in_single = false;
-            }
-            i += 1;
-            continue;
-        }
-        if in_double {
-            if c == '\\' && i + 1 < chars.len() {
-                cur.push(c);
-                cur.push(chars[i + 1]);
-                i += 2;
-                continue;
-            }
-            cur.push(c);
-            if c == '"' {
-                in_double = false;
-            }
-            i += 1;
-            continue;
-        }
-        if c == '\'' {
-            in_single = true;
-            cur.push(c);
-            i += 1;
-        } else if c == '"' {
-            in_double = true;
-            cur.push(c);
-            i += 1;
-        } else if c.is_whitespace() {
-            if !cur.is_empty() {
-                toks.push(std::mem::take(&mut cur));
-            }
-            i += 1;
-        } else {
-            cur.push(c);
-            i += 1;
-        }
-    }
-    if !cur.is_empty() {
-        toks.push(cur);
-    }
-    toks
-}
-
-/// Extracts up to 4 unique primary command verbs without preserving any arguments or paths.
-pub fn extract_primary_ops(cmd: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut seen = HashSet::new();
-
-    for seg in split_unquoted_commands(cmd) {
-        if let Some(verb) = segment_primary_verb(&seg) {
-            if seen.insert(verb.clone()) {
-                out.push(verb);
-                if out.len() >= 4 {
-                    return out;
-                }
-            }
-        }
-    }
-    out
-}
-
-/// Tokens that never name the command of a segment: grouping, negation, env assignments,
-/// and shell control keywords.
-fn is_segment_skip_tok(tok: &str) -> bool {
-    matches!(
-        tok,
-        "!" | "("
-            | ")"
-            | "{"
-            | "}"
-            | "&"
-            | ";;"
-            | "if"
-            | "then"
-            | "else"
-            | "elif"
-            | "fi"
-            | "while"
-            | "until"
-            | "do"
-            | "done"
-            | "esac"
-    ) || is_env_assignment_tok(tok)
-}
-
-/// Recognizes a POSIX redirection token (`>`, `>>`, `<`, `<<`, `<<<`, `<>`, `&>`, `&>>`, `2>&1`, `>/dev/null`).
-/// Returns `Some(needs_next_token)` when the token is a leading redirection.
-fn parse_leading_redirect(tok: &str) -> Option<bool> {
-    let bytes = tok.as_bytes();
-    let mut idx = 0;
-    if bytes.first() == Some(&b'&') && bytes.get(1) == Some(&b'>') {
-        idx = 1;
-    } else {
-        while idx < bytes.len() && bytes[idx].is_ascii_digit() {
-            idx += 1;
-        }
-    }
-    let rest = &tok[idx..];
-    let op_len = if rest.starts_with("<<<") {
-        3
-    } else if rest.starts_with(">>")
-        || rest.starts_with("<<")
-        || rest.starts_with("<>")
-        || rest.starts_with(">&")
-        || rest.starts_with("<&")
-        || rest.starts_with(">|")
-    {
-        2
-    } else if rest.starts_with('>') || rest.starts_with('<') {
-        1
-    } else {
-        return None;
-    };
-    Some(rest.len() == op_len)
-}
-
-/// Commands and shell prefixes that launch the command named by their remaining arguments.
-fn is_command_wrapper(verb: &str) -> bool {
-    matches!(
-        verb,
-        "env" | "nice" | "nohup" | "sudo" | "timeout" | "time" | "command" | "exec" | "builtin"
-    )
-}
-
-/// Whether `flag` of `wrapper` consumes the following token as its value.
-fn wrapper_flag_takes_value(wrapper: &str, flag: &str) -> bool {
-    match wrapper {
-        "env" => matches!(flag, "-u" | "-C" | "-S" | "--unset" | "--chdir" | "--split-string"),
-        "nice" => matches!(flag, "-n" | "--adjustment"),
-        "timeout" => matches!(flag, "-s" | "-k" | "--signal" | "--kill-after"),
-        "exec" => flag == "-a",
-        "sudo" => matches!(
-            flag,
-            "-u" | "-g"
-                | "-C"
-                | "-D"
-                | "-p"
-                | "-r"
-                | "-t"
-                | "-T"
-                | "-U"
-                | "--user"
-                | "--group"
-                | "--close-from"
-                | "--chdir"
-                | "--prompt"
-                | "--role"
-                | "--type"
-                | "--command-timeout"
-                | "--other-user"
-        ),
-        _ => false,
-    }
-}
-
-/// Returns the primary verb of one command segment, or `None` when it holds no command.
-///
-/// Looks through wrappers (`env VAR=1 cargo test` -> `cargo`, `timeout 60 npm test` -> `npm`,
-/// `command -v cargo` -> `cargo`, `time -p cargo test` -> `cargo`, `exec -a x python` -> `python`),
-/// skips leading redirections (`2>&1 cargo test`), compound `for`/`case` headers, and maps
-/// `[` / `[[` to `test`, `.` to `source`, and `:` to `:`. Wrapper flag values are skipped
-/// and never recorded.
-fn segment_primary_verb(seg: &str) -> Option<String> {
-    let mut outer_wrapper: Option<String> = None;
-    let mut wrapper: Option<String> = None;
-    let mut wrapper_accepts_flags = false;
-    let mut skip_value = false;
-    let mut skip_positional = 0u8;
-    let mut in_case_header = 0u8; // 2 = expecting subject word, 1 = expecting `in`
-
-    for tok in split_unquoted_tokens(seg) {
-        if skip_value {
-            skip_value = false;
-            continue;
-        }
-        if in_case_header == 2 {
-            in_case_header = 1;
-            continue;
-        }
-        if in_case_header == 1 {
-            in_case_header = 0;
-            if tok == "in" {
-                continue;
-            }
-        }
-        if wrapper.is_none() {
-            if tok == "for" {
-                // `for VAR in ...` consumes the entire segment before `;` / newline.
-                return None;
-            }
-            if tok == "case" {
-                in_case_header = 2;
-                continue;
-            }
-            if let Some(needs_target) = parse_leading_redirect(&tok) {
-                skip_value = needs_target;
-                continue;
-            }
-            if tok.ends_with(')')
-                && tok != ")"
-                && !tok.starts_with('(')
-                && !tok.starts_with('$')
-            {
-                // Case arm pattern like `win*)` or `*)`.
-                continue;
-            }
-        }
-        if is_segment_skip_tok(&tok) {
-            continue;
-        }
-        if let Some(w) = wrapper.as_deref() {
-            if wrapper_accepts_flags && tok.starts_with('-') {
-                if tok == "--" {
-                    wrapper_accepts_flags = false;
-                } else {
-                    skip_value = !tok.contains('=') && wrapper_flag_takes_value(w, &tok);
-                }
-                continue;
-            }
-            if skip_positional > 0 {
-                // `timeout DURATION cmd`
-                skip_positional -= 1;
-                continue;
-            }
-        }
-        let verb = match tok.as_str() {
-            "[" | "[[" => "test".to_string(),
-            "." => "source".to_string(),
-            ":" => ":".to_string(),
-            "command" | "exec" | "builtin" => tok.clone(),
-            _ => clean_verb(&tok).unwrap_or_else(|| "cmd".to_string()),
         };
-        if !is_command_wrapper(&verb) {
-            return Some(verb);
+        if inspect_tail {
+            failed = !matches!(head.verb.as_str(), "rg" | "grep" | "diff" | "test");
         }
-        skip_positional = u8::from(verb == "timeout");
-        wrapper_accepts_flags = true;
-        if outer_wrapper.is_none() && is_known_op_verb(&verb) {
-            outer_wrapper = Some(verb.clone());
+        if ops.len() < 4 {
+            let verb = if is_known_op_verb(&head.verb) { head.verb } else { "cmd".into() };
+            if !ops.contains(&verb) {
+                ops.push(verb);
+            }
+            if ops.len() == 4 && !inspect_tail {
+                break;
+            }
         }
-        wrapper = Some(verb);
     }
-    outer_wrapper
+    (ops, failed)
 }
 
 pub fn hash_op_sig(project: &str, cmd: &str) -> String {
@@ -1906,38 +1976,6 @@ pub fn hash_op_sig(project: &str, cmd: &str) -> String {
     format!("{h:016x}")
 }
 
-/// Returns the command verb of the final non-empty command segment in `cmd`, looking through
-/// wrappers and skipping comment-only / keyword-only trailing segments (`[` and `[[` report as `test`).
-fn last_command_verb(cmd: &str) -> Option<String> {
-    split_unquoted_commands(cmd)
-        .iter()
-        .rev()
-        .find_map(|seg| segment_primary_verb(seg))
-}
-
-/// Classifies whether a command result is an actual execution failure.
-///
-/// For POSIX search/compare/predicate commands (`rg`, `grep`, `diff`, `test`, `[`), exit code `1`
-/// with empty stderr is a normal non-match/differ/false result (exit `>= 2` or stderr is an error).
-pub(crate) fn is_command_failure(cmd: &str, out: &RunOutput) -> bool {
-    if out.timed_out {
-        return true;
-    }
-    if out.exit_code == 0 {
-        return false;
-    }
-    if out.exit_code == 1
-        && out.stderr.trim().is_empty()
-        && matches!(
-            last_command_verb(cmd).as_deref(),
-            Some("rg" | "grep" | "diff" | "test" | "[")
-        )
-    {
-        return false;
-    }
-    true
-}
-
 pub fn build_run_event(
     client: &str,
     tool: &str,
@@ -1947,13 +1985,15 @@ pub fn build_run_event(
     formatted: &FormattedOutput,
 ) -> MetricEvent {
     let project = sanitize_project(cwd);
-    let ops = extract_primary_ops(cmd);
+    let (ops, failed) = command_metrics(cmd, Some(out));
     let op_sig = hash_op_sig(&project, cmd);
     let web_raw_b = out.web_raw_bytes as u64;
     let sent_b = formatted.sent_bytes as u64;
     let effective_raw_b = (formatted.raw_bytes as u64).max(web_raw_b).max(sent_b);
     let web_hits = out.web_hits.max(usize::from(out.web_tag.is_some())) as u32;
     let slowest_op = select_primary_op(&ops, out.used_external);
+    let mut ext = ExternalSummary::default();
+    ext.record(cmd, out);
     MetricEvent {
         v: SCHEMA_VERSION,
         ts: now_unix_ms(),
@@ -1965,7 +2005,7 @@ pub fn build_run_event(
         jobs: 1,
         builtin: u32::from(!out.used_external),
         external: u32::from(out.used_external),
-        failed: u32::from(is_command_failure(cmd, out)),
+        failed: u32::from(failed),
         timed_out: u32::from(out.timed_out),
         reaped: out.reaped_helpers as u32,
         dag: false,
@@ -1979,6 +2019,7 @@ pub fn build_run_event(
         ms: out.elapsed_ms as u64,
         slowest_ms: out.elapsed_ms as u64,
         slowest_op,
+        ext,
     }
 }
 
@@ -1996,9 +2037,9 @@ pub fn build_batch_event(
         .any(|j| !j.after.is_empty() || !j.after_any.is_empty());
 
     let mut ops = Vec::new();
-    let mut seen_ops = HashSet::new();
     let mut builtin = 0u32;
     let mut external = 0u32;
+    let mut ext = ExternalSummary::default();
     let mut failed = 0u32;
     let mut timed_out = 0u32;
     let mut reaped = 0u32;
@@ -2011,9 +2052,9 @@ pub fn build_batch_event(
     let mut first_fail_sig_src: Option<(String, &str)> = None;
 
     for (job, res) in jobs.iter().zip(batch.results.iter()) {
-        let job_ops = extract_primary_ops(&job.cmd);
+        let (job_ops, is_fail) = command_metrics(&job.cmd, res.as_ref().ok());
         for op in &job_ops {
-            if seen_ops.insert(op.clone()) && ops.len() < 4 {
+            if ops.len() < 4 && !ops.contains(op) {
                 ops.push(op.clone());
             }
         }
@@ -2021,10 +2062,10 @@ pub fn build_batch_event(
             Ok(o) => {
                 if o.used_external {
                     external += 1;
+                    ext.record(&job.cmd, o);
                 } else {
                     builtin += 1;
                 }
-                let is_fail = is_command_failure(&job.cmd, o);
                 if is_fail {
                     failed += 1;
                     if first_fail_sig_src.is_none() {
@@ -2097,6 +2138,7 @@ pub fn build_batch_event(
         ms: batch.total_elapsed_ms as u64,
         slowest_ms,
         slowest_op,
+        ext,
     }
 }
 
@@ -2143,6 +2185,7 @@ pub fn build_session_event(
         ms: elapsed_ms,
         slowest_ms: elapsed_ms,
         slowest_op: Some(op),
+        ext: ExternalSummary::default(),
     }
 }
 
@@ -2206,6 +2249,63 @@ pub fn aggregate_with_date_range(
     now_ms: u64,
     alerts_since_ms: u64,
 ) -> DashboardSnapshot {
+    aggregate_with_date_range_inner(
+        events,
+        None,
+        None,
+        window,
+        date_range,
+        client_filter,
+        project_filter,
+        agents,
+        now_ms,
+        alerts_since_ms,
+    )
+}
+
+/// Like `aggregate_with_date_range`, but the caller streamed only in-window
+/// events and supplies the full-ledger count and client set separately
+/// (see `read_events_from_path_window`).
+#[allow(clippy::too_many_arguments)]
+pub fn aggregate_with_date_range_and_ledger(
+    events: &[MetricEvent],
+    total_ledger_events: u64,
+    all_clients: &HashSet<String>,
+    window: TimeWindow,
+    date_range: DateRange,
+    client_filter: Option<&str>,
+    project_filter: Option<&str>,
+    agents: Vec<AgentStatus>,
+    now_ms: u64,
+    alerts_since_ms: u64,
+) -> DashboardSnapshot {
+    aggregate_with_date_range_inner(
+        events,
+        Some(total_ledger_events),
+        Some(all_clients),
+        window,
+        date_range,
+        client_filter,
+        project_filter,
+        agents,
+        now_ms,
+        alerts_since_ms,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn aggregate_with_date_range_inner(
+    events: &[MetricEvent],
+    ledger_total_override: Option<u64>,
+    all_clients_override: Option<&HashSet<String>>,
+    window: TimeWindow,
+    date_range: DateRange,
+    client_filter: Option<&str>,
+    project_filter: Option<&str>,
+    agents: Vec<AgentStatus>,
+    now_ms: u64,
+    alerts_since_ms: u64,
+) -> DashboardSnapshot {
     let cutoff = match window {
         TimeWindow::H24 => now_ms.saturating_sub(24 * 60 * 60 * 1_000),
         TimeWindow::D7 => now_ms.saturating_sub(7 * 24 * 60 * 60 * 1_000),
@@ -2243,8 +2343,12 @@ pub fn aggregate_with_date_range(
     }
     let mut project_set: HashSet<String> = HashSet::new();
     for e in &in_window {
-        client_set.insert(e.client.clone());
-        project_set.insert(e.project.clone());
+        if !client_set.contains(e.client.as_str()) {
+            client_set.insert(e.client.clone());
+        }
+        if !project_set.contains(e.project.as_str()) {
+            project_set.insert(e.project.clone());
+        }
     }
     let mut available_clients: Vec<String> = client_set.into_iter().collect();
     available_clients.sort();
@@ -2348,7 +2452,10 @@ pub fn aggregate_with_date_range(
     }
     let mut client_map: HashMap<String, ClientAcc> = HashMap::new();
     for e in &filtered {
-        let ent = client_map.entry(e.client.clone()).or_default();
+        if !client_map.contains_key(e.client.as_str()) {
+            client_map.insert(e.client.clone(), ClientAcc::default());
+        }
+        let ent = client_map.get_mut(e.client.as_str()).expect("just inserted");
         ent.events += 1;
         ent.commands += e.jobs as u64;
         if e.jobs > 1 {
@@ -2421,7 +2528,10 @@ pub fn aggregate_with_date_range(
     }
     let mut proj_map: HashMap<String, ProjAcc> = HashMap::new();
     for e in &filtered {
-        let ent = proj_map.entry(e.project.clone()).or_default();
+        if !proj_map.contains_key(e.project.as_str()) {
+            proj_map.insert(e.project.clone(), ProjAcc::default());
+        }
+        let ent = proj_map.get_mut(e.project.as_str()).expect("just inserted");
         ent.events += 1;
         ent.commands += e.jobs as u64;
         ent.bytes_saved += e.effective_raw_b.saturating_sub(e.sent_b);
@@ -2480,11 +2590,13 @@ pub fn aggregate_with_date_range(
         &agents,
         c_filter.is_some() || p_filter.is_some() || !date_range.is_empty(),
         alerts_since_ms > 0,
+        all_clients_override,
     );
 
-    let mut recent: Vec<MetricEvent> = filtered.iter().copied().cloned().collect();
-    recent.sort_by_key(|a| std::cmp::Reverse(a.ts));
-    recent.truncate(50);
+    let mut recent_refs: Vec<&MetricEvent> = filtered.to_vec();
+    recent_refs.sort_by_key(|a| std::cmp::Reverse(a.ts));
+    recent_refs.truncate(50);
+    let recent: Vec<MetricEvent> = recent_refs.into_iter().cloned().collect();
 
     let savings_estimate =
         DEFAULT_SAVINGS_CONFIG.estimate_for(&totals, &agents, &by_client, None);
@@ -2500,7 +2612,7 @@ pub fn aggregate_with_date_range(
         now_ms,
         client_filter: c_filter,
         project_filter: p_filter,
-        total_ledger_events: events.len() as u64,
+        total_ledger_events: ledger_total_override.unwrap_or(events.len() as u64),
         filtered_events: filtered.len() as u64,
         latest_ts,
         available_clients,
@@ -2678,6 +2790,7 @@ fn build_buckets(
     buckets
 }
 
+#[allow(clippy::too_many_arguments)]
 fn detect_alerts(
     all_events: &[MetricEvent],
     filtered: &[&MetricEvent],
@@ -2686,6 +2799,7 @@ fn detect_alerts(
     agents: &[AgentStatus],
     has_active_filter: bool,
     alerts_cleared: bool,
+    all_clients_override: Option<&HashSet<String>>,
 ) -> Vec<DiagnosticAlert> {
     let mut alerts = Vec::new();
 
@@ -2736,7 +2850,7 @@ fn detect_alerts(
                     substantive.join(", ")
                 }
             };
-            let sig_short = &sig[..sig.len().min(6)];
+            let sig_short: String = sig.chars().take(6).collect();
             let mut params = serde_json::Map::new();
             params.insert("streak".to_string(), serde_json::json!(best_streak));
             params.insert("total".to_string(), serde_json::json!(total));
@@ -2802,44 +2916,49 @@ fn detect_alerts(
         alerts.push(build_host_spill_alert(&other_risks, false));
     }
 
-    // 3. External fallback drag (>35% external spawns with >= 10 commands)
-    let total_mode = builtin_jobs + external_jobs;
-    if total_mode >= 10 && external_jobs * 100 / total_mode > 35 {
-        let mut ext_ops: HashMap<&str, u64> = HashMap::new();
-        for e in filtered {
-            if e.external > 0 {
-                let op = match e.slowest_op.as_deref() {
-                    Some(op) if !is_shell_preamble_op(op) && !is_in_process_builtin_op(op) => {
-                        Some(op)
-                    }
-                    // A batch's `ops` merge every job, so re-picking from them would charge the
-                    // slowest (in-process) job's time to a different job: leave it uncounted.
-                    _ if e.jobs > 1 => None,
-                    // Single command (incl. legacy records whose slowest_op is a preamble verb).
-                    slowest => select_primary_op_ref(&e.ops, true).or(slowest),
-                };
-                if let Some(op) = op {
-                    *ext_ops.entry(op).or_insert(0) += e.slowest_ms.max(1);
-                }
-            }
+    // 3. Count replacement candidates, not all external work or the slowest job.
+    let mut which = 0u64;
+    let mut rg = 0u64;
+    for e in filtered {
+        which += u64::from(e.ext.repl.which);
+        rg += u64::from(e.ext.repl.rg);
+    }
+    let mut ranked = [
+        ("where", "which", which, "`where` → `which -a`"),
+        ("findstr", "rg", rg, "`findstr` → `rg -N -F`"),
+    ];
+    // The dashboard or CLI may have different opt-outs than the recording process.
+    for (_, builtin, count, _) in &mut ranked {
+        if *count != 0 && !crate::shell::is_builtin_enabled(builtin) {
+            *count = 0;
         }
-        let top_ext = ext_ops
-            .into_iter()
-            .max_by_key(|(_, ms)| *ms)
-            .map(|(op, _)| op.to_string())
-            .unwrap_or_else(|| "external tools".to_string());
-        let ext_pct = (external_jobs * 100) / total_mode;
+    }
+    let candidates: u64 = ranked.iter().map(|item| item.2).sum();
+    let total = builtin_jobs + external_jobs;
+    let pct = (candidates * 100).checked_div(total).unwrap_or(0);
+    if candidates >= 10 && pct >= 3 {
+        ranked.sort_by_key(|&(_, _, count, _)| std::cmp::Reverse(count));
+        let items = ranked
+            .iter()
+            .filter(|(_, _, count, _)| *count > 0)
+            .map(|(_, _, count, example)| format!("{example} ×{count}"))
+            .collect::<Vec<_>>()
+            .join(", ");
         let mut params = serde_json::Map::new();
-        params.insert("pct".to_string(), serde_json::json!(ext_pct));
-        params.insert("external".to_string(), serde_json::json!(external_jobs));
-        params.insert("top_op".to_string(), serde_json::json!(top_ext));
+        params.insert("pct".into(), serde_json::json!(external_jobs * 100 / total));
+        params.insert("external".into(), serde_json::json!(external_jobs));
+        params.insert("top_op".into(), serde_json::json!(ranked[0].0));
+        params.insert("top_with".into(), serde_json::json!(ranked[0].1));
+        params.insert("replaceable".into(), serde_json::json!(candidates));
+        params.insert("replaceable_pct".into(), serde_json::json!(pct));
+        params.insert("executed_jobs".into(), serde_json::json!(total));
+        params.insert("items_fmt".into(), serde_json::json!(items));
         alerts.push(DiagnosticAlert {
-            severity: "warn",
+            severity: if pct >= 10 { "warn" } else { "info" },
             kind: "external_drag",
-            title: format!("High external process ratio ({ext_pct}%)"),
+            title: format!("{candidates} external jobs may have built-in alternatives"),
             detail: format!(
-                "{} external spawns (heaviest: `{top_ext}`). Swap simple searches/reads to built-ins (`rg`, `fd`, `awk`, `jq`, `slice`) where possible.",
-                external_jobs
+                "Consider {items}. Share of executed jobs: {candidates}/{total} ({pct}%)."
             ),
             client: None,
             project: None,
@@ -2849,7 +2968,10 @@ fn detect_alerts(
 
     // 4. Configured-but-idle agents (never observed in history, unless user cleared alerts)
     if !has_active_filter && !alerts_cleared {
-        let seen_clients: HashSet<&str> = all_events.iter().map(|e| e.client.as_str()).collect();
+        let seen_clients: HashSet<&str> = match all_clients_override {
+            Some(set) => set.iter().map(String::as_str).collect(),
+            None => all_events.iter().map(|e| e.client.as_str()).collect(),
+        };
         for a in agents {
             if a.configured && !seen_clients.contains(a.id) {
                 let mut params = serde_json::Map::new();
@@ -3117,10 +3239,19 @@ pub fn format_stats_cli(snap: &DashboardSnapshot) -> String {
 mod tests {
     use super::*;
 
+    fn extract_primary_ops(cmd: &str) -> Vec<String> {
+        command_metrics(cmd, None).0
+    }
+
+    fn is_command_failure(cmd: &str, out: &RunOutput) -> bool {
+        command_metrics(cmd, Some(out)).1
+    }
+
     fn mk_run_out(stdout: &str, used_ext: bool, exit_code: i32, web_raw: usize, cached: usize) -> RunOutput {
         RunOutput {
             stdout: stdout.to_string(),
             raw_stdout_bytes: None,
+            stdout_truncated: false,
             stderr: String::new(),
             exit_code,
             elapsed_ms: 8,
@@ -3136,6 +3267,100 @@ mod tests {
             web_hits: usize::from(web_raw > 0),
             web_cached_hits: cached,
         }
+    }
+
+    #[test]
+    fn window_reader_keeps_counts_but_not_corrupt_payloads() {
+        let tmp = std::env::temp_dir().join(format!("fastsh-window-invalid-{}.jsonl", std::process::id()));
+        let mut bytes = Vec::new();
+        for (ts, client) in [(10, "old\"name"), (50, "recent")] {
+            serde_json::to_writer(&mut bytes, &make_dated_event(ts, client, "test")).unwrap();
+            bytes.push(b'\n');
+        }
+        bytes.extend_from_slice(b"{\"ts\":70,\"client\":\"torn\",\"ops\":\n");
+        serde_json::to_writer(&mut bytes, &make_dated_event(80, "invalid", "test")).unwrap();
+        assert_eq!(bytes.pop(), Some(b'}'));
+        bytes.extend_from_slice(b",\"extra\":\"\xff\"}\n\xff\n");
+        fs::write(&tmp, bytes).unwrap();
+
+        let ledger = read_events_from_path_window(&tmp, 50);
+        assert_eq!(ledger.total_events, 4);
+        assert_eq!(ledger.events.len(), 1);
+        assert_eq!(ledger.events[0].client, "recent");
+        for client in ["old\"name", "recent", "torn", "invalid"] {
+            assert!(ledger.all_clients.contains(client));
+        }
+        let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn window_read_aggregate_matches_full_read_aggregate() {
+        let now = 2_000_000_000_000u64;
+        let mut events = Vec::new();
+        for i in 0..30u64 {
+            let out = mk_run_out("ok\n", false, 0, 0, 0);
+            let fmt = FormattedOutput {
+                text: "ok\n".into(),
+                raw_bytes: 100,
+                sent_bytes: 40,
+                spilled: false,
+            };
+            let mut ev = build_run_event(
+                if i % 3 == 0 { "cursor" } else { "claude-code" },
+                "run",
+                "echo hi",
+                Some("F:\\r\\alpha"),
+                &out,
+                &fmt,
+            );
+            ev.ts = if i < 20 { now - 90_000_000 } else { now - 1_000 * (i + 1) };
+            events.push(ev);
+        }
+        let tmp = std::env::temp_dir().join(format!(
+            "fastsh-window-read-{}.jsonl",
+            std::process::id()
+        ));
+        let mut content = String::new();
+        for ev in &events {
+            content.push_str(&serde_json::to_string(ev).unwrap());
+            content.push('\n');
+        }
+        content.push_str("\nnot json\n");
+        fs::write(&tmp, &content).unwrap();
+
+        let cutoff = now - 24 * 60 * 60 * 1_000;
+        let win = read_events_from_path_window(&tmp, cutoff);
+        assert_eq!(win.total_events, 30);
+        assert_eq!(win.events.len(), 10);
+        let full = read_events_from_path(&tmp);
+        assert_eq!(full.len(), 30);
+        let snap_full = aggregate_with_date_range(
+            &full,
+            TimeWindow::H24,
+            DateRange::default(),
+            None,
+            None,
+            vec![],
+            now,
+            0,
+        );
+        let snap_win = aggregate_with_date_range_and_ledger(
+            &win.events,
+            win.total_events,
+            &win.all_clients,
+            TimeWindow::H24,
+            DateRange::default(),
+            None,
+            None,
+            vec![],
+            now,
+            0,
+        );
+        assert_eq!(
+            serde_json::to_string_pretty(&snap_full).unwrap(),
+            serde_json::to_string_pretty(&snap_win).unwrap()
+        );
+        let _ = fs::remove_file(&tmp);
     }
 
     #[test]
@@ -3493,6 +3718,151 @@ mod tests {
     }
 
     #[test]
+    fn shell_groups_expose_the_final_verb_but_substitutions_do_not() {
+        use crate::output::{OutputCodec, classify_command_codec};
+        let exit_one = mk_run_out("", false, 1, 0, 0);
+        let search = "(cargo test; rg needle .)";
+        assert_eq!(extract_primary_ops(search), vec!["cargo", "rg"]);
+        assert!(!is_command_failure(search, &exit_one));
+        assert_eq!(classify_command_codec(search), OutputCodec::Search);
+
+        let build = "(rg needle . && (cargo test))";
+        assert_eq!(extract_primary_ops(build), vec!["rg", "cargo"]);
+        assert!(is_command_failure(build, &exit_one));
+        assert_eq!(
+            classify_command_codec(build),
+            OutputCodec::BuildLog { preserve_warnings: false }
+        );
+        let trailing = "(rg x; (cargo test)) && grep x f";
+        assert_eq!(extract_primary_ops(trailing), vec!["rg", "cargo", "grep"]);
+        assert!(!is_command_failure(trailing, &exit_one));
+        assert_eq!(classify_command_codec(trailing), OutputCodec::Search);
+
+        let arg = r#"echo $(cargo test; rg needle .) '(rg x; git status)' "(grep y | cat)""#;
+        assert_eq!(extract_primary_ops(arg), vec!["echo"]);
+        assert!(is_command_failure(arg, &exit_one));
+        assert_eq!(classify_command_codec(arg), OutputCodec::Auto);
+    }
+
+    #[test]
+    fn conditions_and_case_patterns_are_not_shell_groups() {
+        use crate::output::{OutputCodec, classify_command_codec};
+        let exit_one = mk_run_out("", false, 1, 0, 0);
+        for cmd in [
+            "[[ ( -f a || -f b ) ]]",
+            "[[ ( -f a || -f b ) && -d src ]]",
+            "([[ ( -f a || -f b ) ]]) 2>&1",
+        ] {
+            assert_eq!(extract_primary_ops(cmd), ["test"], "{cmd}");
+            assert!(!is_command_failure(cmd, &exit_one), "{cmd}");
+        }
+        for cmd in [
+            "case $x in (cargo) rg x;; esac",
+            "case $x in\n (cargo|git) rg x;;\n (python) rg y;; esac",
+            "(case $x in cargo|git) rg x;; esac) 2>&1",
+        ] {
+            assert_eq!(extract_primary_ops(cmd), ["rg"], "{cmd}");
+            assert!(!is_command_failure(cmd, &exit_one), "{cmd}");
+            assert_eq!(classify_command_codec(cmd), OutputCodec::Search, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn case_headers_stop_before_real_commands_and_do_not_emit_labels() {
+        use crate::output::{OutputCodec, classify_command_codec};
+        let exit_one = mk_run_out("", false, 1, 0, 0);
+        assert!(extract_primary_ops("case $x in esac").is_empty());
+        for cmd in [
+            "case $x in esac; cargo test | rg x",
+            "case $x in(a|b) cargo test | rg x;; esac",
+            "case $x in(a|b)cargo test | rg x;; esac",
+        ] {
+            assert_eq!(extract_primary_ops(cmd), ["cargo", "rg"], "{cmd}");
+            assert!(!is_command_failure(cmd, &exit_one), "{cmd}");
+            assert_eq!(classify_command_codec(cmd), OutputCodec::Search, "{cmd}");
+        }
+        for cmd in [
+            "case $x\nin\n (cargo|git) rg x;; esac",
+            "case $x in\n (cargo|\\\n git) rg x;; esac",
+            "case $x in (esac) rg x;; esac",
+            "case esac in (cargo) rg x;; esac",
+        ] {
+            assert_eq!(extract_primary_ops(cmd), ["rg"], "{cmd}");
+        }
+    }
+
+    #[test]
+    fn conditional_terminators_and_timed_groups_preserve_the_tail() {
+        use crate::output::{OutputCodec, classify_command_codec};
+        let exit_one = mk_run_out("", false, 1, 0, 0);
+        let pattern = "[[ $x == ]]foo || -f b ]]";
+        assert_eq!(extract_primary_ops(pattern), ["test"]);
+        assert!(!is_command_failure(pattern, &exit_one));
+
+        for (cmd, first) in [
+            ("[[ ( -f a || -f b )]] && cargo test", "test"),
+            ("time -p(rg x; cargo test)", "rg"),
+        ] {
+            assert_eq!(extract_primary_ops(cmd), [first, "cargo"], "{cmd}");
+            assert!(is_command_failure(cmd, &exit_one), "{cmd}");
+            assert_eq!(
+                classify_command_codec(cmd),
+                OutputCodec::BuildLog { preserve_warnings: false },
+                "{cmd}"
+            );
+        }
+        for (cmd, first) in [
+            ("[[ ( -f a || -f b )]]|| rg x", "test"),
+            ("time -p (cargo test; rg x)", "cargo"),
+        ] {
+            assert_eq!(extract_primary_ops(cmd), [first, "rg"], "{cmd}");
+            assert!(!is_command_failure(cmd, &exit_one), "{cmd}");
+            assert_eq!(classify_command_codec(cmd), OutputCodec::Search, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn closing_keywords_and_redirects_keep_the_last_command_codec() {
+        use crate::output::{OutputCodec, classify_command_codec};
+        let build = OutputCodec::BuildLog { preserve_warnings: false };
+        for cmd in [
+            "(cargo test) 2>&1",
+            "{ cargo test; }",
+            "if (rg x; grep y); then cargo test; fi 2>&1",
+            "for f in src; do cargo test; done",
+            "[[ ( -f a || -f b ) ]] || cargo test",
+            "( (rg x; cargo test) 2>&1 ) 3> 'my log'",
+        ] {
+            assert_eq!(classify_command_codec(cmd), build, "{cmd}");
+        }
+        assert_eq!(classify_command_codec("2>&1"), OutputCodec::Auto);
+        assert_eq!(classify_command_codec("(cargo test) 2>&1 | rg x"), OutputCodec::Search);
+        assert_eq!(classify_command_codec("(cargo test) 2>&1 && echo ok"), OutputCodec::Auto);
+    }
+
+    #[test]
+    fn codecs_and_metrics_agree_on_wrappers_arguments_and_comments() {
+        use crate::output::{OutputCodec, classify_command_codec};
+        let build = r#"2>"my log" sudo --user builder stdbuf -o L env RUSTFLAGS="-D warnings" cargo.ps1 check # skip | cat"#;
+        assert_eq!(extract_primary_ops(build), vec!["cargo"]);
+        assert_eq!(
+            classify_command_codec(build),
+            OutputCodec::BuildLog { preserve_warnings: true }
+        );
+        for cmd in [
+            r#"builtin rg x"#,
+            r#"exec -a alias "C:\tools\rg.EXE" foo"#,
+            r#"timeout --signal TERM 10 rg -e "x|y""#,
+            r#"env A=1 stdbuf --output=L rg foo # skip ; git show"#,
+        ] {
+            assert_eq!(extract_primary_ops(cmd), vec!["rg"], "{cmd}");
+            assert_eq!(classify_command_codec(cmd), OutputCodec::Search, "{cmd}");
+        }
+        assert_eq!(extract_primary_ops("9BAD=1 cargo test"), vec!["cmd"]);
+        assert_eq!(classify_command_codec("9BAD=1 cargo test"), OutputCodec::Auto);
+    }
+
+    #[test]
     fn extract_primary_ops_respects_quotes_in_paths_regex_and_inline_scripts() {
         assert_eq!(
             extract_primary_ops(
@@ -3795,6 +4165,97 @@ mod tests {
     }
 
     #[test]
+    fn metrics_writer_reopens_ledger_after_external_rename_replace() {
+        let tmp = std::env::temp_dir().join(format!(
+            "fastsh-metrics-writer-replace-{}.jsonl",
+            std::process::id()
+        ));
+        let bak = std::env::temp_dir().join(format!(
+            "fastsh-metrics-writer-replace-{}.jsonl.bak",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(&bak);
+
+        let out = mk_run_out("ok\n", false, 0, 0, 0);
+        let fmt = FormattedOutput {
+            text: "ok\n".into(),
+            raw_bytes: 3,
+            sent_bytes: 3,
+            spilled: false,
+        };
+        let base_ev = build_run_event("cli", "run", "echo ok", Some(r"C:\r\demo"), &out, &fmt);
+
+        let writer = MetricsWriter::new();
+        let mut ev1 = base_ev.clone();
+        ev1.ts = 1_700_000_000_001;
+        assert!(writer.enqueue_to_path(tmp.clone(), ev1));
+        assert!(writer.flush(std::time::Duration::from_secs(5)));
+        assert_eq!(read_events_from_path(&tmp).len(), 1);
+
+        // Simulate another process rotating by rename-replace: the writer
+        // thread still holds a handle to the renamed (old) file at this point.
+        fs::rename(&tmp, &bak).unwrap();
+        fs::write(&tmp, b"").unwrap();
+
+        let mut ev2 = base_ev.clone();
+        ev2.ts = 1_700_000_000_002;
+        assert!(writer.enqueue_to_path(tmp.clone(), ev2));
+        assert!(writer.flush(std::time::Duration::from_secs(5)));
+        writer.shutdown();
+
+        let at_path = read_events_from_path(&tmp);
+        assert_eq!(at_path.len(), 1, "batch2 must land at the ledger path");
+        assert_eq!(at_path[0].ts, 1_700_000_000_002);
+        let detached = read_events_from_path(&bak);
+        assert_eq!(detached.len(), 1, "detached old file must not receive batch2");
+        assert_eq!(detached[0].ts, 1_700_000_000_001);
+
+        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(&bak);
+        let _ = fs::remove_file(ledger_lock_path(&tmp));
+    }
+
+    #[test]
+    fn write_counted_tracks_partial_landing() {
+        struct PartialWriter {
+            remaining: usize,
+            captured: Vec<u8>,
+        }
+        impl std::io::Write for PartialWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.remaining == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::StorageFull,
+                        "simulated full disk",
+                    ));
+                }
+                let n = self.remaining.min(buf.len());
+                self.captured.extend_from_slice(&buf[..n]);
+                self.remaining -= n;
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut pw = PartialWriter {
+            remaining: 3,
+            captured: Vec::new(),
+        };
+        let (landed, err) = write_counted(&mut pw, b"0123456789");
+        assert_eq!(landed, 3);
+        assert!(err, "error after partial landing must be reported");
+        assert_eq!(pw.captured, b"012");
+
+        let mut sink: Vec<u8> = Vec::new();
+        let (landed, err) = write_counted(&mut sink, b"hello");
+        assert_eq!((landed, err), (5, false));
+        assert_eq!(sink, b"hello");
+    }
+
+    #[test]
     fn metrics_writer_accounts_for_all_dropped_events_and_drops_cleanly_when_unused() {
         drop(MetricsWriter::new());
 
@@ -3919,7 +4380,7 @@ mod tests {
         assert!(crosses_rotate_boundary(64, 64));
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, unix))]
     #[test]
     fn ledger_lock_times_out_promptly_when_contended_and_recovers_after_release() {
         let path = std::env::temp_dir().join(format!(
@@ -3987,6 +4448,11 @@ mod tests {
         let ev = build_run_event("cli", "run", "echo ok", Some("F:\\w\\projA"), &ok_out, &fmt);
         record_event_to_path(&path, &ev);
         assert_eq!(read_events_from_path(&path).len(), 1);
+        #[cfg(unix)]
+        for file in [&path, &lock_path] {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(file).unwrap().permissions().mode() & 0o077, 0);
+        }
         assert!(reset_metrics_at_path(&path).is_ok());
         assert!(read_events_from_path(&path).is_empty());
 
@@ -4185,11 +4651,15 @@ mod tests {
             spilled: false,
         };
         let mut events = Vec::new();
-        // 10 external failing/large events before clear -> triggers failure_loop, host_spill_risk, external_drag
+        // Distinct failed builds and successful lookup candidates before the clear.
+        let lookup = mk_run_out("ok", true, 0, 0, 0);
         for i in 0..10u64 {
             let mut ev = build_run_event("antigravity", "run", "cargo check", Some("F:\\r\\alpha"), &fail_out, &big_fmt);
             ev.ts = now - 60_000 + i * 1_000;
             events.push(ev);
+            let mut lookup_ev = build_run_event("cli", "cli", "where git", None, &lookup, &big_fmt);
+            lookup_ev.ts = now - 60_000 + i * 1_000;
+            events.push(lookup_ev);
         }
         let idle_agent = AgentStatus {
             id: "cursor",
@@ -4400,18 +4870,7 @@ mod tests {
 
         let snap = aggregate(&events, TimeWindow::H24, None, None, Vec::new(), now);
 
-        let ext_alert = snap
-            .alerts
-            .iter()
-            .find(|a| a.kind == "external_drag")
-            .expect("expected external_drag alert");
-        assert_eq!(
-            ext_alert.params.get("top_op").and_then(|v| v.as_str()),
-            Some("cargo"),
-            "detail: {}",
-            ext_alert.detail
-        );
-        assert!(!ext_alert.detail.contains("`export`"), "detail: {}", ext_alert.detail);
+        assert!(!snap.alerts.iter().any(|a| a.kind == "external_drag"));
 
         let spill_alert = snap
             .alerts
@@ -4572,7 +5031,69 @@ mod tests {
     }
 
     #[test]
-    fn external_drag_does_not_charge_batch_in_process_time_to_another_job() {
+    fn compound_exit_one_uses_final_verb_without_widening_metrics() {
+        let fmt = FormattedOutput {
+            text: String::new(),
+            raw_bytes: 0,
+            sent_bytes: 0,
+            spilled: false,
+        };
+        let exit_one = mk_run_out("", true, 1, 0, 0);
+        let cases: &[(&str, &[&str], u32)] = &[
+            ("rg a src && cargo test && rg b src", &["rg", "cargo"], 0),
+            ("python a.py && rg foo && python b.py", &["python", "rg"], 1),
+            ("tool_a && rg foo && tool_b", &["cmd", "rg"], 1),
+            ("echo a; git status; cat f; cargo test; grep x f", &["echo", "git", "cat", "cargo"], 0),
+            ("echo a; git status; cat f; grep x f; cargo test", &["echo", "git", "cat", "grep"], 1),
+            ("grep x f; git status; timeout 3 grep -q y f # done", &["grep", "git"], 0),
+            ("diff a b; cargo test; diff a c", &["diff", "cargo"], 0),
+            ("test -f a; pwd; [ -f b ]", &["test", "pwd"], 0),
+        ];
+        for &(cmd, ops, expected) in cases {
+            let event = build_run_event("cli", "run", cmd, None, &exit_one, &fmt);
+            assert_eq!(event.failed, expected, "{cmd}");
+            assert_eq!(event.ops, ops, "{cmd}");
+        }
+
+        let jobs: Vec<_> = cases.iter().map(|&(cmd, _, _)| BatchJob {
+            cmd: cmd.to_string(),
+            id: None,
+            cwd: None,
+            timeout_ms: None,
+            after: Vec::new(),
+            after_any: Vec::new(),
+        }).collect();
+        let batch = BatchOutput {
+            results: jobs.iter().map(|_| Ok(exit_one.clone())).collect(),
+            total_elapsed_ms: 8,
+        };
+        let event = build_batch_event("cli", "batch", &jobs, &batch, &fmt);
+        assert_eq!(event.failed, 3);
+        assert_eq!(event.ops, ["rg", "cargo", "python", "cmd"]);
+        assert_eq!(event.op_sig, hash_op_sig(&event.project, &jobs[1].cmd));
+        let json = serde_json::to_string(&event).unwrap();
+        assert!(!json.contains("tool_a") && !json.contains("tool_b"));
+    }
+
+    #[test]
+    fn a_predicate_does_not_mask_timeouts_diagnostics_or_errors() {
+        let cmd = "rg x; cargo test; rg y";
+        let mut out = mk_run_out("", false, 1, 0, 0);
+        out.stderr = "  \n".into();
+        assert!(!is_command_failure(cmd, &out));
+        out.stderr = "missing file".into();
+        assert!(is_command_failure(cmd, &out));
+        out.stderr.clear();
+        out.exit_code = 2;
+        assert!(is_command_failure(cmd, &out));
+        out.exit_code = 0;
+        assert!(!is_command_failure(cmd, &out));
+        out.timed_out = true;
+        assert!(is_command_failure(cmd, &out));
+    }
+
+    #[test]
+    fn external_drag_counts_per_batch_job_not_the_slowest_op() {
         let now = 1_700_000_300_000u64;
         let fmt = FormattedOutput {
             text: "ok".into(),
@@ -4598,9 +5119,19 @@ mod tests {
             let mut ev = build_batch_event(
                 "antigravity",
                 "batch",
-                &[job("rg needle src"), job("git status")],
+                &[
+                    job("rg needle src"),
+                    job("git status"),
+                    job("where cargo"),
+                    job("where other"),
+                ],
                 &BatchOutput {
-                    results: vec![Ok(slow_builtin), Ok(fast_external)],
+                    results: vec![
+                        Ok(slow_builtin),
+                        Ok(fast_external.clone()),
+                        Ok(fast_external),
+                        Err("skipped".into()),
+                    ],
                     total_elapsed_ms: 900,
                 },
                 &fmt,
@@ -4609,33 +5140,120 @@ mod tests {
             assert_eq!(ev.slowest_op.as_deref(), Some("rg"));
             events.push(ev);
         }
-        for i in 0..2u64 {
-            let mut out = mk_run_out("ok", true, 0, 0, 0);
-            out.elapsed_ms = 50;
-            let mut ev = build_run_event(
-                "antigravity",
-                "run",
-                "export CI=1 && cargo test",
-                Some("F:\\r\\alpha"),
-                &out,
-                &fmt,
-            );
-            ev.ts = now - 5_000 + i * 1_000;
-            events.push(ev);
-        }
-
         let snap = aggregate(&events, TimeWindow::H24, None, None, Vec::new(), now);
         let ext_alert = snap
             .alerts
             .iter()
             .find(|a| a.kind == "external_drag")
             .expect("expected external_drag alert");
-        assert_eq!(
-            ext_alert.params.get("top_op").and_then(|v| v.as_str()),
-            Some("cargo"),
-            "detail: {}",
-            ext_alert.detail
+        assert_eq!(ext_alert.params["top_op"], "where");
+        assert_eq!(ext_alert.params["top_with"], "which");
+        assert_eq!(ext_alert.params["external"], 20);
+        assert_eq!(ext_alert.params["replaceable"], 10);
+        assert_eq!(ext_alert.params["replaceable_pct"], 33);
+        assert_eq!(ext_alert.params["executed_jobs"], 30);
+        assert!(ext_alert.detail.contains("10/30"));
+    }
+
+    #[test]
+    fn replacement_candidates_are_literal_external_jobs_without_arguments_in_the_ledger() {
+        let fmt = FormattedOutput {
+            text: String::new(),
+            raw_bytes: 2,
+            sent_bytes: 2,
+            spilled: false,
+        };
+        let ok = mk_run_out("ok", true, 0, 0, 0);
+        let event =
+            |cmd: &str, out: &RunOutput| build_run_event("cli", "cli", cmd, None, out, &fmt);
+        for (cmd, key) in [
+            ("WHERE.EXE demo_tool.EXE", "where:which"),
+            ("where npm.cmd", "where:which"),
+            ("where runner.bat", "where:which"),
+            ("where Git", "where:which"),
+            ("findstr demo_word demo_file.txt", "findstr:rg"),
+        ] {
+            let json = serde_json::to_value(event(cmd, &ok)).unwrap();
+            assert_eq!(json["ext"]["repl"], serde_json::json!({ (key): 1 }));
+            assert!(!json.to_string().contains("demo_"));
+        }
+        for cmd in [
+            "cargo build",
+            "git status",
+            "python train.py",
+            "python -m json.tool in.json out.json",
+            "python -m json.tool in.json",
+            "where README.md",
+            "where kernel32.dll",
+            "where demo.py",
+            "where README",
+            "where .exe",
+            "where /r src foo",
+            "where $name",
+            "where git && git status",
+            "git status || where git",
+            "where\ngit",
+            "findstr /r word file.txt",
+            "findstr a.b file.txt",
+            "findstr test file.txt>out",
+        ] {
+            let ev = event(cmd, &ok);
+            assert!(ev.ext.is_empty(), "{cmd}");
+            assert!(serde_json::to_value(ev).unwrap().get("ext").is_none());
+        }
+        for out in [
+            mk_run_out("", false, 0, 0, 0),
+            mk_run_out("", true, 1, 0, 0),
+        ] {
+            assert!(event("where git", &out).ext.is_empty());
+        }
+    }
+
+    #[test]
+    fn external_drag_requires_recorded_candidates_and_a_meaningful_share() {
+        let now = 1_700_000_400_000u64;
+        let fmt = FormattedOutput {
+            text: String::new(),
+            raw_bytes: 2,
+            sent_bytes: 2,
+            spilled: false,
+        };
+        let mut candidate = build_run_event(
+            "codex",
+            "run",
+            "where cargo",
+            None,
+            &mk_run_out("ok", true, 0, 0, 0),
+            &fmt,
         );
+        candidate.ts = now;
+        let mut json = serde_json::to_value(&candidate).unwrap();
+        json.as_object_mut().unwrap().remove("ext");
+        let legacy: MetricEvent = serde_json::from_value(json.clone()).unwrap();
+        json["ext"] = serde_json::json!({"repl": {"future:label": 12}});
+        let unknown: MetricEvent = serde_json::from_value(json).unwrap();
+        assert!(unknown.ext.is_empty());
+        assert!(!serde_json::to_string(&unknown)
+            .unwrap()
+            .contains("future:label"));
+        let alert = |n: usize, total: usize| {
+            let mut events = vec![candidate.clone(); n];
+            events.resize(total, legacy.clone());
+            aggregate(&events, TimeWindow::H24, None, None, Vec::new(), now)
+                .alerts
+                .into_iter()
+                .find(|a| a.kind == "external_drag")
+        };
+        assert!(alert(0, 100).is_none());
+        assert!(alert(9, 9).is_none());
+        assert!(alert(12, 401).is_none());
+        assert_eq!(alert(12, 400).unwrap().severity, "info");
+        assert_eq!(alert(10, 101).unwrap().severity, "info");
+        let warning = alert(10, 100).unwrap();
+        assert_eq!(warning.severity, "warn");
+        assert_eq!(warning.params["replaceable"], 10);
+        assert_eq!(warning.params["replaceable_pct"], 10);
+        assert!(warning.detail.contains("which -a"));
     }
 
     fn make_dated_event(ts: u64, client: &str, project: &str) -> MetricEvent {
@@ -4664,6 +5282,7 @@ mod tests {
             ms: 10,
             slowest_ms: 10,
             slowest_op: None,
+            ext: ExternalSummary::default(),
         }
     }
 

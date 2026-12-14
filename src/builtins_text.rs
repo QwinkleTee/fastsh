@@ -1,13 +1,13 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use deno_task_shell::{ExecuteResult, ShellCommand, ShellCommandContext, ShellPipeReader, ShellPipeWriter};
+use deno_task_shell::{ExecuteResult, ShellCommand, ShellCommandContext, ShellPipeReader};
 use futures::future::LocalBoxFuture;
 use futures::FutureExt;
 use grep_matcher::Matcher;
@@ -18,22 +18,79 @@ use crate::args::{FlagSpec, ParseOptions, PosixArgParser};
 use crate::output;
 use crate::runner_win;
 use crate::shell::{
-    arg_strings, dispatch_subcommand, format_path_display, lookup_env_ci, raw_implies_dir_target,
-    read_text_inputs, stdin_is_connected, utc_ymdhms_from_secs,
+    arg_strings, dispatch_subcommand, for_each_input_line, format_path_display, lookup_env_ci,
+    raw_implies_dir_target, stdin_is_connected, utc_ymdhms_from_secs,
     validate_safe_write_path_components, write_pipes_async, ExecCtx, ExecStats, PathAccess,
-    RegexClassState,
+    RegexClassState, ShellPipeWriterAdapter, ShellWriteLine,
 };
+use crate::encoding::PipeReaderAdapter;
 use crate::workspace_cache;
 
 const MAX_FMT_WIDTH: usize = 4096;
 
-fn pipe_bytes(stdout: &mut ShellPipeWriter, stderr: &mut ShellPipeWriter, out: &[u8], err: &[u8]) {
+fn pipe_bytes<W: Write + ?Sized>(stdout: &mut W, stderr: &mut W, out: &[u8], err: &[u8]) {
     if !out.is_empty() {
         let _ = stdout.write_all(out);
     }
     if !err.is_empty() {
         let _ = stderr.write_all(err);
     }
+}
+
+/// Bounded stdout buffer for streaming line consumers. Flushes at 64 KiB so output
+/// never materializes the whole result the way the old collect-then-write path did.
+struct ChunkWriter<'a, W: Write + ?Sized> {
+    out: &'a mut W,
+    buf: Vec<u8>,
+}
+
+impl<'a, W: Write + ?Sized> ChunkWriter<'a, W> {
+    fn new(out: &'a mut W) -> Self {
+        Self {
+            out,
+            buf: Vec::with_capacity(64 * 1024),
+        }
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if bytes.len() > 64 * 1024 {
+            self.flush();
+            let _ = self.out.write_all(bytes);
+            return;
+        }
+        if self.buf.len() + bytes.len() > 64 * 1024 {
+            self.flush();
+        }
+        self.buf.extend_from_slice(bytes);
+    }
+
+    fn flush(&mut self) {
+        if !self.buf.is_empty() {
+            let _ = self.out.write_all(&self.buf);
+            self.buf.clear();
+        }
+    }
+}
+
+/// Streaming decode plan for text line consumers: the ctx fallback preference mapped
+/// through the streaming decoders, with UTF-8 BOM preservation and lossy counting
+/// only on the unset-preference path (explicit encodings decode to valid UTF-8).
+fn text_input_plan(
+    ctx: &ExecCtx,
+) -> (
+    crate::encoding::EncodingMode,
+    Option<&'static encoding_rs::Encoding>,
+    bool,
+    bool,
+) {
+    let pref = ctx.fallback_preference();
+    let (mode, fallback_enc) = crate::encoding::streaming_encoding_plan(pref);
+    let preserve_bom = matches!(pref, crate::encoding::FallbackPreference::Unset);
+    let count_lossy = matches!(pref, crate::encoding::FallbackPreference::Unset);
+    (mode, fallback_enc, preserve_bom, count_lossy)
 }
 
 // ============================================================================
@@ -51,11 +108,11 @@ impl ShellCommand for CutCommand {
         async move {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
-            let stdin = context.stdin;
-            let mut stdout = context.stdout;
-            let mut stderr = context.stderr;
+            let mut stdin = PipeReaderAdapter(context.stdin);
+            let mut stdout = ShellPipeWriterAdapter(context.stdout);
+            let mut stderr = ShellPipeWriterAdapter(context.stderr);
             let code = tokio::task::spawn_blocking(move || {
-                run_cut_sync(&args, &cwd, &ctx, stdin, &mut stdout, &mut stderr)
+                run_cut_sync(&args, &cwd, &ctx, &mut stdin, &mut stdout, &mut stderr)
             })
             .await
             .unwrap_or(1);
@@ -130,48 +187,6 @@ impl RangeSpec {
     }
 }
 
-fn read_raw_inputs(
-    files: &[String],
-    cwd: &Path,
-    ctx: &ExecCtx,
-    stdin: &ShellPipeReader,
-    cmd_name: &str,
-    stderr: &mut ShellPipeWriter,
-) -> Result<Vec<Arc<Vec<u8>>>, i32> {
-    let targets = if files.is_empty() {
-        vec!["-".to_string()]
-    } else {
-        files.to_vec()
-    };
-    let mut out = Vec::with_capacity(targets.len());
-    for f in targets {
-        let data: Arc<Vec<u8>> = if f == "-" {
-            let mut buf = Vec::new();
-            if let Err(e) = stdin.clone().pipe_to(&mut buf) {
-                let _ = stderr.write_line(&format!("{cmd_name}: {f}: {e}"));
-                return Err(2);
-            }
-            Arc::new(buf)
-        } else {
-            let full = match ctx.resolve_path(cwd, &f, PathAccess::Read) {
-                Ok(p) => p,
-                Err(msg) => {
-                    let _ = stderr.write_line(&msg);
-                    return Err(1);
-                }
-            };
-            match workspace_cache::global().read_file_verified(&full) {
-                Ok(b) => b,
-                Err(e) => {
-                    let _ = stderr.write_line(&format!("{cmd_name}: {f}: {e}"));
-                    return Err(2);
-                }
-            }
-        };
-        out.push(data);
-    }
-    Ok(out)
-}
 
 pub(crate) const CUT_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("only_delimited", Some('s'), Some("only-delimited")),
@@ -183,13 +198,13 @@ pub(crate) const CUT_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
-pub(crate) fn run_cut_sync(
+pub(crate) fn run_cut_sync<R: Read + ?Sized, W: Write + ?Sized>(
     args: &[String],
     cwd: &Path,
     ctx: &ExecCtx,
-    stdin: ShellPipeReader,
-    stdout: &mut ShellPipeWriter,
-    stderr: &mut ShellPipeWriter,
+    stdin: &mut R,
+    stdout: &mut W,
+    stderr: &mut W,
 ) -> i32 {
     let parsed = match PosixArgParser::parse("cut", CUT_SPECS, args, ParseOptions::default()) {
         Ok(p) => p,
@@ -252,82 +267,106 @@ pub(crate) fn run_cut_sync(
         return 1;
     };
 
-    let mut out_bytes = Vec::new();
+    let mut writer = ChunkWriter::new(stdout);
     if active_mode == "bytes" {
         if let Some(ref spec) = bytes_spec {
-            let raw_chunks = match read_raw_inputs(&files, cwd, ctx, &stdin, "cut", stderr) {
-                Ok(c) => c,
-                Err(c) => return c,
-            };
-            for buf in raw_chunks {
-                if buf.is_empty() {
-                    continue;
-                }
-                let mut start = 0usize;
-                while start < buf.len() {
-                    let end = memchr::memchr(b'\n', &buf[start..])
-                        .map(|off| start + off)
-                        .unwrap_or(buf.len());
-                    let line = &buf[start..end];
-                    for (idx, &b) in line.iter().enumerate() {
+            let res = {
+                let mut on_line = |seg: &[u8], _terminated: bool| {
+                    for (idx, &b) in seg.iter().enumerate() {
                         if spec.contains(idx + 1) ^ complement {
-                            out_bytes.push(b);
+                            writer.write(&[b]);
                         }
                     }
-                    out_bytes.push(b'\n');
-                    if end == buf.len() {
-                        break;
-                    }
-                    start = end + 1;
+                    writer.write(b"\n");
+                };
+                for_each_input_line(
+                    &files,
+                    cwd,
+                    ctx,
+                    stdin,
+                    "cut",
+                    stderr,
+                    crate::encoding::EncodingMode::None,
+                    None,
+                    false,
+                    false,
+                    &mut on_line,
+                )
+            };
+            match res {
+                Ok(()) => {
+                    writer.flush();
+                    return 0;
                 }
+                Err(c) => return c,
             }
         }
-        pipe_bytes(stdout, stderr, &out_bytes, b"");
         return 0;
     }
 
-    let lines = match read_text_inputs(&files, cwd, ctx, &stdin, "cut", stderr) {
-        Ok(l) => l,
-        Err(c) => return c,
+    let (enc_mode, fallback_enc, preserve_bom, count_lossy) = text_input_plan(ctx);
+    let delim_s = delim.to_string();
+    let res = {
+        let mut on_line = |seg: &[u8], terminated: bool| {
+            let line_cow = crate::encoding::line_segment_lossy(seg, terminated);
+            let clean = line_cow.trim_end_matches('\r');
+            match active_mode {
+                "chars" => {
+                    if let Some(ref spec) = chars_spec {
+                        let mut tmp = [0u8; 4];
+                        for (idx, ch) in clean.chars().enumerate() {
+                            if spec.contains(idx + 1) ^ complement {
+                                writer.write(ch.encode_utf8(&mut tmp).as_bytes());
+                            }
+                        }
+                        writer.write(b"\n");
+                    }
+                }
+                _ => {
+                    if let Some(ref spec) = fields {
+                        if !clean.contains(delim) {
+                            if !only_delimited {
+                                writer.write(clean.as_bytes());
+                                writer.write(b"\n");
+                            }
+                            return;
+                        }
+                        let mut first_picked = true;
+                        for (idx, part) in clean.split(delim).enumerate() {
+                            if spec.contains(idx + 1) ^ complement {
+                                if !first_picked {
+                                    writer.write(delim_s.as_bytes());
+                                }
+                                first_picked = false;
+                                writer.write(part.as_bytes());
+                            }
+                        }
+                        writer.write(b"\n");
+                    }
+                }
+            }
+        };
+        for_each_input_line(
+            &files,
+            cwd,
+            ctx,
+            stdin,
+            "cut",
+            stderr,
+            enc_mode,
+            fallback_enc,
+            preserve_bom,
+            count_lossy,
+            &mut on_line,
+        )
     };
-
-    for line in lines {
-        let clean = line.trim_end_matches('\r');
-        match active_mode {
-            "chars" => {
-                if let Some(ref spec) = chars_spec {
-                    let mut tmp = [0u8; 4];
-                    for (idx, ch) in clean.chars().enumerate() {
-                        if spec.contains(idx + 1) ^ complement {
-                            out_bytes.extend_from_slice(ch.encode_utf8(&mut tmp).as_bytes());
-                        }
-                    }
-                    out_bytes.push(b'\n');
-                }
-            }
-            _ => {
-                if let Some(ref spec) = fields {
-                    if !clean.contains(delim) {
-                        if !only_delimited {
-                            out_bytes.extend_from_slice(clean.as_bytes());
-                            out_bytes.push(b'\n');
-                        }
-                        continue;
-                    }
-                    let mut picked = Vec::new();
-                    for (idx, part) in clean.split(delim).enumerate() {
-                        if spec.contains(idx + 1) ^ complement {
-                            picked.push(part);
-                        }
-                    }
-                    out_bytes.extend_from_slice(picked.join(&delim.to_string()).as_bytes());
-                    out_bytes.push(b'\n');
-                }
-            }
+    match res {
+        Ok(()) => {
+            writer.flush();
+            0
         }
+        Err(c) => c,
     }
-    pipe_bytes(stdout, stderr, &out_bytes, b"");
-    0
 }
 
 // ============================================================================
@@ -343,10 +382,10 @@ impl ShellCommand for TrCommand {
         self.stats.used_builtin.store(true, Ordering::Relaxed);
         async move {
             let args = arg_strings(&context.args);
-            let stdin = context.stdin;
-            let mut stdout = context.stdout;
-            let mut stderr = context.stderr;
-            let code = tokio::task::spawn_blocking(move || run_tr_sync(&args, stdin, &mut stdout, &mut stderr))
+            let mut stdin = PipeReaderAdapter(context.stdin);
+            let mut stdout = ShellPipeWriterAdapter(context.stdout);
+            let mut stderr = ShellPipeWriterAdapter(context.stderr);
+            let code = tokio::task::spawn_blocking(move || run_tr_sync(&args, &mut stdin, &mut stdout, &mut stderr))
                 .await
                 .unwrap_or(1);
             ExecuteResult::from_exit_code(code)
@@ -495,11 +534,11 @@ pub(crate) const TR_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
-pub(crate) fn run_tr_sync(
+pub(crate) fn run_tr_sync<R: Read + ?Sized, W: Write + ?Sized>(
     args: &[String],
-    stdin: ShellPipeReader,
-    stdout: &mut ShellPipeWriter,
-    stderr: &mut ShellPipeWriter,
+    stdin: &mut R,
+    stdout: &mut W,
+    stderr: &mut W,
 ) -> i32 {
     let parsed = match PosixArgParser::parse("tr", TR_SPECS, args, ParseOptions::default()) {
         Ok(p) => p,
@@ -546,7 +585,7 @@ pub(crate) fn run_tr_sync(
     };
 
     let mut raw = Vec::new();
-    if let Err(e) = stdin.pipe_to(&mut raw) {
+    if let Err(e) = crate::capture::read_piped_input(stdin, &mut raw) {
         let _ = stderr.write_line(&format!("tr: {e}"));
         return 1;
     }
@@ -622,11 +661,11 @@ impl ShellCommand for TeeCommand {
         async move {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
-            let stdin = context.stdin;
-            let mut stdout = context.stdout;
-            let mut stderr = context.stderr;
+            let mut stdin = PipeReaderAdapter(context.stdin);
+            let mut stdout = ShellPipeWriterAdapter(context.stdout);
+            let mut stderr = ShellPipeWriterAdapter(context.stderr);
             let code = tokio::task::spawn_blocking(move || {
-                run_tee_sync(&args, &cwd, &ctx, stdin, &mut stdout, &mut stderr)
+                run_tee_sync(&args, &cwd, &ctx, &mut stdin, &mut stdout, &mut stderr)
             })
             .await
             .unwrap_or(1);
@@ -642,13 +681,13 @@ const TEE_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
-pub(crate) fn run_tee_sync(
+pub(crate) fn run_tee_sync<R: Read + ?Sized, W: Write + ?Sized>(
     args: &[String],
     cwd: &Path,
     ctx: &ExecCtx,
-    stdin: ShellPipeReader,
-    stdout: &mut ShellPipeWriter,
-    stderr: &mut ShellPipeWriter,
+    stdin: &mut R,
+    stdout: &mut W,
+    stderr: &mut W,
 ) -> i32 {
     let parsed = match PosixArgParser::parse("tee", TEE_SPECS, args, ParseOptions::default()) {
         Ok(p) => p,
@@ -670,7 +709,7 @@ pub(crate) fn run_tee_sync(
     let append = parsed.has("append");
     let files = parsed.into_positionals();
     let mut data = Vec::new();
-    if let Err(e) = stdin.pipe_to(&mut data) {
+    if let Err(e) = crate::capture::read_piped_input(stdin, &mut data) {
         let _ = stderr.write_line(&format!("tee: {e}"));
         return 1;
     }
@@ -727,11 +766,11 @@ impl ShellCommand for XargsCommand {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
             let env = context.state.env_vars().clone();
-            let stdin = context.stdin;
-            let mut stdout = context.stdout;
-            let mut stderr = context.stderr;
+            let mut stdin = PipeReaderAdapter(context.stdin);
+            let mut stdout = ShellPipeWriterAdapter(context.stdout);
+            let mut stderr = ShellPipeWriterAdapter(context.stderr);
             let code = tokio::task::spawn_blocking(move || {
-                run_xargs_sync(&args, &cwd, &env, &ctx, stdin, &mut stdout, &mut stderr)
+                run_xargs_sync(&args, &cwd, &env, &ctx, &mut stdin, &mut stdout, &mut stderr)
             })
             .await
             .unwrap_or(1);
@@ -841,14 +880,14 @@ pub(crate) const XARGS_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
-pub(crate) fn run_xargs_sync(
+pub(crate) fn run_xargs_sync<R: Read + ?Sized, W: Write + ?Sized>(
     args: &[String],
     cwd: &Path,
     env: &HashMap<std::ffi::OsString, std::ffi::OsString>,
     ctx: &ExecCtx,
-    stdin: ShellPipeReader,
-    stdout: &mut ShellPipeWriter,
-    stderr: &mut ShellPipeWriter,
+    stdin: &mut R,
+    stdout: &mut W,
+    stderr: &mut W,
 ) -> i32 {
     let parsed = match PosixArgParser::parse(
         "xargs",
@@ -898,7 +937,7 @@ pub(crate) fn run_xargs_sync(
     let pos = parsed.into_positionals();
 
     let mut data = Vec::new();
-    if let Err(e) = stdin.pipe_to(&mut data) {
+    if let Err(e) = crate::capture::read_piped_input(stdin, &mut data) {
         let _ = stderr.write_line(&format!("xargs: {e}"));
         return 1;
     }
@@ -1044,11 +1083,11 @@ impl ShellCommand for NlCommand {
         async move {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
-            let stdin = context.stdin;
-            let mut stdout = context.stdout;
-            let mut stderr = context.stderr;
+            let mut stdin = PipeReaderAdapter(context.stdin);
+            let mut stdout = ShellPipeWriterAdapter(context.stdout);
+            let mut stderr = ShellPipeWriterAdapter(context.stderr);
             let code = tokio::task::spawn_blocking(move || {
-                run_nl_sync(&args, &cwd, &ctx, stdin, &mut stdout, &mut stderr)
+                run_nl_sync(&args, &cwd, &ctx, &mut stdin, &mut stdout, &mut stderr)
             })
             .await
             .unwrap_or(1);
@@ -1066,13 +1105,13 @@ pub(crate) const NL_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
-pub(crate) fn run_nl_sync(
+pub(crate) fn run_nl_sync<R: Read + ?Sized, W: Write + ?Sized>(
     args: &[String],
     cwd: &Path,
     ctx: &ExecCtx,
-    stdin: ShellPipeReader,
-    stdout: &mut ShellPipeWriter,
-    stderr: &mut ShellPipeWriter,
+    stdin: &mut R,
+    stdout: &mut W,
+    stderr: &mut W,
 ) -> i32 {
     let parsed = match PosixArgParser::parse("nl", NL_SPECS, args, ParseOptions::default()) {
         Ok(p) => p,
@@ -1103,24 +1142,62 @@ pub(crate) fn run_nl_sync(
     let sep = parsed.last_str("sep").unwrap_or("\t").to_string();
     let start_num = parsed.last_usize("start").unwrap_or(1);
     let files = parsed.into_positionals();
-    let lines = match read_text_inputs(&files, cwd, ctx, &stdin, "nl", stderr) {
-        Ok(l) => l,
-        Err(c) => return c,
-    };
     let width = width.clamp(1, MAX_FMT_WIDTH);
-    let mut out = String::new();
+    let (enc_mode, fallback_enc, preserve_bom, count_lossy) = text_input_plan(ctx);
+    let spaces = " ".repeat(width);
+    let mut writer = ChunkWriter::new(stdout);
     let mut num = start_num;
-    for line in lines {
-        let clean = line.trim_end_matches('\r');
-        if !number_empty && clean.trim().is_empty() {
-            out.push_str(&format!("{:>width$}{sep}{clean}\n", ""));
-        } else {
-            out.push_str(&format!("{num:>width$}{sep}{clean}\n"));
-            num += 1;
+    let res = {
+        let mut on_line = |seg: &[u8], terminated: bool| {
+            let line_cow = crate::encoding::line_segment_lossy(seg, terminated);
+            let clean = line_cow.trim_end_matches('\r');
+            if !number_empty && clean.trim().is_empty() {
+                writer.write(spaces.as_bytes());
+            } else {
+                let mut digits = [0u8; 20];
+                let mut pos = digits.len();
+                let mut n = num;
+                if n == 0 {
+                    pos -= 1;
+                    digits[pos] = b'0';
+                }
+                while n > 0 {
+                    pos -= 1;
+                    digits[pos] = b'0' + (n % 10) as u8;
+                    n /= 10;
+                }
+                let num_digits = &digits[pos..];
+                if num_digits.len() < width {
+                    writer.write(&spaces.as_bytes()[..width - num_digits.len()]);
+                }
+                writer.write(num_digits);
+                num += 1;
+            }
+            writer.write(sep.as_bytes());
+            writer.write(clean.as_bytes());
+            writer.write(b"\n");
+        };
+        for_each_input_line(
+            &files,
+            cwd,
+            ctx,
+            stdin,
+            "nl",
+            stderr,
+            enc_mode,
+            fallback_enc,
+            preserve_bom,
+            count_lossy,
+            &mut on_line,
+        )
+    };
+    match res {
+        Ok(()) => {
+            writer.flush();
+            0
         }
+        Err(c) => c,
     }
-    pipe_bytes(stdout, stderr, out.as_bytes(), b"");
-    0
 }
 
 pub struct StatCommand {
@@ -1134,8 +1211,8 @@ impl ShellCommand for StatCommand {
         async move {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
-            let mut stdout = context.stdout;
-            let mut stderr = context.stderr;
+            let mut stdout = ShellPipeWriterAdapter(context.stdout);
+            let mut stderr = ShellPipeWriterAdapter(context.stderr);
             let code = tokio::task::spawn_blocking(move || {
                 let (c, out, err) = run_stat_sync(&args, &cwd, &ctx);
                 pipe_bytes(&mut stdout, &mut stderr, out.as_bytes(), err.as_bytes());
@@ -1340,8 +1417,8 @@ impl ShellCommand for DuCommand {
         async move {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
-            let mut stdout = context.stdout;
-            let mut stderr = context.stderr;
+            let mut stdout = ShellPipeWriterAdapter(context.stdout);
+            let mut stderr = ShellPipeWriterAdapter(context.stderr);
             let code = tokio::task::spawn_blocking(move || {
                 let (c, out, err) = run_du_sync(&args, &cwd, &ctx);
                 pipe_bytes(&mut stdout, &mut stderr, out.as_bytes(), err.as_bytes());
@@ -1363,6 +1440,7 @@ pub(crate) const DU_SPECS: &[FlagSpec] = &[
 ];
 
 fn normalize_drive_upper_str(s: &str) -> String {
+    if !cfg!(windows) { return s.to_owned(); }
     let b = s.as_bytes();
     if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
         let mut out = String::with_capacity(s.len());
@@ -1425,7 +1503,7 @@ pub(crate) fn run_du_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
             }
         };
         let root = normalize_drive_upper_path(&root_raw);
-        let p_disp = normalize_drive_upper_str(&p.replace('\\', "/"));
+        let p_disp = normalize_drive_upper_str(&crate::shell::display_separators(&p));
         let meta = match fs::metadata(&root) {
             Ok(m) => m,
             Err(e) => {
@@ -1522,8 +1600,8 @@ fn exec_blocking_triple<F>(
 where
     F: FnOnce() -> (i32, String, String) + Send + 'static,
 {
-    let mut stdout = context.stdout;
-    let mut stderr = context.stderr;
+    let mut stdout = ShellPipeWriterAdapter(context.stdout);
+    let mut stderr = ShellPipeWriterAdapter(context.stderr);
     async move {
         let code = tokio::task::spawn_blocking(move || {
             let (c, out, err) = f();
@@ -1581,7 +1659,7 @@ pub(crate) fn run_path_util_sync(
     let Some(raw) = positional.first() else {
         return (1, String::new(), "missing path operand\n".to_string());
     };
-    let norm = raw.replace('\\', "/");
+    let norm = crate::shell::display_separators(raw);
     match kind {
         PathUtilKind::Basename => {
             let mut b = Path::new(&norm)
@@ -1599,7 +1677,7 @@ pub(crate) fn run_path_util_sync(
             let trimmed = norm.trim_end_matches('/');
             let d = if norm.starts_with('/') && trimmed.is_empty() {
                 "/".to_string()
-            } else if norm.as_bytes().first().is_some_and(|b| b.is_ascii_alphabetic())
+            } else if cfg!(windows) && norm.as_bytes().first().is_some_and(|b| b.is_ascii_alphabetic())
                 && norm.as_bytes().get(1) == Some(&b':')
                 && (norm.len() == 2 || norm[2..].bytes().all(|b| b == b'/'))
             {
@@ -1617,15 +1695,16 @@ pub(crate) fn run_path_util_sync(
         }
         PathUtilKind::Realpath => match ctx.resolve_path(cwd, raw, PathAccess::Read) {
             Ok(resolved) => {
-                let canonical = crate::shell::canonicalize_clean(&resolved).unwrap_or(resolved);
-                if let Some(ref r) = ctx.root {
-                    if let Err(msg) = crate::shell::check_path_within_root_access(r, &canonical, PathAccess::Read) {
-                        return (1, String::new(), format!("{msg}\n"));
-                    }
-                }
+                // Rooted reads already return the approved canonical path, including
+                // explicitly permitted batch artifacts. Don't resolve a different path.
+                let canonical = if ctx.root.is_some() {
+                    resolved
+                } else {
+                    crate::shell::canonicalize_clean(&resolved).unwrap_or(resolved)
+                };
                 (
                     0,
-                    format!("{}\n", canonical.to_string_lossy().replace('\\', "/")),
+                    format!("{}\n", crate::shell::display_separators(&canonical.to_string_lossy())),
                     String::new(),
                 )
             }
@@ -1705,7 +1784,7 @@ pub(crate) fn run_touch_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32
                 }
             };
             #[cfg(not(windows))]
-            let open_res = OpenOptions::new().write(true).open(&clean);
+            let open_res = if clean.is_dir() { std::fs::File::open(&clean) } else { OpenOptions::new().write(true).open(&clean) };
 
             match open_res {
                 Ok(file) => {
@@ -2297,7 +2376,7 @@ pub(crate) fn run_which_sync(
             for p in runner_win::resolve_all_executables(std::ffi::OsStr::new(name), cwd, env) {
                 found = true;
                 if !silent {
-                    out.push_str(&format!("{}\n", p.to_string_lossy().replace('\\', "/")));
+                    out.push_str(&format!("{}\n", crate::shell::display_separators(&p.to_string_lossy())));
                 }
             }
             if !found {
@@ -2312,7 +2391,7 @@ pub(crate) fn run_which_sync(
             }
         } else if let Ok(p) = runner_win::resolve_executable(std::ffi::OsStr::new(name), cwd, env) {
             if !silent {
-                out.push_str(&format!("{}\n", p.to_string_lossy().replace('\\', "/")));
+                out.push_str(&format!("{}\n", crate::shell::display_separators(&p.to_string_lossy())));
             }
         } else {
             if !silent {
@@ -2341,8 +2420,8 @@ impl ShellCommand for EnvCommand {
             } else {
                 None
             };
-            let mut stdout = context.stdout;
-            let mut stderr = context.stderr;
+            let mut stdout = ShellPipeWriterAdapter(context.stdout);
+            let mut stderr = ShellPipeWriterAdapter(context.stderr);
             let code = tokio::task::spawn_blocking(move || {
                 run_env_sync(&args, &cwd, &env_orig, &ctx, stdin_opt, &mut stdout, &mut stderr)
             })
@@ -2360,14 +2439,14 @@ const ENV_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
-pub(crate) fn run_env_sync(
+pub(crate) fn run_env_sync<W: Write + ?Sized>(
     args: &[String],
     cwd: &Path,
     env_orig: &HashMap<std::ffi::OsString, std::ffi::OsString>,
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
-    stdout: &mut ShellPipeWriter,
-    stderr: &mut ShellPipeWriter,
+    stdout: &mut W,
+    stderr: &mut W,
 ) -> i32 {
     let parsed = match PosixArgParser::parse(
         "env",
@@ -2586,6 +2665,7 @@ pub(crate) fn run_date_sync(args: &[String]) -> (i32, String, String) {
     (0, format!("{body}\n"), String::new())
 }
 
+#[cfg(not(unix))]
 fn env_or_proc(env: &HashMap<std::ffi::OsString, std::ffi::OsString>, key: &str) -> String {
     lookup_env_ci(env, key)
         .map(|v| v.to_string_lossy().into_owned())
@@ -2620,6 +2700,20 @@ pub(crate) fn run_hostname_sync(
             }
         }
     }
+    #[cfg(unix)]
+    let name = {
+        let _ = env;
+        let mut bytes = [0u8; 256];
+        // gethostname writes at most len bytes into the provided buffer.
+        if unsafe { libc::gethostname(bytes.as_mut_ptr().cast(), bytes.len()) } != 0 {
+            return (1, String::new(), format!("hostname: {}\n", std::io::Error::last_os_error()));
+        }
+        let name = String::from_utf8_lossy(&bytes[..bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len())]);
+        if args.iter().any(|a| a == "-s" || a == "--short") {
+            name.split('.').next().unwrap_or_default().to_owned()
+        } else { name.into_owned() }
+    };
+    #[cfg(not(unix))]
     let name = env_or_proc(env, "COMPUTERNAME");
     let out = if name.is_empty() {
         "unknown".to_string()
@@ -2650,6 +2744,28 @@ pub(crate) fn run_whoami_sync(
             }
         }
     }
+    #[cfg(unix)]
+    {
+        let _ = env;
+        let mut record = std::mem::MaybeUninit::uninit();
+        let mut result = std::ptr::null_mut();
+        let mut storage = vec![0u8; 4096];
+        loop {
+            // The returned name borrows storage and is copied before it is dropped.
+            let rc = unsafe { libc::getpwuid_r(libc::geteuid(), record.as_mut_ptr(), storage.as_mut_ptr().cast(), storage.len(), &mut result) };
+            if rc == libc::ERANGE && storage.len() < 1024 * 1024 {
+                storage.resize(storage.len() * 2, 0);
+                continue;
+            }
+            if rc != 0 || result.is_null() {
+                return (1, String::new(), "whoami: unable to resolve effective user\n".into());
+            }
+            let name = unsafe { std::ffi::CStr::from_ptr((*result).pw_name) };
+            return (0, format!("{}\n", name.to_string_lossy()), String::new());
+        }
+    }
+    #[cfg(not(unix))]
+    {
     let user = env_or_proc(env, "USERNAME");
     let domain = env_or_proc(env, "USERDOMAIN");
     let out = if user.is_empty() {
@@ -2660,6 +2776,7 @@ pub(crate) fn run_whoami_sync(
         format!("{domain}\\{user}\n")
     };
     (0, out, String::new())
+    }
 }
 
 pub struct PrintenvCommand {
@@ -2671,8 +2788,8 @@ impl ShellCommand for PrintenvCommand {
         self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
         let args = arg_strings(&context.args);
         let env_map = context.state.env_vars().clone();
-        let mut stdout = context.stdout;
-        let mut stderr = context.stderr;
+        let mut stdout = ShellPipeWriterAdapter(context.stdout);
+        let mut stderr = ShellPipeWriterAdapter(context.stderr);
         async move {
             let code = tokio::task::spawn_blocking(move || {
                 run_printenv_sync(&args, &env_map, &mut stdout, &mut stderr)
@@ -2690,11 +2807,11 @@ const PRINTENV_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
-pub(crate) fn run_printenv_sync(
+pub(crate) fn run_printenv_sync<W: Write + ?Sized>(
     args: &[String],
     env: &HashMap<std::ffi::OsString, std::ffi::OsString>,
-    stdout: &mut ShellPipeWriter,
-    stderr: &mut ShellPipeWriter,
+    stdout: &mut W,
+    stderr: &mut W,
 ) -> i32 {
     let parsed = match PosixArgParser::parse("printenv", PRINTENV_SPECS, args, ParseOptions::default()) {
         Ok(p) => p,
@@ -2758,8 +2875,8 @@ impl ShellCommand for TimeCommand {
             } else {
                 None
             };
-            let mut stdout = context.stdout;
-            let mut stderr = context.stderr;
+            let mut stdout = ShellPipeWriterAdapter(context.stdout);
+            let mut stderr = ShellPipeWriterAdapter(context.stderr);
             let code = tokio::task::spawn_blocking(move || {
                 run_time_sync(&args, &cwd, &env_map, &ctx, stdin_opt, &mut stdout, &mut stderr)
             })
@@ -2776,14 +2893,14 @@ const TIME_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
-pub(crate) fn run_time_sync(
+pub(crate) fn run_time_sync<W: Write + ?Sized>(
     args: &[String],
     cwd: &Path,
     env: &HashMap<std::ffi::OsString, std::ffi::OsString>,
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
-    stdout: &mut ShellPipeWriter,
-    stderr: &mut ShellPipeWriter,
+    stdout: &mut W,
+    stderr: &mut W,
 ) -> i32 {
     let parsed = match PosixArgParser::parse(
         "time",
@@ -2844,11 +2961,11 @@ impl ShellCommand for FoldCommand {
         async move {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
-            let stdin = context.stdin;
-            let mut stdout = context.stdout;
-            let mut stderr = context.stderr;
+            let mut stdin = PipeReaderAdapter(context.stdin);
+            let mut stdout = ShellPipeWriterAdapter(context.stdout);
+            let mut stderr = ShellPipeWriterAdapter(context.stderr);
             let code = tokio::task::spawn_blocking(move || {
-                run_fold_sync(&args, &cwd, &ctx, stdin, &mut stdout, &mut stderr)
+                run_fold_sync(&args, &cwd, &ctx, &mut stdin, &mut stdout, &mut stderr)
             })
             .await
             .unwrap_or(1);
@@ -2858,9 +2975,9 @@ impl ShellCommand for FoldCommand {
     }
 }
 
-fn wrap_fold_line(line: &str, width: usize, break_spaces: bool, by_bytes: bool, out: &mut String) {
+fn wrap_fold_line<W: Write + ?Sized>(line: &str, width: usize, break_spaces: bool, by_bytes: bool, out: &mut ChunkWriter<'_, W>) {
     if line.is_empty() {
-        out.push('\n');
+        out.write(b"\n");
         return;
     }
     let mut rest = line;
@@ -2900,8 +3017,8 @@ fn wrap_fold_line(line: &str, width: usize, break_spaces: bool, by_bytes: bool, 
             }
             None => rest.len(),
         };
-        out.push_str(&rest[..cut]);
-        out.push('\n');
+        out.write(&rest.as_bytes()[..cut]);
+        out.write(b"\n");
         rest = &rest[cut..];
     }
 }
@@ -2913,13 +3030,13 @@ const FOLD_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
-pub(crate) fn run_fold_sync(
+pub(crate) fn run_fold_sync<R: Read + ?Sized, W: Write + ?Sized>(
     args: &[String],
     cwd: &Path,
     ctx: &ExecCtx,
-    stdin: ShellPipeReader,
-    stdout: &mut ShellPipeWriter,
-    stderr: &mut ShellPipeWriter,
+    stdin: &mut R,
+    stdout: &mut W,
+    stderr: &mut W,
 ) -> i32 {
     let parsed = match PosixArgParser::parse("fold", FOLD_SPECS, args, ParseOptions::default()) {
         Ok(p) => p,
@@ -2943,16 +3060,35 @@ pub(crate) fn run_fold_sync(
     let by_bytes = parsed.has("bytes");
     let files = parsed.into_positionals();
 
-    let lines = match read_text_inputs(&files, cwd, ctx, &stdin, "fold", stderr) {
-        Ok(l) => l,
-        Err(c) => return c,
+    let (enc_mode, fallback_enc, preserve_bom, count_lossy) = text_input_plan(ctx);
+    let mut writer = ChunkWriter::new(stdout);
+    let res = {
+        let mut on_line = |seg: &[u8], terminated: bool| {
+            let line_cow = crate::encoding::line_segment_lossy(seg, terminated);
+            let clean = line_cow.trim_end_matches('\r');
+            wrap_fold_line(clean, width, break_spaces, by_bytes, &mut writer);
+        };
+        for_each_input_line(
+            &files,
+            cwd,
+            ctx,
+            stdin,
+            "fold",
+            stderr,
+            enc_mode,
+            fallback_enc,
+            preserve_bom,
+            count_lossy,
+            &mut on_line,
+        )
     };
-    let mut out = String::new();
-    for line in lines {
-        wrap_fold_line(line.trim_end_matches('\r'), width, break_spaces, by_bytes, &mut out);
+    match res {
+        Ok(()) => {
+            writer.flush();
+            0
+        }
+        Err(c) => c,
     }
-    pipe_bytes(stdout, stderr, out.as_bytes(), b"");
-    0
 }
 
 pub struct CompactCommand {
@@ -2966,11 +3102,11 @@ impl ShellCommand for CompactCommand {
         async move {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
-            let stdin = context.stdin;
-            let mut stdout = context.stdout;
-            let mut stderr = context.stderr;
+            let mut stdin = PipeReaderAdapter(context.stdin);
+            let mut stdout = ShellPipeWriterAdapter(context.stdout);
+            let mut stderr = ShellPipeWriterAdapter(context.stderr);
             let code = tokio::task::spawn_blocking(move || {
-                run_compact_sync(&args, &cwd, &ctx, stdin, &mut stdout, &mut stderr)
+                run_compact_sync(&args, &cwd, &ctx, &mut stdin, &mut stdout, &mut stderr)
             })
             .await
             .unwrap_or(1);
@@ -2982,13 +3118,13 @@ impl ShellCommand for CompactCommand {
 
 const COMPACT_SPECS: &[FlagSpec] = &[FlagSpec::flag("help", Some('h'), Some("help"))];
 
-pub(crate) fn run_compact_sync(
+pub(crate) fn run_compact_sync<R: Read + ?Sized, W: Write + ?Sized>(
     args: &[String],
     cwd: &Path,
     ctx: &ExecCtx,
-    stdin: ShellPipeReader,
-    stdout: &mut ShellPipeWriter,
-    stderr: &mut ShellPipeWriter,
+    stdin: &mut R,
+    stdout: &mut W,
+    stderr: &mut W,
 ) -> i32 {
     let parsed = match PosixArgParser::parse("compact", COMPACT_SPECS, args, ParseOptions::default()) {
         Ok(p) => p,
@@ -3008,17 +3144,214 @@ pub(crate) fn run_compact_sync(
         return 0;
     }
     let files = parsed.into_positionals();
-    let lines = match read_text_inputs(&files, cwd, ctx, &stdin, "compact", stderr) {
-        Ok(l) => l,
-        Err(c) => return c,
+    let (enc_mode, fallback_enc, preserve_bom, count_lossy) = text_input_plan(ctx);
+    let mut fold = CompactFold::new(ChunkWriter::new(stdout));
+    // Hold one cleaned segment back: the old join-then-split pipeline dropped a
+    // trailing empty segment, so the last segment is fed only when non-empty.
+    let mut pending_seg: Option<String> = None;
+    let res = {
+        let mut on_line = |seg: &[u8], terminated: bool| {
+            let line_cow = crate::encoding::line_segment_lossy(seg, terminated);
+            let cleaned = if line_cow.as_bytes().contains(&0x1b) {
+                output::strip_ansi(&line_cow)
+            } else {
+                line_cow.into_owned()
+            };
+            if let Some(mut prev) = pending_seg.replace(cleaned) {
+                // The old join-then-split pipeline ran lines() twice, so every
+                // segment followed by a join newline lost one more trailing CR.
+                if prev.ends_with('\r') {
+                    prev.pop();
+                }
+                fold.feed(prev);
+            }
+        };
+        for_each_input_line(
+            &files,
+            cwd,
+            ctx,
+            stdin,
+            "compact",
+            stderr,
+            enc_mode,
+            fallback_enc,
+            preserve_bom,
+            count_lossy,
+            &mut on_line,
+        )
     };
-    let clean = output::strip_ansi(&lines.join("\n"));
-    let folded = output::fold_compact(&clean);
-    pipe_bytes(stdout, stderr, folded.as_bytes(), b"");
-    if !folded.is_empty() && !folded.ends_with('\n') {
-        let _ = stdout.write_all(b"\n");
+    match res {
+        Ok(()) => {
+            if let Some(prev) = pending_seg.take() {
+                if !prev.is_empty() {
+                    fold.feed(prev);
+                }
+            }
+            fold.finish();
+            0
+        }
+        Err(c) => c,
     }
-    0
+}
+
+/// Streaming equivalent of `output::fold_compact`: folds build chatter runs,
+/// passing-test runs, and exact repeat runs with the same thresholds and marker
+/// text, emitting lines as runs resolve instead of collecting every line.
+struct CompactFold<'a, W: Write + ?Sized> {
+    writer: ChunkWriter<'a, W>,
+    lower_buf: String,
+    run_kind: u8,
+    run_count: usize,
+    run_buf: Vec<String>,
+    run_line: String,
+    pending_out: Option<String>,
+    out_count: usize,
+}
+
+const CF_NONE: u8 = 0;
+const CF_CHATTER: u8 = 1;
+const CF_PASSING: u8 = 2;
+const CF_REPEAT: u8 = 3;
+
+impl<'a, W: Write + ?Sized> CompactFold<'a, W> {
+    fn new(writer: ChunkWriter<'a, W>) -> Self {
+        Self {
+            writer,
+            lower_buf: String::with_capacity(128),
+            run_kind: CF_NONE,
+            run_count: 0,
+            run_buf: Vec::new(),
+            run_line: String::new(),
+            pending_out: None,
+            out_count: 0,
+        }
+    }
+
+    fn push_out(&mut self, line: String) {
+        if let Some(prev) = self.pending_out.take() {
+            self.writer.write(prev.as_bytes());
+            self.writer.write(b"\n");
+        }
+        self.pending_out = Some(line);
+        self.out_count += 1;
+    }
+
+    fn flush_run(&mut self) {
+        match self.run_kind {
+            CF_CHATTER => {
+                if self.run_count > 4 {
+                    self.push_out(format!(
+                        "[folded {} build/compile progress lines]",
+                        self.run_count
+                    ));
+                } else {
+                    for line in std::mem::take(&mut self.run_buf) {
+                        self.push_out(line);
+                    }
+                }
+            }
+            CF_PASSING => {
+                if self.run_count > 5 {
+                    self.push_out(format!(
+                        "[folded {} passing test lines]",
+                        self.run_count
+                    ));
+                } else {
+                    for line in std::mem::take(&mut self.run_buf) {
+                        self.push_out(line);
+                    }
+                }
+            }
+            CF_REPEAT => {
+                if self.run_count == 2 {
+                    let line = self.run_line.clone();
+                    self.push_out(line);
+                } else if self.run_count > 2 {
+                    self.push_out(format!(
+                        "... [repeated {} more times]",
+                        self.run_count - 1
+                    ));
+                }
+            }
+            _ => {}
+        }
+        self.run_kind = CF_NONE;
+        self.run_count = 0;
+        self.run_buf.clear();
+    }
+
+    fn feed(&mut self, line: String) {
+        // Mirror fold_compact run continuation: a chatter run continues on chatter
+        // lines, a passing run continues on passing lines (even when a line is
+        // both), and a fresh run checks chatter before passing before repeats.
+        let (chatter, passing) = {
+            let trimmed = line.trim();
+            let chatter = output::is_build_chatter_buf(trimmed, &mut self.lower_buf);
+            let passing = output::is_passing_test_line_buf(trimmed, &mut self.lower_buf);
+            (chatter, passing)
+        };
+        if self.run_kind == CF_CHATTER && chatter {
+            self.run_count += 1;
+            if self.run_count <= 4 {
+                self.run_buf.push(line);
+            } else {
+                self.run_buf.clear();
+            }
+            return;
+        }
+        if self.run_kind == CF_PASSING && passing {
+            self.run_count += 1;
+            if self.run_count <= 5 {
+                self.run_buf.push(line);
+            } else {
+                self.run_buf.clear();
+            }
+            return;
+        }
+        if self.run_kind == CF_REPEAT && !chatter && !passing && line == self.run_line {
+            self.run_count += 1;
+            return;
+        }
+        let kind = if chatter {
+            CF_CHATTER
+        } else if passing {
+            CF_PASSING
+        } else {
+            CF_REPEAT
+        };
+        self.flush_run();
+        match kind {
+            CF_CHATTER => {
+                self.run_kind = CF_CHATTER;
+                self.run_count = 1;
+                self.run_buf.push(line);
+            }
+            CF_PASSING => {
+                self.run_kind = CF_PASSING;
+                self.run_count = 1;
+                self.run_buf.push(line);
+            }
+            _ => {
+                self.run_kind = CF_REPEAT;
+                self.run_count = 1;
+                self.run_line.clone_from(&line);
+                self.push_out(line);
+            }
+        }
+    }
+
+    fn finish(mut self) {
+        self.flush_run();
+        if let Some(last) = self.pending_out.take() {
+            // A single empty output line joins to an empty string, which the old
+            // pipeline wrote as no output at all.
+            if !(self.out_count == 1 && last.is_empty()) {
+                self.writer.write(last.as_bytes());
+                self.writer.write(b"\n");
+            }
+        }
+        self.writer.flush();
+    }
 }
 
 // ============================================================================
@@ -3036,11 +3369,11 @@ impl ShellCommand for AwkCommand {
         async move {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
-            let stdin = context.stdin;
-            let mut stdout = context.stdout;
-            let mut stderr = context.stderr;
+            let mut stdin = PipeReaderAdapter(context.stdin);
+            let mut stdout = ShellPipeWriterAdapter(context.stdout);
+            let mut stderr = ShellPipeWriterAdapter(context.stderr);
             let code = tokio::task::spawn_blocking(move || {
-                run_awk_sync(&args, &cwd, &ctx, stdin, &mut stdout, &mut stderr)
+                run_awk_sync(&args, &cwd, &ctx, &mut stdin, &mut stdout, &mut stderr)
             })
             .await
             .unwrap_or(2);
@@ -3430,6 +3763,7 @@ struct AwkVm {
     pinned: u8,
     fields: Vec<AwkVal>,
     field_count: usize,
+    field_limit: Option<usize>,
     nr: usize,
     fnr: usize,
     fs: String,
@@ -3452,6 +3786,7 @@ impl Default for AwkVm {
             pinned: 0,
             fields: Vec::new(),
             field_count: 0,
+            field_limit: None,
             nr: 0,
             fnr: 0,
             fs: " ".to_string(),
@@ -3467,6 +3802,8 @@ impl Default for AwkVm {
         }
     }
 }
+
+const MAX_AWK_FIELD_IDX: usize = 1_000_000;
 
 impl AwkVm {
     fn aborted(&self) -> bool {
@@ -3510,17 +3847,30 @@ impl AwkVm {
     }
 
     fn split_fields(&mut self, line: &str) {
+        // When the program only reads constant fields up to a small bound, fields
+        // past the bound are counted (so NF stays exact) but not materialized:
+        // no string copy and no numeric parse for slots nobody reads. Accessors
+        // reject indexes past the bound, and any field write disables the limit.
+        let limit = self.field_limit;
         let mut cursor = 0usize;
         Self::write_field_slot(&mut self.fields, &mut cursor, line);
         if self.fs == " " {
             for part in line.split_whitespace() {
-                Self::write_field_slot(&mut self.fields, &mut cursor, part);
+                if limit.is_none_or(|lim| cursor <= lim) {
+                    Self::write_field_slot(&mut self.fields, &mut cursor, part);
+                } else {
+                    cursor += 1;
+                }
             }
         } else if self.fs.chars().count() == 1 {
             if !line.is_empty() {
                 let delim = self.fs.chars().next().unwrap();
                 for part in line.split(delim) {
-                    Self::write_field_slot(&mut self.fields, &mut cursor, part);
+                    if limit.is_none_or(|lim| cursor <= lim) {
+                        Self::write_field_slot(&mut self.fields, &mut cursor, part);
+                    } else {
+                        cursor += 1;
+                    }
                 }
             }
         } else {
@@ -3530,22 +3880,34 @@ impl AwkVm {
                     let mut last = 0usize;
                     let _ = rm.find_iter(line.as_bytes(), |m| {
                         if let Some(seg) = line.get(last..m.start()) {
-                            Self::write_field_slot(&mut self.fields, &mut cursor, seg);
+                            if limit.is_none_or(|lim| cursor <= lim) {
+                                Self::write_field_slot(&mut self.fields, &mut cursor, seg);
+                            } else {
+                                cursor += 1;
+                            }
                             last = m.end();
                             true
                         } else {
                             false
                         }
                     });
-                    Self::write_field_slot(
-                        &mut self.fields,
-                        &mut cursor,
-                        line.get(last..).unwrap_or(""),
-                    );
+                    if limit.is_none_or(|lim| cursor <= lim) {
+                        Self::write_field_slot(
+                            &mut self.fields,
+                            &mut cursor,
+                            line.get(last..).unwrap_or(""),
+                        );
+                    } else {
+                        cursor += 1;
+                    }
                 }
             } else if !line.is_empty() {
                 for part in line.split(&fs_pat) {
-                    Self::write_field_slot(&mut self.fields, &mut cursor, part);
+                    if limit.is_none_or(|lim| cursor <= lim) {
+                        Self::write_field_slot(&mut self.fields, &mut cursor, part);
+                    } else {
+                        cursor += 1;
+                    }
                 }
             }
         }
@@ -3558,7 +3920,7 @@ impl AwkVm {
     }
 
     fn field_val(&self, idx: usize) -> AwkVal {
-        if idx < self.field_count {
+        if idx < self.field_count && self.field_limit.is_none_or(|lim| idx <= lim) {
             self.fields[idx].clone()
         } else {
             AwkVal::Uninit
@@ -3566,18 +3928,23 @@ impl AwkVm {
     }
 
     fn field_str(&self, idx: usize) -> Cow<'_, str> {
-        if idx < self.field_count {
+        if idx < self.field_count && self.field_limit.is_none_or(|lim| idx <= lim) {
             self.fields[idx].to_awk_str()
         } else {
             Cow::Borrowed("")
         }
     }
 
-    fn set_field(&mut self, idx: usize, val: AwkVal) {
+    fn set_field(&mut self, idx: usize, val: AwkVal) -> Result<(), String> {
+        if idx > MAX_AWK_FIELD_IDX {
+            return Err(format!(
+                "awk: field index {idx} exceeds maximum ({MAX_AWK_FIELD_IDX})"
+            ));
+        }
         if idx == 0 {
             let s = val.to_awk_str().into_owned();
             self.split_fields(&s);
-            return;
+            return Ok(());
         }
         if idx >= self.field_count {
             if self.fields.len() <= idx {
@@ -3601,6 +3968,7 @@ impl AwkVm {
             self.fields[0] = AwkVal::from_input(rebuilt);
         }
         self.pinned &= !awk_pin("NF");
+        Ok(())
     }
 
     fn get_var(&self, name: &str) -> AwkVal {
@@ -3622,6 +3990,37 @@ impl AwkVm {
     }
 
     fn set_var(&mut self, name: String, val: AwkVal) {
+        if name == "NF" {
+            const MAX_AWK_NF: usize = 1_000_000;
+            let new_nf = awk_record_no_seed(&val).min(MAX_AWK_NF);
+            let new_count = new_nf + 1;
+            if self.fields.len() < new_count {
+                self.fields.resize(new_count, AwkVal::Str(String::new()));
+            }
+            if new_count > self.field_count {
+                for slot in &mut self.fields[self.field_count..new_count] {
+                    *slot = AwkVal::Str(String::new());
+                }
+            }
+            self.field_count = new_count;
+            let rebuilt = if self.field_count > 1 {
+                self.fields[1..self.field_count]
+                    .iter()
+                    .map(|v| v.to_awk_str())
+                    .collect::<Vec<_>>()
+                    .join(&self.ofs)
+            } else {
+                String::new()
+            };
+            if self.fields.is_empty() {
+                self.fields.push(AwkVal::from_input(rebuilt));
+            } else {
+                self.fields[0] = AwkVal::from_input(rebuilt);
+            }
+            self.pinned &= !awk_pin("NF");
+            self.vars.insert(name, AwkVal::Num(new_nf as f64));
+            return;
+        }
         self.pinned |= awk_pin(&name);
         if name == "FS" {
             self.fs = val.to_awk_str().into_owned();
@@ -3681,12 +4080,19 @@ impl AwkVm {
         }
     }
 
-    fn eval_lvalue_set(&mut self, lv: &AwkLValue, key_opt: Option<String>, idx_opt: Option<usize>, val: AwkVal) {
+    fn eval_lvalue_set(
+        &mut self,
+        lv: &AwkLValue,
+        key_opt: Option<String>,
+        idx_opt: Option<usize>,
+        val: AwkVal,
+    ) -> Result<(), String> {
         match lv {
             AwkLValue::Var(name) => self.set_var(name.clone(), val),
-            AwkLValue::Field(_) => self.set_field(idx_opt.unwrap_or(0), val),
+            AwkLValue::Field(_) => self.set_field(idx_opt.unwrap_or(0), val)?,
             AwkLValue::ArrElem { arr, .. } => self.set_arr(arr, key_opt.unwrap_or_default(), val),
         }
+        Ok(())
     }
 
     fn eval_expr(&mut self, expr: &AwkExpr, depth: usize) -> Result<AwkVal, String> {
@@ -3730,21 +4136,21 @@ impl AwkVm {
             AwkExpr::PreInc { target, delta } => {
                 let (cur, key_opt, idx_opt) = self.eval_lvalue_get(target, depth + 1)?;
                 let next = AwkVal::Num(cur.as_num() + *delta);
-                self.eval_lvalue_set(target, key_opt, idx_opt, next.clone());
+                self.eval_lvalue_set(target, key_opt, idx_opt, next.clone())?;
                 Ok(next)
             }
             AwkExpr::PostInc { target, delta } => {
                 let (cur, key_opt, idx_opt) = self.eval_lvalue_get(target, depth + 1)?;
                 let old_num = cur.as_num();
                 let next = AwkVal::Num(old_num + *delta);
-                self.eval_lvalue_set(target, key_opt, idx_opt, next);
+                self.eval_lvalue_set(target, key_opt, idx_opt, next)?;
                 Ok(AwkVal::Num(old_num))
             }
             AwkExpr::Assign { target, op, rhs } => {
                 if *op == AwkAssignOp::Assign {
                     let rval = self.eval_expr(rhs, depth + 1)?;
                     let (_, key_opt, idx_opt) = self.eval_lvalue_get(target, depth + 1)?;
-                    self.eval_lvalue_set(target, key_opt, idx_opt, rval.clone());
+                    self.eval_lvalue_set(target, key_opt, idx_opt, rval.clone())?;
                     Ok(rval)
                 } else {
                     let (cur, key_opt, idx_opt) = self.eval_lvalue_get(target, depth + 1)?;
@@ -3771,7 +4177,7 @@ impl AwkVm {
                         AwkAssignOp::Assign => unreachable!(),
                     };
                     let nv = AwkVal::Num(v);
-                    self.eval_lvalue_set(target, key_opt, idx_opt, nv.clone());
+                    self.eval_lvalue_set(target, key_opt, idx_opt, nv.clone())?;
                     Ok(nv)
                 }
             }
@@ -3986,12 +4392,13 @@ impl AwkVm {
                     let mut list = Vec::new();
                     let mut last = 0usize;
                     let _ = rm.find_iter(s.as_bytes(), |m| {
-                        if m.start() >= last && m.end() > m.start() {
-                            if let Some(seg) = s.get(last..m.start()) {
-                                list.push(seg.to_string());
-                                last = m.end();
-                                return true;
-                            }
+                        if m.end() <= m.start() || m.start() < last {
+                            return true;
+                        }
+                        if let Some(seg) = s.get(last..m.start()) {
+                            list.push(seg.to_string());
+                            last = m.end();
+                            return true;
                         }
                         false
                     });
@@ -4071,7 +4478,7 @@ impl AwkVm {
                     SubTarget::WholeLine => self.split_fields(&res),
                     SubTarget::Var(v) => self.set_var(v, AwkVal::from_input(res)),
                     SubTarget::Arr(arr, key) => self.set_arr(&arr, key, AwkVal::from_input(res)),
-                    SubTarget::Field(idx) => self.set_field(idx, AwkVal::from_input(res)),
+                    SubTarget::Field(idx) => self.set_field(idx, AwkVal::from_input(res))?,
                     SubTarget::None => {}
                 }
                 Ok(AwkVal::Num(count as f64))
@@ -5423,13 +5830,190 @@ pub(crate) const AWK_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
-pub(crate) fn run_awk_sync(
+/// Decides whether per-record field splitting can stop materializing fields past
+/// a bound. Returns `Some(max)` only when every field read in the program uses a
+/// constant index at or under the cap and no statement writes a field (field
+/// assignment, `++`/`--` on a field, or `sub`/`gsub` targeting a field all need
+/// the full field list to rebuild `$0`). `NF` reads stay exact under a limit
+/// because `split_fields` still counts every field.
+fn awk_field_limit(rules: &[AwkRule]) -> Option<usize> {
+    const MAX_LIMITED_FIELD: usize = 1024;
+
+    struct Acc {
+        max_field: usize,
+        limited: bool,
+    }
+
+    fn walk_lvalue(lv: &AwkLValue, acc: &mut Acc, is_write: bool) {
+        match lv {
+            AwkLValue::Field(inner) => {
+                if is_write {
+                    acc.limited = false;
+                }
+                walk_expr(inner, acc);
+            }
+            AwkLValue::ArrElem { keys, .. } => {
+                for k in keys {
+                    walk_expr(k, acc);
+                }
+            }
+            AwkLValue::Var(_) => {}
+        }
+    }
+
+    fn walk_expr(expr: &AwkExpr, acc: &mut Acc) {
+        match expr {
+            AwkExpr::Num(_) | AwkExpr::Str(_) | AwkExpr::Regex(_) | AwkExpr::Var(_) => {}
+            AwkExpr::Field(inner) => {
+                match &**inner {
+                    AwkExpr::Num(n)
+                        if *n >= 0.0 && n.fract() == 0.0 && *n <= MAX_LIMITED_FIELD as f64 =>
+                    {
+                        acc.max_field = acc.max_field.max(*n as usize);
+                    }
+                    _ => {
+                        acc.limited = false;
+                    }
+                }
+                walk_expr(inner, acc);
+            }
+            AwkExpr::Index { keys, .. } | AwkExpr::In { keys, .. } => {
+                for k in keys {
+                    walk_expr(k, acc);
+                }
+            }
+            AwkExpr::Unary { expr, .. } => walk_expr(expr, acc),
+            AwkExpr::PreInc { target, .. } | AwkExpr::PostInc { target, .. } => {
+                walk_lvalue(target, acc, true);
+            }
+            AwkExpr::BinOp { lhs, rhs, .. } => {
+                walk_expr(lhs, acc);
+                walk_expr(rhs, acc);
+            }
+            AwkExpr::Ternary {
+                cond,
+                then_e,
+                else_e,
+            } => {
+                walk_expr(cond, acc);
+                walk_expr(then_e, acc);
+                walk_expr(else_e, acc);
+            }
+            AwkExpr::Assign { target, rhs, .. } => {
+                walk_lvalue(target, acc, true);
+                walk_expr(rhs, acc);
+            }
+            AwkExpr::Call { name, args } => {
+                if (name == "gsub" || name == "sub")
+                    && matches!(args.get(2), Some(AwkExpr::Field(_)))
+                {
+                    acc.limited = false;
+                }
+                for a in args {
+                    walk_expr(a, acc);
+                }
+            }
+        }
+    }
+
+    fn walk_stmt(stmt: &AwkStmt, acc: &mut Acc) {
+        match stmt {
+            AwkStmt::Print(exprs) | AwkStmt::Printf(exprs) => {
+                for e in exprs {
+                    walk_expr(e, acc);
+                }
+            }
+            AwkStmt::Delete { keys, .. } => {
+                if let Some(keys) = keys {
+                    for k in keys {
+                        walk_expr(k, acc);
+                    }
+                }
+            }
+            AwkStmt::If {
+                cond,
+                then_b,
+                else_b,
+            } => {
+                walk_expr(cond, acc);
+                for s in then_b {
+                    walk_stmt(s, acc);
+                }
+                for s in else_b {
+                    walk_stmt(s, acc);
+                }
+            }
+            AwkStmt::ForIn { body, .. } => {
+                for s in body {
+                    walk_stmt(s, acc);
+                }
+            }
+            AwkStmt::ForC {
+                init,
+                cond,
+                step,
+                body,
+            } => {
+                if let Some(init) = init {
+                    walk_stmt(init, acc);
+                }
+                if let Some(cond) = cond {
+                    walk_expr(cond, acc);
+                }
+                if let Some(step) = step {
+                    walk_stmt(step, acc);
+                }
+                for s in body {
+                    walk_stmt(s, acc);
+                }
+            }
+            AwkStmt::While { cond, body } => {
+                walk_expr(cond, acc);
+                for s in body {
+                    walk_stmt(s, acc);
+                }
+            }
+            AwkStmt::Exit(Some(e)) => walk_expr(e, acc),
+            AwkStmt::ExprStmt(e) => walk_expr(e, acc),
+            AwkStmt::Break
+            | AwkStmt::Continue
+            | AwkStmt::Next
+            | AwkStmt::Exit(None)
+            | AwkStmt::Noop => {}
+        }
+    }
+
+    let mut acc = Acc {
+        max_field: 0,
+        limited: true,
+    };
+    for rule in rules {
+        match &rule.pat {
+            AwkPat::Expr(e) => walk_expr(e, &mut acc),
+            AwkPat::Range(a, b) => {
+                walk_expr(a, &mut acc);
+                walk_expr(b, &mut acc);
+            }
+            AwkPat::Always | AwkPat::Begin | AwkPat::End | AwkPat::Regex(_) => {}
+        }
+        for stmt in &rule.body {
+            walk_stmt(stmt, &mut acc);
+        }
+    }
+    if acc.limited {
+        Some(acc.max_field)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn run_awk_sync<R: Read + ?Sized, W: Write + ?Sized>(
     args: &[String],
     cwd: &Path,
     ctx: &ExecCtx,
-    stdin: ShellPipeReader,
-    stdout: &mut ShellPipeWriter,
-    stderr: &mut ShellPipeWriter,
+    stdin: &mut R,
+    stdout: &mut W,
+    stderr: &mut W,
 ) -> i32 {
     let parsed = match PosixArgParser::parse(
         "awk",
@@ -5526,6 +6110,7 @@ pub(crate) fn run_awk_sync(
             return 2;
         }
     };
+    vm.field_limit = awk_field_limit(&rules);
 
     for r in &rules {
         if vm.exit_code.is_some() || vm.aborted() {
@@ -5549,7 +6134,7 @@ pub(crate) fn run_awk_sync(
             }
             let data_arc: Arc<Vec<u8>> = if f == "-" {
                 let mut raw = Vec::new();
-                if let Err(e) = stdin.clone().pipe_to(&mut raw) {
+                if let Err(e) = crate::capture::read_piped_input(stdin, &mut raw) {
                     let _ = stderr.write_line(&format!("awk: {f}: {e}"));
                     return 2;
                 }
@@ -5722,13 +6307,332 @@ mod tests {
 
     #[test]
     fn fold_wraps_spaces_and_multibyte_utf8() {
-        let mut out = String::new();
-        wrap_fold_line("hello world again", 10, true, false, &mut out);
-        assert_eq!(out, "hello \nworld \nagain\n");
+        let wrap = |line: &str, width: usize, spaces: bool, bytes: bool| -> String {
+            let (r, w) = deno_task_shell::pipe();
+            {
+                let mut ad = ShellPipeWriterAdapter(w);
+                let mut cw = ChunkWriter::new(&mut ad);
+                wrap_fold_line(line, width, spaces, bytes, &mut cw);
+                cw.flush();
+            }
+            let mut out = Vec::new();
+            r.pipe_to(&mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        assert_eq!(
+            wrap("hello world again", 10, true, false),
+            "hello \nworld \nagain\n"
+        );
+        assert_eq!(wrap("αβγδεζ", 3, false, false), "αβγ\nδεζ\n");
+    }
 
-        let mut utf = String::new();
-        wrap_fold_line("αβγδεζ", 3, false, false, &mut utf);
-        assert_eq!(utf, "αβγ\nδεζ\n");
+    fn run_line_tool(
+        tool: &str,
+        args: &[&str],
+        stdin_bytes: &[u8],
+        cwd: &Path,
+        ctx: &ExecCtx,
+    ) -> (i32, Vec<u8>, Vec<u8>) {
+        let (in_r, mut in_w) = deno_task_shell::pipe();
+        in_w.write_all(stdin_bytes).unwrap();
+        drop(in_w);
+        let (out_r, out_w) = deno_task_shell::pipe();
+        let (err_r, err_w) = deno_task_shell::pipe();
+        let owned: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        let mut in_ad = PipeReaderAdapter(in_r);
+        let mut out_ad = ShellPipeWriterAdapter(out_w);
+        let mut err_ad = ShellPipeWriterAdapter(err_w);
+        let code = match tool {
+            "cut" => run_cut_sync(&owned, cwd, ctx, &mut in_ad, &mut out_ad, &mut err_ad),
+            "nl" => run_nl_sync(&owned, cwd, ctx, &mut in_ad, &mut out_ad, &mut err_ad),
+            "fold" => run_fold_sync(&owned, cwd, ctx, &mut in_ad, &mut out_ad, &mut err_ad),
+            _ => run_compact_sync(&owned, cwd, ctx, &mut in_ad, &mut out_ad, &mut err_ad),
+        };
+        drop(out_ad);
+        drop(err_ad);
+        let mut out = Vec::new();
+        out_r.pipe_to(&mut out).unwrap();
+        let mut err = Vec::new();
+        err_r.pipe_to(&mut err).unwrap();
+        (code, out, err)
+    }
+
+    #[test]
+    fn line_tools_streaming_parity_edges() {
+        let base = std::env::temp_dir().join(format!(
+            "fastsh_linetrunc_stream_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let ctx = ExecCtx {
+            stats: Arc::new(ExecStats::default()),
+            root: None,
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        };
+
+        // cut: CRLF input loses the CR in chars/fields modes, keeps it as a
+        // countable byte in bytes mode, and a missing trailing newline still
+        // gets one appended per line.
+        let (c, out, _) = run_line_tool("cut", &["-d", " ", "-f2"], b"a b\r\nc d\r\n", &base, &ctx);
+        assert_eq!((c, out.as_slice()), (0, b"b\nd\n".as_slice()));
+        let (c, out, _) = run_line_tool("cut", &["-c1-2"], b"ab\r\ncd", &base, &ctx);
+        assert_eq!((c, out.as_slice()), (0, b"ab\ncd\n".as_slice()));
+        let (c, out, _) = run_line_tool("cut", &["-b3-3"], b"ab\r\ncd\r\n", &base, &ctx);
+        assert_eq!((c, out.as_slice()), (0, b"\r\n\r\n".as_slice()));
+        let (c, out, _) = run_line_tool("cut", &["-b1-2"], b"", &base, &ctx);
+        assert_eq!((c, out.as_slice()), (0, b"".as_slice()));
+        // cut: a UTF-8 BOM counts as character 1, exactly like the decoded path.
+        let mut bom_in = vec![0xEF, 0xBB, 0xBF];
+        bom_in.extend_from_slice(b"a\nb\n");
+        let (c, out, _) = run_line_tool("cut", &["-c1-1"], &bom_in, &base, &ctx);
+        assert_eq!(
+            (c, out.as_slice()),
+            (0, b"\xEF\xBB\xBF\nb\n".as_slice())
+        );
+
+        // nl: blank lines unnumbered by default, numbered with -ba, and a final
+        // unterminated line is still numbered.
+        let (c, out, _) = run_line_tool("nl", &[], b"a\n\nb", &base, &ctx);
+        assert_eq!(
+            (c, out.as_slice()),
+            (0, b"     1\ta\n      \t\n     2\tb\n".as_slice())
+        );
+        let (c, out, _) = run_line_tool("nl", &["-ba"], b"a\n\nb", &base, &ctx);
+        assert_eq!(
+            (c, out.as_slice()),
+            (0, b"     1\ta\n     2\t\n     3\tb\n".as_slice())
+        );
+
+        // fold: CRLF CR is trimmed before wrapping, spaces mode breaks at spaces.
+        let (c, out, _) =
+            run_line_tool("fold", &["-w3"], b"ab cd\r\nef", &base, &ctx);
+        assert_eq!((c, out.as_slice()), (0, b"ab \ncd\nef\n".as_slice()));
+        let (c, out, _) = run_line_tool("fold", &["-s", "-w10"], b"hello world again", &base, &ctx);
+        assert_eq!(
+            (c, out.as_slice()),
+            (0, b"hello \nworld \nagain\n".as_slice())
+        );
+
+        // compact: exact repeats, chatter and passing folds, a both-class line
+        // inside a passing run, and the empty-line corner cases.
+        let (c, out, _) = run_line_tool("compact", &[], b"x\nx\nx\nx\n", &base, &ctx);
+        assert_eq!(
+            (c, out.as_slice()),
+            (0, b"x\n... [repeated 3 more times]\n".as_slice())
+        );
+        let (c, out, _) = run_line_tool("compact", &[], b"x\nx\n", &base, &ctx);
+        assert_eq!((c, out.as_slice()), (0, b"x\nx\n".as_slice()));
+        let chatter6 = "Compiling foo\n".repeat(6);
+        let (c, out, _) = run_line_tool("compact", &[], chatter6.as_bytes(), &base, &ctx);
+        assert_eq!(
+            (c, out.as_slice()),
+            (0, b"[folded 6 build/compile progress lines]\n".as_slice())
+        );
+        let chatter3 = "Compiling foo\n".repeat(3);
+        let (c, out, _) = run_line_tool("compact", &[], chatter3.as_bytes(), &base, &ctx);
+        assert_eq!((c, out.as_slice()), (0, chatter3.as_bytes()));
+        let passing7 = "test t ... ok\n".repeat(6) + "Compiling a PASSED\n";
+        let (c, out, _) = run_line_tool("compact", &[], passing7.as_bytes(), &base, &ctx);
+        assert_eq!(
+            (c, out.as_slice()),
+            (0, b"[folded 7 passing test lines]\n".as_slice())
+        );
+        let (c, out, _) = run_line_tool("compact", &[], b"\n\n\n", &base, &ctx);
+        assert_eq!((c, out.as_slice()), (0, b"\n\n".as_slice()));
+        let (c, out, _) = run_line_tool("compact", &[], b"\n", &base, &ctx);
+        assert_eq!((c, out.as_slice()), (0, b"".as_slice()));
+        let (c, out, _) = run_line_tool("compact", &[], b"a\r\nb\r\n", &base, &ctx);
+        assert_eq!((c, out.as_slice()), (0, b"a\nb\n".as_slice()));
+        let (c, out, _) = run_line_tool("compact", &[], b"a\r\r\nb\n", &base, &ctx);
+        assert_eq!((c, out.as_slice()), (0, b"a\nb\n".as_slice()));
+        let (c, out, _) =
+            run_line_tool("compact", &[], b"\x1b[31mred\x1b[0m\nplain\n", &base, &ctx);
+        assert_eq!((c, out.as_slice()), (0, b"red\nplain\n".as_slice()));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn line_tools_degenerate_utf16_bom_edges() {
+        // Stdin reader path. A lone UTF-16LE BOM and a BOM plus plain ASCII
+        // stay raw, matching the pre-streaming decode path. Real UTF-16LE
+        // text on stdin still decodes.
+        let base = std::env::temp_dir().join(format!(
+            "fastsh_linetrunc_bom16_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let ctx = ExecCtx {
+            stats: Arc::new(ExecStats::default()),
+            root: None,
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        };
+        ctx.set_fallback_pref(crate::encoding::FallbackPreference::Unset);
+
+        let (c, out, _) = run_line_tool("cut", &["-c1-10"], &[0xFF, 0xFE], &base, &ctx);
+        assert_eq!((c, out.as_slice()), (0, b"\xEF\xBF\xBD\xEF\xBF\xBD\n".as_slice()));
+        let (c, out, _) =
+            run_line_tool("cut", &["-c1-10"], &[0xFF, 0xFE, b'a', b'b', b'c'], &base, &ctx);
+        assert_eq!(
+            (c, out.as_slice()),
+            (0, b"\xEF\xBF\xBD\xEF\xBF\xBDabc\n".as_slice())
+        );
+        let (c, out, _) = run_line_tool("nl", &[], &[0xFF, 0xFE], &base, &ctx);
+        assert_eq!(
+            (c, out.as_slice()),
+            (0, b"     1\t\xEF\xBF\xBD\xEF\xBF\xBD\n".as_slice())
+        );
+
+        let mut real = vec![0xFF, 0xFE];
+        for u in "a\nb\nc\n".encode_utf16() {
+            real.extend_from_slice(&u.to_le_bytes());
+        }
+        let (c, out, _) = run_line_tool("cut", &["-c1-10"], &real, &base, &ctx);
+        assert_eq!((c, out.as_slice()), (0, b"a\nb\nc\n".as_slice()));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn line_tools_utf16_bom_decoded_nul_stays_raw() {
+        // Same decoded NUL divergence on the cut reader path. A UTF-16LE or
+        // BE BOM body with a clean decode that contains U+0000 failed the
+        // pre-streaming probe with text_mode false. It stayed raw. Expected
+        // output is pinned from the baseline binary bytes.
+        let base = std::env::temp_dir().join(format!(
+            "fastsh_linetrunc_bom16_nul_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let ctx = ExecCtx {
+            stats: Arc::new(ExecStats::default()),
+            root: None,
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        };
+        ctx.set_fallback_pref(crate::encoding::FallbackPreference::Unset);
+
+        // LE: FF FE 61 00 00 00 62 00 0A 00. Raw lines split on byte 0A.
+        let (c, out, _) = run_line_tool(
+            "cut",
+            &["-c1-10"],
+            &[0xFF, 0xFE, 0x61, 0x00, 0x00, 0x00, 0x62, 0x00, 0x0A, 0x00],
+            &base,
+            &ctx,
+        );
+        assert_eq!(
+            (c, out.as_slice()),
+            (0, b"\xEF\xBF\xBD\xEF\xBF\xBDa\x00\x00\x00b\x00\n\x00\n".as_slice())
+        );
+
+        // BE: FE FF 00 61 00 00 00 62 00 0A. Raw: one line before byte 0A.
+        let (c, out, _) = run_line_tool(
+            "cut",
+            &["-c1-10"],
+            &[0xFE, 0xFF, 0x00, 0x61, 0x00, 0x00, 0x00, 0x62, 0x00, 0x0A],
+            &base,
+            &ctx,
+        );
+        assert_eq!(
+            (c, out.as_slice()),
+            (0, b"\xEF\xBF\xBD\xEF\xBF\xBD\x00a\x00\x00\x00b\x00\n".as_slice())
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn awk_field_limit_parity() {
+        let base = std::env::temp_dir().join(format!("fastsh_linetrunc_awk_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(
+            base.join("data.txt"),
+            "a1 b2 c3 d4 e5\nf1 g2 h3 i4 j5\n",
+        )
+        .unwrap();
+        fs::write(base.join("nums.txt"), "h 10 z\nh 20 z\n").unwrap();
+        let ctx = ExecCtx {
+            stats: Arc::new(ExecStats::default()),
+            root: None,
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        };
+        let run = |prog: &str, file: &str| -> (i32, String) {
+            let (in_r, in_w) = deno_task_shell::pipe();
+            drop(in_w);
+            let (out_r, out_w) = deno_task_shell::pipe();
+            let (_err_r, err_w) = deno_task_shell::pipe();
+            let mut in_ad = PipeReaderAdapter(in_r);
+            let mut out_ad = ShellPipeWriterAdapter(out_w);
+            let mut err_ad = ShellPipeWriterAdapter(err_w);
+            let code = run_awk_sync(
+                &[prog.to_string(), file.to_string()],
+                &base,
+                &ctx,
+                &mut in_ad,
+                &mut out_ad,
+                &mut err_ad,
+            );
+            drop(out_ad);
+            drop(err_ad);
+            let mut out = Vec::new();
+            out_r.pipe_to(&mut out).unwrap();
+            (code, String::from_utf8(out).unwrap())
+        };
+
+        // Constant-field reads use the limited split; NF stays exact.
+        assert_eq!(run("{print $2}", "data.txt"), (0, "b2\ng2\n".to_string()));
+        assert_eq!(run("{print NF}", "data.txt"), (0, "5\n5\n".to_string()));
+        assert_eq!(
+            run("{s+=$2} END{print s}", "nums.txt"),
+            (0, "30\n".to_string())
+        );
+        assert_eq!(
+            run("{print $2} END {print $5}", "data.txt"),
+            (0, "b2\ng2\nj5\n".to_string())
+        );
+        // Dynamic indexes and field writes fall back to the full split.
+        assert_eq!(
+            run("{print $(NF)}", "data.txt"),
+            (0, "e5\nj5\n".to_string())
+        );
+        assert_eq!(
+            run("{i=2; print $i}", "data.txt"),
+            (0, "b2\ng2\n".to_string())
+        );
+        assert_eq!(
+            run("{$2=\"Z\"; print}", "data.txt"),
+            (0, "a1 Z c3 d4 e5\nf1 Z h3 i4 j5\n".to_string())
+        );
+        assert_eq!(
+            run("{$0=\"p q r\"; print $2, NF}", "data.txt"),
+            (0, "q 3\nq 3\n".to_string())
+        );
+        assert_eq!(
+            run("{sub(/b2/,\"B\",$2); print}", "data.txt"),
+            (0, "a1 B c3 d4 e5\nf1 g2 h3 i4 j5\n".to_string())
+        );
+        assert_eq!(
+            run("{for(i=1;i<=NF;i++) s=s$i; print s}", "data.txt"),
+            (0, "a1b2c3d4e5\na1b2c3d4e5f1g2h3i4j5\n".to_string())
+        );
+        // gsub on $0 resplits under the same limit; split() is unaffected.
+        assert_eq!(
+            run("{gsub(/a1/,\"A\"); print $1}", "data.txt"),
+            (0, "A\nf1\n".to_string())
+        );
+        assert_eq!(
+            run("{n=split($0,a,\" \"); print a[3], n}", "data.txt"),
+            (0, "c3 5\nh3 5\n".to_string())
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[tokio::test]
@@ -5783,6 +6687,28 @@ mod tests {
         assert!(nl_w.stdout.len() <= MAX_FMT_WIDTH + 32);
         assert!(nl_w.stdout.contains("1\thello"));
     }
+    #[test]
+    fn realpath_respects_only_the_granted_batch_file() {
+        let base = std::env::temp_dir().join(format!("fastsh_realpath_dep_{}", std::process::id()));
+        fs::create_dir_all(base.join("project")).unwrap();
+        fs::write(base.join("artifact.txt"), b"result").unwrap();
+        fs::write(base.join("other.txt"), b"ordinary").unwrap();
+        let root = crate::shell::canonicalize_clean(&base.join("project")).unwrap();
+        let artifact = crate::shell::canonicalize_clean(&base.join("artifact.txt")).unwrap();
+        let ctx = ExecCtx {
+            stats: Arc::new(ExecStats::default()),
+            root: Some(root.clone()),
+            abort_event: None,
+            allowed_read_files: Arc::new(vec![artifact.clone()]),
+        };
+        let resolve = |name: &str| run_path_util_sync(PathUtilKind::Realpath, &[name.into()], &root, &ctx);
+        let (code, path, err) = resolve("../artifact.txt");
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(path, format!("{}\n", crate::shell::display_separators(&artifact.to_string_lossy())));
+        assert_eq!(resolve("../other.txt").0, 1);
+        assert!(ctx.resolve_path(&root, "../artifact.txt", PathAccess::Write).is_err());
+        fs::remove_dir_all(base).unwrap();
+    }
 
     #[test]
     fn dirname_handles_root_and_drive_root_cleanly() {
@@ -5796,9 +6722,9 @@ mod tests {
         for (input, expected) in [
             ("/", "/\n"),
             ("///", "/\n"),
-            ("C:/", "C:/\n"),
-            (r"C:\", "C:/\n"),
-            ("C:", "C:/\n"),
+            ("C:/", if cfg!(windows) { "C:/\n" } else { ".\n" }),
+            (r"C:\", if cfg!(windows) { "C:/\n" } else { ".\n" }),
+            ("C:", if cfg!(windows) { "C:/\n" } else { ".\n" }),
             ("foo", ".\n"),
             ("a/b", "a\n"),
         ] {
@@ -6101,14 +7027,17 @@ mod tests {
             allowed_read_files: Arc::new(Vec::new()),
         };
         let (tr_r, tr_w) = deno_task_shell::pipe();
-        let (out_r, mut out_w) = deno_task_shell::pipe();
-        let (err_r, mut err_w) = deno_task_shell::pipe();
+        let (out_r, out_w) = deno_task_shell::pipe();
+        let (err_r, err_w) = deno_task_shell::pipe();
         let mut writer = tr_w;
         writer.write_all(&[0x8a, 0xbf, b'a', b'b', 0xff]).unwrap();
         drop(writer);
-        let tr_code = run_tr_sync(&["a".into(), "A".into()], tr_r, &mut out_w, &mut err_w);
-        drop(out_w);
-        drop(err_w);
+        let mut tr_in = PipeReaderAdapter(tr_r);
+        let mut out_ad = ShellPipeWriterAdapter(out_w);
+        let mut err_ad = ShellPipeWriterAdapter(err_w);
+        let tr_code = run_tr_sync(&["a".into(), "A".into()], &mut tr_in, &mut out_ad, &mut err_ad);
+        drop(out_ad);
+        drop(err_ad);
         let mut tr_out = Vec::new();
         out_r.pipe_to(&mut tr_out).unwrap();
         let mut tr_err = Vec::new();
@@ -6120,20 +7049,23 @@ mod tests {
         // 5. cut: true -b byte slicing (non-UTF-8 safe) & error on -f 0 / inverted range -f 5-2
         let bin_file = repo.join("raw.bin");
         fs::write(&bin_file, [0x8a, 0xbf, b'X', b'Y', b'\n']).unwrap();
-        let (cut_out_r, mut cut_out_w) = deno_task_shell::pipe();
-        let (_cut_err_r, mut cut_err_w) = deno_task_shell::pipe();
+        let (cut_out_r, cut_out_w) = deno_task_shell::pipe();
+        let (_cut_err_r, cut_err_w) = deno_task_shell::pipe();
         let (_empty_in_r, empty_in_w) = deno_task_shell::pipe();
         drop(empty_in_w);
+        let mut empty_in = PipeReaderAdapter(_empty_in_r);
+        let mut cut_out_ad = ShellPipeWriterAdapter(cut_out_w);
+        let mut cut_err_ad = ShellPipeWriterAdapter(cut_err_w);
         let cut_code = run_cut_sync(
             &["-b1-3".into(), "raw.bin".into()],
             &repo,
             &ctx_plain,
-            _empty_in_r,
-            &mut cut_out_w,
-            &mut cut_err_w,
+            &mut empty_in,
+            &mut cut_out_ad,
+            &mut cut_err_ad,
         );
-        drop(cut_out_w);
-        drop(cut_err_w);
+        drop(cut_out_ad);
+        drop(cut_err_ad);
         let mut cut_bytes = Vec::new();
         cut_out_r.pipe_to(&mut cut_bytes).unwrap();
         assert_eq!(cut_code, 0);
@@ -6223,16 +7155,19 @@ mod tests {
         let (xin_r, mut xin_w) = deno_task_shell::pipe();
         xin_w.write_all(b"a\nb\nc\nd\n").unwrap();
         drop(xin_w);
-        let (_xout_r, mut xout_w) = deno_task_shell::pipe();
-        let (_xerr_r, mut xerr_w) = deno_task_shell::pipe();
+        let (_xout_r, xout_w) = deno_task_shell::pipe();
+        let (_xerr_r, xerr_w) = deno_task_shell::pipe();
+        let mut xin_ad = PipeReaderAdapter(xin_r);
+        let mut xout_ad = ShellPipeWriterAdapter(xout_w);
+        let mut xerr_ad = ShellPipeWriterAdapter(xerr_w);
         let x_code = run_xargs_sync(
             &["-P".into(), "2".into(), "-n1".into(), "echo".into()],
             &repo,
             &HashMap::new(),
             &aborted_ctx,
-            xin_r,
-            &mut xout_w,
-            &mut xerr_w,
+            &mut xin_ad,
+            &mut xout_ad,
+            &mut xerr_ad,
         );
         assert_eq!(x_code, 124);
 
@@ -6367,22 +7302,28 @@ mod tests {
         let r_host_ip = crate::shell::run_command("hostname -I", None, None).await.unwrap();
         assert_ne!(r_host_ip.exit_code, 0, "hostname -I must not lie with hostname");
 
+        #[cfg(windows)]
+        {
         let r_host_env = crate::shell::run_command("COMPUTERNAME=custombox hostname -s", None, None)
             .await
             .unwrap();
         assert_eq!(r_host_env.exit_code, 0);
         assert_eq!(r_host_env.stdout.trim(), "custombox");
+        }
 
         let r_who = crate::shell::run_command("whoami", None, None).await.unwrap();
         assert_eq!(r_who.exit_code, 0, "{}", r_who.stderr);
         assert!(r_who.used_builtin && !r_who.used_external);
         assert!(!r_who.stdout.trim().is_empty());
 
+        #[cfg(windows)]
+        {
         let r_who_env = crate::shell::run_command("USERDOMAIN=DEV USERNAME=alice whoami", None, None)
             .await
             .unwrap();
         assert_eq!(r_who_env.exit_code, 0);
         assert_eq!(r_who_env.stdout.trim(), r"DEV\alice");
+        }
 
         // 3. printenv: direct env, missing var exit 1, multi-var, env -i isolation, -0
         let r_pe = crate::shell::run_command("printenv PATH", None, None).await.unwrap();
@@ -6435,7 +7376,8 @@ mod tests {
         let r_time_missing = crate::shell::run_command("time", None, None).await.unwrap();
         assert_eq!(r_time_missing.exit_code, 2);
 
-        let r_time_ext = crate::shell::run_command("time cmd /c echo ext_ok", None, None)
+        let cmd = if cfg!(windows) { "time cmd /c echo ext_ok" } else { "time /bin/echo ext_ok" };
+        let r_time_ext = crate::shell::run_command(cmd, None, None)
             .await
             .unwrap();
         assert_eq!(r_time_ext.exit_code, 0, "{}", r_time_ext.stderr);
@@ -6551,5 +7493,27 @@ mod tests {
             };
         }
         drop(deep_stmt);
+    }
+
+    #[tokio::test]
+    async fn awk_set_field_index_cap_exits_2_and_skips_end() {
+        let r = crate::shell::run_command(
+            "printf 'hello\\n' | awk '{ $2000000 = 1 } END { print \"end\" }'",
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.exit_code, 2, "expected exit 2, stdout={} stderr={}", r.stdout, r.stderr);
+        assert!(
+            r.stderr.contains("exceeds maximum") && r.stderr.contains("2000000"),
+            "expected field-index diagnostic on stderr, got: {}",
+            r.stderr
+        );
+        assert!(
+            !r.stdout.contains("end"),
+            "END block must not run after field index error, stdout={}",
+            r.stdout
+        );
     }
 }

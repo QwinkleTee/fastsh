@@ -1,14 +1,14 @@
 use std::collections::{HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use deno_task_shell::{
-    EnvChange, ExecuteResult, ShellCommand, ShellCommandContext, ShellPipeReader, ShellPipeWriter,
+    EnvChange, ExecuteResult, ShellCommand, ShellCommandContext, ShellPipeReader,
 };
 use futures::future::LocalBoxFuture;
 use futures::FutureExt;
@@ -17,12 +17,13 @@ use crate::args::{FlagSpec, ParseOptions, ParsedValue, PosixArgParser};
 use crate::workspace_cache;
 
 use super::fence::{
-    blocked_root_err, canonicalize_clean, check_path_within_clean_root, check_path_within_root,
+    blocked_root_err, canonicalize_clean, canonicalize_with_missing_tail, check_path_within_clean_root,
+    check_path_within_root,
     is_reparse_or_symlink, normalize_lexical_components, path_starts_with_ci, paths_equal_ci,
     raw_implies_dir_target, raw_trailing_dot_or_space_component, resolve_arg_path,
     validate_safe_write_path_components, ExecCtx, PathAccess,
 };
-use super::ExecStats;
+use super::{ExecStats, ShellPipeWriterAdapter, ShellWriteLine};
 
 pub(super) struct PipeReadAdapter(pub(super) ShellPipeReader);
 
@@ -46,6 +47,10 @@ pub(crate) fn arg_strings(args: &[OsString]) -> Vec<String> {
     args.iter()
         .map(|a| a.to_string_lossy().into_owned())
         .collect()
+}
+
+pub(crate) fn display_separators(s: &str) -> String {
+    if cfg!(windows) { s.replace('\\', "/") } else { s.to_owned() }
 }
 
 fn strip_verbatim_for_display(s: &str) -> std::borrow::Cow<'_, str> {
@@ -142,7 +147,9 @@ impl DisplayPrefix {
             }
             Self::UnderCwd(prefix) | Self::External(prefix) => {
                 if clean_rel.is_empty() || clean_rel == "." {
-                    if prefix.len() == 2 && prefix.as_bytes()[1] == b':' {
+                    if cfg!(unix) && prefix.is_empty() {
+                        std::borrow::Cow::Borrowed("/")
+                    } else if cfg!(windows) && prefix.len() == 2 && prefix.as_bytes()[1] == b':' {
                         std::borrow::Cow::Owned(format!("{prefix}/"))
                     } else {
                         std::borrow::Cow::Owned(prefix.clone())
@@ -173,7 +180,7 @@ impl DisplayPrefix {
             if rel_s.is_empty() {
                 return self.format_rel("");
             }
-            if memchr::memchr(b'\\', rel_s.as_bytes()).is_none() {
+            if !cfg!(windows) || memchr::memchr(b'\\', rel_s.as_bytes()).is_none() {
                 return std::borrow::Cow::Owned(self.format_rel(&rel_s).into_owned());
             }
             let norm = rel_s.replace('\\', "/");
@@ -185,6 +192,10 @@ impl DisplayPrefix {
 }
 
 pub(crate) fn format_path_display(base: &Path, path: &Path) -> String {
+    if !cfg!(windows) {
+        let rel = path.strip_prefix(base).unwrap_or(path);
+        return if rel.as_os_str().is_empty() { ".".into() } else { rel.to_string_lossy().into_owned() };
+    }
     if let Some(rel) = try_strip_prefix_display_ci(base, path) {
         return rel;
     }
@@ -208,13 +219,13 @@ pub(crate) fn format_path_display(base: &Path, path: &Path) -> String {
     if s.is_empty() { ".".to_string() } else { s }
 }
 
-pub(crate) fn read_text_inputs(
+pub(crate) fn read_text_inputs<R: Read + ?Sized, W: Write + ?Sized>(
     files: &[String],
     cwd: &Path,
     ctx: &ExecCtx,
-    stdin: &ShellPipeReader,
+    stdin: &mut R,
     cmd_name: &str,
-    stderr: &mut ShellPipeWriter,
+    stderr: &mut W,
 ) -> Result<Vec<String>, i32> {
     let targets = if files.is_empty() {
         vec!["-".to_string()]
@@ -225,7 +236,7 @@ pub(crate) fn read_text_inputs(
     for f in targets {
         let data: Arc<Vec<u8>> = if f == "-" {
             let mut buf = Vec::new();
-            if let Err(e) = stdin.clone().pipe_to(&mut buf) {
+            if let Err(e) = crate::capture::read_piped_input(stdin, &mut buf) {
                 let _ = stderr.write_line(&format!("{cmd_name}: {f}: {e}"));
                 return Err(2);
             }
@@ -253,6 +264,219 @@ pub(crate) fn read_text_inputs(
         }
     }
     Ok(lines)
+}
+
+/// Per-target wrapper around the streaming line decoders. Preserves the UTF-8 BOM
+/// that `decode_bytes_smart` keeps in the first line, synthesizes it for BOM-only
+/// inputs, and counts invalid UTF-8 sequences so callers can record lossy
+/// replacements exactly like the collect-then-decode path did.
+pub(crate) struct SegmentPump<'a, F: FnMut(&[u8], bool)> {
+    on_line: &'a mut F,
+    preserve_bom: bool,
+    count_lossy: bool,
+    target_bom: bool,
+    target_first: bool,
+    target_emitted: usize,
+    invalid: usize,
+    seen_bytes: usize,
+    saw_nul_head: bool,
+}
+
+impl<'a, F: FnMut(&[u8], bool)> SegmentPump<'a, F> {
+    pub(crate) fn new(on_line: &'a mut F, preserve_bom: bool, count_lossy: bool) -> Self {
+        Self {
+            on_line,
+            preserve_bom,
+            count_lossy,
+            target_bom: false,
+            target_first: true,
+            target_emitted: 0,
+            invalid: 0,
+            seen_bytes: 0,
+            saw_nul_head: false,
+        }
+    }
+
+    pub(crate) fn begin_target(&mut self, bom: bool) {
+        self.target_bom = bom;
+        self.target_first = true;
+        self.target_emitted = 0;
+    }
+
+    pub(crate) fn segment(&mut self, seg: &[u8], terminated: bool) {
+        if self.count_lossy {
+            self.invalid += crate::encoding::count_invalid_utf8_sequences(seg);
+            if self.seen_bytes <= crate::encoding::FALLBACK_PROBE_BYTES
+                && memchr::memchr(0, seg).is_some()
+            {
+                self.saw_nul_head = true;
+            }
+            self.seen_bytes = self
+                .seen_bytes
+                .saturating_add(seg.len())
+                .saturating_add(terminated as usize);
+        }
+        self.target_emitted += 1;
+        if self.preserve_bom && self.target_bom && self.target_first {
+            self.target_first = false;
+            let mut owned = Vec::with_capacity(seg.len() + 3);
+            owned.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+            owned.extend_from_slice(seg);
+            (self.on_line)(&owned, terminated);
+        } else {
+            self.target_first = false;
+            (self.on_line)(seg, terminated);
+        }
+    }
+
+    pub(crate) fn finish_target(&mut self) {
+        if self.preserve_bom && self.target_bom && self.target_emitted == 0 {
+            (self.on_line)(&[0xEF, 0xBB, 0xBF], false);
+        }
+    }
+
+    pub(crate) fn finish_all(&mut self, ctx: &ExecCtx) {
+        if self.count_lossy && !self.saw_nul_head {
+            ctx.record_lossy_replacements(self.invalid);
+        }
+    }
+}
+
+struct BomPeekState {
+    first: std::cell::Cell<[u8; 3]>,
+    seen: std::cell::Cell<usize>,
+}
+
+struct PeekFirstBytes<R: Read> {
+    inner: R,
+    state: std::rc::Rc<BomPeekState>,
+}
+
+impl<R: Read> Read for PeekFirstBytes<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        let seen = self.state.seen.get();
+        if seen < 3 {
+            let take = (3 - seen).min(n);
+            if take > 0 {
+                let mut first = self.state.first.get();
+                first[seen..seen + take].copy_from_slice(&buf[..take]);
+                self.state.first.set(first);
+                self.state.seen.set(seen + take);
+            }
+        }
+        Ok(n)
+    }
+}
+
+fn peek_saw_utf8_bom(state: &BomPeekState) -> bool {
+    state.seen.get() == 3 && state.first.get() == [0xEF, 0xBB, 0xBF]
+}
+
+/// Streams decoded line segments (UTF-8 bytes without the `\n`, plus a terminated
+/// flag) from files or stdin without collecting lines. File targets are resolved
+/// and read from the workspace cache up front so resolve/read errors surface
+/// before any output, matching `read_text_inputs` error behavior.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn for_each_input_line<R: Read + ?Sized, W: Write + ?Sized, F>(
+    files: &[String],
+    cwd: &Path,
+    ctx: &ExecCtx,
+    stdin: &mut R,
+    cmd_name: &str,
+    stderr: &mut W,
+    mode: crate::encoding::EncodingMode,
+    fallback_enc: Option<&'static encoding_rs::Encoding>,
+    preserve_bom: bool,
+    count_lossy: bool,
+    mut on_line: F,
+) -> Result<(), i32>
+where
+    F: FnMut(&[u8], bool),
+{
+    let targets = if files.is_empty() {
+        vec!["-".to_string()]
+    } else {
+        files.to_vec()
+    };
+    enum Target {
+        Stdin,
+        File(Arc<Vec<u8>>),
+    }
+    let mut planned: Vec<Target> = Vec::with_capacity(targets.len());
+    for f in &targets {
+        if f == "-" {
+            planned.push(Target::Stdin);
+            continue;
+        }
+        let full = match ctx.resolve_path(cwd, f, PathAccess::Read) {
+            Ok(p) => p,
+            Err(msg) => {
+                let _ = stderr.write_line(&msg);
+                return Err(1);
+            }
+        };
+        match workspace_cache::global().read_file_verified(&full) {
+            Ok(b) => planned.push(Target::File(b)),
+            Err(e) => {
+                let _ = stderr.write_line(&format!("{cmd_name}: {f}: {e}"));
+                return Err(2);
+            }
+        }
+    }
+
+    let mut pump = SegmentPump::new(&mut on_line, preserve_bom, count_lossy);
+    for target in planned {
+        match target {
+            Target::File(bytes) => {
+                let bom = preserve_bom && bytes.starts_with(&[0xEF, 0xBB, 0xBF]);
+                pump.begin_target(bom);
+                crate::encoding::for_each_decoded_slice_line_terminated(
+                    &bytes,
+                    mode,
+                    fallback_enc,
+                    true,
+                    |seg, terminated| pump.segment(seg, terminated),
+                );
+                pump.finish_target();
+            }
+            Target::Stdin => {
+                let state = std::rc::Rc::new(BomPeekState {
+                    first: std::cell::Cell::new([0; 3]),
+                    seen: std::cell::Cell::new(0),
+                });
+                let reader = PeekFirstBytes {
+                    inner: &mut *stdin,
+                    state: state.clone(),
+                };
+                let mut begun = false;
+                let res = crate::encoding::for_each_decoded_line_terminated(
+                    reader,
+                    mode,
+                    fallback_enc,
+                    true,
+                    |seg, terminated| {
+                        if !begun {
+                            begun = true;
+                            pump.begin_target(preserve_bom && peek_saw_utf8_bom(&state));
+                        }
+                        pump.segment(seg, terminated);
+                    },
+                );
+                if !begun {
+                    pump.begin_target(preserve_bom && peek_saw_utf8_bom(&state));
+                }
+                pump.finish_target();
+                if let Err(e) = res {
+                    pump.finish_all(ctx);
+                    let _ = stderr.write_line(&format!("{cmd_name}: -: {e}"));
+                    return Err(2);
+                }
+            }
+        }
+    }
+    pump.finish_all(ctx);
+    Ok(())
 }
 
 // ============================================================================
@@ -388,7 +612,13 @@ pub(super) fn run_ls_sync(
         match fs::metadata(&resolved) {
             Ok(meta) => {
                 if opts.dir_only || !meta.is_dir() {
-                    files.push((t.clone(), resolved, meta));
+                    // Explicit operands use following metadata, so symlink
+                    // detection still needs its own lookup (few operands).
+                    let is_sym = (opts.long || opts.classify)
+                        && fs::symlink_metadata(&resolved)
+                            .map(|sm| is_reparse_or_symlink(&sm))
+                            .unwrap_or(false);
+                    files.push((t.clone(), resolved, meta, is_sym));
                 } else {
                     dirs.push((t.clone(), resolved));
                 }
@@ -402,8 +632,8 @@ pub(super) fn run_ls_sync(
 
     if !files.is_empty() {
         sort_ls_entries(&mut files, opts);
-        for (name, path, meta) in &files {
-            format_ls_entry(&mut out, name, path, meta, opts);
+        for (name, _path, meta, is_sym) in &files {
+            format_ls_entry(&mut out, name, meta, *is_sym, opts);
         }
     }
 
@@ -441,8 +671,9 @@ fn list_dir_recursive(
 ) {
     if opts.recursive {
         if let Ok(canon) = canonicalize_clean(dir_path) {
-            let ci = PathBuf::from(canon.to_string_lossy().to_ascii_lowercase());
-            if !visited.insert(ci) {
+            #[cfg(windows)]
+            let canon = PathBuf::from(canon.to_string_lossy().to_ascii_lowercase());
+            if !visited.insert(canon) {
                 return;
             }
         }
@@ -462,11 +693,17 @@ fn list_dir_recursive(
     let mut entries = Vec::new();
     if opts.all && !opts.almost_all {
         if let Ok(m) = fs::metadata(dir_path) {
-            entries.push((".".to_string(), dir_path.to_path_buf(), m));
+            let is_sym = fs::symlink_metadata(dir_path)
+                .map(|sm| is_reparse_or_symlink(&sm))
+                .unwrap_or(false);
+            entries.push((".".to_string(), dir_path.to_path_buf(), m, is_sym));
         }
         if let Some(parent) = dir_path.parent() {
             if let Ok(m) = fs::metadata(parent) {
-                entries.push(("..".to_string(), parent.to_path_buf(), m));
+                let is_sym = fs::symlink_metadata(parent)
+                    .map(|sm| is_reparse_or_symlink(&sm))
+                    .unwrap_or(false);
+                entries.push(("..".to_string(), parent.to_path_buf(), m, is_sym));
             }
         }
     }
@@ -477,14 +714,17 @@ fn list_dir_recursive(
             continue;
         }
         if let Ok(meta) = entry.metadata() {
-            entries.push((name, entry.path(), meta));
+            // DirEntry metadata does not traverse symlinks, so symlink and
+            // reparse detection come from the already-fetched metadata.
+            let is_sym = is_reparse_or_symlink(&meta);
+            entries.push((name, entry.path(), meta, is_sym));
         }
     }
 
     sort_ls_entries(&mut entries, opts);
     let mut subdirs = Vec::new();
-    for (name, path, meta) in &entries {
-        format_ls_entry(out, name, path, meta, opts);
+    for (name, path, meta, is_sym) in &entries {
+        format_ls_entry(out, name, meta, *is_sym, opts);
         if opts.recursive && meta.is_dir() && name != "." && name != ".." {
             let sub_disp = if display == "." {
                 name.clone()
@@ -501,7 +741,22 @@ fn list_dir_recursive(
     }
 }
 
-fn sort_ls_entries(entries: &mut [(String, PathBuf, fs::Metadata)], opts: LsOpts) {
+/// ASCII case-insensitive byte compare with no allocation. Byte-identical to
+/// comparing `to_ascii_lowercase()` copies because ASCII folding is per-byte.
+pub(super) fn cmp_ascii_ci(a: &str, b: &str) -> std::cmp::Ordering {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let n = a.len().min(b.len());
+    for i in 0..n {
+        let x = a[i].to_ascii_lowercase();
+        let y = b[i].to_ascii_lowercase();
+        if x != y {
+            return x.cmp(&y);
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+fn sort_ls_entries(entries: &mut [(String, PathBuf, fs::Metadata, bool)], opts: LsOpts) {
     entries.sort_by(|a, b| {
         let ord = if opts.sort_size {
             b.2.len().cmp(&a.2.len()).then_with(|| a.0.cmp(&b.0))
@@ -510,7 +765,7 @@ fn sort_ls_entries(entries: &mut [(String, PathBuf, fs::Metadata)], opts: LsOpts
             let tb = b.2.modified().unwrap_or(UNIX_EPOCH);
             tb.cmp(&ta).then_with(|| a.0.cmp(&b.0))
         } else {
-            a.0.to_ascii_lowercase().cmp(&b.0.to_ascii_lowercase())
+            cmp_ascii_ci(&a.0, &b.0)
         };
         if opts.reverse { ord.reverse() } else { ord }
     });
@@ -539,11 +794,14 @@ fn ls_is_executable(name: &str, meta: &fs::Metadata) -> bool {
     }
 }
 
-fn format_ls_entry(out: &mut String, name: &str, path: &Path, meta: &fs::Metadata, opts: LsOpts) {
-    let is_sym = (opts.long || opts.classify)
-        && fs::symlink_metadata(path)
-            .map(|sm| is_reparse_or_symlink(&sm))
-            .unwrap_or(false);
+fn format_ls_entry(
+    out: &mut String,
+    name: &str,
+    meta: &fs::Metadata,
+    entry_is_sym: bool,
+    opts: LsOpts,
+) {
+    let is_sym = (opts.long || opts.classify) && entry_is_sym;
     let suffix = if opts.classify {
         if is_sym {
             "@"
@@ -571,10 +829,29 @@ fn format_ls_entry(out: &mut String, name: &str, path: &Path, meta: &fs::Metadat
     } else {
         '-'
     };
-    let ro = if meta.permissions().readonly() {
-        "r-x"
+    #[cfg(windows)]
+    let mode = if meta.permissions().readonly() {
+        "r-xr-xr-x"
     } else {
-        "rwx"
+        "rwxrwxrwx"
+    };
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        let bits = meta.permissions().mode();
+        let mut mode = String::with_capacity(9);
+        for (shift, special, marker) in [(6, 0o4000, 's'), (3, 0o2000, 's'), (0, 0o1000, 't')] {
+            let access = bits >> shift;
+            mode.push(if access & 4 != 0 { 'r' } else { '-' });
+            mode.push(if access & 2 != 0 { 'w' } else { '-' });
+            mode.push(match (bits & special != 0, access & 1 != 0) {
+                (true, true) => marker,
+                (true, false) => marker.to_ascii_uppercase(),
+                (false, true) => 'x',
+                (false, false) => '-',
+            });
+        }
+        mode
     };
     let size_str = if opts.human {
         format_human_size(meta.len())
@@ -586,7 +863,7 @@ fn format_ls_entry(out: &mut String, name: &str, path: &Path, meta: &fs::Metadat
         .ok()
         .map(format_system_time)
         .unwrap_or_else(|| "---- -- -- --:--".to_string());
-    out.push_str(&format!("{kind}{ro}{ro}{ro} {size_str:>8} {mtime} {name}{suffix}\n"));
+    out.push_str(&format!("{kind}{mode} {size_str:>8} {mtime} {name}{suffix}\n"));
 }
 
 fn format_human_size(bytes: u64) -> String {
@@ -639,7 +916,23 @@ pub(super) const CAT_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("number_all", Some('n'), Some("number")),
     FlagSpec::flag("number_nonblank", Some('b'), Some("number-nonblank")),
     FlagSpec::flag("squeeze_blank", Some('s'), Some("squeeze-blank")),
+    FlagSpec::flag("compact_nums", None, Some("compact-nums")),
+    FlagSpec::usize_range("max_lines", None, Some("max-lines"), 0, usize::MAX),
 ];
+
+fn cached_cat_bytes(path: &Path) -> Option<std::sync::Arc<Vec<u8>>> {
+    let cache = workspace_cache::global();
+    cache.get_cached_bytes(path).or_else(|| {
+        if cache.is_enabled()
+            && fs::metadata(path)
+                .is_ok_and(|meta| meta.len() <= workspace_cache::MAX_SINGLE_CACHED_FILE_BYTES as u64)
+        {
+            cache.read_file_verified(path).ok()
+        } else {
+            None
+        }
+    })
+}
 
 pub(super) struct CatCommand {
     pub ctx: ExecCtx,
@@ -652,11 +945,11 @@ impl ShellCommand for CatCommand {
         async move {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
-            let stdin = context.stdin;
-            let mut stdout = context.stdout;
-            let mut stderr = context.stderr;
+            let mut stdin = PipeReadAdapter(context.stdin);
+            let mut stdout = ShellPipeWriterAdapter(context.stdout);
+            let mut stderr = ShellPipeWriterAdapter(context.stderr);
             let code = tokio::task::spawn_blocking(move || {
-                run_cat_sync(&args, &cwd, &ctx, stdin, &mut stdout, &mut stderr)
+                run_cat_sync(&args, &cwd, &ctx, &mut stdin, &mut stdout, &mut stderr)
             })
             .await
             .unwrap_or(1);
@@ -666,13 +959,13 @@ impl ShellCommand for CatCommand {
     }
 }
 
-pub(super) fn run_cat_sync(
+pub(super) fn run_cat_sync<R: Read + ?Sized, W: Write + ?Sized>(
     args: &[String],
     cwd: &Path,
     ctx: &ExecCtx,
-    stdin: ShellPipeReader,
-    stdout: &mut ShellPipeWriter,
-    stderr: &mut ShellPipeWriter,
+    stdin: &mut R,
+    stdout: &mut W,
+    stderr: &mut W,
 ) -> i32 {
     let parsed = match PosixArgParser::parse("cat", CAT_FLAGS, args, ParseOptions::default()) {
         Ok(p) => p,
@@ -684,6 +977,8 @@ pub(super) fn run_cat_sync(
     let number_all = parsed.has("number_all");
     let number_nonblank = parsed.has("number_nonblank");
     let squeeze_blank = parsed.has("squeeze_blank");
+    let compact_nums = parsed.has("compact_nums");
+    let max_lines = parsed.last_usize("max_lines");
     let mut files = parsed.into_positionals();
     if files.is_empty() {
         files.push("-".to_string());
@@ -692,11 +987,29 @@ pub(super) fn run_cat_sync(
     let mut exit_code = 0;
     let mut line_num = 1usize;
     let mut prev_blank = false;
+    let mut lines_remaining = max_lines;
 
     for path_str in files {
-        if !number_all && !number_nonblank && !squeeze_blank {
+        if lines_remaining == Some(0) {
+            if path_str != "-" {
+                let full = match ctx.resolve_path(cwd, &path_str, PathAccess::Read) {
+                    Ok(p) => p,
+                    Err(msg) => {
+                        let _ = stderr.write_line(&msg);
+                        exit_code = 1;
+                        continue;
+                    }
+                };
+                if let Err(e) = File::open(&full) {
+                    let _ = stderr.write_line(&format!("cat: {path_str}: {e}"));
+                    exit_code = 1;
+                }
+            }
+            continue;
+        }
+        if !number_all && !number_nonblank && !squeeze_blank && lines_remaining.is_none() {
             if path_str == "-" {
-                if let Err(e) = stdin.clone().pipe_to_sender(stdout.clone()) {
+                if let Err(e) = io::copy(&mut *stdin, &mut *stdout) {
                     let _ = stderr.write_line(&format!("cat: {e}"));
                     exit_code = 1;
                 }
@@ -709,36 +1022,41 @@ pub(super) fn run_cat_sync(
                         continue;
                     }
                 };
-                match File::open(&full) {
-                    Ok(mut f) => {
-                        let mut buf = vec![0u8; 64 * 1024];
-                        loop {
-                            match f.read(&mut buf) {
-                                Ok(0) => break,
-                                Ok(n) => {
-                                    if stdout.write_all(&buf[..n]).is_err() {
+                if let Some(bytes) = cached_cat_bytes(&full) {
+                    let _ = stdout.write_all(&bytes);
+                } else {
+                    match File::open(&full) {
+                        Ok(mut f) => {
+                            let mut buf = vec![0u8; 64 * 1024];
+                            loop {
+                                match f.read(&mut buf) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        if stdout.write_all(&buf[..n]).is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let _ = stderr.write_line(&format!("cat: {path_str}: {e}"));
+                                        exit_code = 1;
                                         break;
                                     }
                                 }
-                                Err(e) => {
-                                    let _ = stderr.write_line(&format!("cat: {path_str}: {e}"));
-                                    exit_code = 1;
-                                    break;
-                                }
                             }
                         }
-                    }
-                    Err(e) => {
-                        let _ = stderr.write_line(&format!("cat: {path_str}: {e}"));
-                        exit_code = 1;
+                        Err(e) => {
+                            let _ = stderr.write_line(&format!("cat: {path_str}: {e}"));
+                            exit_code = 1;
+                        }
                     }
                 }
             }
             continue;
         }
 
-        let reader: Box<dyn BufRead> = if path_str == "-" {
-            Box::new(BufReader::with_capacity(64 * 1024, PipeReadAdapter(stdin.clone())))
+        let cached_bytes;
+        let reader: Box<dyn BufRead + '_> = if path_str == "-" {
+            Box::new(BufReader::with_capacity(64 * 1024, &mut *stdin))
         } else {
             let full = match ctx.resolve_path(cwd, &path_str, PathAccess::Read) {
                 Ok(p) => p,
@@ -748,12 +1066,20 @@ pub(super) fn run_cat_sync(
                     continue;
                 }
             };
-            match File::open(&full) {
-                Ok(f) => Box::new(BufReader::with_capacity(64 * 1024, f)),
-                Err(e) => {
-                    let _ = stderr.write_line(&format!("cat: {path_str}: {e}"));
-                    exit_code = 1;
-                    continue;
+            cached_bytes = cached_cat_bytes(&full);
+            if let Some(bytes) = &cached_bytes {
+                Box::new(BufReader::with_capacity(
+                    64 * 1024,
+                    std::io::Cursor::new(bytes.as_slice()),
+                ))
+            } else {
+                match File::open(&full) {
+                    Ok(f) => Box::new(BufReader::with_capacity(64 * 1024, f)),
+                    Err(e) => {
+                        let _ = stderr.write_line(&format!("cat: {path_str}: {e}"));
+                        exit_code = 1;
+                        continue;
+                    }
                 }
             }
         };
@@ -761,6 +1087,9 @@ pub(super) fn run_cat_sync(
         let mut reader = reader;
         let mut raw_line = Vec::new();
         loop {
+            if lines_remaining == Some(0) {
+                break;
+            }
             raw_line.clear();
             match reader.read_until(b'\n', &mut raw_line) {
                 Ok(0) => break,
@@ -774,16 +1103,29 @@ pub(super) fn run_cat_sync(
                         if is_blank {
                             let _ = stdout.write_all(&raw_line);
                         } else {
-                            let _ = stdout.write_all(format!("{line_num:6}\t").as_bytes());
+                            let number = if compact_nums {
+                                format!("{line_num}\t")
+                            } else {
+                                format!("{line_num:6}\t")
+                            };
+                            let _ = stdout.write_all(number.as_bytes());
                             let _ = stdout.write_all(&raw_line);
                             line_num += 1;
                         }
                     } else if number_all {
-                        let _ = stdout.write_all(format!("{line_num:6}\t").as_bytes());
+                        let number = if compact_nums {
+                            format!("{line_num}\t")
+                        } else {
+                            format!("{line_num:6}\t")
+                        };
+                        let _ = stdout.write_all(number.as_bytes());
                         let _ = stdout.write_all(&raw_line);
                         line_num += 1;
                     } else {
                         let _ = stdout.write_all(&raw_line);
+                    }
+                    if let Some(remaining) = &mut lines_remaining {
+                        *remaining -= 1;
                     }
                 }
                 Err(e) => {
@@ -807,6 +1149,7 @@ pub(super) const HEAD_TAIL_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("verbose", Some('v'), Some("verbose")),
     FlagSpec::str("lines", Some('n'), Some("lines")),
     FlagSpec::usize_range("bytes", Some('c'), Some("bytes"), 0, usize::MAX),
+    FlagSpec::usize_range("max_columns", None, Some("max-cols"), 0, usize::MAX),
 ];
 
 pub(super) struct HeadCommand {
@@ -859,11 +1202,11 @@ fn execute_head_or_tail(
     async move {
         let args = arg_strings(&context.args);
         let cwd = context.state.cwd().clone();
-        let stdin = context.stdin;
-        let mut stdout = context.stdout;
-        let mut stderr = context.stderr;
+        let mut stdin = PipeReadAdapter(context.stdin);
+        let mut stdout = ShellPipeWriterAdapter(context.stdout);
+        let mut stderr = ShellPipeWriterAdapter(context.stderr);
         let code = tokio::task::spawn_blocking(move || {
-            run_head_or_tail_sync(is_head, &args, &cwd, &ctx, stdin, &mut stdout, &mut stderr)
+            run_head_or_tail_sync(is_head, &args, &cwd, &ctx, &mut stdin, &mut stdout, &mut stderr)
         })
         .await
         .unwrap_or(1);
@@ -872,10 +1215,10 @@ fn execute_head_or_tail(
     .boxed_local()
 }
 
-fn stream_file_tail_from<R: Read>(
+fn stream_file_tail_from<R: Read, W: Write + ?Sized>(
     file: &mut R,
-    stdout: &mut ShellPipeWriter,
-    stderr: &mut ShellPipeWriter,
+    stdout: &mut W,
+    stderr: &mut W,
     cmd_name: &str,
     abort_flag: &std::sync::atomic::AtomicBool,
 ) -> Result<(), i32> {
@@ -899,14 +1242,14 @@ fn stream_file_tail_from<R: Read>(
     }
 }
 
-fn try_tail_seek_regular_file(
+fn try_tail_seek_regular_file<W: Write + ?Sized>(
     file: &mut File,
+    file_len: u64,
     count: &SliceCount,
     abort_flag: &std::sync::atomic::AtomicBool,
-    stdout: &mut ShellPipeWriter,
-    stderr: &mut ShellPipeWriter,
+    stdout: &mut W,
+    stderr: &mut W,
 ) -> Option<i32> {
-    let file_len = file.seek(SeekFrom::End(0)).ok()?;
     match count {
         SliceCount::Bytes(n) => {
             if *n == 0 || file_len == 0 {
@@ -975,14 +1318,85 @@ fn try_tail_seek_regular_file(
     }
 }
 
-pub(super) fn run_head_or_tail_sync(
+fn tail_cached_slice<'a>(bytes: &'a [u8], count: &SliceCount) -> &'a [u8] {
+    match count {
+        SliceCount::Bytes(n) => &bytes[bytes.len().saturating_sub(*n)..],
+        SliceCount::Lines(0) => &bytes[bytes.len()..],
+        SliceCount::Lines(n) => {
+            let end = if bytes.last() == Some(&b'\n') {
+                bytes.len() - 1
+            } else {
+                bytes.len()
+            };
+            let mut remaining = *n;
+            for idx in memchr::memchr_iter(b'\n', &bytes[..end]).rev() {
+                remaining -= 1;
+                if remaining == 0 {
+                    return &bytes[idx + 1..];
+                }
+            }
+            bytes
+        }
+        SliceCount::FromLine(start_line) => {
+            let mut remaining = start_line.saturating_sub(1);
+            if remaining == 0 {
+                return bytes;
+            }
+            for idx in memchr::memchr_iter(b'\n', bytes) {
+                remaining -= 1;
+                if remaining == 0 {
+                    return &bytes[idx + 1..];
+                }
+            }
+            &bytes[bytes.len()..]
+        }
+    }
+}
+
+fn write_tail_data<W: Write + ?Sized>(bytes: &[u8], max_columns: Option<usize>, stdout: &mut W) {
+    let Some(max_columns) = max_columns else {
+        let _ = stdout.write_all(bytes);
+        return;
+    };
+
+    let mut start = 0;
+    while start < bytes.len() {
+        let end =
+            memchr::memchr(b'\n', &bytes[start..]).map_or(bytes.len(), |offset| start + offset + 1);
+        let line = &bytes[start..end];
+        let (content, ending) = if line.ends_with(b"\r\n") {
+            (&line[..line.len() - 2], &line[line.len() - 2..])
+        } else if line.ends_with(b"\n") {
+            (&line[..line.len() - 1], &line[line.len() - 1..])
+        } else {
+            (line, &[][..])
+        };
+        let text = String::from_utf8_lossy(content);
+        if text.char_indices().nth(max_columns).is_some() {
+            if max_columns > 0 {
+                let prefix_end = text
+                    .char_indices()
+                    .nth(max_columns - 1)
+                    .map_or(text.len(), |(idx, _)| idx);
+                let _ = stdout.write_all(text[..prefix_end].as_bytes());
+                let _ = stdout.write_all("…".as_bytes());
+            }
+        } else {
+            let _ = stdout.write_all(content);
+        }
+        let _ = stdout.write_all(ending);
+        start = end;
+    }
+}
+
+pub(super) fn run_head_or_tail_sync<R: Read + ?Sized, W: Write + ?Sized>(
     is_head: bool,
     args: &[String],
     cwd: &Path,
     ctx: &ExecCtx,
-    stdin: ShellPipeReader,
-    stdout: &mut ShellPipeWriter,
-    stderr: &mut ShellPipeWriter,
+    stdin: &mut R,
+    stdout: &mut W,
+    stderr: &mut W,
 ) -> i32 {
     let cmd_name = if is_head { "head" } else { "tail" };
     let parsed = match PosixArgParser::parse(
@@ -1027,6 +1441,7 @@ pub(super) fn run_head_or_tail_sync(
 
     let quiet = parsed.has("quiet");
     let verbose = parsed.has("verbose");
+    let max_columns = if is_head { None } else { parsed.last_usize("max_columns") };
     let mut files = parsed.into_positionals();
     if files.is_empty() {
         files.push("-".to_string());
@@ -1040,17 +1455,39 @@ pub(super) fn run_head_or_tail_sync(
             return 124;
         }
         let mut wrote_header = false;
-        let mut reader: Box<dyn BufRead> = if path_str == "-" {
-            Box::new(BufReader::with_capacity(64 * 1024, PipeReadAdapter(stdin.clone())))
+        let full = if path_str == "-" {
+            None
         } else {
-            let full = match ctx.resolve_path(cwd, path_str, PathAccess::Read) {
-                Ok(p) => p,
+            match ctx.resolve_path(cwd, path_str, PathAccess::Read) {
+                Ok(p) => Some(p),
                 Err(msg) => {
                     let _ = stderr.write_line(&msg);
                     exit_code = 1;
                     continue;
                 }
-            };
+            }
+        };
+        if !is_head {
+            if let Some(full) = &full {
+                if let Some(bytes) = workspace_cache::global().get_cached_bytes(full) {
+                    if show_headers {
+                        if idx > 0 {
+                            let _ = stdout.write_all(b"\n");
+                        }
+                        let _ = stdout.write_line(&format!("==> {path_str} <=="));
+                    }
+                    let line_columns = if matches!(&count, SliceCount::Bytes(_)) {
+                        None
+                    } else {
+                        max_columns
+                    };
+                    write_tail_data(tail_cached_slice(&bytes, &count), line_columns, stdout);
+                    continue;
+                }
+            }
+        }
+
+        let mut reader: Box<dyn BufRead + '_> = if let Some(full) = full {
             let mut f = match File::open(&full) {
                 Ok(f) => f,
                 Err(e) => {
@@ -1059,39 +1496,46 @@ pub(super) fn run_head_or_tail_sync(
                     continue;
                 }
             };
-            if !is_head && matches!(count, SliceCount::Lines(_) | SliceCount::Bytes(_)) {
-                if f.metadata().is_ok_and(|m| m.is_file()) {
-                    if show_headers {
-                        if idx > 0 {
-                            let _ = stdout.write_all(b"\n");
+            let can_seek_tail = !is_head
+                && matches!(&count, SliceCount::Lines(_) | SliceCount::Bytes(_))
+                && (max_columns.is_none() || matches!(&count, SliceCount::Bytes(_)));
+            if can_seek_tail {
+                match f.metadata() {
+                    Ok(meta) if meta.is_file() => {
+                        if show_headers {
+                            if idx > 0 {
+                                let _ = stdout.write_all(b"\n");
+                            }
+                            let _ = stdout.write_line(&format!("==> {path_str} <=="));
+                            wrote_header = true;
                         }
-                        let _ = stdout.write_line(&format!("==> {path_str} <=="));
-                        wrote_header = true;
+                        match try_tail_seek_regular_file(
+                            &mut f,
+                            meta.len(),
+                            &count,
+                            &ctx.stats.abort_flag,
+                            stdout,
+                            stderr,
+                        ) {
+                            Some(124) => return 124,
+                            Some(0) => continue,
+                            Some(code) => {
+                                exit_code = code;
+                                continue;
+                            }
+                            None => {
+                                let _ = f.seek(SeekFrom::Start(0));
+                                Box::new(BufReader::with_capacity(64 * 1024, f))
+                            }
+                        }
                     }
-                    match try_tail_seek_regular_file(
-                        &mut f,
-                        &count,
-                        &ctx.stats.abort_flag,
-                        stdout,
-                        stderr,
-                    ) {
-                        Some(124) => return 124,
-                        Some(0) => continue,
-                        Some(code) => {
-                            exit_code = code;
-                            continue;
-                        }
-                        None => {
-                            let _ = f.seek(SeekFrom::Start(0));
-                            Box::new(BufReader::with_capacity(64 * 1024, f))
-                        }
-                    }
-                } else {
-                    Box::new(BufReader::with_capacity(64 * 1024, f))
+                    _ => Box::new(BufReader::with_capacity(64 * 1024, f)),
                 }
             } else {
                 Box::new(BufReader::with_capacity(64 * 1024, f))
             }
+        } else {
+            Box::new(BufReader::with_capacity(64 * 1024, &mut *stdin))
         };
 
         if show_headers && !wrote_header {
@@ -1112,9 +1556,7 @@ pub(super) fn run_head_or_tail_sync(
                     line.clear();
                     match reader.read_until(b'\n', &mut line) {
                         Ok(0) => break,
-                        Ok(_) => {
-                            let _ = stdout.write_all(&line);
-                        }
+                        Ok(_) => write_tail_data(&line, max_columns, stdout),
                         Err(e) => {
                             let _ = stderr.write_line(&format!("{cmd_name}: {e}"));
                             exit_code = 1;
@@ -1175,7 +1617,7 @@ pub(super) fn run_head_or_tail_sync(
                     if ctx.stats.abort_flag.load(Ordering::Relaxed) {
                         return 124;
                     }
-                    let _ = stdout.write_all(&l);
+                    write_tail_data(&l, max_columns, stdout);
                 }
             }
             (SliceCount::FromLine(start_line), false) => {
@@ -1190,7 +1632,7 @@ pub(super) fn run_head_or_tail_sync(
                         Ok(0) => break,
                         Ok(_) => {
                             if cur >= *start_line {
-                                let _ = stdout.write_all(&line);
+                                write_tail_data(&line, max_columns, stdout);
                             }
                             cur += 1;
                         }
@@ -1272,11 +1714,11 @@ impl ShellCommand for WcCommand {
         async move {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
-            let stdin = context.stdin;
-            let mut stdout = context.stdout;
-            let mut stderr = context.stderr;
+            let mut stdin = PipeReadAdapter(context.stdin);
+            let mut stdout = ShellPipeWriterAdapter(context.stdout);
+            let mut stderr = ShellPipeWriterAdapter(context.stderr);
             let code = tokio::task::spawn_blocking(move || {
-                run_wc_sync(&args, &cwd, &ctx, stdin, &mut stdout, &mut stderr)
+                run_wc_sync(&args, &cwd, &ctx, &mut stdin, &mut stdout, &mut stderr)
             })
             .await
             .unwrap_or(1);
@@ -1286,13 +1728,13 @@ impl ShellCommand for WcCommand {
     }
 }
 
-pub(super) fn run_wc_sync(
+pub(super) fn run_wc_sync<R: Read + ?Sized, W: Write + ?Sized>(
     args: &[String],
     cwd: &Path,
     ctx: &ExecCtx,
-    stdin: ShellPipeReader,
-    stdout: &mut ShellPipeWriter,
-    stderr: &mut ShellPipeWriter,
+    stdin: &mut R,
+    stdout: &mut W,
+    stderr: &mut W,
 ) -> i32 {
     let parsed = match PosixArgParser::parse("wc", WC_FLAGS, args, ParseOptions::default()) {
         Ok(p) => p,
@@ -1384,9 +1826,8 @@ pub(super) fn run_wc_sync(
                 return 124;
             }
             let counts = if f == "-" {
-                let mut r = PipeReadAdapter(stdin.clone());
                 match count_wc_reader(
-                    &mut r,
+                    stdin,
                     f,
                     show_w,
                     show_m,
@@ -1609,7 +2050,7 @@ impl WcCounter {
     }
 }
 
-fn count_wc_reader<R: Read>(
+fn count_wc_reader<R: Read + ?Sized>(
     reader: &mut R,
     display: &str,
     need_words: bool,
@@ -1746,6 +2187,9 @@ fn exec_blocking_fs_mut(
     let mut stderr = context.stderr;
     async move {
         let code = tokio::task::spawn_blocking(move || {
+            if ctx.stats.abort_flag.load(Ordering::Acquire) {
+                return 124;
+            }
             let (c, _, err) = run(&args, &cwd, &ctx);
             if !err.is_empty() {
                 let _ = stderr.write_all(err.as_bytes());
@@ -1793,7 +2237,7 @@ impl ShellCommand for GuardedCdCommand {
                     match oldpwd {
                         Some(old) if !old.is_empty() => {
                             print_dir = true;
-                            PathBuf::from(old)
+                            cwd.join(old)
                         }
                         _ => {
                             let _ = stderr.write_line("cd: OLDPWD not set");
@@ -1858,6 +2302,9 @@ pub(super) fn run_mkdir_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32
     let mut code = 0;
     let mut err = String::new();
     for raw in paths {
+        if ctx.stats.abort_flag.load(Ordering::Acquire) {
+            return (124, String::new(), err);
+        }
         if raw.is_empty() {
             err.push_str("mkdir: cannot create directory '': No such file or directory\n");
             code = 1;
@@ -1940,6 +2387,9 @@ pub(super) fn run_rm_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
     let mut code = 0;
     let mut err = String::new();
     for raw in paths {
+        if ctx.stats.abort_flag.load(Ordering::Acquire) {
+            return (124, String::new(), err);
+        }
         if raw.is_empty() {
             if !force {
                 err.push_str("rm: cannot remove '': No such file or directory\n");
@@ -2011,6 +2461,11 @@ pub(super) fn run_rm_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
             workspace_cache::global().unwatch_root(&canon_clean);
         }
         workspace_cache::global().invalidate_file_mutation(&canon_clean, true);
+        // Unwatching can wait on another thread. Do not start a new native
+        // deletion after a request was cancelled during that wait.
+        if ctx.stats.abort_flag.load(Ordering::Acquire) {
+            return (124, String::new(), err);
+        }
         let res = if is_link {
             // Never recurse through a symlink/junction target; remove only the link itself.
             fs::remove_file(&clean).or_else(|_| fs::remove_dir(&clean))
@@ -2053,19 +2508,11 @@ const CP_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("preserve", Some('p'), None),
 ];
 
-fn clear_readonly(path: &Path, mut perms: fs::Permissions) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        perms.set_mode(perms.mode() | 0o200);
-        let _ = fs::set_permissions(path, perms);
-    }
-    #[cfg(not(unix))]
-    {
-        #[allow(clippy::permissions_set_readonly_false)]
-        perms.set_readonly(false);
-        let _ = fs::set_permissions(path, perms);
-    }
+#[cfg(windows)]
+fn clear_readonly(path: &Path, mut perms: fs::Permissions) -> io::Result<()> {
+    #[allow(clippy::permissions_set_readonly_false)]
+    perms.set_readonly(false);
+    fs::set_permissions(path, perms)
 }
 
 pub(super) struct GuardedCpCommand {
@@ -2106,6 +2553,9 @@ pub(super) fn run_cp_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
     let mut code = 0;
     let mut err = String::new();
     for src_raw in &paths {
+        if ctx.stats.abort_flag.load(Ordering::Acquire) {
+            return (124, String::new(), err);
+        }
         if src_raw.is_empty() {
             err.push_str("cp: cannot stat '': No such file or directory\n");
             code = 1;
@@ -2120,12 +2570,12 @@ pub(super) fn run_cp_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
             }
         };
         let src_meta = fs::symlink_metadata(&src);
-        let dst_entry_exists = fs::symlink_metadata(&dst).is_ok();
-        if wants_dir && !dst.is_dir() && src_meta.is_ok() {
+        let dst_is_dir = dst.is_dir();
+        if wants_dir && !dst_is_dir && src_meta.is_ok() {
             let src_is_real_dir = src_meta
                 .as_ref()
                 .is_ok_and(|m| m.is_dir() && !is_reparse_or_symlink(m));
-            if dst_entry_exists || !src_is_real_dir {
+            if !src_is_real_dir || fs::symlink_metadata(&dst).is_ok() {
                 err.push_str(&format!(
                     "cp: cannot create regular file '{dst_raw}': Not a directory\n"
                 ));
@@ -2133,54 +2583,20 @@ pub(super) fn run_cp_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
                 continue;
             }
         }
-        let target_cand = if dst.is_dir() {
-            match src.file_name() {
-                Some(n) => dst.join(n),
-                None => dst.clone(),
-            }
-        } else {
-            dst.clone()
-        };
-        let target = match ctx.root {
-            Some(ref r) => match check_path_within_clean_root(r, &target_cand, PathAccess::Write) {
-                Ok(p) => p,
-                Err(msg) => {
-                    err.push_str(&format!("{msg}\n"));
-                    code = 1;
-                    continue;
-                }
-            },
-            None => target_cand,
-        };
-        if let Err(e) = validate_safe_write_path_components(&target, false) {
-            err.push_str(&format!("cp: {src_raw}: {e}\n"));
-            code = 1;
-            continue;
-        }
-        if let (Ok(sc), Ok(tc)) = (canonicalize_clean(&src), canonicalize_clean(&target)) {
-            if paths_equal_ci(&sc, &tc) {
-                err.push_str(&format!(
-                    "cp: '{src_raw}' and '{}' are the same file\n",
-                    target.display()
-                ));
+        let target = match transfer_target(&src, &dst, dst_is_dir, ctx.root.as_deref()) {
+            Ok(path) => path,
+            Err(msg) => {
+                err.push_str(&format!("cp: {src_raw}: {msg}\n"));
                 code = 1;
                 continue;
             }
-        }
-        if src.is_dir() {
-            if let Ok(sc) = canonicalize_clean(&src) {
-                let tn =
-                    canonicalize_clean(&target).unwrap_or_else(|_| normalize_lexical_components(&target));
-                if path_starts_with_ci(&tn, &sc) {
-                    err.push_str(&format!("cp: cannot copy directory '{src_raw}' into itself\n"));
-                    code = 1;
-                    continue;
-                }
-            }
-        }
-        let res = if src.is_dir() {
+        };
+        let src_is_dir = src.is_dir();
+        let res = if src_is_dir {
             if recursive {
-                copy_dir_recursive(&src, &target, ctx.root.as_deref())
+                directory_transfer_source(&src, &target, || format!(
+                    "cannot copy directory '{src_raw}' into itself"
+                )).and_then(|_| copy_dir_recursive(&src, &target, force, ctx))
             } else {
                 Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -2188,78 +2604,364 @@ pub(super) fn run_cp_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
                 ))
             }
         } else {
-            let copy_res = if let Ok(tmeta) = fs::symlink_metadata(&target) {
-                if is_reparse_or_symlink(&tmeta) {
-                    if let Some(r) = ctx.root.as_deref() {
-                        if check_path_within_clean_root(r, &target, PathAccess::Write).is_err() {
-                            Err(io::Error::new(io::ErrorKind::PermissionDenied, blocked_root_err()))
-                        } else {
-                            Err(io::Error::new(
-                                io::ErrorKind::PermissionDenied,
-                                "refusing to write through destination symlink/junction",
-                            ))
-                        }
-                    } else {
-                        Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            "refusing to write through destination symlink/junction",
-                        ))
-                    }
-                } else {
-                    copy_file_with_force(&src, &target, force)
-                }
-            } else {
-                copy_file_with_force(&src, &target, force)
-            };
-            if copy_res.is_ok() && preserve {
-                if let Ok(src_meta) = fs::metadata(&src) {
-                    if let Ok(mtime) = src_meta.modified() {
-                        if let Ok(tmeta) = fs::metadata(&target) {
-                            let tperms = tmeta.permissions();
-                            if tperms.readonly() {
-                                clear_readonly(&target, tperms);
-                            }
-                        }
-                        if let Ok(f) = fs::File::options().write(true).open(&target) {
-                            let _ = f.set_modified(mtime);
-                        }
-                    }
-                    let _ = fs::set_permissions(&target, src_meta.permissions());
-                }
-            }
-            copy_res
+            copy_file_with_force(&src, &target, force, preserve, ctx)
         };
-        if let Err(e) = res {
-            if recursive || !src.is_dir() {
-                workspace_cache::global().invalidate_file_mutation(&target, true);
-            }
-            err.push_str(&format!("cp: {src_raw}: {e}\n"));
-            code = 1;
-        } else {
+        if res.is_ok() || recursive || !src_is_dir {
             workspace_cache::global().invalidate_file_mutation(&target, true);
+        }
+        if let Err(e) = res {
+            code = transfer_failure(ctx, "cp", src_raw, &e, &mut err);
+            if code == 124 {
+                break;
+            }
         }
     }
     (code, String::new(), err)
 }
 
-fn copy_file_with_force(src: &Path, target: &Path, force: bool) -> io::Result<()> {
+// A write to a directory operand targets the source's basename. Check the
+// resulting path too, not just the directory originally supplied by the user.
+fn transfer_target(src: &Path, dst: &Path, dst_is_dir: bool, root: Option<&Path>) -> Result<PathBuf, String> {
+    let mut target = dst.to_path_buf();
+    if dst_is_dir {
+        if let Some(name) = src.file_name() {
+            target.push(name);
+        }
+    }
+    if let Some(root) = root {
+        target = check_path_within_clean_root(root, &target, PathAccess::Write)?;
+    }
+    validate_safe_write_path_components(&target, false).map_err(|e| e.to_string())?;
+    Ok(target)
+}
+
+fn directory_transfer_source(src: &Path, target: &Path, conflict: impl FnOnce() -> String) -> io::Result<PathBuf> {
+    let canon_src = canonicalize_clean(src)?;
+    let canon_target = canonicalize_with_missing_tail(target)?;
+    if path_starts_with_ci(&canon_target, &canon_src) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, conflict()));
+    }
+    Ok(canon_src)
+}
+
+fn check_copy_target(target: &Path) -> io::Result<Option<fs::Metadata>> {
+    match fs::symlink_metadata(target) {
+        Ok(meta) if is_reparse_or_symlink(&meta) => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refusing to write through destination symlink/junction",
+        )),
+        Ok(meta) => Ok(Some(meta)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+// Both top-level and recursive copies reach this guard before opening the
+// destination for writing. Distinct canonical paths may be hard links.
+fn check_distinct_copy(src: &Path, target: &Path, meta: &fs::Metadata) -> io::Result<()> {
+    if !meta.is_file() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    let same = {
+        use std::os::unix::fs::MetadataExt;
+        let input = fs::metadata(src)?;
+        input.dev() == meta.dev() && input.ino() == meta.ino()
+    };
+    #[cfg(windows)]
+    let same = windows_move::same_file(src, target).unwrap_or_else(|_| {
+        // Retain the name-based check for providers without FileIdInfo.
+        // This fallback is not sufficient to authorize removal in mv.
+        match (canonicalize_clean(src), canonicalize_clean(target)) {
+            (Ok(a), Ok(b)) => paths_equal_ci(&a, &b),
+            _ => paths_equal_ci(src, target),
+        }
+    });
+    if same {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("source and '{}' are the same file", target.display()),
+        ));
+    }
+    Ok(())
+}
+
+// Never unlink the old destination to make a retry possible. Windows may
+// require clearing the read-only attribute; Unix rename only needs directory
+// permissions, and chmod would modify every hard link to the original inode.
+fn retry_replacement(target: &Path, initial: io::Error, retry: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    let Ok(meta) = fs::symlink_metadata(target) else { return Err(initial) };
+    if !meta.is_file() || is_reparse_or_symlink(&meta) {
+        return Err(initial);
+    }
+    #[cfg(windows)]
+    if meta.permissions().readonly() {
+        let perms = meta.permissions();
+        clear_readonly(target, perms.clone())?;
+        if let Err(e) = retry() {
+            if let Err(restore) = fs::set_permissions(target, perms) {
+                return Err(io::Error::other(format!(
+                    "{e}; could not restore permissions on '{}': {restore}", target.display()
+                )));
+            }
+            return Err(e);
+        }
+        return Ok(());
+    }
+    retry()
+}
+
+fn check_transfer(ctx: &ExecCtx) -> io::Result<()> {
+    if ctx.stats.abort_flag.load(Ordering::Acquire) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "transfer cancelled"));
+    }
+    Ok(())
+}
+
+fn transfer_failure(
+    ctx: &ExecCtx,
+    command: &str,
+    src: &str,
+    error: &io::Error,
+    stderr: &mut String,
+) -> i32 {
+    if error.kind() == io::ErrorKind::Interrupted && ctx.stats.abort_flag.load(Ordering::Acquire) {
+        return 124;
+    }
+    stderr.push_str(&format!("{command}: {src}: {error}\n"));
+    // A cancelled move that already published its destination is not an
+    // ordinary interruption. Preserve both the diagnostic and cancellation.
+    #[cfg(windows)]
+    if error.get_ref().is_some_and(|e| e.is::<windows_move::CommittedBeforeCancellation>()) {
+        return 124;
+    }
+    1
+}
+
+fn rename_with_force(src: &Path, dst: &Path, force: bool, ctx: &ExecCtx) -> io::Result<()> {
+    let rename = || {
+        check_transfer(ctx)?;
+        fs::rename(src, dst)
+    };
+    match rename() {
+        Err(e) if cfg!(windows) && force && e.kind() == io::ErrorKind::PermissionDenied => {
+            retry_replacement(dst, e, rename)
+        }
+        result => result,
+    }
+}
+
+#[cfg(windows)]
+mod windows_move;
+
+#[cfg(windows)]
+enum WindowsStage {
+    ForcedCopy,
+    Move { force: bool },
+}
+
+#[cfg(windows)]
+fn create_transfer_dir(dst: &Path, ctx: &ExecCtx, suffix: &str) -> io::Result<PathBuf> {
+    for attempt in 0..8 {
+        check_transfer(ctx)?;
+        let dir = dst.with_file_name(format!(".fastsh-transfer-{suffix}-{attempt}"));
+        if let Some(root) = &ctx.root {
+            check_path_within_clean_root(root, &dir, PathAccess::Write)
+                .map_err(|m| io::Error::new(io::ErrorKind::PermissionDenied, m))?;
+        }
+        match fs::create_dir(&dir) {
+            Ok(()) => return Ok(dir),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(io::ErrorKind::AlreadyExists, "no free transfer directory"))
+}
+
+// Windows fs::copy uses the native copy API, unlike a byte stream which
+// would silently drop alternate data streams. Stage on the target volume.
+#[cfg(windows)]
+fn stage_windows_copy(src: &Path, dst: &Path, op: WindowsStage, ctx: &ExecCtx) -> io::Result<()> {
+    use std::os::windows::fs::{FileTypeExt, OpenOptionsExt};
+    use std::sync::atomic::AtomicU64;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
+
+    static TRANSFER_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    check_transfer(ctx)?;
+    let _ = check_copy_target(dst)?;
+    // Only explicit file symlinks in cp may resolve to a regular source.
+    // Never turn a move into a copy-and-delete of a link's target.
+    let resolved;
+    let src = if matches!(op, WindowsStage::ForcedCopy)
+        && fs::symlink_metadata(src)?.file_type().is_symlink_file()
+    {
+        resolved = canonicalize_clean(src)?;
+        if let Some(root) = &ctx.root {
+            check_path_within_clean_root(root, &resolved, PathAccess::Read)
+                .map_err(|m| io::Error::new(io::ErrorKind::PermissionDenied, m))?;
+        }
+        resolved.as_path()
+    } else {
+        src
+    };
+    let input = File::options()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .share_mode(FILE_SHARE_READ)
+        .open(src)?;
+    let meta = input.metadata()?;
+    if !meta.is_file() || is_reparse_or_symlink(&meta) {
+        return Err(io::Error::new(io::ErrorKind::Unsupported,
+            "a staged transfer requires a regular file"));
+    }
+    let size = meta.len();
+    let (force, plan) = match op {
+        WindowsStage::ForcedCopy => (true, None),
+        WindowsStage::Move { force } => {
+            let plan = windows_move::RemovalPlan::probe(&input, meta.permissions().readonly())?;
+            (force, Some(plan))
+        }
+    };
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let sequence = TRANSFER_SEQ.fetch_add(1, Ordering::Relaxed);
+    let suffix = format!("{}-{nonce:x}-{sequence:x}", std::process::id());
+    let dir = create_transfer_dir(dst, ctx, &suffix)?;
+    let staged = dir.join("data");
+    let result = (|| {
+        check_transfer(ctx)?;
+        if fs::copy(src, &staged)? != size {
+            return Err(io::Error::other("incomplete staged copy"));
+        }
+        let perms = fs::metadata(&staged)?.permissions();
+        if perms.readonly() {
+            clear_readonly(&staged, perms.clone())?;
+        }
+        File::options().write(true).open(&staged)?.sync_all()?;
+        if perms.readonly() {
+            fs::set_permissions(&staged, perms)?;
+        }
+        check_transfer(ctx)?;
+        // Retain the input lease through publication for a forced copy.
+        let removal = if let Some(plan) = plan {
+            Some(plan.prepare(src, input)?)
+        } else {
+            None
+        };
+        rename_with_force(&staged, dst, force, ctx)?;
+        Ok(removal)
+    })();
+    // Clean only our staging file and the empty directory, never a tree.
+    if result.is_err() {
+        if let Ok(m) = fs::symlink_metadata(&staged) {
+            if m.is_file() && !is_reparse_or_symlink(&m) && m.permissions().readonly() {
+                let _ = clear_readonly(&staged, m.permissions());
+            }
+        }
+        let _ = fs::remove_file(&staged);
+    }
+    let _ = fs::remove_dir(&dir);
+    if let Some(source) = result? {
+        source.remove(ctx.stats.abort_flag.load(Ordering::Acquire))?;
+    }
+    Ok(())
+}
+
+fn move_with_force(src: &Path, dst: &Path, force: bool, ctx: &ExecCtx) -> io::Result<()> {
+    let result = rename_with_force(src, dst, force, ctx);
+    // Preserve Windows regular-file moves across volumes, including EXDEV
+    // from the retry. Unix keeps its original native cross-device error.
+    #[cfg(windows)]
+    if result.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::CrossesDevices) {
+        return stage_windows_copy(src, dst, WindowsStage::Move { force }, ctx);
+    }
+    result
+}
+
+#[cfg(unix)]
+fn stage_unix_copy(src: &Path, target: &Path, preserve: bool, ctx: &ExecCtx) -> io::Result<()> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    check_transfer(ctx)?;
+    let mut input = File::options().read(true).custom_flags(libc::O_NONBLOCK).open(src)?;
+    let meta = input.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "expected a regular source file"));
+    }
+    let mut staged = crate::atomic_fs::SafeAtomicFile::stage_forced_copy(target, ctx.root.as_deref())?;
+    if io::copy(&mut input, &mut staged)? != meta.len() {
+        return Err(io::Error::other("source size changed during copy"));
+    }
+    staged.flush()?;
+    check_transfer(ctx)?;
+    let file = staged.writer_mut()?.get_ref();
+    // A group-readable source can grant its new owner no read or write
+    // access. Apply -p via the existing handle before publishing that mode.
+    if preserve {
+        file.set_modified(meta.modified()?)?;
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    file.set_permissions(fs::Permissions::from_mode(mode))?;
+    check_transfer(ctx)?;
+    staged.commit()?;
+    Ok(())
+}
+
+fn copy_file_with_force(
+    src: &Path, target: &Path, force: bool, preserve: bool, ctx: &ExecCtx,
+) -> io::Result<()> {
+    if let Some(meta) = check_copy_target(target)? {
+        check_distinct_copy(src, target, &meta)?;
+        // Even a privileged caller that can open a read-only file for writing
+        // must replace that name instead of changing the other links.
+        #[cfg(unix)]
+        if force && meta.is_file() && meta.permissions().readonly() {
+            return stage_unix_copy(src, target, preserve, ctx);
+        }
+    }
+    check_transfer(ctx)?;
     match fs::copy(src, target) {
         Ok(_) => Ok(()),
         Err(e) if force && e.kind() == io::ErrorKind::PermissionDenied => {
-            if let Ok(tmeta) = fs::symlink_metadata(target) {
-                if !tmeta.is_dir() && !is_reparse_or_symlink(&tmeta) {
-                    let perms = tmeta.permissions();
-                    if perms.readonly() {
-                        clear_readonly(target, perms);
-                    }
-                    let _ = fs::remove_file(target);
-                    return fs::copy(src, target).map(|_| ());
-                }
+            #[cfg(windows)]
+            {
+                stage_windows_copy(src, target, WindowsStage::ForcedCopy, ctx)
             }
-            Err(e)
+            #[cfg(unix)]
+            {
+                return retry_replacement(target, e, || stage_unix_copy(src, target, preserve, ctx));
+            }
         }
         Err(e) => Err(e),
+    }?;
+    if preserve {
+        preserve_copy_metadata(src, target);
     }
+    Ok(())
+}
+
+// Best-effort -p on ordinary copies and Windows replacements. Unix staged
+// replacements have already applied this metadata before their rename.
+fn preserve_copy_metadata(src: &Path, target: &Path) {
+    let Ok(src_meta) = fs::metadata(src) else { return };
+    if let Ok(mtime) = src_meta.modified() {
+        #[cfg(windows)]
+        if let Ok(tmeta) = fs::metadata(target) {
+            let tperms = tmeta.permissions();
+            if tperms.readonly() {
+                let _ = clear_readonly(target, tperms);
+            }
+        }
+        let file = File::options().write(true).open(target);
+        // An owner can set timestamps through a read-only file descriptor
+        // on Unix. Do not chmod a shared inode.
+        #[cfg(unix)]
+        let file = file.or_else(|_| File::open(target));
+        if let Ok(f) = file {
+            let _ = f.set_modified(mtime);
+        }
+    }
+    #[cfg(windows)]
+    let _ = fs::set_permissions(target, src_meta.permissions());
 }
 
 impl ShellCommand for GuardedCpCommand {
@@ -2268,28 +2970,24 @@ impl ShellCommand for GuardedCpCommand {
     }
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path, root: Option<&Path>) -> io::Result<()> {
+fn check_recursive_roots(src: &Path, dst: &Path, root: Option<&Path>) -> io::Result<()> {
     if let Some(r) = root {
         check_path_within_clean_root(r, src, PathAccess::Read)
             .map_err(|m| io::Error::new(io::ErrorKind::PermissionDenied, m))?;
         check_path_within_clean_root(r, dst, PathAccess::Write)
             .map_err(|m| io::Error::new(io::ErrorKind::PermissionDenied, m))?;
     }
-    if let Ok(dst_meta) = fs::symlink_metadata(dst) {
-        if is_reparse_or_symlink(&dst_meta) {
-            if let Some(r) = root {
-                if check_path_within_clean_root(r, dst, PathAccess::Write).is_err() {
-                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, blocked_root_err()));
-                }
-            }
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "refusing to write through destination symlink/junction",
-            ));
-        }
-    }
+    Ok(())
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path, force: bool, ctx: &ExecCtx) -> io::Result<()> {
+    let root = ctx.root.as_deref();
+    check_transfer(ctx)?;
+    check_recursive_roots(src, dst, root)?;
+    let _ = check_copy_target(dst)?;
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
+        check_transfer(ctx)?;
         let entry = entry?;
         let entry_path = entry.path();
         let meta = fs::symlink_metadata(&entry_path)?;
@@ -2305,32 +3003,11 @@ fn copy_dir_recursive(src: &Path, dst: &Path, root: Option<&Path>) -> io::Result
             continue;
         }
         let out_path = dst.join(entry.file_name());
-        if let Some(r) = root {
-            check_path_within_clean_root(r, &entry_path, PathAccess::Read)
-                .map_err(|m| io::Error::new(io::ErrorKind::PermissionDenied, m))?;
-            check_path_within_clean_root(r, &out_path, PathAccess::Write)
-                .map_err(|m| io::Error::new(io::ErrorKind::PermissionDenied, m))?;
-        }
         if meta.is_dir() {
-            copy_dir_recursive(&entry_path, &out_path, root)?;
+            copy_dir_recursive(&entry_path, &out_path, force, ctx)?;
         } else {
-            if let Ok(out_meta) = fs::symlink_metadata(&out_path) {
-                if is_reparse_or_symlink(&out_meta) {
-                    if let Some(r) = root {
-                        if check_path_within_clean_root(r, &out_path, PathAccess::Write).is_err() {
-                            return Err(io::Error::new(
-                                io::ErrorKind::PermissionDenied,
-                                blocked_root_err(),
-                            ));
-                        }
-                    }
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        "refusing to write through destination symlink/junction",
-                    ));
-                }
-            }
-            fs::copy(&entry_path, &out_path)?;
+            check_recursive_roots(&entry_path, &out_path, root)?;
+            copy_file_with_force(&entry_path, &out_path, force, false, ctx)?;
         }
     }
     Ok(())
@@ -2374,6 +3051,9 @@ pub(super) fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
     let mut code = 0;
     let mut err = String::new();
     for src_raw in &paths {
+        if ctx.stats.abort_flag.load(Ordering::Acquire) {
+            return (124, String::new(), err);
+        }
         if src_raw.is_empty() {
             err.push_str("mv: cannot stat '': No such file or directory\n");
             code = 1;
@@ -2409,61 +3089,44 @@ pub(super) fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
                 continue;
             }
         }
-        let src_meta = fs::symlink_metadata(&src);
-        let src_is_sym = src_meta
-            .as_ref()
-            .map(is_reparse_or_symlink)
-            .unwrap_or(false);
-        let dst_entry_exists = fs::symlink_metadata(&dst).is_ok();
-        if wants_dir && !dst.is_dir() && src_meta.is_ok() {
-            let src_is_real_dir =
-                src_meta.as_ref().is_ok_and(|m| m.is_dir()) && !src_is_sym;
-            if dst_entry_exists || !src_is_real_dir {
-                err.push_str(&format!(
-                    "mv: cannot move '{src_raw}' to '{dst_raw}': Not a directory\n"
-                ));
+        let src_meta = match fs::symlink_metadata(&src) {
+            Ok(meta) => meta,
+            Err(e) => {
+                err.push_str(&format!("mv: {src_raw}: {e}\n"));
                 code = 1;
                 continue;
             }
-        }
-        let target_cand = if dst.is_dir() {
-            match src.file_name() {
-                Some(n) => dst.join(n),
-                None => dst.clone(),
-            }
-        } else {
-            dst.clone()
         };
-        let target = match ctx.root {
-            Some(ref r) => match check_path_within_clean_root(r, &target_cand, PathAccess::Write) {
-                Ok(p) => p,
-                Err(msg) => {
-                    err.push_str(&format!("{msg}\n"));
-                    code = 1;
-                    continue;
-                }
-            },
-            None => target_cand,
-        };
-        if let Err(e) = validate_safe_write_path_components(&target, false) {
-            err.push_str(&format!("mv: {src_raw}: {e}\n"));
+        let src_is_sym = is_reparse_or_symlink(&src_meta);
+        let src_is_dir = src_meta.is_dir() && !src_is_sym;
+        let dst_is_dir = dst.is_dir();
+        if wants_dir && !dst_is_dir && (!src_is_dir || fs::symlink_metadata(&dst).is_ok()) {
+            err.push_str(&format!(
+                "mv: cannot move '{src_raw}' to '{dst_raw}': Not a directory\n"
+            ));
             code = 1;
             continue;
         }
-        if src.is_dir() && !src_is_sym {
-            if let Ok(sc) = canonicalize_clean(&src) {
-                let tn =
-                    canonicalize_clean(&target).unwrap_or_else(|_| normalize_lexical_components(&target));
-                if path_starts_with_ci(&tn, &sc) {
-                    err.push_str(&format!(
-                        "mv: cannot move '{src_raw}' into a subdirectory of itself\n"
-                    ));
+        let target = match transfer_target(&src, &dst, dst_is_dir, ctx.root.as_deref()) {
+            Ok(path) => path,
+            Err(msg) => {
+                err.push_str(&format!("mv: {src_raw}: {msg}\n"));
+                code = 1;
+                continue;
+            }
+        };
+        let canon_src = if src_is_dir {
+            match directory_transfer_source(&src, &target, || format!(
+                "cannot move '{src_raw}' into a subdirectory of itself"
+            )) {
+                Ok(path) => path,
+                Err(e) => {
+                    err.push_str(&format!("mv: {src_raw}: {e}\n"));
                     code = 1;
                     continue;
                 }
             }
-        }
-        let canon_src = if src_is_sym {
+        } else if src_is_sym {
             src.parent()
                 .and_then(|p| canonicalize_clean(p).ok())
                 .and_then(|cp| src.file_name().map(|n| cp.join(n)))
@@ -2476,46 +3139,18 @@ pub(super) fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
             .and_then(|p| canonicalize_clean(p).ok())
             .and_then(|cp| target.file_name().map(|n| cp.join(n)))
             .unwrap_or_else(|| normalize_lexical_components(&target));
-        if src.is_dir() && !src_is_sym {
+        if src_is_dir {
             workspace_cache::global().unwatch_root(&canon_src);
         }
         workspace_cache::global().invalidate_file_mutation(&canon_src, true);
-        let rename_res = match fs::rename(&src, &target) {
-            Ok(()) => Ok(()),
-            Err(e) if force && e.kind() == io::ErrorKind::PermissionDenied => {
-                if let Ok(tmeta) = fs::symlink_metadata(&target) {
-                    if !tmeta.is_dir() && !is_reparse_or_symlink(&tmeta) {
-                        let perms = tmeta.permissions();
-                        if perms.readonly() {
-                            clear_readonly(&target, perms);
-                        }
-                        let _ = fs::remove_file(&target);
-                        fs::rename(&src, &target)
-                    } else {
-                        Err(e)
-                    }
-                } else {
-                    Err(e)
-                }
+        let result = move_with_force(&src, &target, force, ctx);
+        workspace_cache::global().invalidate_file_mutation(&canon_src, true);
+        workspace_cache::global().invalidate_file_mutation(&canon_target, true);
+        if let Err(e) = result {
+            code = transfer_failure(ctx, "mv", src_raw, &e, &mut err);
+            if code == 124 {
+                break;
             }
-            Err(e) if e.raw_os_error() == Some(17) && !src_is_sym => {
-                if src.is_dir() {
-                    copy_dir_recursive(&src, &target, ctx.root.as_deref())
-                        .and_then(|()| fs::remove_dir_all(&src))
-                } else {
-                    copy_file_with_force(&src, &target, force).and_then(|_| fs::remove_file(&src))
-                }
-            }
-            Err(e) => Err(e),
-        };
-        if let Err(e) = rename_res {
-            workspace_cache::global().invalidate_file_mutation(&canon_src, true);
-            workspace_cache::global().invalidate_file_mutation(&canon_target, true);
-            err.push_str(&format!("mv: {src_raw}: {e}\n"));
-            code = 1;
-        } else {
-            workspace_cache::global().invalidate_file_mutation(&canon_src, true);
-            workspace_cache::global().invalidate_file_mutation(&canon_target, true);
         }
     }
     (code, String::new(), err)
@@ -2524,5 +3159,370 @@ pub(super) fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
 impl ShellCommand for GuardedMvCommand {
     fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
         exec_blocking_fs_mut(context, &self.ctx, run_mv_sync)
+    }
+}
+
+#[cfg(test)]
+mod transfer_tests {
+    use super::*;
+
+    fn fixture(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!("fastsh_transfer_{name}_{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        canonicalize_clean(&path).unwrap()
+    }
+
+    fn transfer_context(base: &Path) -> ExecCtx {
+        ExecCtx {
+            stats: Arc::new(ExecStats::default()),
+            root: Some(base.to_owned()),
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        }
+    }
+
+    #[test]
+    fn pre_cancelled_file_commands_leave_both_paths_intact() {
+        let base = fixture("cancel");
+        let ctx = transfer_context(&base);
+        ctx.stats.abort_flag.store(true, Ordering::Release);
+        fs::write(base.join("src"), b"new").unwrap();
+        fs::write(base.join("dst"), b"old").unwrap();
+        let args = ["-f".into(), "src".into(), "dst".into()];
+        assert_eq!(run_cp_sync(&args, &base, &ctx).0, 124);
+        assert_eq!(run_mv_sync(&args, &base, &ctx).0, 124);
+        assert_eq!(run_rm_sync(&["src".into()], &base, &ctx).0, 124);
+        assert_eq!(run_mkdir_sync(&["dir".into()], &base, &ctx).0, 124);
+        assert!(!base.join("dir").exists());
+        assert_eq!(fs::read(base.join("src")).unwrap(), b"new");
+        assert_eq!(fs::read(base.join("dst")).unwrap(), b"old");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn transfer_cancellation_preserves_prior_errors_without_adding_a_failure() {
+        let ctx = transfer_context(Path::new("."));
+        let mut err = String::new();
+        let interrupted = io::Error::new(io::ErrorKind::Interrupted, "interrupted I/O");
+        assert_eq!(transfer_failure(&ctx, "cp", "one", &interrupted, &mut err), 1);
+        ctx.stats.abort_flag.store(true, Ordering::Release);
+        let cancelled = check_transfer(&ctx).unwrap_err();
+        for command in ["cp", "mv"] {
+            assert_eq!(transfer_failure(&ctx, command, "two", &cancelled, &mut err), 124);
+            assert_eq!(err, "cp: one: interrupted I/O\n");
+        }
+        let denied = io::Error::new(io::ErrorKind::PermissionDenied, "access denied");
+        assert_eq!(transfer_failure(&ctx, "mv", "three", &denied, &mut err), 1);
+        assert!(err.ends_with("mv: three: access denied\n"));
+    }
+
+    #[tokio::test]
+    async fn copies_reject_hard_link_aliases_before_overwrite_including_recursive_force() {
+        let base = fixture("copy_alias");
+        let cwd = base.to_string_lossy();
+        let src = base.join("source/file");
+        let dst = base.join("out/source/file");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        fs::write(&src, b"original").unwrap();
+        fs::hard_link(&src, &dst).unwrap();
+        for cmd in [
+            "cp source/file source/file",
+            "cp source/file out/source/file",
+            "cp -f source/file out/source/file",
+            "cp -r source out",
+            "cp -rf source out",
+        ] {
+            let result = crate::shell::run_command_with_root(cmd, Some(&cwd), None, Some(&base))
+                .await.unwrap();
+            assert_eq!(result.exit_code, 1, "{cmd}");
+            assert!(result.stderr.contains("same file"), "{cmd}: {}", result.stderr);
+            assert_eq!(fs::read(&src).unwrap(), b"original");
+            assert_eq!(fs::read(&dst).unwrap(), b"original");
+        }
+        fs::write(&src, b"still linked").unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"still linked");
+        workspace_cache::global().unwatch_root(&base);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn force_copy_and_move_leave_other_readonly_links_untouched() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let base = fixture("readonly_alias");
+        let ctx = transfer_context(&base);
+        let source = base.join("source");
+        let target = base.join("dest");
+        fs::write(&source, b"new").unwrap();
+        let timestamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        File::options().write(true).open(&source).unwrap().set_modified(timestamp).unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o440)).unwrap();
+        for cmd in ["cp", "mv"] {
+            let alias = base.join(cmd);
+            fs::write(&alias, b"old").unwrap();
+            fs::hard_link(&alias, &target).unwrap();
+            fs::set_permissions(&alias, fs::Permissions::from_mode(0o444)).unwrap();
+            let result = if cmd == "cp" {
+                run_cp_sync(&["-fp".into(), "source".into(), "dest".into()], &base, &ctx)
+            } else {
+                run_mv_sync(&["-f".into(), "source".into(), "dest".into()], &base, &ctx)
+            };
+            assert_eq!(result.0, 0, "{cmd}: {}", result.2);
+            let old = fs::metadata(&alias).unwrap();
+            let new = fs::metadata(&target).unwrap();
+            assert_ne!(old.ino(), new.ino());
+            assert_eq!(fs::read(&alias).unwrap(), b"old");
+            assert_eq!(old.mode() & 0o777, 0o444);
+            assert_eq!(fs::read(&target).unwrap(), b"new");
+            assert_eq!(new.mode() & 0o777, 0o440);
+            assert_eq!(new.modified().unwrap(), timestamp);
+            fs::remove_file(&target).unwrap();
+        }
+        assert!(!source.exists());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn recursive_force_copy_replaces_nested_readonly_files_without_changing_source() {
+        let base = fixture("recursive_force");
+        let src = base.join("source/sub/file.txt");
+        let dst = base.join("out/source/sub/file.txt");
+        let flat = base.join("flat.txt");
+        fs::create_dir_all(src.parent().unwrap()).unwrap();
+        fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        fs::write(&src, b"new").unwrap();
+        for path in [&dst, &flat] {
+            fs::write(path, b"old").unwrap();
+            let mut perms = fs::metadata(path).unwrap().permissions();
+            perms.set_readonly(true);
+            fs::set_permissions(path, perms).unwrap();
+        }
+        #[cfg(unix)]
+        fs::hard_link(&dst, base.join("old-link")).unwrap();
+        let cwd = base.to_string_lossy();
+        for command in ["cp -rf source out", "cp -f source/sub/file.txt flat.txt"] {
+            let result = crate::shell::run_command_with_root(command, Some(&cwd), None, Some(&base))
+                .await.unwrap();
+            assert_eq!(result.exit_code, 0, "{command}: {}", result.stderr);
+        }
+        for path in [&src, &dst, &flat] {
+            assert_eq!(fs::read(path).unwrap(), b"new");
+        }
+        #[cfg(unix)]
+        {
+            let link = base.join("old-link");
+            assert_eq!(fs::read(&link).unwrap(), b"old");
+            assert!(fs::metadata(link).unwrap().permissions().readonly());
+        }
+        workspace_cache::global().unwatch_root(&base);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn volume_staging_rejects_directories_and_replaces_only_after_a_complete_copy() {
+        let base = fixture("staging");
+        let ctx = transfer_context(&base);
+        let dir = base.join("directory");
+        let src = dir.join("file");
+        let dst = base.join("prior");
+        fs::create_dir(&dir).unwrap();
+        fs::write(&src, b"new").unwrap();
+        fs::write(&dst, b"previous").unwrap();
+        assert!(stage_windows_copy(&dir, &dst, WindowsStage::ForcedCopy, &ctx).is_err());
+        assert_eq!(fs::read(&src).unwrap(), b"new");
+        assert_eq!(fs::read(&dst).unwrap(), b"previous");
+        let locked = File::options().read(true).write(true).open(&src).unwrap();
+        assert!(stage_windows_copy(&src, &dst, WindowsStage::ForcedCopy, &ctx).is_err());
+        assert_eq!(fs::read(&dst).unwrap(), b"previous");
+        drop(locked);
+        stage_windows_copy(&src, &dst, WindowsStage::ForcedCopy, &ctx).unwrap();
+        assert_eq!(fs::read(&src).unwrap(), b"new");
+        assert_eq!(fs::read(&dst).unwrap(), b"new");
+        assert_eq!(fs::read_dir(&base).unwrap().count(), 2);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn transfer_directory_retries_without_touching_an_existing_sibling() {
+        let base = fixture("collision");
+        let ctx = transfer_context(&base);
+        let prior = base.join(".fastsh-transfer-test-0");
+        fs::create_dir(&prior).unwrap();
+        let dir = create_transfer_dir(&base.join("dst"), &ctx, "test").unwrap();
+        assert_eq!(dir, base.join(".fastsh-transfer-test-1"));
+        assert!(prior.is_dir());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn staged_move_requires_same_identity_and_delete_access_before_publish() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+        let base = fixture("move_guard");
+        let ctx = transfer_context(&base);
+        let src = base.join("src");
+        let dst = base.join("dst");
+        fs::write(&src, b"new").unwrap();
+        fs::write(&dst, b"old").unwrap();
+        // Same length, different file identity.
+        let other = File::open(&dst).unwrap();
+        let plan = windows_move::RemovalPlan::probe(&other, false).unwrap();
+        assert!(plan.prepare(&src, other).is_err());
+        // This independent reader permits the copy but not source deletion.
+        let reader = File::options().read(true).share_mode(FILE_SHARE_READ).open(&src).unwrap();
+        assert!(stage_windows_copy(&src, &dst, WindowsStage::Move { force: true }, &ctx).is_err());
+        assert_eq!(fs::read(&src).unwrap(), b"new");
+        assert_eq!(fs::read(&dst).unwrap(), b"old");
+        assert_eq!(fs::read_dir(&base).unwrap().count(), 2);
+        drop(reader);
+
+        let mut perms = fs::metadata(&src).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&src, perms).unwrap();
+        stage_windows_copy(&src, &dst, WindowsStage::Move { force: true }, &ctx).unwrap();
+        assert!(!src.exists());
+        assert_eq!(fs::read(&dst).unwrap(), b"new");
+        let perms = fs::metadata(&dst).unwrap().permissions();
+        assert!(perms.readonly());
+        clear_readonly(&dst, perms).unwrap();
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cancellation_after_publication_warns_and_retains_both_files() {
+        let base = fixture("committed_cancel");
+        let ctx = transfer_context(&base);
+        let src = base.join("source");
+        let dst = base.join("target");
+        let tmp = base.join("staged");
+        fs::write(&src, b"published").unwrap();
+        let input = File::open(&src).unwrap();
+        let plan = windows_move::RemovalPlan::probe(&input, false).unwrap();
+        fs::copy(&src, &tmp).unwrap();
+        let removal = plan.prepare(&src, input).unwrap();
+        rename_with_force(&tmp, &dst, false, &ctx).unwrap();
+
+        ctx.stats.abort_flag.store(true, Ordering::Release);
+        let err = removal.remove(ctx.stats.abort_flag.load(Ordering::Acquire)).unwrap_err();
+        let mut stderr = String::from("earlier diagnostic\n");
+        assert_eq!(transfer_failure(&ctx, "mv", "source", &err, &mut stderr), 124);
+        assert_eq!(stderr,
+            "earlier diagnostic\nmv: source: destination committed before cancellation; source was left intact\n");
+        assert_eq!(fs::read(src).unwrap(), b"published");
+        assert_eq!(fs::read(dst).unwrap(), b"published");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn source_removal_preserves_other_readers_and_accepts_a_late_readonly_attribute() {
+        use std::io::Read;
+
+        let base = fixture("late_readonly");
+        let src = base.join("source");
+        fs::write(&src, b"visible").unwrap();
+        let mut reader = File::open(&src).unwrap();
+        let input = File::open(&src).unwrap();
+        let plan = windows_move::RemovalPlan::probe(&input, false).unwrap();
+        let removal = plan.prepare(&src, input).unwrap();
+        let mut perms = fs::metadata(&src).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&src, perms).unwrap();
+        removal.remove(false).unwrap();
+        assert!(!src.exists());
+        let mut contents = Vec::new();
+        reader.read_to_end(&mut contents).unwrap();
+        assert_eq!(contents, b"visible");
+        drop(reader);
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn staged_copy_reads_an_explicit_file_symlink_but_move_never_removes_its_target() {
+        let base = fixture("link_copy");
+        let ctx = transfer_context(&base);
+        let src = base.join("src");
+        let link = base.join("link");
+        let dst = base.join("dst");
+        fs::write(&src, b"linked").unwrap();
+        if let Err(e) = std::os::windows::fs::symlink_file(&src, &link) {
+            fs::remove_dir_all(base).unwrap();
+            if e.raw_os_error() == Some(1314) { // No symlink privilege.
+                return;
+            }
+            panic!("create file symlink: {e}");
+        }
+        stage_windows_copy(&link, &dst, WindowsStage::ForcedCopy, &ctx).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"linked");
+        assert!(stage_windows_copy(&link, &dst, WindowsStage::Move { force: true }, &ctx).is_err());
+        assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(fs::read(&src).unwrap(), b"linked");
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn failed_replacement_preserves_destination_and_restores_permissions() {
+        let base = fixture("permissions");
+        let dst = base.join("destination.txt");
+        fs::write(&dst, b"original").unwrap();
+        let mut perms = fs::metadata(&dst).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&dst, perms).unwrap();
+        let result = retry_replacement(&dst, io::ErrorKind::PermissionDenied.into(), || {
+            assert_eq!(fs::read(&dst)?, b"original");
+            #[cfg(unix)]
+            assert!(fs::metadata(&dst)?.permissions().readonly());
+            Err(io::Error::other("interrupted write"))
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Other);
+        let restored = fs::metadata(&dst).unwrap().permissions();
+        assert!(restored.readonly());
+        assert_eq!(fs::read(&dst).unwrap(), b"original");
+        #[cfg(windows)]
+        clear_readonly(&dst, restored).unwrap();
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn planned_directories_use_their_existing_parent_without_creation() {
+        let base = fixture("destination");
+        let src = base.join("tree");
+        fs::create_dir(&src).unwrap();
+        let parent = base.join("other");
+        fs::create_dir(&parent).unwrap();
+        #[cfg(unix)]
+        let parent = {
+            let alias = base.join("alias");
+            std::os::unix::fs::symlink(&parent, &alias).unwrap();
+            alias
+        };
+        let planned = parent.join("future/nested");
+        assert_eq!(canonicalize_with_missing_tail(&planned).unwrap(), base.join("other/future/nested"));
+        assert_eq!(directory_transfer_source(&src, &planned, String::new).unwrap(), src);
+        assert!(!planned.exists());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test]
+    async fn forced_copy_and_move_replace_regular_files_in_a_root() {
+        let base = fixture("regular");
+        let cwd = base.to_string_lossy();
+        fs::write(base.join("source.txt"), b"ready").unwrap();
+        fs::write(base.join("destination.txt"), b"before").unwrap();
+        for cmd in ["cp -f source.txt destination.txt", "mv -f source.txt destination.txt"] {
+            let r = crate::shell::run_command_with_root(cmd, Some(&cwd), None, Some(&base)).await.unwrap();
+            assert_eq!(r.exit_code, 0, "{cmd}: {}", r.stderr);
+            assert_eq!(fs::read(base.join("destination.txt")).unwrap(), b"ready");
+        }
+        assert!(!base.join("source.txt").exists());
+        workspace_cache::global().unwatch_root(&base);
+        fs::remove_dir_all(base).unwrap();
     }
 }

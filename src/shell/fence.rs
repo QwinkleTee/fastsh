@@ -23,6 +23,27 @@ pub(crate) struct ExecCtx {
 }
 
 impl ExecCtx {
+    /// Use native paths for both CLI operands and entries returned by a walk.
+    /// A per-command file allowance is read-only and matches the full path.
+    pub(super) fn checked_fenced_path(
+        &self,
+        root: &Path,
+        candidate: &Path,
+        access: PathAccess,
+    ) -> Option<PathBuf> {
+        if let Ok(path) = check_path_within_clean_root(root, candidate, access) {
+            return Some(path);
+        }
+        if access != PathAccess::Read || self.allowed_read_files.is_empty() {
+            return None;
+        }
+        let canon = canonicalize_clean(candidate).ok()?;
+        self.allowed_read_files
+            .iter()
+            .any(|allowed| paths_equal_ci(allowed, &canon))
+            .then_some(canon)
+    }
+
     pub fn resolve_path(
         &self,
         cwd: &Path,
@@ -31,23 +52,9 @@ impl ExecCtx {
     ) -> Result<PathBuf, String> {
         let candidate = resolve_arg_path(cwd, raw);
         let resolved = match &self.root {
-            Some(r) => match check_path_within_clean_root(r, &candidate, access) {
-                Ok(p) => p,
-                Err(_) => {
-                    if access == PathAccess::Read && !self.allowed_read_files.is_empty() {
-                        if let Ok(canon) = canonicalize_clean(&candidate) {
-                            if self
-                                .allowed_read_files
-                                .iter()
-                                .any(|allowed| paths_equal_ci(allowed, &canon))
-                            {
-                                return Ok(canon);
-                            }
-                        }
-                    }
-                    return Err(blocked_root_path_err(raw, r));
-                }
-            },
+            Some(r) => self
+                .checked_fenced_path(r, &candidate, access)
+                .ok_or_else(|| blocked_root_path_err(raw, r))?,
             None => candidate,
         };
         if access != PathAccess::Read {
@@ -91,6 +98,7 @@ impl ExecCtx {
 /// Passes surrounding whitespace through verbatim: quoting decides the filename,
 /// while directory entry points (`resolve_cwd`, CLI `--cwd`, `SessionManager`) trim explicitly.
 pub fn normalize_windows_path(raw: &str) -> PathBuf {
+    if !cfg!(windows) { return PathBuf::from(raw); }
     let bytes = raw.as_bytes();
     if bytes.len() >= 2 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() {
         if bytes.len() == 2 {
@@ -137,7 +145,8 @@ pub fn normalize_windows_path(raw: &str) -> PathBuf {
 /// only when the stripped path fits safely within legacy `MAX_PATH` (<= 240 UTF-16 units).
 pub fn canonicalize_clean(path: &Path) -> io::Result<PathBuf> {
     let canon = fs::canonicalize(path)?;
-    let s = canon.to_string_lossy();
+    // Never strip a prefix by round-tripping through replacement characters.
+    let Some(s) = canon.to_str() else { return Ok(canon) };
     if let Some(stripped) = s.strip_prefix(r"\\?\UNC\") {
         let unc = format!(r"\\{stripped}");
         if unc.encode_utf16().count() > 240 {
@@ -158,7 +167,7 @@ pub fn canonicalize_clean(path: &Path) -> io::Result<PathBuf> {
 
 /// Resolves and canonicalizes a `--root` fence directory.
 pub fn resolve_root_dir(raw: &str) -> anyhow::Result<PathBuf> {
-    if raw.trim().is_empty() {
+    if cwd_operand(&std::env::current_dir()?, raw).is_empty() {
         anyhow::bail!("root path cannot be empty");
     }
     let abs = resolve_cwd(Some(raw))?;
@@ -187,6 +196,7 @@ pub(super) fn normalize_lexical_components(path: &Path) -> PathBuf {
 
 #[inline]
 fn os_str_eq_ci(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
+    if !cfg!(windows) { return a == b; }
     let ab = a.as_encoded_bytes();
     let bb = b.as_encoded_bytes();
     if ab.eq_ignore_ascii_case(bb) {
@@ -195,7 +205,11 @@ fn os_str_eq_ci(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> bool {
     if ab.is_ascii() && bb.is_ascii() {
         return false;
     }
-    a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+    // The encoded comparison above already covers identical native names.
+    // Only case-fold when both components have a lossless Unicode spelling.
+    a.to_str()
+        .zip(b.to_str())
+        .is_some_and(|(a, b)| a.to_lowercase() == b.to_lowercase())
 }
 
 /// Namespace-agnostic, case-insensitive component equality (`\\?\C:` == `C:`,
@@ -256,6 +270,7 @@ pub(crate) fn paths_equal_ci(a: &Path, b: &Path) -> bool {
 /// `.` or `' '` — non-verbatim Win32 APIs silently strip trailing dots and spaces,
 /// so `'real.'` or `'real '` aliases `'real'` and `'sub./x'` aliases `'sub/x'`.
 pub(crate) fn raw_win32_trailing_dot_or_space_segment(raw: &str) -> Option<&str> {
+    if !cfg!(windows) { return None; }
     let bytes = raw.as_bytes();
     let without_drive = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
         &raw[2..]
@@ -279,6 +294,11 @@ pub(crate) fn raw_win32_trailing_dot_or_space_segment(raw: &str) -> Option<&str>
 /// and spaces, so `.`, `..`, `...`, `. `, ` .`, `.. `, `   `, and `sub/...` all
 /// alias the current directory or its parent.
 pub(crate) fn raw_trailing_dot_or_space_component(raw: &str) -> Option<&'static str> {
+    if !cfg!(windows) {
+        return match raw.trim_end_matches('/').rsplit('/').next() {
+            Some(".") => Some("."), Some("..") => Some(".."), _ => None,
+        };
+    }
     let trimmed = raw.trim_end_matches(['/', '\\']);
     let bytes = trimmed.as_bytes();
     let without_drive = if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
@@ -301,6 +321,7 @@ pub(crate) fn raw_trailing_dot_or_space_component(raw: &str) -> Option<&'static 
 /// trailing `/` or `\` (even followed by trailing Win32 spaces like `'dir/ '`),
 /// or a trailing Win32 dot/space-only component (`.`, `..`, `...`, `dir/.`, `dir/...`).
 pub(crate) fn raw_implies_dir_target(raw: &str) -> bool {
+    if !cfg!(windows) { return raw.ends_with('/') || raw_trailing_dot_or_space_component(raw).is_some(); }
     if raw.is_empty() {
         return false;
     }
@@ -314,6 +335,7 @@ pub(crate) fn raw_implies_dir_target(raw: &str) -> bool {
 /// reserved DOS device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`,
 /// `LPT1`..`LPT9`, `CONIN$`, `CONOUT$`) on file-creation / write paths.
 pub(crate) fn validate_safe_write_path_components(path: &Path, allow_nul: bool) -> io::Result<()> {
+    if !cfg!(windows) { return Ok(()); }
     for comp in path.components() {
         if let Component::Normal(seg) = comp {
             let s = seg.to_string_lossy();
@@ -436,60 +458,42 @@ pub(crate) fn check_path_within_clean_root(
         }
     }
 
-    // 2. Single-syscall canonicalization for existing targets.
-    match canonicalize_clean(&abs) {
-        Ok(canon) => {
-            if path_starts_with_ci(&canon, clean_root) {
-                return Ok(canon);
-            }
-            return Err(blocked_root_err());
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(_) => return Err(blocked_root_err()),
-    }
-
-    // Reject dangling symlinks/junctions on Read/Write (fail closed).
-    if let Ok(meta) = fs::symlink_metadata(&abs) {
-        if is_reparse_or_symlink(&meta) {
-            return Err(blocked_root_err());
-        }
-    }
-
-    // 3. Target does not exist: walk up to the first existing ancestor, canonicalize it
-    // once, re-attach the missing suffix, and verify containment.
-    let mut missing_suffix: Vec<std::ffi::OsString> = Vec::new();
-    let mut cur = abs.as_path();
-    let clean_ancestor = loop {
-        let Some(name) = cur.file_name() else {
-            return Err(blocked_root_err());
-        };
-        missing_suffix.push(name.to_os_string());
-        let Some(parent) = cur.parent() else {
-            return Err(blocked_root_err());
-        };
-        cur = parent;
-        match canonicalize_clean(cur) {
-            Ok(canon) => break canon,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                if let Ok(meta) = fs::symlink_metadata(cur) {
-                    if is_reparse_or_symlink(&meta) {
-                        return Err(blocked_root_err());
-                    }
-                }
-            }
-            Err(_) => return Err(blocked_root_err()),
-        }
-    };
-
-    let mut rebuilt = clean_ancestor;
-    for seg in missing_suffix.into_iter().rev() {
-        rebuilt.push(seg);
-    }
-    let final_clean = normalize_lexical_components(&rebuilt);
-    if path_starts_with_ci(&final_clean, clean_root) {
-        Ok(final_clean)
+    let clean = canonicalize_with_missing_tail(&abs).map_err(|_| blocked_root_err())?;
+    if path_starts_with_ci(&clean, clean_root) {
+        Ok(clean)
     } else {
         Err(blocked_root_err())
+    }
+}
+
+/// Resolve the deepest existing ancestor before appending missing names. This
+/// is for new destinations, not for unlink (which must preserve the last link).
+pub(super) fn canonicalize_with_missing_tail(path: &Path) -> io::Result<PathBuf> {
+    let mut current = path;
+    loop {
+        match canonicalize_clean(current) {
+            Ok(mut resolved) => {
+                if current != path {
+                    let tail = path.strip_prefix(current).expect("current is a parent of path");
+                    resolved.push(tail);
+                }
+                return Ok(resolved);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // A dangling link is an existing object, not a missing name.
+                // Do not fold a missing component followed by '..' into a real path.
+                if current.file_name().is_none() {
+                    return Err(e);
+                }
+                match fs::symlink_metadata(current) {
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err),
+                    Ok(_) => return Err(e),
+                }
+                current = current.parent().ok_or(e)?;
+            }
+            Err(e) => return Err(e),
+        }
     }
 }
 
@@ -554,9 +558,6 @@ pub(crate) fn check_path_within_root_access(
 }
 
 pub(crate) fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -565,7 +566,7 @@ pub(crate) fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
             return true;
         }
     }
-    false
+    meta.file_type().is_symlink()
 }
 
 /// Ensures `candidate` (existing or not yet created) stays inside canonical `root`.
@@ -573,12 +574,28 @@ pub fn check_path_within_root(root: &Path, candidate: &Path) -> Result<PathBuf, 
     check_path_within_root_access(root, candidate, PathAccess::Write)
 }
 
+/// On Unix whitespace may be part of an existing directory name. Prefer that
+/// exact spelling, retaining legacy padded-input handling for other callers.
+pub(crate) fn cwd_operand<'a>(base: &Path, raw: &'a str) -> &'a str {
+    let trimmed = raw.trim();
+    if cfg!(unix) && trimmed != raw && base.join(raw).is_dir() {
+        raw
+    } else {
+        trimmed
+    }
+}
+
 /// Resolves an optional `cwd` string without `\\?\` verbatim prefixes.
 pub fn resolve_cwd(cwd: Option<&str>) -> anyhow::Result<PathBuf> {
+    let abs = resolve_cwd_target(cwd)?;
+    Ok(canonicalize_clean(&abs).unwrap_or_else(|_| normalize_lexical_components(&abs)))
+}
+
+fn resolve_cwd_target(cwd: Option<&str>) -> anyhow::Result<PathBuf> {
     let base = std::env::current_dir()?;
-    let target = match cwd {
-        Some(raw) if !raw.trim().is_empty() => {
-            let p = normalize_windows_path(raw.trim());
+    let target = match cwd.map(|s| cwd_operand(&base, s)) {
+        Some(raw) if !raw.is_empty() => {
+            let p = normalize_windows_path(raw);
             if p.is_absolute() {
                 p
             } else {
@@ -587,8 +604,56 @@ pub fn resolve_cwd(cwd: Option<&str>) -> anyhow::Result<PathBuf> {
         }
         _ => base,
     };
-    let abs = std::path::absolute(&target)?;
-    Ok(canonicalize_clean(&abs).unwrap_or_else(|_| normalize_lexical_components(&abs)))
+    Ok(std::path::absolute(&target)?)
+}
+
+/// Process-wide cache of resolved cwds, keyed by the lexical absolute
+/// target and validated by directory-ness plus the directory mtime.
+/// Only used on the no-`--root` path; rooted calls keep the full
+/// canonicalize. Misses fall back to the current resolution. Entries are
+/// only stored and trusted while the key path itself is a plain directory
+/// (never a symlink or reparse point), because a junction can be
+/// repointed at another directory while the old resolved target still
+/// exists with an unchanged mtime.
+type ResolvedCwdEntry = (PathBuf, std::time::SystemTime, std::time::SystemTime);
+
+static RESOLVED_CWD_CACHE: parking_lot::Mutex<Option<std::collections::HashMap<String, ResolvedCwdEntry>>> =
+    parking_lot::const_mutex(None);
+
+pub fn resolve_cwd_cached(cwd: Option<&str>) -> anyhow::Result<PathBuf> {
+    let abs = resolve_cwd_target(cwd)?;
+    let key = abs.to_string_lossy().into_owned();
+    let key_meta = fs::symlink_metadata(&abs).ok();
+    let key_plain = key_meta.as_ref().is_some_and(|m| !is_reparse_or_symlink(m));
+    if key_plain {
+        // Don't serialize filesystem I/O under the process-wide cache lock.
+        let cached = RESOLVED_CWD_CACHE.lock().as_ref().and_then(|map| map.get(&key).cloned());
+        if let Some((resolved, resolved_mtime, key_mtime)) = cached {
+            if key_meta.as_ref().is_some_and(|m| m.modified().ok() == Some(key_mtime))
+                && fs::metadata(&resolved).is_ok_and(|m| m.is_dir() && m.modified().ok() == Some(resolved_mtime))
+            {
+                return Ok(resolved);
+            }
+        }
+    }
+    match canonicalize_clean(&abs) {
+        Ok(canon) => {
+            if key_plain {
+                let resolved_mtime = fs::metadata(&canon).and_then(|m| m.modified()).ok();
+                let key_mtime = key_meta.as_ref().and_then(|m| m.modified().ok());
+                if let (Some(resolved_mtime), Some(key_mtime)) = (resolved_mtime, key_mtime) {
+                    let mut guard = RESOLVED_CWD_CACHE.lock();
+                    let map = guard.get_or_insert_with(std::collections::HashMap::new);
+                    if map.len() >= 32 {
+                        map.clear();
+                    }
+                    map.insert(key, (canon.clone(), resolved_mtime, key_mtime));
+                }
+            }
+            Ok(canon)
+        }
+        Err(_) => Ok(normalize_lexical_components(&abs)),
+    }
 }
 
 pub(crate) fn resolve_arg_path(cwd: &Path, raw: &str) -> PathBuf {

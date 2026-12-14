@@ -31,6 +31,7 @@ use crate::builtins_text::{
     PrintfCommand, StatCommand, SysUtilCommand, SysUtilKind, TeeCommand, TimeCommand,
     TouchCommand, TrCommand, WhichCommand, XargsCommand,
 };
+use crate::capture::{CappedWriter, ForwardSink, TruncatedStreams, MAX_PIPE_CAPTURE_BYTES};
 use crate::encoding::{run_iconv_sync, IconvCommand};
 use crate::hash_ops::{run_hash_sync, HashAlgo, HashCommand};
 use crate::runner_win;
@@ -39,7 +40,7 @@ use crate::workspace_cache;
 
 use super::fence::{
     blocked_root_err, canonicalize_clean, check_path_within_root_access, is_reparse_or_symlink,
-    normalize_windows_path, resolve_arg_path, resolve_cwd, ExecCtx, PathAccess,
+    normalize_windows_path, resolve_arg_path, resolve_cwd_cached, ExecCtx, PathAccess,
 };
 use super::fs_ops::{
     arg_strings, run_cat_sync, run_cp_sync, run_head_or_tail_sync, run_ls_sync, run_mkdir_sync,
@@ -345,7 +346,7 @@ fn d_wc(
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    run_with_captured_pipes(ctx, stdin, |st, out, err| run_wc_sync(args, cwd, ctx, st, out, err))
+    run_captured_direct(ctx, stdin, |st, out, err| run_wc_sync(args, cwd, ctx, st, out, err))
 }
 
 fn d_search(
@@ -434,7 +435,7 @@ fn d_cat(
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    run_with_captured_pipes(ctx, stdin, |st, out, err| run_cat_sync(args, cwd, ctx, st, out, err))
+    run_captured_direct(ctx, stdin, |st, out, err| run_cat_sync(args, cwd, ctx, st, out, err))
 }
 
 fn d_head_tail(
@@ -446,7 +447,7 @@ fn d_head_tail(
     stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
     let is_head = name == "head";
-    run_with_captured_pipes(ctx, stdin, |st, out, err| {
+    run_captured_direct(ctx, stdin, |st, out, err| {
         run_head_or_tail_sync(is_head, args, cwd, ctx, st, out, err)
     })
 }
@@ -459,7 +460,7 @@ fn d_sort(
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    run_with_captured_pipes(ctx, stdin, |st, out, err| run_sort_sync(args, cwd, ctx, st, out, err))
+    run_captured_direct(ctx, stdin, |st, out, err| run_sort_sync(args, cwd, ctx, st, out, err))
 }
 
 fn d_uniq(
@@ -470,7 +471,7 @@ fn d_uniq(
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    run_with_captured_pipes(ctx, stdin, |st, out, err| run_uniq_sync(args, cwd, ctx, st, out, err))
+    run_captured_direct(ctx, stdin, |st, out, err| run_uniq_sync(args, cwd, ctx, st, out, err))
 }
 
 fn d_sed(
@@ -481,7 +482,7 @@ fn d_sed(
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    run_with_captured_pipes(ctx, stdin, |st, out, err| run_sed_sync(args, cwd, ctx, st, out, err))
+    run_captured_direct(ctx, stdin, |st, out, err| run_sed_sync(args, cwd, ctx, st, out, err))
 }
 
 fn d_diff(
@@ -492,7 +493,7 @@ fn d_diff(
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    run_with_captured_pipes(ctx, stdin, |st, out, err| run_diff_sync(args, cwd, ctx, st, out, err))
+    run_captured_direct(ctx, stdin, |st, out, err| run_diff_sync(args, cwd, ctx, st, out, err))
 }
 
 fn d_mkdir(
@@ -569,7 +570,7 @@ fn d_jq(
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    run_with_captured_pipes(ctx, stdin, |st, out, err| run_jq_sync(args, cwd, ctx, st, out, err))
+    run_captured_direct(ctx, stdin, |st, out, err| run_jq_sync(args, cwd, ctx, st, out, err))
 }
 
 fn d_iconv(
@@ -580,7 +581,12 @@ fn d_iconv(
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    run_with_captured_pipes(ctx, stdin, |st, out, err| run_iconv_sync(args, cwd, ctx, st, out, err))
+    let stdin = stdin.unwrap_or_else(|| {
+        let (r, w) = pipe();
+        drop(w);
+        r
+    });
+    run_captured_writers(ctx, |out, err| run_iconv_sync(args, cwd, ctx, stdin, out, err))
 }
 
 fn d_cut(
@@ -591,7 +597,7 @@ fn d_cut(
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    run_with_captured_pipes(ctx, stdin, |st, out, err| run_cut_sync(args, cwd, ctx, st, out, err))
+    run_captured_direct(ctx, stdin, |st, out, err| run_cut_sync(args, cwd, ctx, st, out, err))
 }
 
 fn d_tr(
@@ -602,7 +608,7 @@ fn d_tr(
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    run_with_captured_pipes(ctx, stdin, |st, out, err| run_tr_sync(args, st, out, err))
+    run_captured_direct(ctx, stdin, |st, out, err| run_tr_sync(args, st, out, err))
 }
 
 fn d_tee(
@@ -613,7 +619,7 @@ fn d_tee(
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    run_with_captured_pipes(ctx, stdin, |st, out, err| run_tee_sync(args, cwd, ctx, st, out, err))
+    run_captured_direct(ctx, stdin, |st, out, err| run_tee_sync(args, cwd, ctx, st, out, err))
 }
 
 fn d_xargs(
@@ -624,7 +630,7 @@ fn d_xargs(
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    run_with_captured_pipes(ctx, stdin, |st, out, err| {
+    run_captured_direct(ctx, stdin, |st, out, err| {
         run_xargs_sync(args, cwd, env, ctx, st, out, err)
     })
 }
@@ -637,7 +643,7 @@ fn d_nl(
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    run_with_captured_pipes(ctx, stdin, |st, out, err| run_nl_sync(args, cwd, ctx, st, out, err))
+    run_captured_direct(ctx, stdin, |st, out, err| run_nl_sync(args, cwd, ctx, st, out, err))
 }
 
 fn d_stat(
@@ -744,7 +750,7 @@ fn d_sleep(
     }
     let start = Instant::now();
     while start.elapsed() < total {
-        if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+        if ctx.stats.abort_flag.load(Ordering::Acquire) {
             return (124, String::new(), String::new());
         }
         let rem = total.saturating_sub(start.elapsed());
@@ -786,7 +792,7 @@ fn d_fold(
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    run_with_captured_pipes(ctx, stdin, |st, out, err| run_fold_sync(args, cwd, ctx, st, out, err))
+    run_captured_direct(ctx, stdin, |st, out, err| run_fold_sync(args, cwd, ctx, st, out, err))
 }
 
 fn d_compact(
@@ -797,7 +803,7 @@ fn d_compact(
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    run_with_captured_pipes(ctx, stdin, |st, out, err| {
+    run_captured_direct(ctx, stdin, |st, out, err| {
         run_compact_sync(args, cwd, ctx, st, out, err)
     })
 }
@@ -810,7 +816,7 @@ fn d_awk(
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    run_with_captured_pipes(ctx, stdin, |st, out, err| run_awk_sync(args, cwd, ctx, st, out, err))
+    run_captured_direct(ctx, stdin, |st, out, err| run_awk_sync(args, cwd, ctx, st, out, err))
 }
 
 fn d_env(
@@ -821,14 +827,8 @@ fn d_env(
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    run_with_captured_pipes(ctx, stdin, |st, out, err| {
-        let s_opt = if stdin_is_connected(&st) {
-            Some(st)
-        } else {
-            None
-        };
-        run_env_sync(args, cwd, env, ctx, s_opt, out, err)
-    })
+    let s_opt = stdin.and_then(|st| stdin_is_connected(&st).then_some(st));
+    run_captured_writers(ctx, |out, err| run_env_sync(args, cwd, env, ctx, s_opt, out, err))
 }
 
 fn d_sys_util(
@@ -854,7 +854,7 @@ fn d_printenv(
     ctx: &ExecCtx,
     _stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    run_with_captured_pipes(ctx, None, |_st, out, err| run_printenv_sync(args, env, out, err))
+    run_captured_writers(ctx, |out, err| run_printenv_sync(args, env, out, err))
 }
 
 fn d_time(
@@ -865,14 +865,8 @@ fn d_time(
     ctx: &ExecCtx,
     stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    run_with_captured_pipes(ctx, stdin, |st, out, err| {
-        let s_opt = if stdin_is_connected(&st) {
-            Some(st)
-        } else {
-            None
-        };
-        run_time_sync(args, cwd, env, ctx, s_opt, out, err)
-    })
+    let s_opt = stdin.and_then(|st| stdin_is_connected(&st).then_some(st));
+    run_captured_writers(ctx, |out, err| run_time_sync(args, cwd, env, ctx, s_opt, out, err))
 }
 
 fn d_fetch(
@@ -970,8 +964,8 @@ static BUILTIN_REGISTRY: &[BuiltinSpec] = &[
     BuiltinSpec::full("which", Some(|c, _, _| Some(Rc::new(WhichCommand { stats: c.stats.clone() }))), d_which, DirectTier::None, false, false),
     BuiltinSpec::full("env", Some(|c, _, _| Some(Rc::new(EnvCommand { ctx: c.clone() }))), d_env, DirectTier::None, false, false),
     BuiltinSpec::full("date", Some(|c, _, _| Some(Rc::new(SysUtilCommand { ctx: c.clone(), kind: SysUtilKind::Date }))), d_sys_util, DirectTier::Instant, false, false),
-    BuiltinSpec::full("hostname", Some(|c, _, _| Some(Rc::new(SysUtilCommand { ctx: c.clone(), kind: SysUtilKind::Hostname }))), d_sys_util, DirectTier::Instant, false, false).with_env(),
-    BuiltinSpec::full("whoami", Some(|c, _, _| Some(Rc::new(SysUtilCommand { ctx: c.clone(), kind: SysUtilKind::Whoami }))), d_sys_util, DirectTier::Instant, false, false).with_env(),
+    BuiltinSpec::full("hostname", Some(|c, _, _| Some(Rc::new(SysUtilCommand { ctx: c.clone(), kind: SysUtilKind::Hostname }))), d_sys_util, if cfg!(windows) { DirectTier::Instant } else { DirectTier::Fast }, false, false).with_env(),
+    BuiltinSpec::full("whoami", Some(|c, _, _| Some(Rc::new(SysUtilCommand { ctx: c.clone(), kind: SysUtilKind::Whoami }))), d_sys_util, if cfg!(windows) { DirectTier::Instant } else { DirectTier::Fast }, false, false).with_env(),
     BuiltinSpec::full("printenv", Some(|c, _, _| Some(Rc::new(PrintenvCommand { ctx: c.clone() }))), d_printenv, DirectTier::Instant, false, false).with_env(),
     BuiltinSpec::full("time", Some(|c, _, _| Some(Rc::new(TimeCommand { ctx: c.clone() }))), d_time, DirectTier::Fast, false, false).with_env(),
     BuiltinSpec::full("fold", Some(|c, _, _| Some(Rc::new(FoldCommand { ctx: c.clone() }))), d_fold, DirectTier::Fast, false, false),
@@ -1061,6 +1055,11 @@ pub fn is_builtin_name(name: &str) -> bool {
     lookup_builtin(name).is_some()
 }
 
+/// Process-level availability for standalone command suggestions.
+pub(crate) fn is_builtin_enabled(name: &str) -> bool {
+    lookup_builtin(name).is_some_and(|spec| !is_builtin_opted_out_env(spec, None))
+}
+
 pub(super) fn is_control_flow_builtin(name: &str, has_root: bool) -> bool {
     match lookup_builtin(name) {
         Some(spec) => {
@@ -1092,6 +1091,7 @@ fn parse_no_builtin_opt_out(raw: &str, name: &str) -> bool {
 }
 
 pub(crate) fn lookup_env_ci<'a>(env: &'a HashMap<OsString, OsString>, key: &str) -> Option<&'a OsString> {
+    if !cfg!(windows) { return env.get(OsStr::new(key)); }
     env.iter()
         .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(key))
         .map(|(_, v)| v)
@@ -1131,6 +1131,9 @@ struct OptOutBuiltinCommand {
 fn check_unsupported_flag_for_fallback(name: &str, args: &[String]) -> Option<String> {
     if name == "find" {
         return super::search::check_find_unsupported_expr(args);
+    }
+    if name == "jq" {
+        return crate::builtins_code::check_jq_unsupported_expr(args);
     }
     let (specs, opts): (&[FlagSpec], ParseOptions) = match name {
         "rg" => (super::search::RG_FLAGS, ParseOptions::default()),
@@ -1172,7 +1175,6 @@ fn check_unsupported_flag_for_fallback(name: &str, args: &[String]) -> Option<St
                 ..Default::default()
             },
         ),
-        "jq" => (crate::builtins_code::JQ_SPECS, ParseOptions::default()),
         "iconv" => (crate::encoding::ICONV_SPECS, ParseOptions::default()),
         "md5sum" | "sha1sum" | "sha256sum" | "sha384sum" | "sha512sum" => {
             (crate::hash_ops::HASH_FLAGS, ParseOptions::default())
@@ -1261,41 +1263,43 @@ impl ShellCommand for OptOutBuiltinCommand {
             }
             .execute(context)
         } else {
-            let arg_strs = arg_strings(&context.args);
-            if let Some(reason) = check_unsupported_flag_for_fallback(self.spec.name, &arg_strs) {
-                if resolve_safe_external_fallback(
-                    self.spec.name,
-                    context.state.cwd(),
-                    context.state.env_vars(),
-                    &self.ctx,
-                )
-                .is_some()
-                {
-                    let fallback_msg = format!(
-                        "[fastsh: {reason} — falling back to external '{}']",
-                        self.spec.name
-                    );
-                    let mut fallback_stderr = context.stderr.clone();
-                    let command_name = self.spec.name.to_string();
-                    let ctx = self.ctx.clone();
-                    let deadline = self.deadline;
-                    return async move {
-                        let _ = tokio::task::spawn_blocking(move || {
-                            let _ = fallback_stderr.write_line(&fallback_msg);
-                        })
-                        .await;
-                        ExternalWinCommand {
-                            command_name,
-                            ctx,
-                            deadline,
-                        }
-                        .execute(context)
-                        .await
+            let name = self.spec.name;
+            if !is_unsupported_flag_fallback_allowed(name, &self.ctx) {
+                return self.builtin.execute(context);
+            }
+            let Some(reason) = check_unsupported_flag_for_fallback(name, &arg_strings(&context.args)) else {
+                return self.builtin.execute(context);
+            };
+            let builtin = self.builtin.clone();
+            let ctx = self.ctx.clone();
+            let deadline = self.deadline;
+            async move {
+                // Resolve on a blocking worker and reuse that exact executable.
+                // If unavailable, leave stdin untouched for the builtin.
+                let cwd = context.state.cwd().clone();
+                let env = context.state.env_vars().clone();
+                let lookup_ctx = ctx.clone();
+                let mut stderr = context.stderr.clone();
+                let lookup = tokio::task::spawn_blocking(move || {
+                    let exe = resolve_safe_external_fallback(name, &cwd, &env, &lookup_ctx)?;
+                    let _ = stderr.write_line(&format!(
+                        "[fastsh: {reason} — falling back to external '{name}']"
+                    ));
+                    Some(exe)
+                });
+                match lookup.await {
+                    Ok(Some(exe)) => ExternalWinCommand {
+                        command_name: name.to_string(),
+                        ctx,
+                        deadline,
                     }
-                    .boxed_local();
+                    .execute_resolved(context, Some(exe))
+                    .await,
+                    Ok(None) => builtin.execute(context).await,
+                    Err(_) => ExecuteResult::from_exit_code(1),
                 }
             }
-            self.builtin.execute(context)
+            .boxed_local()
         }
     }
 }
@@ -1600,8 +1604,7 @@ fn execute_sub_raw<'a>(
         let (stdout_r, stdout_w) = pipe();
         let out_handle = tokio::task::spawn_blocking(move || {
             let mut buf = Vec::new();
-            let _ = stdout_r.pipe_to(&mut buf);
-            buf
+            crate::capture::read_piped_input(&mut PipeReadAdapter(stdout_r), &mut buf).map(|_| buf)
         });
         let code =
             execute_with_pipes(list, state.with_child_signal(), stdin, stdout_w, stderr).await;
@@ -1610,7 +1613,11 @@ fn execute_sub_raw<'a>(
         if !is_arith || code != 0 {
             let _ = LAST_SUB_STATUS.try_with(|s| s.set(Some(code)));
         }
-        let data = trim_trailing_cmd_newlines(out_handle.await.unwrap_or_default());
+        let captured = out_handle
+            .await
+            .map_err(|e| format!("command substitution failed: {e}"))?
+            .map_err(|e| format!("command substitution: {e}"))?;
+        let data = trim_trailing_cmd_newlines(captured);
         Ok(bytes_to_os_string(data))
     })
 }
@@ -2267,12 +2274,12 @@ fn eval_word_parts_bash<'a>(
 
 // LIFO drop order guarantees redirect `File` handles close BEFORE
 // `RedirectCacheGuard` invalidates `WorkspaceCache` on every exit path.
-struct RedirectCacheGuard(Vec<PathBuf>);
+struct RedirectCacheGuard(Vec<(PathBuf, bool)>);
 
 impl Drop for RedirectCacheGuard {
     fn drop(&mut self) {
-        for path in &self.0 {
-            workspace_cache::global().invalidate_file_mutation(path, true);
+        for (path, created_or_deleted) in &self.0 {
+            workspace_cache::global().invalidate_file_mutation(path, *created_or_deleted);
         }
     }
 }
@@ -2315,8 +2322,8 @@ async fn open_output_redirect_async(
     raw_path: String,
     is_append: bool,
     root: Option<PathBuf>,
-) -> Result<(ShellPipeWriter, Option<PathBuf>), String> {
-    if raw_path == "/dev/null" || raw_path.eq_ignore_ascii_case("NUL") {
+) -> Result<(ShellPipeWriter, Option<(PathBuf, bool)>), String> {
+    if raw_path == "/dev/null" || (cfg!(windows) && raw_path.eq_ignore_ascii_case("NUL")) {
         return Ok((ShellPipeWriter::null(), None));
     }
     tokio::task::spawn_blocking(move || {
@@ -2329,7 +2336,8 @@ async fn open_output_redirect_async(
         if let Some(ref r) = root {
             check_path_within_root_access(r, &resolved, PathAccess::Write)?;
         }
-        workspace_cache::global().invalidate_file_mutation(&resolved, true);
+        let existed_before = resolved.exists();
+        workspace_cache::global().invalidate_file_mutation(&resolved, !existed_before);
         let f = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
@@ -2339,7 +2347,7 @@ async fn open_output_redirect_async(
             .map_err(|err| {
                 format!("error opening file for redirect ({}). {err:#}", resolved.display())
             })?;
-        Ok((ShellPipeWriter::from_std(f), Some(resolved)))
+        Ok((ShellPipeWriter::from_std(f), Some((resolved, !existed_before))))
     })
     .await
     .map_err(|e| format!("redirect open task failed: {e}"))?
@@ -2530,8 +2538,8 @@ async fn apply_redirect_specs_async(
                             ctx.root.clone(),
                         )
                         .await?;
-                        if let Some(p) = path_opt {
-                            redirect_guard.0.push(p);
+                        if let Some(entry) = path_opt {
+                            redirect_guard.0.push(entry);
                         }
                         match fd {
                             1 => *run_stdout = pipe_w,
@@ -3060,11 +3068,37 @@ impl ShellCommand for TestBlockLocalsetCommand {
 
 const BG_ASYNC_GRACE_MS: u64 = 150;
 const BG_ABORT_GRACE_MS: u64 = 20;
-const WATCHDOG_GRACE_MS: u64 = 1000;
+const WATCHDOG_GRACE: Duration = Duration::from_secs(1);
 const WATCHDOG_STDERR_MARKER: &str =
     "[fastsh: watchdog fired — internal deadlock, worker thread leaked]\n";
 const WATCHDOG_HINT: &str =
     "command stalled an internal worker thread; please report an issue with the command";
+
+fn cancel_drain_deadline(now: Instant, watchdog: Option<Instant>) -> (Instant, AbortReason) {
+    let limit = now + WATCHDOG_GRACE;
+    match watchdog {
+        Some(original) if original <= limit => (original, AbortReason::Timeout),
+        _ => (limit, AbortReason::Cancelled),
+    }
+}
+
+fn watchdog_stderr(stats: &ExecStats, started: &AtomicBool) -> CapturedPipe {
+    // The blocking pool may be saturated. A job cancelled in the queue never
+    // owned a worker thread and is not evidence of a stalled LocalSet.
+    if !started.load(Ordering::Acquire) {
+        return CapturedPipe::default();
+    }
+    stats.meta.lock().hint = Some(WATCHDOG_HINT.to_string());
+    CapturedPipe {
+        bytes: WATCHDOG_STDERR_MARKER.as_bytes().to_vec(),
+        truncated: false,
+    }
+}
+
+fn final_timeout(stats: &ExecStats, watchdog_timed_out: Option<bool>) -> bool {
+    // A late cancellation cannot undo a timeout already observed by the worker.
+    stats.timed_out.load(Ordering::Acquire) || watchdog_timed_out == Some(true)
+}
 
 struct PwdCommand {
     ctx: ExecCtx,
@@ -3458,7 +3492,12 @@ fn run_test_sync(
             }
         }
         3 => {
-            if slice[0] == "!" {
+            if matches!(
+                slice[1].as_str(),
+                "=" | "==" | "!=" | "-eq" | "-ne" | "-lt" | "-le" | "-gt" | "-ge"
+            ) {
+                eval_test_binary(&slice[0], &slice[1], &slice[2])
+            } else if slice[0] == "!" {
                 eval_test_unary(&slice[1], &slice[2], cwd, ctx).map(|b| !b)
             } else {
                 eval_test_binary(&slice[0], &slice[1], &slice[2])
@@ -3613,8 +3652,8 @@ impl ShellCommand for WindowsUnsetCommand {
         let mut changes = Vec::new();
         for name in parsed.into_positionals() {
             let upper = name.to_ascii_uppercase();
-            changes.push(EnvChange::UnsetVar(OsString::from(&upper)));
-            if upper != name {
+            if cfg!(windows) { changes.push(EnvChange::UnsetVar(OsString::from(&upper))); }
+            if !cfg!(windows) || upper != name {
                 changes.push(EnvChange::UnsetVar(OsString::from(&name)));
             }
         }
@@ -4213,8 +4252,31 @@ pub(super) fn is_readonly_external(cmd_name: &str, args: &[OsString]) -> bool {
     }
 }
 
+struct PipeWriteAdapter(ShellPipeWriter);
+
+impl std::io::Write for PipeWriteAdapter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.0.write_all(data)?;
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 impl ShellCommand for ExternalWinCommand {
     fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
+        self.execute_resolved(context, None)
+    }
+}
+
+impl ExternalWinCommand {
+    fn execute_resolved(
+        &self,
+        context: ShellCommandContext,
+        resolved: Option<PathBuf>,
+    ) -> LocalBoxFuture<'static, ExecuteResult> {
         self.ctx.stats.used_external.store(true, Ordering::Relaxed);
         self.ctx.record_fallback_from_env(context.state.env_vars());
         let command_name = self.command_name.clone();
@@ -4234,52 +4296,72 @@ impl ShellCommand for ExternalWinCommand {
             } else {
                 None
             };
-            let mut stdout = context.stdout;
-            let mut stderr = context.stderr;
+            let stdout = context.stdout;
+            let stderr = context.stderr;
 
-            let stats_for_ext = ctx.stats.clone();
-            let abort_ev = ctx.abort_event.clone();
             let code = tokio::task::spawn_blocking(move || {
-                let exe = match runner_win::resolve_executable(OsStr::new(&command_name), &cwd, &env) {
+                let forward = |out: ShellPipeWriter| {
+                    let ctx = ctx.clone();
+                    ForwardSink::new(MAX_PIPE_CAPTURE_BYTES, PipeWriteAdapter(out), move || {
+                        ctx.abort_before_start(None, deadline)
+                    })
+                };
+                // A diagnostic may itself be redirected to a stalled pipe.
+                let report = |msg: &str| {
+                    if !ctx.stats.abort_flag.load(Ordering::Acquire) {
+                        let mut sink = forward(stderr.clone());
+                        sink.push(msg.as_bytes());
+                        sink.push(b"\n");
+                        let _ = sink.finish();
+                    }
+                };
+                let exe = match resolved.map_or_else(
+                    || runner_win::resolve_executable(OsStr::new(&command_name), &cwd, &env),
+                    Ok,
+                ) {
                     Ok(p) => p,
                     Err(msg) => {
-                        let _ = stderr.write_line(&msg);
+                        report(&msg);
                         return if msg.contains("command not found") { 127 } else { 1 };
                     }
                 };
-                let res = runner_win::run_external(
+                let mut out_sink = runner_win::PipeSink::Forward(forward(stdout));
+                let mut err_sink = runner_win::PipeSink::Forward(forward(stderr.clone()));
+                let res = runner_win::run_external_into(
                     &exe,
                     &args,
                     &cwd,
                     &env,
                     stdin_opt,
                     deadline,
-                    &stats_for_ext.abort_flag,
-                    abort_ev.as_deref(),
+                    &ctx.stats.abort_flag,
+                    ctx.abort_event.as_deref(),
+                    &mut out_sink,
+                    &mut err_sink,
                 );
                 if !is_readonly_external(&command_name, &args) {
-                    workspace_cache::global().invalidate_tree(ctx.root.as_deref().unwrap_or(&cwd));
+                    workspace_cache::global()
+                        .invalidate_tree_external(ctx.root.as_deref().unwrap_or(&cwd));
                 }
                 match res {
                     Ok(ext) => {
-                        if ext.reaped_helpers > 0 {
-                            stats_for_ext
-                                .reaped_helpers
-                                .fetch_add(ext.reaped_helpers, Ordering::Relaxed);
+                        ctx.record_child(ext.reaped_helpers, ext.timed_out);
+                        let written = ctx.finish_external_output(out_sink.finish(), deadline, || {
+                            err_sink.finish()
+                        });
+                        if ctx.stats.abort_flag.load(Ordering::Acquire) {
+                            return 124;
                         }
-                        if ext.timed_out {
-                            stats_for_ext.timed_out.store(true, Ordering::Relaxed);
+                        match written {
+                            Ok(()) => ext.exit_code,
+                            Err(err) => {
+                                report(&format!("{command_name}: write error: {err}"));
+                                if ext.exit_code == 0 { 1 } else { ext.exit_code }
+                            }
                         }
-                        if !ext.stdout.is_empty() {
-                            let _ = stdout.write_all(&ext.stdout);
-                        }
-                        if !ext.stderr.is_empty() {
-                            let _ = stderr.write_all(&ext.stderr);
-                        }
-                        ext.exit_code
                     }
                     Err(msg) => {
-                        let _ = stderr.write_line(&msg);
+                        report(&msg);
                         1
                     }
                 }
@@ -4372,6 +4454,7 @@ fn quick_error_output(start: Instant, msg: &str, exit_code: i32) -> RunOutput {
     RunOutput {
         stdout: String::new(),
         raw_stdout_bytes: None,
+        stdout_truncated: false,
         stderr: if msg.ends_with('\n') {
             msg.to_string()
         } else {
@@ -4395,7 +4478,7 @@ fn quick_error_output(start: Instant, msg: &str, exit_code: i32) -> RunOutput {
 
 #[cfg(test)]
 thread_local! {
-    /// Counts commands claimed by `try_direct_builtin`. Thread-local because
+    /// Counts commands claimed by direct dispatch. Thread-local because
     /// `#[tokio::test]` defaults to a current-thread runtime, so the test body
     /// and the dispatch run on the same thread while parallel tests stay isolated.
     static DIRECT_BUILTIN_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -4436,10 +4519,12 @@ fn direct_run_output(
         stats.lossy_replacements.load(Ordering::Relaxed),
     );
     let elapsed = start.elapsed();
-    let (raw_stdout_bytes, web_tag, hint, source_ref) = {
+    let (raw_stdout_bytes, stdout_truncated, web_tag, hint, source_ref) = {
         let mut meta = stats.meta.lock();
+        meta.truncated.append_warning(&mut stderr);
         (
             meta.raw_stdout_bytes.take(),
+            meta.truncated.stdout,
             meta.web_tag.clone(),
             meta.hint.clone(),
             meta.source_ref.clone(),
@@ -4448,6 +4533,7 @@ fn direct_run_output(
     RunOutput {
         stdout,
         raw_stdout_bytes,
+        stdout_truncated,
         stderr,
         exit_code,
         elapsed_ms: elapsed.as_millis(),
@@ -4455,7 +4541,7 @@ fn direct_run_output(
         used_builtin: stats.used_builtin.load(Ordering::Relaxed),
         used_external: stats.used_external.load(Ordering::Relaxed),
         reaped_helpers: stats.reaped_helpers.load(Ordering::Relaxed),
-        timed_out: stats.timed_out.load(Ordering::Relaxed),
+        timed_out: stats.timed_out.load(Ordering::Acquire),
         web_tag,
         hint,
         source_ref,
@@ -4502,429 +4588,423 @@ fn is_reserved_shell_command(lower: &str) -> bool {
     )
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn try_direct_external(
-    simple: &(String, Vec<String>),
-    cwd: &Path,
-    root: Option<&Path>,
-    ephemeral: bool,
-    start: Instant,
-    timeout_ms: Option<u64>,
-    cancel: Option<&CancelHandle>,
-) -> anyhow::Result<Option<RunOutput>> {
-    let (name, args) = simple;
-    if name.is_empty() {
-        return Ok(None);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AbortReason {
+    Cancelled,
+    Timeout,
+}
+
+const CANCEL_GRACE: Duration = Duration::from_millis(120);
+const TIMEOUT_GRACE: Duration = Duration::from_millis(200);
+
+impl ExecCtx {
+    // The caller can cancel while a blocking job is queued, or while the
+    // LocalSet prepares its pipes. Both checks must precede any command work.
+    fn abort_before_start(&self, cancel: Option<&CancelHandle>, deadline: Option<Instant>) -> bool {
+        if self.stats.abort_flag.load(Ordering::Acquire) {
+            return true;
+        }
+        let reason = if cancel.is_some_and(CancelHandle::is_cancelled) {
+            AbortReason::Cancelled
+        } else if deadline.is_some_and(|dl| Instant::now() >= dl) {
+            AbortReason::Timeout
+        } else {
+            return false;
+        };
+        self.request_abort(reason);
+        true
     }
-    let lower = name.to_ascii_lowercase();
-    if is_reserved_shell_command(&lower) || name.eq_ignore_ascii_case(MULTI_REDIR_INTERNAL) {
-        return Ok(None);
+
+    fn finish_external_output(
+        &self,
+        stdout: std::io::Result<()>,
+        deadline: Option<Instant>,
+        finish_stderr: impl FnOnce() -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        // Don't start another write after abandoning a stalled stdout on stop.
+        // Ordinary errors still drain stderr; retain the first write failure.
+        if stdout.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::Interrupted)
+            && self.abort_before_start(None, deadline)
+        {
+            return stdout;
+        }
+        let stderr = finish_stderr();
+        stdout.and(stderr)
     }
-    if let Some(spec) = BUILTIN_REGISTRY.iter().find(|b| b.name == lower) {
-        if spec.control_flow || !is_builtin_opted_out_env(spec, None) {
-            return Ok(None);
+
+    fn request_abort(&self, reason: AbortReason) {
+        // Publish the cause before waking the blocking runner and its pipe sinks.
+        if reason == AbortReason::Timeout {
+            self.stats.timed_out.store(true, Ordering::Release);
+        }
+        self.stats.abort_flag.store(true, Ordering::Release);
+        if let Some(event) = &self.abort_event {
+            runner_win::signal_event(event);
         }
     }
-    // Preserve live FASTSH_NO_BUILTIN propagation to nested child processes.
-    if std::env::var_os("FASTSH_NO_BUILTIN").is_some() {
-        return Ok(None);
-    }
 
-    let stats = Arc::new(ExecStats::default());
-    stats.used_external.store(true, Ordering::Relaxed);
-    #[cfg(test)]
-    DIRECT_EXTERNAL_HITS.with(|hits| hits.set(hits.get() + 1));
-
-    if cancel.is_some_and(CancelHandle::is_cancelled) {
-        return Ok(Some(direct_run_output(
-            start,
-            124,
-            String::new(),
-            String::new(),
-            &stats,
-        )));
+    fn record_child(&self, reaped_helpers: usize, timed_out: bool) {
+        if reaped_helpers != 0 {
+            self.stats.reaped_helpers.fetch_add(reaped_helpers, Ordering::Relaxed);
+        }
+        if timed_out {
+            self.stats.timed_out.store(true, Ordering::Release);
+        }
     }
-    if timeout_ms == Some(0) {
-        stats.timed_out.store(true, Ordering::Release);
-        stats.abort_flag.store(true, Ordering::Release);
-        return Ok(Some(direct_run_output(
-            start,
-            124,
-            String::new(),
-            String::new(),
-            &stats,
-        )));
-    }
+}
 
-    let watch = cancel.is_some() || timeout_ms.is_some();
-    let abort_event = if watch {
-        runner_win::create_manual_reset_event().ok().map(Arc::new)
-    } else {
-        None
+/// A ready result wins; otherwise prefer client cancellation to a simultaneous
+/// deadline. The caller retains the pinned task so it can drain or detach it.
+async fn race_task<F: std::future::Future>(
+    task: F,
+    cancel: Option<&CancelHandle>,
+    deadline: Option<Instant>,
+) -> Result<F::Output, AbortReason> {
+    if cancel.is_none() && deadline.is_none() {
+        return Ok(task.await);
+    }
+    tokio::select! {
+        biased;
+        result = task => Ok(result),
+        _ = async {
+            match cancel {
+                Some(c) => c.cancelled().await,
+                None => std::future::pending().await,
+            }
+        } => Err(AbortReason::Cancelled),
+        _ = async {
+            match deadline {
+                Some(dl) => tokio::time::sleep_until(dl.into()).await,
+                None => std::future::pending().await,
+            }
+        } => Err(AbortReason::Timeout),
+    }
+}
+
+/// Foreground completion starts a short grace period for asynchronous helpers.
+/// Keep polling the shell after reaping them; a real user abort can still win.
+async fn wait_for_shell<F: std::future::Future<Output = i32>>(
+    start: impl FnOnce() -> F,
+    foreground: Option<&FgAsyncTracker>,
+    ctx: &ExecCtx,
+    kill: &KillSignal,
+    cancel: Option<&CancelHandle>,
+    deadline: Option<Instant>,
+) -> (i32, bool) {
+    // race_task polls a ready result first. Check on this first poll only:
+    // never start a stale command, but keep that priority for completed work.
+    if ctx.abort_before_start(cancel, deadline) {
+        return (124, false);
+    }
+    let command = start();
+    let Some(tracker) = foreground else {
+        return (command.await, false);
     };
-    let deadline = timeout_ms.map(|ms| start + Duration::from_millis(ms));
-    let name_owned = name.clone();
-    let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
-    let cwd_owned = cwd.to_path_buf();
-    let inv_root = root.map(|p| p.to_path_buf()).unwrap_or_else(|| cwd.to_path_buf());
-    let stats_for_ext = stats.clone();
-    let abort_ev_for_ext = abort_event.clone();
-    let proc_env = runner_win::cached_process_env_ref();
+    let grace = async {
+        let ms = tokio::select! {
+            _ = tracker.done_notify.notified() => BG_ASYNC_GRACE_MS,
+            _ = kill.wait_aborted() => BG_ABORT_GRACE_MS,
+        };
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+    };
+    tokio::pin!(command);
+    tokio::select! {
+        biased;
+        code = &mut command => (code, false),
+        _ = grace => {
+            ctx.request_abort(AbortReason::Cancelled);
+            kill.send(SignalKind::SIGKILL);
+            (command.await, true)
+        }
+    }
+}
 
-    let mut handle = tokio::task::spawn_blocking(move || -> (i32, String, String) {
-        let exe = match runner_win::resolve_executable(OsStr::new(&name_owned), &cwd_owned, proc_env) {
-            Ok(p) => p,
+/// Direct commands and allowed builtin fallbacks share one blocking launch and
+/// one absolute deadline. A missing fallback retains the original parse error.
+fn run_direct_external(
+    name: &str,
+    args: &[String],
+    cwd: &Path,
+    ctx: &ExecCtx,
+    deadline: Option<Instant>,
+    fallback: Option<String>,
+) -> (i32, String, String) {
+    let env = runner_win::cached_process_env_ref();
+    let exe = if let Some(reason) = &fallback {
+        let Some(exe) = resolve_safe_external_fallback(name, cwd, env, ctx) else {
+            return (2, String::new(), format!("{reason}\n"));
+        };
+        ctx.stats.used_builtin.store(false, Ordering::Relaxed);
+        ctx.stats.used_external.store(true, Ordering::Relaxed);
+        exe
+    } else {
+        match runner_win::resolve_executable(OsStr::new(name), cwd, env) {
+            Ok(exe) => exe,
             Err(msg) => {
                 let code = if msg.contains("command not found") { 127 } else { 1 };
                 return (code, String::new(), format!("{msg}\n"));
             }
-        };
-        let res = runner_win::run_external::<std::io::Empty>(
-            &exe,
-            &os_args,
-            &cwd_owned,
-            proc_env,
-            None,
-            deadline,
-            &stats_for_ext.abort_flag,
-            abort_ev_for_ext.as_deref(),
-        );
-        if !is_readonly_external(&name_owned, &os_args) {
-            workspace_cache::global().invalidate_tree(&inv_root);
-        }
-        match res {
-            Ok(ext) => {
-                if ext.reaped_helpers > 0 {
-                    stats_for_ext
-                        .reaped_helpers
-                        .fetch_add(ext.reaped_helpers, Ordering::Relaxed);
-                }
-                if ext.timed_out {
-                    stats_for_ext.timed_out.store(true, Ordering::Relaxed);
-                }
-                let pref = crate::encoding::fallback_preference_from_env_map(None);
-                let (dec_out, raw_bin) = crate::encoding::decode_vec_smart_preserving_binary(
-                    ext.stdout,
-                    pref,
-                    true,
-                    ephemeral,
-                );
-                stats_for_ext.meta.lock().raw_stdout_bytes = raw_bin;
-                let dec_err = crate::encoding::decode_vec_smart(ext.stderr, pref, true);
-                let lost = dec_out.invalid_sequences + dec_err.invalid_sequences;
-                if lost > 0 {
-                    stats_for_ext
-                        .lossy_replacements
-                        .fetch_add(lost, Ordering::Relaxed);
-                }
-                (ext.exit_code, dec_out.text, dec_err.text)
-            }
-            Err(msg) => (1, String::new(), format!("{msg}\n")),
-        }
-    });
-
-    let (exit_code, stdout, stderr) = if !watch {
-        handle
-            .await
-            .map_err(|e| anyhow::anyhow!("direct external task failed: {e}"))?
-    } else {
-        enum RaceOutcome {
-            Done(Result<(i32, String, String), tokio::task::JoinError>),
-            Cancelled,
-            TimedOut,
-        }
-        let cancel_fut = async {
-            match cancel {
-                Some(c) => c.cancelled().await,
-                None => std::future::pending::<()>().await,
-            }
-        };
-        let timeout_fut = async {
-            match timeout_ms {
-                Some(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
-                None => std::future::pending::<()>().await,
-            }
-        };
-        let outcome = tokio::select! {
-            res = &mut handle => RaceOutcome::Done(res),
-            _ = cancel_fut => RaceOutcome::Cancelled,
-            _ = timeout_fut => RaceOutcome::TimedOut,
-        };
-        match outcome {
-            RaceOutcome::Done(res) => res
-                .map_err(|e| anyhow::anyhow!("direct external task failed: {e}"))?,
-            aborted @ (RaceOutcome::Cancelled | RaceOutcome::TimedOut) => {
-                if matches!(aborted, RaceOutcome::TimedOut) {
-                    stats.timed_out.store(true, Ordering::Release);
-                }
-                stats.abort_flag.store(true, Ordering::Release);
-                if let Some(ref ev) = abort_event {
-                    runner_win::signal_event(ev);
-                }
-                match tokio::time::timeout(Duration::from_millis(120), &mut handle).await {
-                    Ok(Ok((_, out, err))) => (124, out, err),
-                    Ok(Err(join_err)) => return Err(join_err.into()),
-                    Err(_elapsed) => (124, String::new(), String::new()),
-                }
-            }
         }
     };
-
-    let exit_code = if stats.timed_out.load(Ordering::Relaxed)
-        || stats.abort_flag.load(Ordering::Relaxed)
-    {
-        124
-    } else {
-        exit_code
-    };
-    Ok(Some(direct_run_output(
-        start, exit_code, stdout, stderr, &stats,
-    )))
+    let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
+    let result = runner_win::run_external::<std::io::Empty>(
+        &exe,
+        &os_args,
+        cwd,
+        env,
+        None,
+        deadline,
+        &ctx.stats.abort_flag,
+        ctx.abort_event.as_deref(),
+    );
+    if !is_readonly_external(name, &os_args) {
+        workspace_cache::global().invalidate_tree_external(ctx.root.as_deref().unwrap_or(cwd));
+    }
+    match result {
+        Ok(ext) => {
+            ctx.record_child(ext.reaped_helpers, ext.timed_out);
+            ctx.stats.record_truncation(ext.truncated);
+            if let Some(reason) = fallback {
+                let (code, out, err) = decode_external_text(ctx, ext, ctx.fallback_preference());
+                let stderr = format!("[fastsh: {reason} — falling back to external '{name}']\n{err}");
+                (code, out, stderr)
+            } else {
+                decode_captured(ctx, ext.exit_code, ext.stdout, ext.stderr)
+            }
+        }
+        Err(msg) => (1, String::new(), format!("{msg}\n")),
+    }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn try_direct_builtin(
-    list: &SequentialList,
-    cwd: &Path,
-    root: Option<&Path>,
-    allowed_read_files: &Arc<Vec<PathBuf>>,
+fn decode_external_text(
+    ctx: &ExecCtx,
+    ext: runner_win::ExternalResult,
+    pref: crate::encoding::FallbackPreference,
+) -> (i32, String, String) {
+    let out = crate::encoding::decode_vec_smart(ext.stdout, pref, true);
+    let err = crate::encoding::decode_vec_smart(ext.stderr, pref, true);
+    ctx.record_lossy_replacements(out.invalid_sequences + err.invalid_sequences);
+    (ext.exit_code, out.text, err.text)
+}
+
+/// True when `preprocess_command` would rewrite something in this text:
+/// a colon-slash (drive) prefix, a `/dev/null` substring (case-insensitive,
+/// a superset of the exact rewrite), or an MSYS `/<letter>/...` path. The
+/// gate must fall through for these so operands reach the builtin in
+/// preprocessed form, exactly like the full pipeline.
+fn trivial_has_preprocess_trigger(cmd: &str) -> bool {
+    let bytes = cmd.as_bytes();
+    if bytes.windows(2).any(|w| w == b":/" || w == b":\\") {
+        return true;
+    }
+    if bytes
+        .windows(3)
+        .any(|w| w[0] == b'/' && w[1].is_ascii_alphabetic() && w[2] == b'/')
+    {
+        return true;
+    }
+    let needle = b"/dev/null";
+    bytes
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+/// Conservative pre-parse gate for trivial Instant builtins: only plain
+/// space/tab-separated tokens made of `[A-Za-z0-9._/:@%+=,-]` qualify, so
+/// quoting, expansion, globbing, redirection, and operators can never
+/// reach the fast path. Control bytes other than tab are rejected (the
+/// shell lexer does not treat form feed or vertical tab as whitespace),
+/// as are preprocess trigger patterns. Anything else falls through to
+/// the full pipeline unchanged.
+fn trivial_micro_command(cmd: &str) -> Option<(String, Vec<String>)> {
+    if cmd.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) {
+        return None;
+    }
+    if trivial_has_preprocess_trigger(cmd) {
+        return None;
+    }
+    let mut tokens = cmd.split([' ', '\t']).filter(|token| !token.is_empty());
+    let name = tokens.next()?;
+    if name.contains('=') {
+        return None;
+    }
+    let is_plain = |token: &str| {
+        token.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'.' | b'_' | b'/' | b':' | b'@' | b'%' | b'+' | b'=' | b',' | b'-'
+                )
+        })
+    };
+    if !is_plain(name) {
+        return None;
+    }
+    let mut args = Vec::new();
+    for token in tokens {
+        if !is_plain(token) {
+            return None;
+        }
+        args.push(token.to_string());
+    }
+    Some((name.to_string(), args))
+}
+
+fn eligible_direct_builtin(
+    spec: &BuiltinSpec,
+    name: &str,
+    args: &[String],
+    instant_only: bool,
+) -> bool {
+    spec.direct_tier != DirectTier::None
+        && (!instant_only || spec.direct_tier == DirectTier::Instant)
+        && !(spec.case_sensitive_deno && name != spec.name)
+        && !(spec.name == "pwd" && args.iter().any(|a| a.starts_with('-')))
+        && !is_builtin_opted_out_env(spec, None)
+}
+
+struct DirectRun<'a> {
+    cwd: &'a Path,
+    root: Option<&'a Path>,
+    allowed_read_files: &'a Arc<Vec<PathBuf>>,
     ephemeral: bool,
     start: Instant,
     timeout_ms: Option<u64>,
-    cancel: Option<&CancelHandle>,
-) -> anyhow::Result<Option<RunOutput>> {
-    let Some((name, args)) = literal_simple_command(list) else {
-        return Ok(None);
-    };
-    let lower = name.to_ascii_lowercase();
-    let Some(spec) = BUILTIN_REGISTRY.iter().find(|b| b.name == lower) else {
-        return Ok(None);
-    };
-    if spec.direct_tier == DirectTier::None
-        || (spec.case_sensitive_deno && name != lower)
-        || (lower == "pwd" && args.iter().any(|a| a.starts_with('-')))
-        || is_builtin_opted_out_env(spec, None)
-    {
-        return Ok(None);
-    }
-    let mut stats_init = ExecStats::default();
-    stats_init.used_builtin.store(true, Ordering::Relaxed);
-    stats_init.ephemeral = ephemeral;
-    let stats = Arc::new(stats_init);
-    #[cfg(test)]
-    DIRECT_BUILTIN_HITS.with(|hits| hits.set(hits.get() + 1));
+    cancel: Option<&'a CancelHandle>,
+}
 
-    // A cancel that arrived before dispatch must short-circuit, exactly like
-    // the deno path's cancel branch (124, not a timeout).
-    if cancel.is_some_and(CancelHandle::is_cancelled) {
-        return Ok(Some(direct_run_output(
-            start,
-            124,
-            String::new(),
-            String::new(),
-            &stats,
-        )));
+impl DirectRun<'_> {
+    // Pre-cancellation wins even over a zero timeout. Neither starts a worker.
+    fn early_output(&self, stats: &ExecStats) -> Option<RunOutput> {
+        let cancelled = self.cancel.is_some_and(CancelHandle::is_cancelled);
+        if !cancelled && self.timeout_ms != Some(0) {
+            return None;
+        }
+        stats.timed_out.store(!cancelled, Ordering::Release);
+        Some(direct_run_output(self.start, 124, String::new(), String::new(), stats))
     }
 
-    // A zero deadline is deterministic: no thread is spawned and the result is
-    // a timeout for both tiers (pre-cancel above still wins with timed_out=false).
-    if timeout_ms == Some(0) {
-        stats.timed_out.store(true, Ordering::Release);
-        stats.abort_flag.store(true, Ordering::Release);
-        return Ok(Some(direct_run_output(
-            start,
-            124,
-            String::new(),
-            String::new(),
-            &stats,
-        )));
-    }
-
-    let watch = cancel.is_some() || timeout_ms.is_some();
-    // Only the Fast tier can be interrupted mid-flight; Instant builtins are
-    // O(1) and stay inline. Zero-cancel CLI runs create no event at all.
-    let abort_event = if spec.direct_tier == DirectTier::Fast && watch {
-        runner_win::create_manual_reset_event().ok().map(Arc::new)
-    } else {
-        None
-    };
-    let ctx = ExecCtx {
-        stats: stats.clone(),
-        root: root.map(|p| p.to_path_buf()),
-        abort_event: abort_event.clone(),
-        allowed_read_files: Arc::clone(allowed_read_files),
-    };
-    let live_fallback_pref = crate::encoding::fallback_preference_from_env_map(None);
-    ctx.set_fallback_pref(live_fallback_pref);
-    let mut direct_env = if spec.needs_process_env {
-        runner_win::cached_process_env()
-    } else {
-        HashMap::new()
-    };
-    sync_live_env_var(&mut direct_env, "FASTSH_FALLBACK_ENCODING");
-    let (mut exit_code, mut stdout, mut stderr, mut used_external) =
-        if spec.direct_tier == DirectTier::Instant {
-            dispatch_subcommand(&lower, &args, cwd, &direct_env, &ctx, None)
+    /// Before parsing only the Instant tier is eligible. Once the AST is
+    /// checked we can also dispatch Fast builtins and literal external commands.
+    async fn try_run(
+        &self,
+        (name, args): (String, Vec<String>),
+        instant_only: bool,
+    ) -> anyhow::Result<Option<RunOutput>> {
+        let lower = name.to_ascii_lowercase();
+        let builtin = if let Some(spec) = BUILTIN_REGISTRY.iter().find(|b| b.name == lower) {
+            if !eligible_direct_builtin(spec, &name, &args, instant_only) {
+                return Ok(None);
+            }
+            let Some(dispatch) = spec.direct_dispatch else {
+                return Ok(None);
+            };
+            #[cfg(test)]
+            DIRECT_BUILTIN_HITS.with(|hits| hits.set(hits.get() + 1));
+            Some((spec, dispatch))
         } else {
-            let cwd_owned = cwd.to_path_buf();
-            let lower_owned = lower.clone();
-            let args_owned = args.clone();
-            let ctx_owned = ctx.clone();
-            let mut handle = tokio::task::spawn_blocking(move || {
-                dispatch_subcommand(
-                    &lower_owned,
-                    &args_owned,
-                    &cwd_owned,
-                    &direct_env,
-                    &ctx_owned,
-                    None,
-                )
-            });
-            if !watch {
-                handle
-                    .await
-                    .map_err(|e| anyhow::anyhow!("direct builtin task failed: {e}"))?
-            } else {
-                enum RaceOutcome {
-                    Done(Result<(i32, String, String, bool), tokio::task::JoinError>),
-                    Cancelled,
-                    TimedOut,
+            if instant_only
+                || name.is_empty()
+                || is_reserved_shell_command(&lower)
+                || name.eq_ignore_ascii_case(MULTI_REDIR_INTERNAL)
+                // Preserve live opt-outs for nested child processes.
+                || std::env::var_os("FASTSH_NO_BUILTIN").is_some()
+            {
+                return Ok(None);
+            }
+            #[cfg(test)]
+            DIRECT_EXTERNAL_HITS.with(|hits| hits.set(hits.get() + 1));
+            None
+        };
+
+        let stats = Arc::new(ExecStats {
+            used_builtin: AtomicBool::new(builtin.is_some()),
+            used_external: AtomicBool::new(builtin.is_none()),
+            ephemeral: self.ephemeral,
+            ..Default::default()
+        });
+        if let Some(out) = self.early_output(&stats) {
+            return Ok(Some(out));
+        }
+
+        let mut ctx = ExecCtx {
+            stats: stats.clone(),
+            root: self.root.map(Path::to_path_buf),
+            abort_event: None,
+            allowed_read_files: Arc::clone(self.allowed_read_files),
+        };
+        ctx.set_fallback_pref(crate::encoding::fallback_preference_from_env_map(None));
+        // Decide fallback from arguments, never from arbitrary output after a
+        // builtin has run. Nested commands do their own check in dispatch_subcommand.
+        let fallback = if builtin.is_some() && is_unsupported_flag_fallback_allowed(&lower, &ctx) {
+            check_unsupported_flag_for_fallback(&lower, &args)
+        } else {
+            None
+        };
+        let inline = fallback.is_none()
+            && builtin.is_some_and(|(spec, _)| spec.direct_tier == DirectTier::Instant);
+        let deadline = self.timeout_ms.map(|ms| self.start + Duration::from_millis(ms));
+        let cancel = self.cancel.cloned();
+        let execute = move |cwd: &Path, ctx: &ExecCtx| {
+            // The worker can leave the queue before its caller polls the signal.
+            if ctx.abort_before_start(cancel.as_ref(), deadline) {
+                return (124, String::new(), String::new());
+            }
+            if let Some((spec, dispatch)) = builtin {
+                if fallback.is_some() {
+                    return run_direct_external(&lower, &args, cwd, ctx, deadline, fallback);
                 }
-                let cancel_fut = async {
-                    match cancel {
-                        Some(c) => c.cancelled().await,
-                        None => std::future::pending::<()>().await,
-                    }
+                let mut env = if spec.needs_process_env {
+                    runner_win::cached_process_env()
+                } else {
+                    HashMap::new()
                 };
-                let timeout_fut = async {
-                    match timeout_ms {
-                        Some(ms) => tokio::time::sleep(Duration::from_millis(ms)).await,
-                        None => std::future::pending::<()>().await,
-                    }
-                };
-                let outcome = tokio::select! {
-                    res = &mut handle => RaceOutcome::Done(res),
-                    _ = cancel_fut => RaceOutcome::Cancelled,
-                    _ = timeout_fut => RaceOutcome::TimedOut,
-                };
-                match outcome {
-                    RaceOutcome::Done(res) => res
-                        .map_err(|e| anyhow::anyhow!("direct builtin task failed: {e}"))?,
-                    aborted @ (RaceOutcome::Cancelled | RaceOutcome::TimedOut) => {
-                        // Client cancel leaves `timed_out` false; deadline expiry
-                        // sets both, matching the deno path's two branches.
-                        let is_timeout = matches!(aborted, RaceOutcome::TimedOut);
-                        if is_timeout {
-                            stats.timed_out.store(true, Ordering::Release);
-                        }
-                        stats.abort_flag.store(true, Ordering::Release);
-                        if let Some(ref ev) = abort_event {
-                            runner_win::signal_event(ev);
-                        }
-                        match tokio::time::timeout(Duration::from_millis(120), &mut handle).await {
-                            Ok(Ok((_, out, err, used_ext))) => (124, out, err, used_ext),
-                            Ok(Err(join_err)) => return Err(join_err.into()),
-                            Err(_elapsed) => (124, String::new(), String::new(), false),
+                sync_live_env_var(&mut env, "FASTSH_FALLBACK_ENCODING");
+                dispatch(&lower, &args, cwd, &env, ctx, None)
+            } else {
+                run_direct_external(&name, &args, cwd, ctx, deadline, None)
+            }
+        };
+
+        let (code, stdout, stderr) = if inline {
+            execute(self.cwd, &ctx)
+        } else {
+            if self.cancel.is_some() || deadline.is_some() {
+                ctx.abort_event = runner_win::create_manual_reset_event().ok().map(Arc::new);
+            }
+            let worker = ctx.clone();
+            let cwd = self.cwd.to_path_buf();
+            let mut task = tokio::task::spawn_blocking(move || execute(&cwd, &worker));
+            match race_task(&mut task, self.cancel, deadline).await {
+                Ok(result) => result.map_err(|e| anyhow::anyhow!("direct command task failed: {e}"))?,
+                Err(reason) => {
+                    ctx.request_abort(reason);
+                    match tokio::time::timeout(CANCEL_GRACE, &mut task).await {
+                        Ok(result) => result?,
+                        Err(_) => {
+                            // Prevent a queued worker from starting after its caller has left.
+                            task.abort();
+                            (124, String::new(), String::new())
                         }
                     }
                 }
             }
         };
-    if !used_external
-        && (exit_code == 1 || exit_code == 2)
-        && stderr.contains("unsupported flag")
-        && is_unsupported_flag_fallback_allowed(&lower, &ctx)
-    {
-        let proc_env = runner_win::cached_process_env();
-        if let Some(exe) = resolve_safe_external_fallback(&lower, cwd, &proc_env, &ctx) {
-            let reason = stderr.lines().next().unwrap_or("unsupported flag").trim().to_string();
-            let os_args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
-            let readonly_ext = is_readonly_external(&lower, &os_args);
-            let invalidate_root = ctx.root.as_deref().unwrap_or(cwd).to_path_buf();
-            let cwd_owned = cwd.to_path_buf();
-            let ctx_ext = ctx.clone();
-            let lower_owned = lower.clone();
-            let ext_deadline = timeout_ms.map(|ms| start + Duration::from_millis(ms));
-            let ext_res = tokio::task::spawn_blocking(move || {
-                runner_win::run_external::<std::io::Empty>(
-                    &exe,
-                    &os_args,
-                    &cwd_owned,
-                    &proc_env,
-                    None,
-                    ext_deadline,
-                    &ctx_ext.stats.abort_flag,
-                    ctx_ext.abort_event.as_deref(),
-                )
-            })
-            .await
-            .map_err(|e| anyhow::anyhow!("direct external fallback failed: {e}"))?;
-            if !readonly_ext {
-                workspace_cache::global().invalidate_tree(&invalidate_root);
-            }
-            stats.used_builtin.store(false, Ordering::Relaxed);
-            used_external = true;
-            match ext_res {
-                Ok(ext) => {
-                    if ext.reaped_helpers > 0 {
-                        stats
-                            .reaped_helpers
-                            .fetch_add(ext.reaped_helpers, Ordering::Relaxed);
-                    }
-                    if ext.timed_out {
-                        stats.timed_out.store(true, Ordering::Relaxed);
-                    }
-                    exit_code = ext.exit_code;
-                    let dec_out = crate::encoding::decode_vec_smart(
-                        ext.stdout,
-                        ctx.fallback_preference(),
-                        true,
-                    );
-                    let dec_err = crate::encoding::decode_vec_smart(
-                        ext.stderr,
-                        ctx.fallback_preference(),
-                        true,
-                    );
-                    ctx.record_lossy_replacements(
-                        dec_out.invalid_sequences + dec_err.invalid_sequences,
-                    );
-                    stdout = dec_out.text;
-                    let ext_err = dec_err.text;
-                    stderr = format!(
-                        "[fastsh: {reason} — falling back to external '{lower_owned}']\n{ext_err}"
-                    );
-                }
-                Err(msg) => {
-                    exit_code = 1;
-                    stdout = String::new();
-                    stderr = format!("{msg}\n");
-                }
-            }
-        }
+        let code = if stats.abort_flag.load(Ordering::Acquire)
+            || stats.timed_out.load(Ordering::Acquire)
+        {
+            124
+        } else if code == 0 && stats.arith_failed.load(Ordering::Relaxed) {
+            1
+        } else {
+            code
+        };
+        Ok(Some(direct_run_output(self.start, code, stdout, stderr, &stats)))
     }
-    if used_external {
-        stats.used_external.store(true, Ordering::Relaxed);
-    }
-    let exit_code = if exit_code == 0 && stats.arith_failed.load(Ordering::Relaxed) {
-        1
-    } else {
-        exit_code
-    };
-    let exit_code = if stats.timed_out.load(Ordering::Relaxed)
-        || stats.abort_flag.load(Ordering::Relaxed)
-    {
-        124
-    } else {
-        exit_code
-    };
-    Ok(Some(direct_run_output(
-        start, exit_code, stdout, stderr, &stats,
-    )))
 }
 
 /// Upper bound for caller-supplied timeouts: one year, safely below Windows
-/// `Instant` overflow, Tokio's ~2.17-year timer-wheel cap, and the deno path's
-/// `ms + 200` arithmetic.
+/// `Instant` overflow and Tokio's ~2.17-year timer-wheel cap, including grace.
 const MAX_TIMEOUT_MS: u64 = 365 * 24 * 60 * 60 * 1_000;
 
 pub(super) async fn run_command_with_root_env_and_files_cancel(
@@ -4968,9 +5048,9 @@ async fn run_command_with_root_env_and_files_cancel_opts(
         .map_err(anyhow::Error::msg)?;
     let resolved_cwd = match (&root_owned, cwd) {
         (Some(r), None) => r.clone(),
-        (Some(r), Some(raw)) if raw.trim().is_empty() => r.clone(),
+        (Some(r), Some(raw)) if super::fence::cwd_operand(r, raw).is_empty() => r.clone(),
         (Some(r), Some(raw)) => {
-            let candidate = super::fence::resolve_arg_path(r, raw.trim());
+            let candidate = super::fence::resolve_arg_path(r, super::fence::cwd_operand(r, raw));
             match super::fence::check_path_within_clean_root(r, &candidate, PathAccess::Read) {
                 Ok(ok_path) => ok_path,
                 Err(_) => {
@@ -4985,7 +5065,7 @@ async fn run_command_with_root_env_and_files_cancel_opts(
                 }
             }
         }
-        (None, _) => resolve_cwd(cwd)?,
+        (None, _) => resolve_cwd_cached(cwd)?,
     };
     if root_owned.is_some() && !resolved_cwd.is_dir() {
         return Ok(quick_error_output(
@@ -4995,8 +5075,29 @@ async fn run_command_with_root_env_and_files_cancel_opts(
         ));
     }
 
+    let allowed_read_files = Arc::new(allowed_read_files);
+    let direct = DirectRun {
+        cwd: &resolved_cwd,
+        root: root_owned.as_deref(),
+        allowed_read_files: &allowed_read_files,
+        ephemeral: ephemeral_direct,
+        start,
+        timeout_ms,
+        cancel: cancel.as_ref(),
+    };
+    let allow_direct = extra_env.is_none_or(HashMap::is_empty);
+    if allow_direct {
+        if let Some(simple) = trivial_micro_command(cmd) {
+            if let Some(out) = direct.try_run(simple, true).await? {
+                return Ok(out);
+            }
+        }
+    }
+
     validate_shell_complexity(cmd).map_err(anyhow::Error::msg)?;
-    let normalized_cmd = preprocess_command(cmd);
+    let heredoc_cmd = super::preprocess::lower_quoted_heredocs(cmd);
+    let here_str_cmd = super::preprocess::lower_here_strings(&heredoc_cmd);
+    let normalized_cmd = preprocess_command(&here_str_cmd);
     let rewrite_table = RewriteTable::default();
     let multi_cmd =
         preprocess_multiple_redirects(&normalized_cmd, &rewrite_table).map_err(anyhow::Error::msg)?;
@@ -5023,34 +5124,9 @@ async fn run_command_with_root_env_and_files_cancel_opts(
     ) {
         return Ok(quick_error_output(start, &msg, 1));
     }
-    let allowed_read_files = Arc::new(allowed_read_files);
-    if extra_env.is_none_or(|env| env.is_empty()) {
-        if let Some(out) = try_direct_builtin(
-            &list,
-            &resolved_cwd,
-            root_owned.as_deref(),
-            &allowed_read_files,
-            ephemeral_direct,
-            start,
-            timeout_ms,
-            cancel.as_ref(),
-        )
-        .await?
-        {
-            return Ok(out);
-        }
+    if allow_direct {
         if let Some(simple) = literal_simple_command(&list) {
-            if let Some(out) = try_direct_external(
-                &simple,
-                &resolved_cwd,
-                root_owned.as_deref(),
-                ephemeral_direct,
-                start,
-                timeout_ms,
-                cancel.as_ref(),
-            )
-            .await?
-            {
+            if let Some(out) = direct.try_run(simple, false).await? {
                 return Ok(out);
             }
         }
@@ -5074,6 +5150,9 @@ async fn run_command_with_root_env_and_files_cancel_opts(
         stats.used_external.store(true, Ordering::Relaxed);
     }
 
+    if let Some(out) = direct.early_output(&stats) {
+        return Ok(out);
+    }
     let abort_event = runner_win::create_manual_reset_event().ok().map(Arc::new);
 
     let mut env_vars = runner_win::cached_process_env();
@@ -5086,6 +5165,7 @@ async fn run_command_with_root_env_and_files_cancel_opts(
             let stale_key = env_vars
                 .keys()
                 .find(|existing| {
+                    if !cfg!(windows) { return *existing == k; }
                     existing
                         .to_string_lossy()
                         .eq_ignore_ascii_case(&k.to_string_lossy())
@@ -5098,34 +5178,43 @@ async fn run_command_with_root_env_and_files_cancel_opts(
         }
     }
     let handle = tokio::runtime::Handle::current();
-    let stats_for_thread = stats.clone();
     let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
     let output_redirects = ast_info.output_redirects.clone();
     let has_dynamic_output_redirect = ast_info.has_dynamic_output_redirect;
     let cache_tree_root = root_owned.clone().unwrap_or_else(|| resolved_cwd.clone());
     // Pre-evict output redirect targets so chained reads in the same command
     // (e.g. `echo new > f && rg new .`) cannot read stale cached bytes.
+    // Remember which targets already existed: overwriting one only drops
+    // that file's cached bytes, while creating a new file must still
+    // invalidate the tree. The post-execution pass below replays this.
+    let mut output_redirect_existed: Vec<bool> = Vec::with_capacity(output_redirects.len());
     for p in &output_redirects {
-        workspace_cache::global().invalidate_file_mutation(p, true);
+        let existed = p.exists();
+        output_redirect_existed.push(existed);
+        workspace_cache::global().invalidate_file_mutation(p, !existed);
     }
     if has_dynamic_output_redirect {
         workspace_cache::global().invalidate_tree(&cache_tree_root);
     }
 
     let ctx = ExecCtx {
-        stats: stats_for_thread.clone(),
+        stats: stats.clone(),
         root: root_owned,
-        abort_event: abort_event.clone(),
+        abort_event,
         allowed_read_files,
     };
     ctx.record_fallback_from_env(&env_vars);
     let ctx_for_decode = ctx.clone();
 
-    let abort_event_outer = abort_event.clone();
-    let stats_outer = stats.clone();
     let cancel_outer = cancel.clone();
-    let mut exec_handle =
-        tokio::task::spawn_blocking(move || -> anyhow::Result<(i32, Vec<u8>, Vec<u8>)> {
+    let started = Arc::new(AtomicBool::new(false));
+    let worker_started = Arc::clone(&started);
+    let mut exec_handle = tokio::task::spawn_blocking(
+        move || -> anyhow::Result<(i32, CapturedPipe, CapturedPipe)> {
+            if ctx.abort_before_start(cancel.as_ref(), deadline) {
+                return Ok((124, CapturedPipe::default(), CapturedPipe::default()));
+            }
+            worker_started.store(true, Ordering::Release);
             let local = tokio::task::LocalSet::new();
             handle.block_on(local.run_until(async move {
                 let mut custom_commands =
@@ -5149,14 +5238,26 @@ async fn run_command_with_root_env_and_files_cancel_opts(
                     None
                 };
                 let kill_signal = KillSignal::default();
-                let state = ShellState::new(
+                let mut state = ShellState::new(
                     env_vars,
                     resolved_cwd,
                     custom_commands,
                     kill_signal.clone(),
                 );
+                // Seed once after request overrides and Windows key normalization.
+                // Bare and braced expansions share this non-exported shell variable;
+                // an explicit empty HOME wins and a later `unset HOME` stays unset.
+                if cfg!(windows) && !state.env_vars().contains_key(OsStr::new("HOME")) {
+                    if let Some(profile) = state
+                        .env_vars()
+                        .get(OsStr::new("USERPROFILE"))
+                        .filter(|value| !value.is_empty())
+                    {
+                        state.apply_change(&EnvChange::SetShellVar("HOME".into(), profile.clone()));
+                    }
+                }
 
-                let stdin = match File::open("NUL") {
+                let stdin = match File::open(if cfg!(windows) { "NUL" } else { "/dev/null" }) {
                     Ok(f) => ShellPipeReader::from_std(f),
                     Err(_) => {
                         let (r, w) = pipe();
@@ -5167,130 +5268,43 @@ async fn run_command_with_root_env_and_files_cancel_opts(
                 let (stdout_r, stdout_w) = pipe();
                 let (stderr_r, stderr_w) = pipe();
 
-                let stdout_handle =
-                    pipe_to_capped_vec_handle(stdout_r, runner_win::MAX_PIPE_CAPTURE_BYTES);
-                let stderr_handle =
-                    pipe_to_capped_vec_handle(stderr_r, runner_win::MAX_PIPE_CAPTURE_BYTES);
+                let stdout_handle = pipe_to_capped_vec_handle(stdout_r, MAX_PIPE_CAPTURE_BYTES);
+                let stderr_handle = pipe_to_capped_vec_handle(stderr_r, MAX_PIPE_CAPTURE_BYTES);
 
-                let user_timed_out = Arc::new(AtomicBool::new(false));
-                let user_cancelled = Arc::new(AtomicBool::new(false));
-                let bg_reaped = Arc::new(AtomicBool::new(false));
-                let bg_grace_task = fg_tracker.as_ref().map(|tracker| {
-                    let tracker = tracker.clone();
-                    let stats_bg = stats_for_thread.clone();
-                    let kill_bg = kill_signal.clone();
-                    let ev_bg = abort_event.clone();
-                    let uto = user_timed_out.clone();
-                    let uc = user_cancelled.clone();
-                    let reaped = bg_reaped.clone();
-                    tokio::task::spawn_local(async move {
-                        let grace_ms = tokio::select! {
-                            _ = tracker.done_notify.notified() => BG_ASYNC_GRACE_MS,
-                            _ = kill_bg.wait_aborted() => BG_ABORT_GRACE_MS,
-                        };
-                        tokio::time::sleep(Duration::from_millis(grace_ms)).await;
-                        if uto.load(Ordering::SeqCst) || uc.load(Ordering::SeqCst) {
-                            return;
-                        }
-                        reaped.store(true, Ordering::SeqCst);
-                        stats_bg.abort_flag.store(true, Ordering::Relaxed);
-                        if let Some(ref ev) = ev_bg {
-                            runner_win::signal_event(ev);
-                        }
-                        kill_bg.send(SignalKind::SIGKILL);
-                    })
-                });
-
-                let exec_fut = execute_with_pipes(list, state, stdin, stdout_w, stderr_w);
-                let cancel_task = cancel.as_ref().map(|c| {
-                    let c = c.clone();
-                    let stats_c = stats_for_thread.clone();
-                    let kill_c = kill_signal.clone();
-                    let ev_c = abort_event.clone();
-                    let uc = user_cancelled.clone();
-                    tokio::task::spawn_local(async move {
-                        c.cancelled().await;
-                        uc.store(true, Ordering::SeqCst);
-                        stats_c.abort_flag.store(true, Ordering::Relaxed);
-                        if let Some(ref ev) = ev_c {
-                            runner_win::signal_event(ev);
-                        }
-                        kill_c.send(SignalKind::SIGKILL);
-                    })
-                });
-
-                let raw_exit_code = if let Some(ms) = timeout_ms {
-                    let stats_timer = stats_for_thread.clone();
-                    let kill_timer = kill_signal.clone();
-                    let ev_timer = abort_event.clone();
-                    let uto = user_timed_out.clone();
-                    let timer_handle = tokio::task::spawn_local(async move {
-                        tokio::time::sleep(Duration::from_millis(ms)).await;
-                        uto.store(true, Ordering::SeqCst);
-                        stats_timer.timed_out.store(true, Ordering::Relaxed);
-                        stats_timer.abort_flag.store(true, Ordering::Relaxed);
-                        if let Some(ref ev) = ev_timer {
-                            runner_win::signal_event(ev);
-                        }
-                        kill_timer.send(SignalKind::SIGKILL);
-                    });
-                    let code = match tokio::time::timeout(
-                        Duration::from_millis(ms.saturating_add(200)),
-                        exec_fut,
-                    )
-                    .await
-                    {
-                        Ok(code) => code,
-                        Err(_) => {
-                            user_timed_out.store(true, Ordering::SeqCst);
-                            stats_for_thread.timed_out.store(true, Ordering::Relaxed);
-                            stats_for_thread.abort_flag.store(true, Ordering::Relaxed);
-                            if let Some(ref ev) = abort_event {
-                                runner_win::signal_event(ev);
-                            }
+                // One local race owns both causes. Drop the command (and any
+                // writers it still holds) before awaiting the pipe readers.
+                let (raw_exit_code, reaped) = {
+                    let command = wait_for_shell(
+                        || execute_with_pipes(list, state, stdin, stdout_w, stderr_w),
+                        fg_tracker.as_deref(),
+                        &ctx,
+                        &kill_signal,
+                        cancel.as_ref(),
+                        deadline,
+                    );
+                    tokio::pin!(command);
+                    match race_task(&mut command, cancel.as_ref(), deadline).await {
+                        Ok(result) => result,
+                        Err(reason) => {
+                            ctx.request_abort(reason);
                             kill_signal.send(SignalKind::SIGKILL);
-                            124
-                        }
-                    };
-                    timer_handle.abort();
-                    code
-                } else if let Some(ref c) = cancel {
-                    tokio::pin!(exec_fut);
-                    tokio::select! {
-                        code = &mut exec_fut => code,
-                        _ = c.cancelled() => {
-                            user_cancelled.store(true, Ordering::SeqCst);
-                            stats_for_thread.abort_flag.store(true, Ordering::Relaxed);
-                            if let Some(ref ev) = abort_event {
-                                runner_win::signal_event(ev);
-                            }
-                            kill_signal.send(SignalKind::SIGKILL);
-                            match tokio::time::timeout(Duration::from_millis(120), exec_fut).await {
-                                Ok(_) | Err(_) => 124,
-                            }
+                            let grace = match reason {
+                                AbortReason::Cancelled => CANCEL_GRACE,
+                                AbortReason::Timeout => TIMEOUT_GRACE,
+                            };
+                            // Give cooperative workers time to flush partial output.
+                            let _ = tokio::time::timeout(grace, command).await;
+                            (124, false)
                         }
                     }
-                } else {
-                    exec_fut.await
                 };
-                if let Some(bt) = bg_grace_task {
-                    bt.abort();
-                }
-                if let Some(ct) = cancel_task {
-                    ct.abort();
-                }
-
-                let is_user_timeout = user_timed_out.load(Ordering::SeqCst);
-                let is_user_cancel = user_cancelled.load(Ordering::SeqCst);
-                let reaped_async =
-                    bg_reaped.load(Ordering::SeqCst) && !is_user_timeout && !is_user_cancel;
+                let timed_out = ctx.stats.timed_out.load(Ordering::Acquire);
+                let reaped_async = reaped && !timed_out;
+                let aborted = !reaped_async
+                    && (timed_out || ctx.stats.abort_flag.load(Ordering::Acquire));
                 let exit_code = if reaped_async {
-                    stats_for_thread.timed_out.store(false, Ordering::Relaxed);
-                    stats_for_thread.abort_flag.store(false, Ordering::Relaxed);
-                    if stats_for_thread.reaped_helpers.load(Ordering::Relaxed) == 0 {
-                        stats_for_thread.reaped_helpers.store(1, Ordering::Relaxed);
-                    }
-                    let mut meta = stats_for_thread.meta.lock();
+                    ctx.stats.reaped_helpers.fetch_max(1, Ordering::Relaxed);
+                    let mut meta = ctx.stats.meta.lock();
                     if meta.hint.is_none() {
                         meta.hint = Some(BG_SESSION_HINT.to_string());
                     }
@@ -5300,146 +5314,71 @@ async fn run_command_with_root_env_and_files_cancel_opts(
                         }
                         _ => raw_exit_code,
                     }
-                } else if is_user_timeout
-                    || is_user_cancel
-                    || stats_for_thread.timed_out.load(Ordering::Relaxed)
-                    || stats_for_thread.abort_flag.load(Ordering::Relaxed)
-                {
+                } else if aborted {
                     124
                 } else {
                     raw_exit_code
                 };
-
-                let aborted = !reaped_async
-                    && (is_user_timeout
-                        || is_user_cancel
-                        || stats_for_thread.timed_out.load(Ordering::Relaxed)
-                        || stats_for_thread.abort_flag.load(Ordering::Relaxed));
                 let (stdout, stderr) = if aborted {
-                    let mut stdout_handle = stdout_handle;
-                    let mut stderr_handle = stderr_handle;
-                    let out_b = match tokio::time::timeout(
-                        Duration::from_millis(60),
-                        &mut stdout_handle,
-                    )
-                    .await
-                    {
-                        Ok(res) => res.unwrap_or_default(),
-                        Err(_) => {
-                            stdout_handle.abort();
-                            Vec::new()
-                        }
-                    };
-                    let err_b = match tokio::time::timeout(
-                        Duration::from_millis(60),
-                        &mut stderr_handle,
-                    )
-                    .await
-                    {
-                        Ok(res) => res.unwrap_or_default(),
-                        Err(_) => {
-                            stderr_handle.abort();
-                            Vec::new()
-                        }
-                    };
-                    (out_b, err_b)
-                } else {
                     (
-                        stdout_handle.await.unwrap_or_default(),
-                        stderr_handle.await.unwrap_or_default(),
+                        drain_aborted_pipe(stdout_handle).await,
+                        drain_aborted_pipe(stderr_handle).await,
                     )
+                } else {
+                    (stdout_handle.await?, stderr_handle.await?)
                 };
                 Ok((exit_code, stdout, stderr))
             }))
-        });
+        },
+    );
 
-    let (exit_code, stdout_bytes, stderr_bytes, watchdog_timed_out) =
-        if timeout_ms.is_none() && cancel_outer.is_none() {
-            let (code, out, err) = exec_handle.await??;
-            (code, out, err, None)
-        } else {
-            type ExecJoinResult =
-                Result<anyhow::Result<(i32, Vec<u8>, Vec<u8>)>, tokio::task::JoinError>;
-            enum RaceOutcome {
-                Done(ExecJoinResult),
-                Cancelled,
-                TimedOut,
+    // This watchdog is deliberately outside the LocalSet: a stalled worker
+    // cannot poll its own deadline. Let normal cancellation and draining finish.
+    let watchdog = deadline.map(|dl| dl + WATCHDOG_GRACE);
+    let outcome = match race_task(&mut exec_handle, cancel_outer.as_ref(), watchdog).await {
+        Err(AbortReason::Cancelled) => {
+            // Wake native children even if the LocalSet is not currently polling.
+            ctx_for_decode.request_abort(AbortReason::Cancelled);
+            let (until, reason) = cancel_drain_deadline(Instant::now(), watchdog);
+            tokio::time::timeout_at(until.into(), &mut exec_handle)
+                .await
+                .map_err(|_| reason)
+        }
+        other => other,
+    };
+    let (exit_code, stdout_capture_result, stderr_capture_result, watchdog_timed_out) =
+        match outcome {
+            Ok(res) => {
+                let (code, out, err) = res??;
+                (code, out, err, None)
             }
-            let cancel_fut = async {
-                match cancel_outer.as_ref() {
-                    Some(c) => c.cancelled().await,
-                    None => std::future::pending::<()>().await,
-                }
-            };
-            let timeout_fut = async {
-                match timeout_ms {
-                    // Grace exceeds inner timeout + pipe drain + BG_ASYNC_GRACE_MS so
-                    // normal timeouts complete inside LocalSet with partial output intact.
-                    Some(ms) => {
-                        tokio::time::sleep(Duration::from_millis(
-                            ms.saturating_add(WATCHDOG_GRACE_MS),
-                        ))
-                        .await
-                    }
-                    None => std::future::pending::<()>().await,
-                }
-            };
-            let outcome = tokio::select! {
-                biased;
-                res = &mut exec_handle => RaceOutcome::Done(res),
-                _ = cancel_fut => RaceOutcome::Cancelled,
-                _ = timeout_fut => RaceOutcome::TimedOut,
-            };
-            let fire_watchdog = |exec_handle, timed_out: bool| {
-                if timed_out {
-                    stats_outer.timed_out.store(true, Ordering::Release);
-                }
-                stats_outer.abort_flag.store(true, Ordering::Release);
-                if let Some(ref ev) = abort_event_outer {
-                    runner_win::signal_event(ev);
-                }
-                stats_outer.meta.lock().hint = Some(WATCHDOG_HINT.to_string());
-                drop(exec_handle);
+            Err(reason) => {
+                ctx_for_decode.request_abort(reason);
+                // A running blocking task remains cooperative; a queued one
+                // must not start after this watchdog has returned.
+                exec_handle.abort();
                 (
                     124,
-                    Vec::new(),
-                    WATCHDOG_STDERR_MARKER.as_bytes().to_vec(),
-                    Some(timed_out),
+                    CapturedPipe::default(),
+                    watchdog_stderr(&stats, &started),
+                    Some(reason == AbortReason::Timeout),
                 )
-            };
-            match outcome {
-                RaceOutcome::Done(res) => {
-                    let (code, out, err) = res??;
-                    (code, out, err, None)
-                }
-                RaceOutcome::Cancelled => {
-                    match tokio::time::timeout(
-                        Duration::from_millis(WATCHDOG_GRACE_MS),
-                        &mut exec_handle,
-                    )
-                    .await
-                    {
-                        Ok(res) => {
-                            let (code, out, err) = res??;
-                            (code, out, err, None)
-                        }
-                        Err(_) => fire_watchdog(exec_handle, false),
-                    }
-                }
-                RaceOutcome::TimedOut => fire_watchdog(exec_handle, true),
             }
         };
 
+    stats.record_truncation(TruncatedStreams {
+        stdout: stdout_capture_result.truncated,
+        stderr: stderr_capture_result.truncated,
+    });
     let final_pref = ctx_for_decode.fallback_preference();
     let (dec_out, raw_stdout_bytes) = crate::encoding::decode_vec_smart_preserving_binary(
-        stdout_bytes,
+        stdout_capture_result.bytes,
         final_pref,
         true,
         ephemeral_direct,
     );
-    let dec_err = crate::encoding::decode_vec_smart(stderr_bytes, final_pref, true);
-    ctx_for_decode
-        .record_lossy_replacements(dec_out.invalid_sequences + dec_err.invalid_sequences);
+    let dec_err = crate::encoding::decode_vec_smart(stderr_capture_result.bytes, final_pref, true);
+    ctx_for_decode.record_lossy_replacements(dec_out.invalid_sequences + dec_err.invalid_sequences);
     let stdout = dec_out.text;
     let mut stderr = dec_err.text;
     crate::encoding::append_lossy_encoding_warning(
@@ -5448,8 +5387,8 @@ async fn run_command_with_root_env_and_files_cancel_opts(
     );
 
     // Post-execution cache invalidation for shell output redirects (`>` / `>>`).
-    for p in &output_redirects {
-        workspace_cache::global().invalidate_file_mutation(p, true);
+    for (p, existed) in output_redirects.iter().zip(output_redirect_existed.iter()) {
+        workspace_cache::global().invalidate_file_mutation(p, !existed);
     }
     if has_dynamic_output_redirect {
         workspace_cache::global().invalidate_tree(&cache_tree_root);
@@ -5463,13 +5402,22 @@ async fn run_command_with_root_env_and_files_cancel_opts(
     let elapsed = start.elapsed();
     let elapsed_ms = elapsed.as_millis();
     let elapsed_us = elapsed.as_micros();
-    let (web_tag, hint, source_ref) = {
+    // Includes loss inside the command (`env X=1 big.exe > f`), not only in the
+    // final capture: the visible result may be wrong even when it is short.
+    let (stdout_truncated, web_tag, hint, source_ref) = {
         let meta = stats.meta.lock();
-        (meta.web_tag.clone(), meta.hint.clone(), meta.source_ref.clone())
+        meta.truncated.append_warning(&mut stderr);
+        (
+            meta.truncated.stdout,
+            meta.web_tag.clone(),
+            meta.hint.clone(),
+            meta.source_ref.clone(),
+        )
     };
     Ok(RunOutput {
         stdout,
         raw_stdout_bytes,
+        stdout_truncated,
         stderr,
         exit_code,
         elapsed_ms,
@@ -5477,7 +5425,7 @@ async fn run_command_with_root_env_and_files_cancel_opts(
         used_builtin: stats.used_builtin.load(Ordering::Relaxed),
         used_external: stats.used_external.load(Ordering::Relaxed),
         reaped_helpers: stats.reaped_helpers.load(Ordering::Relaxed),
-        timed_out: watchdog_timed_out.unwrap_or_else(|| stats.timed_out.load(Ordering::Relaxed)),
+        timed_out: final_timeout(&stats, watchdog_timed_out),
         web_tag,
         hint,
         source_ref,
@@ -5490,7 +5438,7 @@ async fn run_command_with_root_env_and_files_cancel_opts(
 fn sync_live_env_var(env_vars: &mut HashMap<OsString, OsString>, name: &str) {
     let stale_key = env_vars
         .keys()
-        .find(|existing| existing.to_string_lossy().eq_ignore_ascii_case(name))
+        .find(|existing| if cfg!(windows) { existing.to_string_lossy().eq_ignore_ascii_case(name) } else { existing.as_os_str() == OsStr::new(name) })
         .cloned();
     if let Some(sk) = stale_key {
         env_vars.remove(&sk);
@@ -5500,113 +5448,98 @@ fn sync_live_env_var(env_vars: &mut HashMap<OsString, OsString>, name: &str) {
     }
 }
 
-/// Bounded capture writer mirroring `runner_win::PipeSink::capped`: retains the
-/// first `cap` bytes and silently discards the rest, always reporting full
-/// consumption so `pipe_to` keeps draining the OS pipe to EOF (no writer
-/// deadlock, no spurious `BrokenPipe`).
-struct CappedWriter {
-    buf: Vec<u8>,
-    cap: usize,
+#[derive(Default)]
+struct CapturedPipe {
+    bytes: Vec<u8>,
     truncated: bool,
 }
 
-impl CappedWriter {
-    fn new(cap: usize) -> Self {
-        Self {
-            buf: Vec::new(),
-            cap,
-            truncated: false,
+async fn drain_aborted_pipe(mut reader: tokio::task::JoinHandle<CapturedPipe>) -> CapturedPipe {
+    match tokio::time::timeout(Duration::from_millis(60), &mut reader).await {
+        Ok(res) => res.unwrap_or_default(),
+        Err(_) => {
+            reader.abort();
+            CapturedPipe::default()
         }
-    }
-
-    fn into_vec(mut self) -> Vec<u8> {
-        if self.truncated {
-            runner_win::trim_truncated_utf8_tail(&mut self.buf);
-        }
-        self.buf
-    }
-}
-
-impl std::io::Write for CappedWriter {
-    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        let take = if self.buf.len() < self.cap {
-            data.len().min(self.cap - self.buf.len())
-        } else {
-            0
-        };
-        if take < data.len() {
-            self.truncated = true;
-        }
-        self.buf.extend_from_slice(&data[..take]);
-        Ok(data.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
     }
 }
 
 fn pipe_to_capped_vec_handle(
     reader: ShellPipeReader,
     cap: usize,
-) -> tokio::task::JoinHandle<Vec<u8>> {
+) -> tokio::task::JoinHandle<CapturedPipe> {
     tokio::task::spawn_blocking(move || {
         let mut writer = CappedWriter::new(cap);
         let _ = reader.pipe_to(&mut writer);
-        writer.into_vec()
+        CapturedPipe {
+            truncated: writer.was_truncated(),
+            bytes: writer.into_vec(),
+        }
     })
 }
 
-fn run_with_captured_pipes<F>(
+fn decode_captured(
+    ctx: &ExecCtx,
+    code: i32,
+    out_bytes: Vec<u8>,
+    err_bytes: Vec<u8>,
+) -> (i32, String, String) {
+    let pref = ctx.fallback_preference();
+    let (dec_out, raw_bin) = crate::encoding::decode_vec_smart_preserving_binary(
+        out_bytes,
+        pref,
+        true,
+        ctx.stats.ephemeral,
+    );
+    ctx.stats.meta.lock().raw_stdout_bytes = raw_bin;
+    let dec_err = crate::encoding::decode_vec_smart(err_bytes, pref, true);
+    ctx.record_lossy_replacements(dec_out.invalid_sequences + dec_err.invalid_sequences);
+    (code, dec_out.text, dec_err.text)
+}
+
+/// Runs a direct builtin against in-memory capped sinks: no OS pipes, no
+/// reader threads, and no NUL handle when there is no stdin.
+fn run_captured_writers<F>(ctx: &ExecCtx, f: F) -> (i32, String, String)
+where
+    F: FnOnce(&mut CappedWriter, &mut CappedWriter) -> i32,
+{
+    let mut out_w = CappedWriter::new(MAX_PIPE_CAPTURE_BYTES);
+    let mut err_w = CappedWriter::new(MAX_PIPE_CAPTURE_BYTES);
+    let code = f(&mut out_w, &mut err_w);
+    ctx.stats.record_truncation(TruncatedStreams {
+        stdout: out_w.was_truncated(),
+        stderr: err_w.was_truncated(),
+    });
+    decode_captured(ctx, code, out_w.into_vec(), err_w.into_vec())
+}
+
+enum DirectStdin {
+    Pipe(PipeReadAdapter),
+    Empty(std::io::Cursor<Vec<u8>>),
+}
+
+impl std::io::Read for DirectStdin {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            DirectStdin::Pipe(r) => <PipeReadAdapter as std::io::Read>::read(r, buf),
+            DirectStdin::Empty(c) => <std::io::Cursor<Vec<u8>> as std::io::Read>::read(c, buf),
+        }
+    }
+}
+
+fn run_captured_direct<F>(
     ctx: &ExecCtx,
     stdin_opt: Option<ShellPipeReader>,
     f: F,
 ) -> (i32, String, String)
 where
-    F: FnOnce(ShellPipeReader, &mut ShellPipeWriter, &mut ShellPipeWriter) -> i32,
+    F: FnOnce(&mut DirectStdin, &mut CappedWriter, &mut CappedWriter) -> i32,
 {
-    let stdin = match stdin_opt {
-        Some(r) => r,
-        None => match File::open("NUL") {
-            Ok(f) => ShellPipeReader::from_std(f),
-            Err(_) => {
-                let (r, w) = pipe();
-                drop(w);
-                r
-            }
-        },
+    let mut stdin = match stdin_opt {
+        Some(r) => DirectStdin::Pipe(PipeReadAdapter(r)),
+        None => DirectStdin::Empty(std::io::Cursor::new(Vec::new())),
     };
-    let (out_r, mut out_w) = pipe();
-    let (err_r, mut err_w) = pipe();
-
-    std::thread::scope(|s| {
-        let t_out = s.spawn(move || {
-            let mut writer = CappedWriter::new(runner_win::MAX_PIPE_CAPTURE_BYTES);
-            let _ = out_r.pipe_to(&mut writer);
-            writer.into_vec()
-        });
-        let t_err = s.spawn(move || {
-            let mut writer = CappedWriter::new(runner_win::MAX_PIPE_CAPTURE_BYTES);
-            let _ = err_r.pipe_to(&mut writer);
-            writer.into_vec()
-        });
-        let code = f(stdin, &mut out_w, &mut err_w);
-        drop(out_w);
-        drop(err_w);
-        let out_bytes = t_out.join().unwrap_or_default();
-        let err_bytes = t_err.join().unwrap_or_default();
-        let pref = ctx.fallback_preference();
-        let (dec_out, raw_bin) = crate::encoding::decode_vec_smart_preserving_binary(
-            out_bytes,
-            pref,
-            true,
-            ctx.stats.ephemeral,
-        );
-        ctx.stats.meta.lock().raw_stdout_bytes = raw_bin;
-        let dec_err = crate::encoding::decode_vec_smart(err_bytes, pref, true);
-        ctx.record_lossy_replacements(dec_out.invalid_sequences + dec_err.invalid_sequences);
-        (code, dec_out.text, dec_err.text)
-    })
+    run_captured_writers(ctx, |out_w, err_w| f(&mut stdin, out_w, err_w))
 }
 
 fn block_on_tokio_future<F: std::future::Future>(fut: F) -> F::Output {
@@ -5631,11 +5564,15 @@ pub(crate) fn dispatch_subcommand(
     stdin_opt: Option<ShellPipeReader>,
 ) -> (i32, String, String, bool) {
     let lower = cmd_name.to_ascii_lowercase();
+    let mut resolved = None;
     if let Some(spec) = BUILTIN_REGISTRY.iter().find(|b| b.name == lower) {
         if !is_builtin_opted_out_env(spec, Some(env)) {
-            let fallback_ext = check_unsupported_flag_for_fallback(&lower, args)
-                .filter(|_| resolve_safe_external_fallback(&lower, cwd, env, ctx).is_some());
-            if fallback_ext.is_none() {
+            if is_unsupported_flag_fallback_allowed(&lower, ctx)
+                && check_unsupported_flag_for_fallback(&lower, args).is_some()
+            {
+                resolved = resolve_safe_external_fallback(&lower, cwd, env, ctx);
+            }
+            if resolved.is_none() {
                 if let Some(dispatch) = spec.direct_dispatch {
                     let (c, o, e) = dispatch(&lower, args, cwd, env, ctx, stdin_opt);
                     return (c, o, e, false);
@@ -5644,7 +5581,10 @@ pub(crate) fn dispatch_subcommand(
         }
     }
 
-    let exe = match runner_win::resolve_executable(OsStr::new(cmd_name), cwd, env) {
+    let exe = match resolved.map_or_else(
+        || runner_win::resolve_executable(OsStr::new(cmd_name), cwd, env),
+        Ok,
+    ) {
         Ok(p) => p,
         Err(msg) => {
             return (
@@ -5668,15 +5608,16 @@ pub(crate) fn dispatch_subcommand(
         ctx.abort_event.as_deref(),
     );
     if !is_readonly_external(cmd_name, &os_args) {
-        workspace_cache::global().invalidate_tree(ctx.root.as_deref().unwrap_or(cwd));
+        workspace_cache::global()
+            .invalidate_tree_external(ctx.root.as_deref().unwrap_or(cwd));
     }
     match res {
         Ok(ext) => {
+            ctx.record_child(ext.reaped_helpers, ext.timed_out);
+            ctx.stats.record_truncation(ext.truncated);
             let pref = crate::encoding::fallback_preference_from_env_map(Some(env));
-            let dec_out = crate::encoding::decode_vec_smart(ext.stdout, pref, true);
-            let dec_err = crate::encoding::decode_vec_smart(ext.stderr, pref, true);
-            ctx.record_lossy_replacements(dec_out.invalid_sequences + dec_err.invalid_sequences);
-            (ext.exit_code, dec_out.text, dec_err.text, true)
+            let (code, out, err) = decode_external_text(ctx, ext, pref);
+            (code, out, err, true)
         }
         Err(msg) => (1, String::new(), format!("{msg}\n"), true),
     }
@@ -5686,6 +5627,237 @@ pub(crate) fn dispatch_subcommand(
 mod tests {
     use super::*;
     use std::io::Write as _;
+
+    #[test]
+    fn stderr_only_skips_an_interrupted_stdout_with_a_real_stop() {
+        use std::io::ErrorKind::{Interrupted, StorageFull, WriteZero};
+
+        for (error, cancelled, expired, drain) in [
+            (None, false, false, true),
+            (Some(StorageFull), false, false, true),
+            (Some(Interrupted), false, false, true),
+            (Some(Interrupted), true, false, false),
+            (Some(Interrupted), false, true, false),
+        ] {
+            let ctx = ExecCtx {
+                stats: Arc::new(ExecStats::default()),
+                root: None,
+                abort_event: None,
+                allowed_read_files: Arc::new(Vec::new()),
+            };
+            if cancelled {
+                ctx.request_abort(AbortReason::Cancelled);
+            }
+            let stdout = error.map_or(Ok(()), |kind| Err(kind.into()));
+            let mut drained = false;
+            let result = ctx.finish_external_output(stdout, expired.then(Instant::now), || {
+                drained = true;
+                Err(WriteZero.into())
+            });
+            assert_eq!(drained, drain);
+            assert_eq!(result.unwrap_err().kind(), error.unwrap_or(WriteZero));
+            assert_eq!(ctx.stats.timed_out.load(Ordering::Acquire), expired);
+        }
+    }
+
+    #[test]
+    fn cancellation_drain_never_extends_the_original_watchdog() {
+        let now = Instant::now();
+        let limit = now + WATCHDOG_GRACE;
+        let earlier = now + Duration::from_millis(15);
+        for watchdog in [now, earlier, limit] {
+            assert_eq!(
+                cancel_drain_deadline(now, Some(watchdog)),
+                (watchdog, AbortReason::Timeout)
+            );
+        }
+        for watchdog in [Some(limit + WATCHDOG_GRACE), None] {
+            assert_eq!(
+                cancel_drain_deadline(now, watchdog),
+                (limit, AbortReason::Cancelled)
+            );
+        }
+    }
+
+    #[test]
+    fn watchdog_only_reports_started_workers_and_never_clears_a_timeout() {
+        let stats = ExecStats::default();
+        let started = AtomicBool::new(false);
+        assert!(watchdog_stderr(&stats, &started).bytes.is_empty());
+        assert!(stats.meta.lock().hint.is_none());
+        assert!(!final_timeout(&stats, Some(false)));
+        assert!(final_timeout(&stats, Some(true)));
+
+        started.store(true, Ordering::Release);
+        stats.timed_out.store(true, Ordering::Release);
+        assert!(final_timeout(&stats, Some(false)));
+        assert!(final_timeout(&stats, None));
+        assert_eq!(
+            watchdog_stderr(&stats, &started).bytes,
+            WATCHDOG_STDERR_MARKER.as_bytes()
+        );
+        assert_eq!(stats.meta.lock().hint.as_deref(), Some(WATCHDOG_HINT));
+    }
+
+    #[tokio::test]
+    async fn expired_direct_instant_builtin_never_produces_output() {
+        let allowed = Arc::new(Vec::new());
+        let direct = DirectRun {
+            cwd: Path::new("."),
+            root: None,
+            allowed_read_files: &allowed,
+            ephemeral: false,
+            start: Instant::now() - Duration::from_millis(10),
+            timeout_ms: Some(1),
+            cancel: None,
+        };
+        let out = direct
+            .try_run(("echo".into(), vec!["late".into()]), true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(out.exit_code, 124);
+        assert!(out.timed_out);
+        assert!(out.stdout.is_empty());
+    }
+
+    #[test]
+    fn direct_and_compound_work_cancelled_or_expired_in_the_queue_does_not_run() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(4)
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            for (cmd, timeout) in [
+                ("echo one; echo two", None),
+                ("echo one; echo two", Some(1)),
+                ("printf queued", None),
+            ] {
+                // Occupy every worker until the command is actually queued.
+                let mut gates = Vec::new();
+                for _ in 0..4 {
+                    let (started, ready) = tokio::sync::oneshot::channel();
+                    let (release, gate) = std::sync::mpsc::channel();
+                    let worker = tokio::task::spawn_blocking(move || {
+                        started.send(()).unwrap();
+                        let _ = gate.recv_timeout(Duration::from_secs(5));
+                    });
+                    ready.await.unwrap();
+                    gates.push((release, worker));
+                }
+                let cancel = CancelHandle::new();
+                let request = run_command_with_root_cancel(
+                    cmd, None, timeout, None, Some(cancel.clone()),
+                );
+                tokio::pin!(request);
+                assert!(futures::poll!(request.as_mut()).is_pending());
+                if timeout.is_some() {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                } else {
+                    cancel.cancel();
+                }
+                // Let one worker process the queued job, then a barrier, before
+                // the caller can poll its cancellation future and set abort_flag.
+                let (release, worker) = gates.pop().unwrap();
+                release.send(()).unwrap();
+                worker.await.unwrap();
+                tokio::task::spawn_blocking(|| {}).await.unwrap();
+                for (release, worker) in gates {
+                    release.send(()).unwrap();
+                    worker.await.unwrap();
+                }
+                let out = request.await.unwrap();
+                assert_eq!(out.exit_code, 124);
+                assert_eq!(out.timed_out, timeout.is_some());
+                assert!(out.stdout.is_empty() && out.stderr.is_empty());
+            }
+        });
+    }
+
+    #[tokio::test]
+    async fn cold_shell_checks_cancel_before_start_but_ready_work_keeps_priority() {
+        let ctx = ExecCtx {
+            stats: Arc::new(ExecStats::default()),
+            root: None,
+            abort_event: None,
+            allowed_read_files: Arc::new(Vec::new()),
+        };
+        let cancel = CancelHandle::new();
+        let kill = KillSignal::default();
+        let started = std::cell::Cell::new(false);
+        let shell = wait_for_shell(
+            || {
+                started.set(true);
+                std::future::ready(0)
+            },
+            None,
+            &ctx,
+            &kill,
+            Some(&cancel),
+            None,
+        );
+        cancel.cancel();
+        assert_eq!(shell.await, (124, false));
+        assert!(!started.get());
+        assert!(ctx.stats.abort_flag.load(Ordering::Acquire));
+        assert!(!ctx.stats.timed_out.load(Ordering::Acquire));
+        let ready = race_task(std::future::ready(7), Some(&cancel), None).await;
+        assert_eq!(ready, Ok(7));
+    }
+
+    #[tokio::test]
+    async fn active_external_cancel_is_not_a_timeout() {
+        let sleeper = if cfg!(windows) {
+            "powershell.exe -NoProfile -NonInteractive -Command Start-Sleep -Seconds 6"
+        } else {
+            "/bin/sleep 6"
+        };
+        for (cmd, timeout) in [
+            (sleeper.to_string(), Some(10_000)),
+            (format!("echo before; {sleeper}"), None),
+            (format!("echo before; {sleeper}"), Some(10_000)),
+        ] {
+            let cancel = CancelHandle::new();
+            let request = run_command_with_root_cancel(&cmd, None, timeout, None, Some(cancel.clone()));
+            let start = Instant::now();
+            let (result, ()) = tokio::join!(request, async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                cancel.cancel();
+            });
+            let out = result.unwrap();
+            assert!(out.used_external, "{cmd}");
+            assert_eq!(out.exit_code, 124, "{cmd}: {}", out.stderr);
+            assert!(!out.timed_out, "{cmd}");
+            assert!(!out.stderr.contains("watchdog fired"), "{cmd}");
+            assert!(start.elapsed() < Duration::from_secs(3), "{cmd}");
+        }
+    }
+
+    #[tokio::test]
+    async fn pre_cancelled_compound_command_skips_execution_even_at_zero_deadline() {
+        let cancel = CancelHandle::new();
+        cancel.cancel();
+        let out = run_command_with_root_cancel(
+            "echo one; echo two", None, Some(0), None, Some(cancel),
+        )
+        .await
+        .unwrap();
+        assert_eq!(out.exit_code, 124);
+        assert!(!out.timed_out);
+        assert!(out.stdout.is_empty());
+    }
+
+    #[tokio::test]
+    async fn direct_builtin_diagnostic_text_does_not_request_fallback() {
+        let out = run_command("cat 'fastsh missing file named unsupported flag.txt'", None, None)
+            .await
+            .unwrap();
+        assert_ne!(out.exit_code, 0);
+        assert!(out.stderr.contains("unsupported flag"), "{}", out.stderr);
+        assert!(out.used_builtin);
+        assert!(!out.used_external);
+    }
 
     fn capped_bytes(cap: usize, chunks: &[&[u8]]) -> (Vec<u8>, Vec<usize>) {
         let mut writer = CappedWriter::new(cap);
@@ -5737,5 +5909,60 @@ mod tests {
 
         let (bytes, _) = capped_bytes(16, &[&[0xFF, b'a']]);
         assert_eq!(bytes.as_slice(), [0xFF, b'a'].as_slice());
+    }
+
+    #[test]
+    fn trivial_gate_accepts_plain_instant_tokens() {
+        for cmd in ["true", "basename in.txt", "echo hi", "pwd", ":", "basename\tin.txt"] {
+            let (name, args) = trivial_micro_command(cmd).unwrap_or_else(|| panic!("{cmd}"));
+            let spec = lookup_builtin(&name).unwrap();
+            assert!(eligible_direct_builtin(spec, &name, &args, true), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn trivial_gate_rejects_shell_syntax_and_ineligible() {
+        for cmd in [
+            "true\nfalse",
+            "FOO=bar true",
+            "echo \"hi\"",
+            "echo $HOME",
+            "cat *.txt",
+            "true; false",
+            "echo hi > out.txt",
+            "basename 'x'",
+            "pwd -L",
+            "cat file.txt",
+            "TRUE",
+        ] {
+            if let Some((name, args)) = trivial_micro_command(cmd) {
+                let eligible = lookup_builtin(&name)
+                    .is_some_and(|spec| eligible_direct_builtin(spec, &name, &args, true));
+                assert!(!eligible, "{cmd}");
+            }
+        }
+    }
+
+    #[test]
+    fn trivial_gate_rejects_preprocess_triggers_and_control_bytes() {
+        // These operands are rewritten by preprocess_command, so the gate
+        // must fall through to the full pipeline for them.
+        for cmd in [
+            "dirname /f/a/b",
+            "dirname /x/y/z.txt",
+            "dirname c:/a/b",
+            "basename /dev/null",
+            "echo c:/a/b",
+            "hostname /f/a",
+            "date /f/a",
+            "whoami /dev/null",
+            "echo /DEV/NULL",
+        ] {
+            assert!(trivial_micro_command(cmd).is_none(), "{cmd}");
+        }
+        // split_ascii_whitespace used to swallow form feed as a separator;
+        // the shell lexer does not, so control bytes never take the gate.
+        assert!(trivial_micro_command("echo a\u{c}b").is_none());
+        assert!(trivial_micro_command("echo a\u{b}b").is_none());
     }
 }

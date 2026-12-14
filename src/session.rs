@@ -1,4 +1,5 @@
 use std::collections::{HashMap, VecDeque};
+#[cfg(windows)]
 use std::ffi::{OsStr, OsString};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
@@ -7,6 +8,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, WaitTimeoutResult};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
 use deno_task_shell::parser::{self, CommandInner, PipelineInner, Sequence, Word, WordPart};
 use grep_matcher::Matcher;
 use grep_regex::{RegexMatcher, RegexMatcherBuilder};
@@ -17,6 +19,7 @@ use crate::shell::{self, BatchJob};
 use crate::workspace_cache;
 
 const MAX_SESSION_BUF_BYTES: usize = 1024 * 1024;
+const SESSION_CANCELLED: &str = "session request cancelled";
 const EOF_DRAIN_GRACE_MS: u64 = 100;
 const MAX_SESSIONS: usize = 32;
 const REGEX_SCAN_OVERLAP_BYTES: usize = 2048;
@@ -36,9 +39,13 @@ fn wait_timeout_unpoisoned<'a, T>(
 
 enum WaitForSpec {
     Port(u16),
-    Regex(RegexMatcher),
+    Regex(Arc<RegexMatcher>),
 }
 
+const WAIT_FOR_CACHE_MAX: usize = 32;
+const WAIT_FOR_CACHE_MAX_PATTERN_BYTES: usize = 1024;
+
+#[cfg(windows)]
 enum SessionLaunch {
     Direct(PathBuf, Vec<OsString>, HashMap<OsString, OsString>),
     CmdRaw(String),
@@ -112,14 +119,15 @@ impl SessionOutputState {
     /// Extracts an incremental window starting up to `REGEX_SCAN_OVERLAP_BYTES` before `cursor`,
     /// aligned to a UTF-8 char boundary and (when a newline exists in the overlap) to line start.
     /// Returns `(text, prev_byte_or_nl, end_offset, generation)`.
-    fn snapshot_window_from(&self, cursor: u64) -> (String, u8, u64, u64) {
+    fn snapshot_window_from(&self, cursor: u64, floor_offset: u64) -> (String, u8, u64, u64) {
         let end = self.end_offset();
         if self.buf.is_empty() || cursor >= end {
             return (String::new(), b'\n', end, self.generation);
         }
+        let floor = floor_offset.max(self.base_offset);
         let raw_from = cursor
             .saturating_sub(REGEX_SCAN_OVERLAP_BYTES as u64)
-            .max(self.base_offset);
+            .max(floor);
         let mut start_idx = (raw_from - self.base_offset) as usize;
         let cursor_idx = (cursor.max(self.base_offset) - self.base_offset)
             .min(self.buf.len() as u64) as usize;
@@ -210,6 +218,7 @@ pub struct SessionManager {
     sessions: Mutex<HashMap<String, Session>>,
     next_id: AtomicU64,
     max_sessions: usize,
+    wait_for_cache: Mutex<HashMap<String, Arc<RegexMatcher>>>,
 }
 
 impl Default for SessionManager {
@@ -219,7 +228,7 @@ impl Default for SessionManager {
 }
 
 fn shutdown_session(mut sess: Session) {
-    // Terminate job BEFORE taking stdin_write so any blocked WriteFile unblocks with ERROR_BROKEN_PIPE.
+    // Stop the child before locking stdin so a writer blocked on a full pipe can finish.
     runner_win::terminate_job(&sess.job, 1);
     sess.abort_flag.store(true, Ordering::Release);
     runner_win::signal_event(&sess.shutdown_event);
@@ -243,6 +252,7 @@ impl SessionManager {
             sessions: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
             max_sessions: MAX_SESSIONS,
+            wait_for_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -252,7 +262,29 @@ impl SessionManager {
             sessions: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
             max_sessions: max_sessions.max(1),
+            wait_for_cache: Mutex::new(HashMap::new()),
         }
+    }
+
+    fn parse_wait_for_cached(&self, wait_for: &str) -> Result<WaitForSpec, String> {
+        if wait_for.starts_with("port:") || wait_for.len() > WAIT_FOR_CACHE_MAX_PATTERN_BYTES {
+            return parse_wait_for(wait_for);
+        }
+        {
+            let cache = lock_unpoisoned(&self.wait_for_cache);
+            if let Some(matcher) = cache.get(wait_for) {
+                return Ok(WaitForSpec::Regex(Arc::clone(matcher)));
+            }
+        }
+        let matcher = Arc::new(build_regex_matcher(wait_for)?);
+        {
+            let mut cache = lock_unpoisoned(&self.wait_for_cache);
+            if cache.len() >= WAIT_FOR_CACHE_MAX {
+                cache.clear();
+            }
+            cache.insert(wait_for.to_string(), Arc::clone(&matcher));
+        }
+        Ok(WaitForSpec::Regex(matcher))
     }
 
     fn reap_exited_locked(guard: &mut HashMap<String, Session>) -> Vec<Session> {
@@ -374,17 +406,15 @@ impl SessionManager {
         cancel: Option<&AtomicBool>,
         max_output_bytes: Option<usize>,
     ) -> Result<String, String> {
-        if is_cancelled(cancel) {
-            return Err("session request cancelled".to_string());
-        }
+        check_session_cancel(cancel)?;
         let t0 = Instant::now();
         let resolved_cwd = match (root, cwd) {
             (Some(r), None) => shell::canonicalize_clean(r).unwrap_or_else(|_| r.to_path_buf()),
-            (Some(r), Some(raw)) if raw.trim().is_empty() => {
+            (Some(r), Some(raw)) if shell::fence::cwd_operand(r, raw).is_empty() => {
                 shell::canonicalize_clean(r).unwrap_or_else(|_| r.to_path_buf())
             }
             (Some(r), Some(raw)) => {
-                let p = shell::normalize_windows_path(raw.trim());
+                let p = shell::normalize_windows_path(shell::fence::cwd_operand(r, raw));
                 let candidate = if p.is_absolute() { p } else { r.join(p) };
                 shell::check_path_within_root(r, &candidate)?
             }
@@ -399,7 +429,7 @@ impl SessionManager {
 
         // Validate wait_for BEFORE spawning so an invalid regex or port:0 never leaks a child.
         let wait_spec = match wait_for {
-            Some(pattern) => Some(parse_wait_for(pattern)?),
+            Some(pattern) => Some(self.parse_wait_for_cached(pattern)?),
             None => None,
         };
 
@@ -412,11 +442,14 @@ impl SessionManager {
         }
 
         self.ensure_capacity_before_spawn()?;
+        check_session_cancel(cancel)?;
 
         let env = runner_win::cached_process_env();
-        let launch = resolve_session_command(cmd, &resolved_cwd, &env)?;
-
-        let mut child = match launch {
+        // Preserve POSIX quoting, expansions and built-ins by passing the original text to /bin/sh.
+        #[cfg(unix)]
+        let mut child = ManagedChild::spawn_cmd_raw(cmd, &resolved_cwd, &env)?;
+        #[cfg(windows)]
+        let mut child = match resolve_session_command(cmd, &resolved_cwd, &env)? {
             SessionLaunch::Direct(program, args, launch_env) => {
                 ManagedChild::spawn(&program, &args, &resolved_cwd, &launch_env)?
             }
@@ -559,17 +592,20 @@ impl SessionManager {
             ));
         }
 
-        let (initial_output, exited, exit_code, matched) = if let Some(spec) = wait_spec.as_ref() {
+        let waited = if let Some(spec) = wait_spec.as_ref() {
             let cap_ms = timeout_ms.unwrap_or(10_000).clamp(50, 30_000);
             wait_for_session_condition(&shared, spec, cap_ms, None, cancel)
         } else {
             let cap_ms = timeout_ms.unwrap_or(50).min(5_000);
             wait_until_output_or_exit(&shared, cap_ms, cancel)
         };
-        if is_cancelled(cancel) {
+        // A cancelled start must not leave a process whose id the caller never received.
+        let Some((initial_output, exited, exit_code, matched)) =
+            waited.filter(|_| !is_cancelled(cancel))
+        else {
             let _ = self.kill(&id);
-            return Err("session request cancelled".to_string());
-        }
+            return Err(SESSION_CANCELLED.into());
+        };
 
         let ms = t0.elapsed().as_millis();
         let status = format_session_status(
@@ -629,9 +665,10 @@ impl SessionManager {
         cancel: Option<&AtomicBool>,
         max_output_bytes: Option<usize>,
     ) -> Result<String, String> {
+        check_session_cancel(cancel)?;
         let t0 = Instant::now();
         let wait_spec = match wait_for {
-            Some(pattern) => Some(parse_wait_for(pattern)?),
+            Some(pattern) => Some(self.parse_wait_for_cached(pattern)?),
             None => None,
         };
         let shared = {
@@ -648,10 +685,8 @@ impl SessionManager {
         } else {
             let wait_cap = wait_ms.or(timeout_ms).unwrap_or(0).min(10_000);
             wait_until_output_or_exit(&shared, wait_cap, cancel)
-        };
-        if is_cancelled(cancel) {
-            return Err("session request cancelled".to_string());
         }
+        .ok_or(SESSION_CANCELLED)?;
 
         let ms = t0.elapsed().as_millis();
         let status = format_session_status(
@@ -715,9 +750,10 @@ impl SessionManager {
         cancel: Option<&AtomicBool>,
         max_output_bytes: Option<usize>,
     ) -> Result<String, String> {
+        check_session_cancel(cancel)?;
         let t0 = Instant::now();
         let wait_spec = match wait_for {
-            Some(pattern) => Some(parse_wait_for(pattern)?),
+            Some(pattern) => Some(self.parse_wait_for_cached(pattern)?),
             None => None,
         };
         let (stdin_arc, shared) = {
@@ -727,14 +763,17 @@ impl SessionManager {
                 .ok_or_else(|| format!("unknown session '{id}'"))?;
             (sess.stdin_write.clone(), sess.shared.clone())
         };
-        let start_cursor = lock_unpoisoned(&shared.0).end_offset();
-        {
+        let start_cursor = {
             let stdin_guard = lock_unpoisoned(&stdin_arc);
             let stdin_h = stdin_guard
                 .as_ref()
                 .ok_or_else(|| format!("session '{id}' stdin is closed"))?;
+            // An earlier writer may have held the pipe while this request was cancelled.
+            let cursor = lock_unpoisoned(&shared.0).end_offset();
+            check_session_cancel(cancel)?;
             runner_win::write_all_handle(stdin_h, input.as_bytes())?;
-        }
+            cursor
+        };
 
         if wait_for.is_none() && wait_ms.is_none() && timeout_ms.is_none() {
             let ms = t0.elapsed().as_millis();
@@ -751,10 +790,8 @@ impl SessionManager {
         } else {
             let wait_cap = wait_ms.or(timeout_ms).unwrap_or(200).min(10_000);
             wait_until_output_or_exit(&shared, wait_cap, cancel)
-        };
-        if is_cancelled(cancel) {
-            return Err("session request cancelled".to_string());
         }
+        .ok_or(SESSION_CANCELLED)?;
 
         let ms = t0.elapsed().as_millis();
         let status = format_session_status(
@@ -859,18 +896,52 @@ fn parse_wait_for(wait_for: &str) -> Result<WaitForSpec, String> {
         }
         return Ok(WaitForSpec::Port(port));
     }
-    let matcher = RegexMatcherBuilder::new()
+    Ok(WaitForSpec::Regex(Arc::new(build_regex_matcher(wait_for)?)))
+}
+
+fn build_regex_matcher(wait_for: &str) -> Result<RegexMatcher, String> {
+    let primary = RegexMatcherBuilder::new()
         .multi_line(true)
         .crlf(true)
         .size_limit(2 * 1024 * 1024)
         .dfa_size_limit(2 * 1024 * 1024)
-        .build(wait_for)
-        .map_err(|e| format!("invalid wait_for regex '{wait_for}': {e}"))?;
-    Ok(WaitForSpec::Regex(matcher))
+        .build(wait_for);
+    match primary {
+        Ok(m) => Ok(m),
+        Err(e) if wait_for.contains("\\r") || wait_for.contains('\r') => RegexMatcherBuilder::new()
+            .multi_line(true)
+            .crlf(false)
+            .line_terminator(None)
+            .size_limit(2 * 1024 * 1024)
+            .dfa_size_limit(2 * 1024 * 1024)
+            .build(wait_for)
+            .map_err(|_| format!("invalid wait_for regex '{wait_for}': {e}")),
+        Err(e) => Err(format!("invalid wait_for regex '{wait_for}': {e}")),
+    }
 }
 
 fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|c| c.load(Ordering::Relaxed))
+}
+
+fn check_session_cancel(cancel: Option<&AtomicBool>) -> Result<(), String> {
+    if is_cancelled(cancel) {
+        return Err(SESSION_CANCELLED.into());
+    }
+    Ok(())
+}
+
+/// None means cancelled. Decide under the output lock before consuming anything;
+/// rechecking after the drain could discard output that the caller never receives.
+fn finish_wait(
+    mut guard: MutexGuard<'_, SessionOutputState>,
+    cancel: Option<&AtomicBool>,
+    matched: bool,
+) -> Option<(String, bool, Option<i32>, bool)> {
+    if is_cancelled(cancel) {
+        return None;
+    }
+    Some((guard.drain_string(), guard.exited, guard.exit_code, matched))
 }
 
 fn drain_eof_grace<'a>(
@@ -899,7 +970,7 @@ fn wait_until_output_or_exit(
     shared: &Arc<(Mutex<SessionOutputState>, Condvar)>,
     wait_cap_ms: u64,
     cancel: Option<&AtomicBool>,
-) -> (String, bool, Option<i32>, bool) {
+) -> Option<(String, bool, Option<i32>, bool)> {
     let (lock, cvar) = &**shared;
     let mut guard = lock_unpoisoned(lock);
     if wait_cap_ms > 0 {
@@ -918,8 +989,7 @@ fn wait_until_output_or_exit(
             guard = ng;
         }
     }
-    let mut guard = drain_eof_grace(guard, cvar, cancel);
-    (guard.drain_string(), guard.exited, guard.exit_code, true)
+    finish_wait(drain_eof_grace(guard, cvar, cancel), cancel, true)
 }
 
 fn wait_for_session_condition(
@@ -928,7 +998,7 @@ fn wait_for_session_condition(
     cap_ms: u64,
     start_cursor: Option<u64>,
     cancel: Option<&AtomicBool>,
-) -> (String, bool, Option<i32>, bool) {
+) -> Option<(String, bool, Option<i32>, bool)> {
     let deadline = Instant::now() + Duration::from_millis(cap_ms);
     let (lock, cvar) = &**shared;
 
@@ -996,15 +1066,16 @@ fn wait_for_session_condition(
                     break;
                 }
             }
-            let mut guard = drain_eof_grace(lock_unpoisoned(lock), cvar, cancel);
-            (guard.drain_string(), guard.exited, guard.exit_code, connected)
+            let guard = drain_eof_grace(lock_unpoisoned(lock), cvar, cancel);
+            finish_wait(guard, cancel, connected)
         }
         WaitForSpec::Regex(matcher) => {
             let matched;
             let mut guard = lock_unpoisoned(lock);
-            let mut scan_cursor = start_cursor
+            let floor_offset = start_cursor
                 .unwrap_or(guard.base_offset)
                 .max(guard.base_offset);
+            let mut scan_cursor = floor_offset;
             let mut last_gen: Option<u64> = None;
             loop {
                 if is_cancelled(cancel) {
@@ -1014,7 +1085,7 @@ fn wait_for_session_condition(
                 let current_gen = guard.generation;
                 if last_gen != Some(current_gen) {
                     let (snap, prev_byte, end_offset, snap_gen) =
-                        guard.snapshot_window_from(scan_cursor);
+                        guard.snapshot_window_from(scan_cursor, floor_offset);
                     last_gen = Some(snap_gen);
                     if !snap.is_empty() {
                         drop(guard);
@@ -1038,19 +1109,21 @@ fn wait_for_session_condition(
                         }
                         scan_cursor = end_offset;
                         guard = lock_unpoisoned(lock);
-                        if guard.generation != snap_gen {
-                            continue;
-                        }
                     } else {
                         scan_cursor = end_offset;
                     }
                 }
-                if guard.is_fully_finished() {
+                // Check the deadline before rescanning: a busy session can change
+                // generation every time the lock is released for regex matching.
+                let now = Instant::now();
+                if now >= deadline {
                     matched = false;
                     break;
                 }
-                let now = Instant::now();
-                if now >= deadline {
+                if last_gen != Some(guard.generation) {
+                    continue;
+                }
+                if guard.is_fully_finished() {
                     matched = false;
                     break;
                 }
@@ -1063,7 +1136,7 @@ fn wait_for_session_condition(
                 let (ng, _) = wait_timeout_unpoisoned(cvar, guard, wait_step);
                 guard = ng;
             }
-            (guard.drain_string(), guard.exited, guard.exit_code, matched)
+            finish_wait(guard, cancel, matched)
         }
     }
 }
@@ -1080,12 +1153,14 @@ impl Drop for SessionManager {
     }
 }
 
+#[cfg(windows)]
 fn get_env_case_insensitive(env: &HashMap<OsString, OsString>, key: &str) -> Option<String> {
     env.iter()
         .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(key))
         .map(|(_, v)| v.to_string_lossy().into_owned())
 }
 
+#[cfg(windows)]
 fn set_env_case_insensitive(env: &mut HashMap<OsString, OsString>, key: &str, val: &str) {
     let existing: Vec<OsString> = env
         .keys()
@@ -1098,6 +1173,7 @@ fn set_env_case_insensitive(env: &mut HashMap<OsString, OsString>, key: &str, va
     env.insert(OsString::from(key), OsString::from(val));
 }
 
+#[cfg(windows)]
 fn eval_session_word(word: &Word, env: &HashMap<OsString, OsString>) -> Option<String> {
     let mut s = String::new();
     for part in word.parts() {
@@ -1127,6 +1203,7 @@ fn eval_session_word(word: &Word, env: &HashMap<OsString, OsString>) -> Option<S
     Some(s)
 }
 
+#[cfg(windows)]
 fn try_session_args(words: &[Word], env: &HashMap<OsString, OsString>) -> Option<Vec<String>> {
     let mut out = Vec::with_capacity(words.len());
     for w in words {
@@ -1135,12 +1212,14 @@ fn try_session_args(words: &[Word], env: &HashMap<OsString, OsString>) -> Option
     Some(out)
 }
 
+#[cfg(windows)]
 fn is_valid_env_key(key: &str) -> bool {
     !key.is_empty()
         && !key.bytes().next().is_some_and(|b| b.is_ascii_digit())
         && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+#[cfg(windows)]
 fn resolve_session_command(
     cmd: &str,
     cwd: &Path,
@@ -1308,7 +1387,7 @@ impl Drop for DoctorTempFixture {
     }
 }
 
-/// Runs a ~1-second latency profiler + Windows 11 Dev Drive & tool check.
+/// Profiles command latency and reports host diagnostics.
 pub async fn run_doctor() -> String {
     let total_start = Instant::now();
     let cpus = std::thread::available_parallelism()
@@ -1323,10 +1402,12 @@ pub async fn run_doctor() -> String {
     report.push_str("fastsh doctor\n");
     report.push_str("=============\n");
     report.push_str(&format!("Binary:   {exe_path}\n"));
-    report.push_str(&format!("OS / CPU: Windows · {cpus} logical threads\n"));
+    let os = if cfg!(windows) { "Windows" } else if cfg!(target_os = "macos") { "macOS" } else { "Linux" };
+    report.push_str(&format!("OS / CPU: {os} · {cpus} logical threads\n"));
     report.push_str(&format!("CWD:      {}\n", cwd.display()));
     report.push_str(&format!("Web search: {}\n", crate::web::search_provider_status()));
 
+    #[cfg(windows)]
     if let Some((root, fs_name, is_refs)) = runner_win::inspect_volume(&cwd) {
         if is_refs {
             report.push_str(&format!(
@@ -1396,30 +1477,26 @@ pub async fn run_doctor() -> String {
     let temp_cwd_ref = Some(temp_cwd.as_str());
 
     // 3. External native spawn latency (5 runs — run in temp_dir so child CWD handles never lock `fixture`)
+    let external_cmd = if cfg!(windows) {
+        "cmd /c exit 0"
+    } else {
+        "/bin/sh -c 'exit 0'"
+    };
     let mut ext_samples = Vec::with_capacity(5);
     for _ in 0..5 {
         let t = Instant::now();
-        let _ = shell::run_command("cmd /c exit 0", temp_cwd_ref, None).await;
-        ext_samples.push(t.elapsed().as_secs_f64() * 1000.0);
-    }
-    ext_samples.sort_by(|a, b| a.total_cmp(b));
-    let ext_med = ext_samples[2];
-
-    // 4. PowerShell 5.1 baseline (1 run — run in temp_dir so powershell/conhost handles never lock `fixture`)
-    let ps_t = Instant::now();
-    let ps_res = shell::run_command(
-        "powershell -NoProfile -NonInteractive -Command exit 0",
-        temp_cwd_ref,
-        Some(5000),
-    )
-    .await;
-    let ps_ms = ps_t.elapsed().as_secs_f64() * 1000.0;
-    let ps_note = match ps_res {
-        Ok(o) if o.exit_code == 0 => {
-            let ratio = ps_ms / builtin_med.max(0.05);
-            format!("{ps_ms:.1} ms ({ratio:.0}x slower than fastsh built-in)")
+        match shell::run_command(external_cmd, temp_cwd_ref, None).await {
+            Ok(output) if output.exit_code == 0 => {
+                ext_samples.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+            _ => break,
         }
-        _ => "unavailable".to_string(),
+    }
+    let ext_note = if ext_samples.len() == 5 {
+        ext_samples.sort_by(|a, b| a.total_cmp(b));
+        format!("{:.2} ms", ext_samples[2])
+    } else {
+        "unavailable".to_string()
     };
 
     let (tc, ec, lb, hits, misses) = workspace_cache::global().stats_summary();
@@ -1439,8 +1516,26 @@ pub async fn run_doctor() -> String {
         "  piped `| rg` self-test:            {}\n",
         if pipe_ok { "PASS" } else { "FAIL" }
     ));
-    report.push_str(&format!("  external (cmd /c exit, median 5):  {ext_med:.2} ms\n"));
-    report.push_str(&format!("  powershell 5.1 (-NoProfile):       {ps_note}\n"));
+    report.push_str(&format!("  external ({external_cmd}, median 5): {ext_note}\n"));
+    #[cfg(windows)]
+    {
+        let ps_t = Instant::now();
+        let ps_res = shell::run_command(
+            "powershell -NoProfile -NonInteractive -Command exit 0",
+            temp_cwd_ref,
+            Some(5000),
+        )
+        .await;
+        let ps_ms = ps_t.elapsed().as_secs_f64() * 1000.0;
+        let ps_note = match ps_res {
+            Ok(o) if o.exit_code == 0 => {
+                let ratio = ps_ms / builtin_med.max(0.05);
+                format!("{ps_ms:.1} ms ({ratio:.0}x slower than fastsh built-in)")
+            }
+            _ => "unavailable".to_string(),
+        };
+        report.push_str(&format!("  powershell 5.1 (-NoProfile):       {ps_note}\n"));
+    }
     report.push_str(&format!(
         "  workspace cache:                   enabled={} (trees={}, entries={}, lru={}KB, hits={}, misses={})\n",
         workspace_cache::global().is_enabled(),
@@ -1452,7 +1547,8 @@ pub async fn run_doctor() -> String {
     ));
 
     report.push_str("\nTools on PATH:\n");
-    for tool in ["git", "python", "node", "cargo"] {
+    let python = if cfg!(windows) { "python" } else { "python3" };
+    for tool in ["git", python, "node", "cargo"] {
         match which::which(tool) {
             Ok(p) => report.push_str(&format!("  {tool:<7} -> {}\n", p.display())),
             Err(_) => report.push_str(&format!("  {tool:<7} -> not found\n")),
@@ -1468,12 +1564,27 @@ pub async fn run_doctor() -> String {
 mod tests {
     use super::*;
 
+    const fn platform_cmd(windows: &'static str, macos: &'static str) -> &'static str {
+        if cfg!(windows) {
+            windows
+        } else {
+            macos
+        }
+    }
+
+    const SLEEP: &str = platform_cmd("cmd /c ping -n 5 127.0.0.1 >nul", "exec /bin/sleep 10");
+    const REPL: &str = platform_cmd("cmd /q", "exec /bin/sh");
+    const EXIT_OK: &str = platform_cmd("cmd /c exit 0", "exit 0");
+
     #[test]
     fn session_start_wait_for_banner_and_kill_work() {
         let mgr = SessionManager::new();
         let out = mgr
             .start_with_root_opts(
-                "cmd /c echo BEFORE_TOKEN & ping -n 2 127.0.0.1 >nul",
+                platform_cmd(
+                    "cmd /c echo BEFORE_TOKEN & ping -n 2 127.0.0.1 >nul",
+                    "echo BEFORE_TOKEN; exec /bin/sleep 10",
+                ),
                 None,
                 None,
                 Some("BEFORE_TOKEN"),
@@ -1495,13 +1606,7 @@ mod tests {
     fn kill_unblocks_full_stdin_pipe_writer_without_deadlock() {
         let mgr = Arc::new(SessionManager::new());
         let out = mgr
-            .start_with_root_opts(
-                "cmd /c ping -n 4 127.0.0.1 >nul",
-                None,
-                None,
-                None,
-                Some(200),
-            )
+            .start_with_root_opts(SLEEP, None, None, None, Some(200))
             .unwrap();
         let id = out
             .split_whitespace()
@@ -1512,7 +1617,7 @@ mod tests {
         let mgr_writer = mgr.clone();
         let id_writer = id.clone();
         let writer_handle = thread::spawn(move || {
-            let big = "x".repeat(128 * 1024);
+            let big = "x".repeat(1024 * 1024);
             mgr_writer.write(&id_writer, &big)
         });
 
@@ -1538,7 +1643,7 @@ mod tests {
         // Pre-existing listener must fail before spawning.
         let err = mgr
             .start_with_root_opts(
-                "cmd /c echo should_not_run",
+                platform_cmd("cmd /c echo should_not_run", "echo should_not_run"),
                 None,
                 None,
                 Some(&format!("port:{port}")),
@@ -1549,14 +1654,18 @@ mod tests {
             err.contains("already has an active listener"),
             "unexpected error: {err}"
         );
+        // Reserve a different port without listening. Reusing the port just released by
+        // the first assertion lets a concurrent test claim it before the second probe.
+        let reserved = tokio::net::TcpSocket::new_v4().unwrap();
+        reserved.bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).unwrap();
+        let port = reserved.local_addr().unwrap().port();
         drop(listener);
 
-        // Exited process must NOT false-positive match even if a listener appears right after exit,
-        // and must return exited promptly without 120ms/iter loopback SYN stalls.
+        // An exited process must return promptly, not report readiness or wait for timeout.
         let t0 = Instant::now();
         let out = mgr
             .start_with_root_opts(
-                "cmd /c exit 7",
+                platform_cmd("cmd /c exit 7", "exit 7"),
                 None,
                 None,
                 Some(&format!("port:{port}")),
@@ -1577,11 +1686,11 @@ mod tests {
         assert!(mgr.list().unwrap().contains("0 sessions"));
 
         let s1 = mgr
-            .start_with_root_opts("cmd /c ping -n 5 127.0.0.1 >nul", None, None, None, Some(20))
+            .start_with_root_opts(SLEEP, None, None, None, Some(20))
             .unwrap();
         let id1 = s1.split_whitespace().nth(1).unwrap().to_string();
         let s2 = mgr
-            .start_with_root_opts("cmd /c ping -n 5 127.0.0.1 >nul", None, None, None, Some(20))
+            .start_with_root_opts(SLEEP, None, None, None, Some(20))
             .unwrap();
         let id2 = s2.split_whitespace().nth(1).unwrap().to_string();
 
@@ -1591,7 +1700,7 @@ mod tests {
 
         // 3rd live session must fail with MAX_SESSIONS limit.
         let err = mgr
-            .start_with_root_opts("cmd /c ping -n 5 127.0.0.1 >nul", None, None, None, Some(20))
+            .start_with_root_opts(SLEEP, None, None, None, Some(20))
             .unwrap_err();
         assert!(err.contains("maximum active sessions"), "got: {err}");
 
@@ -1600,10 +1709,10 @@ mod tests {
 
         // Start 2 short-lived sessions that exit quickly, then start a 3rd: auto-reap must free slots!
         let _ = mgr
-            .start_with_root_opts("cmd /c exit 0", None, None, None, Some(200))
+            .start_with_root_opts(EXIT_OK, None, None, None, Some(200))
             .unwrap();
         let _ = mgr
-            .start_with_root_opts("cmd /c exit 0", None, None, None, Some(200))
+            .start_with_root_opts(EXIT_OK, None, None, None, Some(200))
             .unwrap();
         // Wait briefly for watch_threads to record exit.
         let dl = Instant::now() + Duration::from_secs(2);
@@ -1614,7 +1723,7 @@ mod tests {
             thread::sleep(Duration::from_millis(15));
         }
         let s5 = mgr
-            .start_with_root_opts("cmd /c exit 0", None, None, None, Some(200))
+            .start_with_root_opts(EXIT_OK, None, None, None, Some(200))
             .unwrap();
         assert!(s5.contains("started"));
     }
@@ -1623,7 +1732,7 @@ mod tests {
     fn session_manager_drop_handles_poisoned_mutex_without_panic() {
         let mgr = Arc::new(SessionManager::new());
         let _ = mgr
-            .start_with_root_opts("cmd /c ping -n 5 127.0.0.1 >nul", None, None, None, Some(20))
+            .start_with_root_opts(SLEEP, None, None, None, Some(20))
             .unwrap();
         let mgr_poison = mgr.clone();
         let _ = thread::spawn(move || {
@@ -1641,7 +1750,10 @@ mod tests {
         let mgr = SessionManager::new();
         let mut combined = mgr
             .start_with_root_opts(
-                "cmd /c \"echo SESS_OUT & echo SESS_ERR 1>&2 & exit 3\"",
+                platform_cmd(
+                    r#"cmd /c "echo SESS_OUT & echo SESS_ERR 1>&2 & exit 3""#,
+                    "echo SESS_OUT; echo SESS_ERR >&2; exit 3",
+                ),
                 None,
                 None,
                 None,
@@ -1666,20 +1778,34 @@ mod tests {
     fn session_interactive_write_and_read_roundtrip() {
         let mgr = SessionManager::new();
         let started = mgr
-            .start_with_root_opts("cmd /q", None, None, None, Some(150))
+            .start_with_root_opts(REPL, None, None, None, Some(150))
             .unwrap();
         let id = started.split_whitespace().nth(1).unwrap().to_string();
+
+        let cancelled = AtomicBool::new(true);
+        let err = mgr
+            .write_opts_cancel(
+                &id,
+                platform_cmd("echo CANCELLED_WRITE\r\n", "echo CANCELLED_WRITE\n"),
+                None,
+                None,
+                None,
+                Some(&cancelled),
+            )
+            .unwrap_err();
+        assert_eq!(err, SESSION_CANCELLED);
 
         let echoed = mgr
             .write_opts(
                 &id,
-                "echo PING_ROUNDTRIP\r\n",
+                platform_cmd("echo PING_ROUNDTRIP\r\n", "echo PING_ROUNDTRIP\n"),
                 Some(2000),
                 Some("PING_ROUNDTRIP"),
                 Some(2000),
             )
             .unwrap();
         assert!(echoed.contains("PING_ROUNDTRIP"), "got: {echoed:?}");
+        assert!(!echoed.contains("CANCELLED_WRITE"), "got: {echoed:?}");
         assert!(!echoed.contains("wait_for timed out"), "got: {echoed:?}");
 
         let killed = mgr.kill(&id).unwrap();
@@ -1691,7 +1817,7 @@ mod tests {
         let mgr = SessionManager::new();
         let started = mgr
             .start_with_root_opts(
-                "cmd /c ping -n 5 127.0.0.1 >nul",
+                SLEEP,
                 None,
                 None,
                 Some("NEVER_MATCHES"),
@@ -1718,13 +1844,13 @@ mod tests {
         mgr.kill(&id).unwrap();
 
         let repl = mgr
-            .start_with_root_opts("cmd /q", None, None, None, Some(150))
+            .start_with_root_opts(REPL, None, None, None, Some(150))
             .unwrap();
         let repl_id = repl.split_whitespace().nth(1).unwrap().to_string();
         let write_out = mgr
             .write_opts(
                 &repl_id,
-                "rem quiet\r\n",
+                platform_cmd("rem quiet\r\n", ":\n"),
                 None,
                 Some("NEVER_MATCHES"),
                 Some(80),
@@ -1740,12 +1866,19 @@ mod tests {
 
         // Exited process must report `exited <code>`, never `session still running`.
         let exited = mgr
-            .start_with_root_opts("cmd /c exit 2", None, None, Some("NEVER_MATCHES"), Some(5000))
+            .start_with_root_opts(
+                platform_cmd("cmd /c exit 2", "exit 2"),
+                None,
+                None,
+                Some("NEVER_MATCHES"),
+                Some(5000),
+            )
             .unwrap();
         assert!(exited.contains("exited 2"), "got: {exited:?}");
         assert!(!exited.contains("session still running"), "got: {exited:?}");
     }
 
+    #[cfg(windows)]
     #[test]
     fn session_routes_env_vars_and_question_bracket_args_without_raw_cmd() {
         let base = std::env::temp_dir().join(format!(
@@ -1872,6 +2005,25 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn unix_session_preserves_posix_assignments_quoting_and_redirection() {
+        let mgr = SessionManager::new();
+        let out = mgr.start_with_root_opts(
+            r#"port='two words' PORT=upper /bin/sh -c 'printf "%s|%s|%s\n" "$port" "$PORT" "$1"' sh 'item[0]?' >&2"#,
+            None,
+            None,
+            Some(r"^two words\|upper\|item\[0\]\?$"),
+            Some(3000),
+        )
+        .unwrap();
+        assert!(
+            out.lines().any(|line| line == "two words|upper|item[0]?"),
+            "{out}"
+        );
+        assert!(!out.contains("wait_for timed out"), "{out}");
+    }
+
     #[test]
     fn ring_buffer_overflow_never_splits_multibyte_utf8_chars() {
         let mut st = SessionOutputState {
@@ -1934,7 +2086,7 @@ mod tests {
         let mut cursor = 0u64;
         for _ in 0..256 {
             st.push_bytes(line.as_bytes());
-            let (win, prev_byte, end, _) = st.snapshot_window_from(cursor);
+            let (win, prev_byte, end, _) = st.snapshot_window_from(cursor, 0);
             assert_eq!(prev_byte, b'\n');
             assert!(
                 win.len() <= REGEX_SCAN_OVERLAP_BYTES + line.len() + 256,
@@ -1944,7 +2096,7 @@ mod tests {
             cursor = end;
         }
         st.push_bytes(b"READY_TOKEN\n");
-        let (win, prev_byte, _, _) = st.snapshot_window_from(cursor);
+        let (win, prev_byte, _, _) = st.snapshot_window_from(cursor, 0);
         assert_eq!(prev_byte, b'\n');
         assert!(win.contains("READY_TOKEN"));
 
@@ -1984,7 +2136,8 @@ mod tests {
         });
 
         let spec = parse_wait_for("^ANCHORED$").unwrap();
-        let (out, _, _, matched) = wait_for_session_condition(&shared, &spec, 2000, None, None);
+        let (out, _, _, matched) =
+            wait_for_session_condition(&shared, &spec, 2000, None, None).unwrap();
         writer.join().unwrap();
         assert!(matched, "expected ^ANCHORED$ to match on its own line");
         assert!(out.contains("x".repeat(100).as_str()));
@@ -2002,6 +2155,17 @@ mod tests {
             !report.to_ascii_lowercase().contains("rojo"),
             "domain-specific tool should be removed from doctor: {report}"
         );
+        #[cfg(unix)]
+        {
+            let name = if cfg!(target_os = "macos") { "macOS" } else { "Linux" };
+            assert!(report.contains(&format!("OS / CPU: {name}")), "{report}");
+            let external = report
+                .lines()
+                .find(|line| line.contains("external (/bin/sh"))
+                .expect("missing Unix spawn probe");
+            assert!(external.ends_with(" ms"), "{external}");
+            assert!(!report.contains("Dev Drive") && !report.contains("powershell"), "{report}");
+        }
         let leftover: Vec<_> = std::fs::read_dir(std::env::temp_dir())
             .into_iter()
             .flatten()
@@ -2019,7 +2183,23 @@ mod tests {
     }
 
     #[test]
-    fn wait_for_respects_start_cursor_and_cancel_and_rejects_env_with_redirect() {
+    fn wait_for_cache_reuses_matchers_and_still_rejects_invalid_patterns() {
+        let mgr = SessionManager::new();
+        let a = mgr.parse_wait_for_cached("READY[0-9]+").unwrap();
+        let b = mgr.parse_wait_for_cached("READY[0-9]+").unwrap();
+        match (&a, &b) {
+            (WaitForSpec::Regex(ma), WaitForSpec::Regex(mb)) => {
+                assert!(Arc::ptr_eq(ma, mb), "compiled matcher should be cached");
+            }
+            _ => panic!("expected regex wait_for spec"),
+        }
+        assert!(mgr.parse_wait_for_cached("port:0").is_err());
+        assert!(mgr.parse_wait_for_cached("(unclosed").is_err());
+        assert!(mgr.parse_wait_for_cached("READY[0-9]+").is_ok());
+    }
+
+    #[test]
+    fn wait_for_respects_start_cursor_and_cancel() {
         let shared = Arc::new((
             Mutex::new(SessionOutputState {
                 buf: VecDeque::new(),
@@ -2047,16 +2227,27 @@ mod tests {
         });
         let spec = parse_wait_for("READY").unwrap();
         let t0 = Instant::now();
-        let (_, _, _, matched) =
+        let result =
             wait_for_session_condition(&shared, &spec, 5000, Some(cursor_after_old), Some(&cancel));
         bg.join().unwrap();
-        assert!(!matched, "stale pre-cursor READY must not match");
+        assert!(result.is_none(), "stale pre-cursor READY must not match");
         assert!(
             t0.elapsed() < Duration::from_secs(2),
             "cancellation should exit wait_for well before 5s cap"
         );
 
-        // Inline KEY=VAL + shell redirect returns a clear error instead of silent cmd.exe failure.
+        // All three cancellation paths must leave the unread bytes for the next read.
+        assert!(wait_until_output_or_exit(&shared, 0, Some(&cancel)).is_none());
+        let port = WaitForSpec::Port(1);
+        assert!(wait_for_session_condition(&shared, &port, 100, None, Some(&cancel)).is_none());
+        let next = wait_until_output_or_exit(&shared, 0, None).unwrap();
+        assert_eq!(next.0, "READY\n");
+        assert!(wait_until_output_or_exit(&shared, 0, None).unwrap().0.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_session_rejects_env_with_redirect() {
         let env = runner_win::cached_process_env();
         let err = match resolve_session_command("FOO=1 echo hi > out.txt", &std::env::temp_dir(), &env)
         {
@@ -2064,5 +2255,17 @@ mod tests {
             Ok(_) => panic!("KEY=VAL with redirect must error cleanly"),
         };
         assert!(err.contains("KEY=VAL"), "got: {err}");
+    }
+
+    #[test]
+    fn parse_wait_for_allows_regex_with_cr_escape() {
+        let spec = parse_wait_for(r"DONE_STEP\r?\nPS ").expect("should allow \\r?\\n");
+        match spec {
+            WaitForSpec::Regex(m) => {
+                use grep_matcher::Matcher;
+                assert!(m.is_match(b"hello\r\nDONE_STEP\r\nPS >").unwrap());
+            }
+            WaitForSpec::Port(_) => panic!("expected regex"),
+        }
     }
 }

@@ -3,6 +3,8 @@ mod args;
 mod atomic_fs;
 mod builtins_code;
 mod builtins_text;
+mod capture;
+mod command_analysis;
 mod diff;
 mod digest;
 mod encoding;
@@ -10,12 +12,15 @@ mod hash_ops;
 mod install;
 mod metrics;
 mod output;
+#[cfg_attr(unix, path = "runner_unix.rs")]
 mod runner_win;
 mod session;
 mod shell;
 mod ui;
+#[cfg_attr(unix, path = "update_unix.rs")]
 mod update;
 mod web;
+#[cfg_attr(unix, path = "workspace_cache_unix/mod.rs")]
 mod workspace_cache;
 
 use std::io::{IsTerminal, Read, Write};
@@ -34,7 +39,7 @@ use session::SessionManager;
 use shell::BatchJob;
 
 #[derive(Parser)]
-#[command(name = "fastsh", version, about = "Fast native Windows 11 command runner & MCP server")]
+#[command(name = "fastsh", version, about = "Native command runner and MCP server for Windows, macOS and Linux")]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
@@ -46,7 +51,7 @@ enum Commands {
     Run {
         /// Command string to execute
         cmd: String,
-        /// Working directory (accepts /f/..., F:/..., F:\...)
+        /// Working directory (native paths accepted)
         #[arg(long)]
         cwd: Option<String>,
         /// Timeout in milliseconds
@@ -73,9 +78,10 @@ enum Commands {
         #[arg(long)]
         stdin: bool,
     },
-    /// Run 1-second latency profiler and Windows 11 Dev Drive check
+    /// Profile command latency and show host diagnostics
     Doctor,
-    /// Auto-configure fastsh for installed AI coding agents
+    #[cfg_attr(windows, doc = "Auto-configure fastsh for installed AI coding agents")]
+    #[cfg_attr(unix, doc = "Install the binary. Configuring MCP requires --only <agent>")]
     Install {
         /// Preview detected agents and target config paths without modifying files
         #[arg(long)]
@@ -83,7 +89,8 @@ enum Commands {
         /// Optional safety fence directory passed as `--root` in generated MCP configs
         #[arg(long)]
         root: Option<String>,
-        /// Also write concise fastsh usage rules and enforcement hooks for detected agents
+        #[cfg_attr(windows, doc = "Also write concise fastsh usage rules and enforcement hooks for detected agents")]
+        #[cfg_attr(unix, doc = "Write usage rules for --only agents; no automatic enforcement hooks on Unix")]
         #[arg(long)]
         with_rules: bool,
         /// Skip installing PreToolUse enforcement hooks when using --with-rules
@@ -92,6 +99,9 @@ enum Commands {
         /// Only configure these agents (comma-separated ids, e.g. claude-code,zcode)
         #[arg(long, value_delimiter = ',')]
         only: Option<Vec<String>>,
+        /// Confirm Oh My Pi 19.x and use essential tools (requires --only oh-my-pi)
+        #[arg(long)]
+        omp_essential: bool,
         /// Target a specific profile for profile-based agents such as DSH (overrides DSH_PROFILE)
         #[arg(long)]
         profile: Option<String>,
@@ -146,7 +156,8 @@ enum Commands {
         #[arg(long, value_name = "YYYY-MM-DD")]
         to: Option<String>,
     },
-    /// Check for or install the latest verified GitHub release of fastsh
+    #[cfg_attr(windows, doc = "Check for or install a stable upstream fastsh release")]
+    #[cfg_attr(unix, doc = "Self-update is not available on macOS or Linux")]
     Update {
         /// Only check whether a newer release is available without modifying the binary
         #[arg(long)]
@@ -167,51 +178,51 @@ enum StdinBatchItem {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct RunArgs {
-    /// POSIX/bash command string (supports &&, ||, |, redirects, globs, /dev/null, /f/... or F:\... paths)
+    /// Supports &&, ||, pipes, redirects, globs and native paths.
     cmd: String,
-    /// Optional working directory (accepts /f/..., F:/..., or F:\...)
+    /// Working directory.
     cwd: Option<String>,
-    /// Optional timeout in milliseconds
+    /// Timeout in ms.
     timeout_ms: Option<u64>,
-    /// Fold repetitive build/test chatter and duplicate lines (default false)
+    /// Fold repeated output; automatic for build logs.
     compact: Option<bool>,
-    /// Max response bytes before content-typed framing + %TEMP% spill (default 8800 on Antigravity/unknown, 16384 on Claude/Codex/Cursor; >9500 spills in Antigravity; 0 disables)
+    /// Byte cap before spill: 8800 by default, 16384 on Claude/Codex/Cursor; 0 disables.
     max_output_bytes: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct BatchJobArg {
-    /// Optional job ID for DAG dependencies (`$OUT_<id>` / `$FILE_<id>`)
+    /// Job ID for dependencies, `$OUT_<id>` and `$FILE_<id>`.
     id: Option<String>,
-    /// POSIX/bash command string to execute
+    /// POSIX subset, as in run.
     cmd: String,
-    /// Optional working directory for this job (defaults to top-level `cwd`)
+    /// Override batch working directory.
     cwd: Option<String>,
-    /// Optional timeout in milliseconds for this job (defaults to top-level `timeout_ms`)
+    /// Override per-job timeout in ms.
     timeout_ms: Option<u64>,
-    /// Wait for these job IDs to succeed (`exit 0`) before starting
+    /// Require these job IDs to succeed.
     after: Option<Vec<String>>,
-    /// Wait for these job IDs to finish (any exit status) before starting
+    /// Wait for these job IDs regardless of status.
     after_any: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct RunBatchArgs {
-    /// Shorthand command strings sharing top-level `cwd` (use this or `jobs`)
+    /// Independent commands sharing cwd.
     cmds: Option<Vec<String>>,
-    /// Detailed job objects supporting per-job `cwd` and DAG `id`/`after` dependencies
+    /// Jobs with optional dependencies and overrides.
     jobs: Option<Vec<BatchJobArg>>,
-    /// Default working directory for all jobs in this batch
+    /// Default working directory.
     cwd: Option<String>,
-    /// Default per-job timeout in milliseconds
+    /// Default per-job timeout in ms.
     timeout_ms: Option<u64>,
-    /// Maximum concurrent jobs (defaults to CPU count, up to 32)
+    /// Parallel jobs (default CPU count, max 32).
     max_concurrency: Option<usize>,
-    /// Total batch response byte cap (default 8800; >9500 spills in Antigravity; 0 disables)
+    /// Total response byte cap (default 8800; 0 disables).
     max_output_bytes: Option<usize>,
-    /// Fold repetitive build/test chatter and duplicate lines (default false)
+    /// Fold repeated output; automatic for build logs.
     compact: Option<bool>,
-    /// Cancel unstarted jobs on first failure (default false)
+    /// Skip pending jobs on first failure (default false).
     fail_fast: Option<bool>,
 }
 
@@ -219,28 +230,27 @@ fn session_action_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Sche
     schemars::json_schema!({
         "type": "string",
         "enum": ["start", "read", "write", "kill", "list"],
-        "description": "Session action: start, read, write, kill, or list"
+        "description": "Session operation."
     })
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct SessionArgs {
-    /// Session action: "start", "read", "write", "kill", or "list"
     #[schemars(schema_with = "session_action_schema")]
     action: String,
-    /// Session ID returned by "start" (required for read, write, kill)
+    /// ID from start; required for read, write and kill.
     id: Option<String>,
-    /// Command to launch (required for "start")
+    /// Command required for start.
     cmd: Option<String>,
-    /// Optional working directory for "start"
+    /// Working directory for start.
     cwd: Option<String>,
-    /// Text to send to stdin (required for "write")
+    /// Stdin text required for write.
     input: Option<String>,
-    /// Optional wait time in milliseconds for "read" / "write" when buffer is empty (max 10000)
+    /// Empty-buffer wait for read/write in ms (max 10000).
     wait_ms: Option<u64>,
-    /// Wait until output matches this regex OR `port:<N>` accepts TCP before returning (usable on start, read, write)
+    /// Readiness on start/read/write: output regex or `port:<N>`.
     wait_for: Option<String>,
-    /// Max milliseconds to wait for `wait_for` (default 10000, max 30000)
+    /// Readiness timeout in ms (default 10000, max 30000).
     timeout_ms: Option<u64>,
 }
 
@@ -251,7 +261,9 @@ struct FastshMcp {
     metrics_writer: Arc<metrics::MetricsWriter>,
     root: Option<PathBuf>,
     env_max_output_bytes: Option<usize>,
+    fallback_client: String,
     client_name: Arc<OnceLock<String>>,
+    client_from_info: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl FastshMcp {
@@ -261,7 +273,9 @@ impl FastshMcp {
 
     #[cfg(test)]
     fn with_metrics_path(root: Option<PathBuf>, metrics_path: PathBuf) -> Self {
-        Self::with_metrics_writer(root, Arc::new(metrics::MetricsWriter::with_path(metrics_path)))
+        let mut server = Self::with_metrics_writer(root, Arc::new(metrics::MetricsWriter::with_path(metrics_path)));
+        server.fallback_client = "other".into();
+        server
     }
 
     fn with_metrics_writer(root: Option<PathBuf>, metrics_writer: Arc<metrics::MetricsWriter>) -> Self {
@@ -283,7 +297,9 @@ impl FastshMcp {
             metrics_writer,
             root,
             env_max_output_bytes: output::env_max_output_bytes(),
+            fallback_client: metrics::resolve_mcp_client(""),
             client_name: Arc::new(OnceLock::new()),
+            client_from_info: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -308,19 +324,36 @@ impl FastshMcp {
         let resolved = ctx
             .client_info()
             .as_ref()
-            .map(resolve_client_info)?;
+            .map(|info| resolve_client_info(info, &self.fallback_client))?;
         let _ = self.client_name.set(resolved.clone());
+        self.client_from_info
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         Some(resolved)
     }
 
     fn client_for(&self, ctx: &rmcp::service::RequestContext<rmcp::RoleServer>) -> String {
+        // Fast path only for calls with no inline clientInfo: a per-call
+        // inline clientInfo must win (attribution can switch mid-session).
+        if self.client_from_info.load(std::sync::atomic::Ordering::Relaxed)
+            && ctx.client_info().is_none()
+        {
+            if let Some(cached) = self.client_name.get() {
+                return cached.clone();
+            }
+        }
         if let Some(resolved) = self.record_client_from_ctx(ctx) {
             return resolved;
         }
-        self.client_name
-            .get()
-            .cloned()
-            .unwrap_or_else(|| metrics::resolve_mcp_client(""))
+        self.client_name.get().cloned().unwrap_or_else(|| {
+            let mut resolved = self.fallback_client.clone();
+            if resolved == "other" {
+                if let Some(parent) = agents::detect_parent_process_client() {
+                    resolved = parent.to_string();
+                }
+            }
+            let _ = self.client_name.set(resolved.clone());
+            resolved
+        })
     }
 }
 
@@ -338,13 +371,15 @@ fn explicit_client_from_info(info: &rmcp::model::Implementation) -> Option<Strin
     None
 }
 
-fn resolve_client_info(info: &rmcp::model::Implementation) -> String {
+fn resolve_client_info(info: &rmcp::model::Implementation, fallback: &str) -> String {
     if let Some(c) = explicit_client_from_info(info) {
         return metrics::resolve_mcp_client(&c);
     }
-    let by_env = metrics::resolve_mcp_client("");
-    if by_env != "other" {
-        return by_env;
+    if fallback != "other" {
+        return fallback.to_owned();
+    }
+    if let Some(parent_client) = agents::detect_parent_process_client() {
+        return parent_client.to_string();
     }
     let by_name = metrics::normalize_client(&info.name);
     if by_name != "other" {
@@ -383,14 +418,13 @@ fn link_mcp_cancel(ctx: &rmcp::service::RequestContext<rmcp::RoleServer>) -> (sh
 
 #[tool_router]
 impl FastshMcp {
-    #[tool(description = "Run a single POSIX/bash command in-process (rg, grep, fd, find, ls, cat, head, tail, wc, sort, uniq, sed, diff, cut, tr, awk, jq, xargs, tee, nl, stat, du, outline, slice, fetch, websearch, mkdir, rm, cp, mv, fold, compact) or isolated Windows external .exe with zero orphan-pipe hangs.")]
+    #[tool(description = "One command (POSIX subset). Windows/Unix built-ins include rg, fd, jq, awk, sed, outline, slice, fetch, websearch. No direct if/for/while/until/case, functions, process substitution or PowerShell cmdlets; use run_batch or a script.")]
     async fn run(
         &self,
         ctx: rmcp::service::RequestContext<rmcp::RoleServer>,
         Parameters(args): Parameters<RunArgs>,
     ) -> Result<CallToolResult, McpError> {
         let t0 = Instant::now();
-        let compact = args.compact.unwrap_or(false);
         let client = self.client_for(&ctx);
         let cap = args
             .max_output_bytes
@@ -406,8 +440,12 @@ impl FastshMcp {
         .await
         {
             Ok(out) => {
-                let measured =
-                    output::format_capped_run_measured_for_cmd(&out, Some(&args.cmd), cap, compact);
+                let measured = output::format_capped_run_measured_for_cmd_opt(
+                    &out,
+                    Some(&args.cmd),
+                    cap,
+                    args.compact,
+                );
                 let ev = metrics::build_run_event(
                     &client,
                     "run",
@@ -425,10 +463,12 @@ impl FastshMcp {
             }
             Err(e) => {
                 let elapsed = t0.elapsed();
-                let msg = format!("{e}\n[{}ms · error]", elapsed.as_millis());
+                let msg =
+                    output::cap_error(format!("{e}\n[{}ms · error]", elapsed.as_millis()), cap);
                 let err_out = shell::RunOutput {
                     stdout: String::new(),
                     raw_stdout_bytes: None,
+                    stdout_truncated: false,
                     stderr: e.to_string(),
                     exit_code: 1,
                     elapsed_ms: elapsed.as_millis(),
@@ -445,9 +485,9 @@ impl FastshMcp {
                     web_cached_hits: 0,
                 };
                 let measured = output::FormattedOutput {
-                    text: msg.clone(),
-                    raw_bytes: err_out.stderr.len(),
                     sent_bytes: msg.len(),
+                    text: msg,
+                    raw_bytes: err_out.stderr.len(),
                     spilled: false,
                 };
                 let ev = metrics::build_run_event(
@@ -459,12 +499,14 @@ impl FastshMcp {
                     &measured,
                 );
                 self.metrics_writer.record(ev);
-                Ok(CallToolResult::error(vec![ContentBlock::text(msg)]))
+                Ok(CallToolResult::error(vec![ContentBlock::text(
+                    measured.text,
+                )]))
             }
         }
     }
 
-    #[tool(description = "Run N commands in parallel (or DAG `after` order) using shorthand `cmds` + top-level `cwd` or `jobs` objects, enforcing a compact total response budget.")]
+    #[tool(description = "Pass one: cmds for parallel commands or jobs for dependencies; same syntax as run.")]
     async fn run_batch(
         &self,
         ctx: rmcp::service::RequestContext<rmcp::RoleServer>,
@@ -495,27 +537,29 @@ impl FastshMcp {
                 });
             }
         }
-        if jobs.is_empty() {
-            return Ok(CallToolResult::error(vec![ContentBlock::text(
-                "provide `cmds` or `jobs` (must not be empty)\n[0ms · error]",
-            )]));
-        }
         let budget = args
             .max_output_bytes
             .unwrap_or_else(|| self.default_batch_cap());
-        let compact = args.compact.unwrap_or(false);
+        if jobs.is_empty() {
+            let msg = output::cap_error(
+                "provide `cmds` or `jobs` (must not be empty)\n[0ms · error]".into(),
+                budget,
+            );
+            return Ok(CallToolResult::error(vec![ContentBlock::text(msg)]));
+        }
         let fail_fast = args.fail_fast.unwrap_or(false);
         let client = self.client_for(&ctx);
         let (cancel, _guard) = link_mcp_cancel(&ctx);
-        let batch_out = shell::run_batch_with_opts_cancel(
-            jobs.clone(),
+        let batch_out = shell::run_batch_borrowed(
+            &jobs,
             args.max_concurrency,
             self.root.as_deref(),
             fail_fast,
             Some(cancel),
         )
         .await;
-        let measured = output::format_budgeted_batch_measured(&batch_out, &jobs, budget, compact);
+        let measured =
+            output::format_budgeted_batch_measured_opt(&batch_out, &jobs, budget, args.compact);
         let ev = metrics::build_batch_event(&client, "batch", &jobs, &batch_out, &measured);
         self.metrics_writer.record(ev);
         let all_failed = !batch_out.results.is_empty()
@@ -530,7 +574,7 @@ impl FastshMcp {
         }
     }
 
-    #[tool(description = "Manage long-running background processes or REPL sessions (start, read, write, kill, list) with optional `wait_for` regex or `port:<N>` readiness check.")]
+    #[tool(description = "Manage persistent processes or REPLs.")]
     async fn session(
         &self,
         ctx: rmcp::service::RequestContext<rmcp::RoleServer>,
@@ -682,7 +726,7 @@ impl FastshMcp {
 impl ServerHandler for FastshMcp {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            "Fast cached Windows shell MCP (subset POSIX parser — no if/for/while/case loops, shell functions, or PowerShell cmdlets; built-in `ls` emits no `total` header line). Prefer `run_batch` with top-level `cwd` + `cmds: [...]` (or `jobs` with `id`/`after` DAG) instead of shell loops. In-process built-ins: `rg --counts`, `fd --max-results N`, `fd | xargs wc -l`, `awk`, `jq`, `cut`, `tr`, `outline`, `slice a:1-80 b:20-90`, `diff`, `fetch --find/--section/--lines`, and `session(wait_for=...)`.",
+            "Use run for one command; prefer run_batch for multiple or dependent commands; use session for persistent processes.",
         )
     }
 
@@ -693,7 +737,9 @@ impl ServerHandler for FastshMcp {
     ) -> Result<rmcp::model::InitializeResult, McpError> {
         let _ = self
             .client_name
-            .set(resolve_client_info(&request.client_info));
+            .set(resolve_client_info(&request.client_info, &self.fallback_client));
+        self.client_from_info
+            .store(true, std::sync::atomic::Ordering::Relaxed);
         context.peer.set_peer_info(request.clone());
         self.negotiate_initialize(&request)
     }
@@ -761,9 +807,9 @@ fn resolve_cli_effective_cwd_from(
     if resolved_root.is_none() {
         return explicit_cwd.map(str::to_string);
     }
-    let target = match explicit_cwd {
-        Some(raw) if !raw.trim().is_empty() => {
-            let p = shell::normalize_windows_path(raw.trim());
+    let target = match explicit_cwd.map(|s| shell::fence::cwd_operand(process_cwd, s)) {
+        Some(raw) if !raw.is_empty() => {
+            let p = shell::normalize_windows_path(raw);
             if p.is_absolute()
                 || matches!(p.components().next(), Some(std::path::Component::Prefix(_)))
             {
@@ -872,6 +918,34 @@ fn write_cli_run_output(
     Ok(())
 }
 
+fn write_cli_batch_output(
+    batch: &shell::BatchOutput,
+    jobs: &[BatchJob],
+    stdout: &mut impl Write,
+) -> (output::FormattedOutput, std::io::Result<()>) {
+    let (bytes, written) = batch.write_output(jobs, stdout);
+    let written = written
+        .and_then(|()| stdout.write_all(b"\n"))
+        .and_then(|()| stdout.flush());
+    let measured = output::FormattedOutput {
+        text: String::new(),
+        raw_bytes: bytes,
+        sent_bytes: bytes,
+        spilled: false,
+    };
+    (measured, written)
+}
+
+/// Do not report a successful export of a partial file. This policy belongs
+/// to the CLI, not to the shell's pipeline, DAG dependencies or MCP results.
+fn cli_run_exit_code(out: &shell::RunOutput, stdout_is_tty: bool) -> i32 {
+    if out.exit_code == 0 && !stdout_is_tty && out.stdout_truncated {
+        74 // EX_IOERR
+    } else {
+        out.exit_code
+    }
+}
+
 async fn async_main(cli: Cli) -> anyhow::Result<()> {
     let Some(cmd) = cli.command else {
         use clap::CommandFactory;
@@ -937,8 +1011,9 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 &out,
                 &measured,
             ));
-            if out.exit_code != 0 {
-                std::process::exit(out.exit_code);
+            let exit_code = cli_run_exit_code(&out, stdout_is_tty);
+            if exit_code != 0 {
+                std::process::exit(exit_code);
             }
         }
         Commands::Batch {
@@ -1002,14 +1077,18 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                     );
                 }
             }
-            let batch_out = shell::run_batch_with_root(jobs.clone(), max_concurrency, resolved_root.as_deref()).await;
-            let formatted_text = batch_out.format_output(&jobs);
-            let measured = output::FormattedOutput {
-                text: formatted_text.clone(),
-                raw_bytes: formatted_text.len(),
-                sent_bytes: formatted_text.len(),
-                spilled: false,
-            };
+            let batch_out = shell::run_batch_borrowed(
+                &jobs,
+                max_concurrency,
+                resolved_root.as_deref(),
+                false,
+                None,
+            )
+            .await;
+            let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
+            let (measured, written) = write_cli_batch_output(&batch_out, &jobs, &mut stdout);
+            // Already flushed explicitly. Don't retry a failed write on drop.
+            let _ = stdout.into_parts();
             metrics::record_event(&metrics::build_batch_event(
                 "cli",
                 "batch",
@@ -1017,7 +1096,8 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 &batch_out,
                 &measured,
             ));
-            println!("{formatted_text}");
+            // Match println!: emit the metric even if stdout failed, then report the error.
+            written.unwrap_or_else(|error| panic!("failed printing to stdout: {error}"));
             let mut exit_code = 0i32;
             for r in &batch_out.results {
                 match r {
@@ -1048,6 +1128,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             no_hooks,
             only,
             profile,
+            omp_essential,
         } => match install::run_install_opts(
             dry_run,
             root.as_deref(),
@@ -1055,6 +1136,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             no_hooks,
             only.as_deref(),
             profile.as_deref(),
+            omp_essential,
         ) {
             Ok(msg) => println!("{msg}"),
             Err(e) => {
@@ -1088,17 +1170,30 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             let date_range = metrics::DateRange::parse(from.as_deref(), to.as_deref())
                 .map_err(anyhow::Error::msg)?;
             let path = metrics::metrics_path();
-            let events = metrics::read_events_from_path(&path);
+            let parsed_window = metrics::TimeWindow::parse(&window);
+            let now_ms = metrics::now_unix_ms();
+            let min_ts = if !date_range.is_empty() {
+                date_range.bounds_ms().0.unwrap_or(0)
+            } else {
+                match parsed_window {
+                    metrics::TimeWindow::H24 => now_ms.saturating_sub(24 * 60 * 60 * 1_000),
+                    metrics::TimeWindow::D7 => now_ms.saturating_sub(7 * 24 * 60 * 60 * 1_000),
+                    metrics::TimeWindow::All => 0,
+                }
+            };
+            let ledger = metrics::read_events_from_path_window(&path, min_ts);
             let alerts_since_ms = metrics::read_alerts_cleared_ms(&path);
             let agents = install::inspect_agent_status();
-            let snap = metrics::aggregate_with_date_range(
-                &events,
-                metrics::TimeWindow::parse(&window),
+            let snap = metrics::aggregate_with_date_range_and_ledger(
+                &ledger.events,
+                ledger.total_events,
+                &ledger.all_clients,
+                parsed_window,
                 date_range,
                 None,
                 None,
                 agents,
-                metrics::now_unix_ms(),
+                now_ms,
                 alerts_since_ms,
             );
             if json {
@@ -1168,7 +1263,28 @@ mod tests {
         assert!(!raw.contains("\"anyOf\""), "schema must not use anyOf for Gemini/Antigravity compatibility");
         assert!(!raw.contains("\"oneOf\""), "schema must not use oneOf for Gemini/Antigravity compatibility");
         let parsed: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap();
+        // Some clients expose tool metadata without the server instructions.
+        let run = &parsed[0];
+        let description = run["description"].as_str().unwrap();
+        for key in [
+            "POSIX subset", "awk", "sed", "outline", "slice", "fetch", "websearch", "if/for",
+            "process substitution", "PowerShell cmdlets", "run_batch", "script",
+        ] {
+            assert!(description.contains(key), "missing {key}: {description}");
+        }
+        let batch = parsed[1]["description"].as_str().unwrap();
+        assert!(batch.contains("Pass one") && batch.contains("cmds") && batch.contains("jobs"));
+        // Compact UTF-8 projection measured on v1.5.3, not a client limit.
+        assert!(run["inputSchema"]["properties"]["cmd"].is_object());
+        let projection = serde_json::json!({
+            "name": run["name"],
+            "description": description,
+            "parameters": run["inputSchema"],
+        });
+        assert!(serde_json::to_vec(&projection).unwrap().len() <= 1260);
         for tool in &parsed {
+            let summary = tool["description"].as_str().unwrap();
+            assert!(!summary.contains(['\n', '`']), "expected a short tool summary: {summary}");
             assert_eq!(
                 tool["_meta"]["anthropic/alwaysLoad"],
                 serde_json::Value::Bool(true),
@@ -1238,6 +1354,13 @@ mod tests {
             resps.push(v);
         }
 
+        let init = resps.iter().find(|v| v["id"] == 1).unwrap();
+        let overview = init["result"]["instructions"].as_str().unwrap();
+        assert!(!overview.contains(['\n', '`']));
+        for route in ["run for one", "prefer run_batch", "session for persistent"] {
+            assert!(overview.contains(route), "missing {route} in {overview}");
+        }
+
         let tools_resp = resps.iter().find(|v| v["id"] == 2).unwrap();
         let tools = tools_resp["result"]["tools"].as_array().unwrap();
         assert_eq!(tools.len(), 3);
@@ -1269,10 +1392,68 @@ mod tests {
     }
 
     #[test]
+    fn cli_batch_counts_raw_utf8_without_final_newline_even_on_io_error() {
+        let jobs: Vec<_> = ["echo α", "next"]
+            .into_iter()
+            .map(|cmd| BatchJob {
+                id: None,
+                cmd: cmd.into(),
+                cwd: None,
+                timeout_ms: None,
+                after: vec![],
+                after_any: vec![],
+            })
+            .collect();
+        let batch = shell::BatchOutput {
+            results: vec![Err("bad".into()), Err("skipped: dependency".into())],
+            total_elapsed_ms: 8,
+        };
+        let expected = concat!(
+            "=== [1] echo α ===\nerror: bad\n[0ms · error]\n\n",
+            "=== [2] next ===\nerror: skipped: dependency\n[0ms · error]\n\n",
+            "[8ms · 2 jobs · 0 built-in · 2 failed]"
+        );
+        let mut buf = Vec::new();
+        let (measured, result) = write_cli_batch_output(&batch, &jobs, &mut buf);
+        result.unwrap();
+        assert_eq!(buf, format!("{expected}\n").as_bytes());
+        assert_eq!(measured.sent_bytes, expected.len());
+        assert_eq!(measured.raw_bytes, expected.len());
+        assert!(measured.text.is_empty() && !measured.spilled);
+
+        struct FailAt(usize);
+        impl Write for FailAt {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if self.0 == 0 {
+                    return Err(std::io::ErrorKind::BrokenPipe.into());
+                }
+                let n = self.0.min(bytes.len());
+                self.0 -= n;
+                Ok(n)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::ErrorKind::WriteZero.into())
+            }
+        }
+        for limit in [0, 3, expected.len(), expected.len() + 1] {
+            let (size, status) = write_cli_batch_output(&batch, &jobs, &mut FailAt(limit));
+            assert_eq!(size.sent_bytes, expected.len());
+            let kind = if limit > expected.len() {
+                std::io::ErrorKind::WriteZero
+            } else {
+                std::io::ErrorKind::BrokenPipe
+            };
+            assert_eq!(status.unwrap_err().kind(), kind);
+        }
+    }
+
+    #[test]
     fn cli_run_output_never_writes_footnote_to_stdout_and_gates_stderr_on_tty_and_quiet() {
         let out = shell::RunOutput {
             stdout: "hello\n".to_string(),
             raw_stdout_bytes: None,
+            stdout_truncated: false,
             stderr: "warn".to_string(),
             exit_code: 0,
             elapsed_ms: 2,
@@ -1328,6 +1509,7 @@ mod tests {
         let mk_out = |kind: &str, filtered: bool, has_ref: bool| shell::RunOutput {
             stdout: big_md.clone(),
             raw_stdout_bytes: None,
+            stdout_truncated: false,
             stderr: String::new(),
             exit_code: 0,
             elapsed_ms: 10,
@@ -1521,6 +1703,45 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn cli_redirect_fails_only_on_confirmed_final_stdout_loss_after_success() {
+        let cap = crate::capture::MAX_PIPE_CAPTURE_BYTES;
+        let dir = std::env::temp_dir().join(format!("fastsh_cap_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = dir.to_string_lossy();
+        let mut data = vec![0u8; cap + 1];
+        data[1] = 0xff; // force the raw binary path, not simply UTF-8 containing NULs
+        for len in [cap, cap + 1] {
+            std::fs::write(dir.join("payload.bin"), &data[..len]).unwrap();
+            for cmd in ["cat payload.bin", "cat payload.bin; true"] {
+                let mut out = shell::run_cli_command_with_root(cmd, Some(&cwd), None, None)
+                    .await
+                    .unwrap();
+                assert_eq!(out.exit_code, 0);
+                assert_eq!(out.stdout_truncated, len > cap);
+                assert!(out.raw_stdout_bytes.is_some());
+                assert_eq!(
+                    cli_run_exit_code(&out, false),
+                    if len > cap { 74 } else { 0 }
+                );
+                assert_eq!(cli_run_exit_code(&out, true), 0);
+                let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+                write_cli_run_output(&out, true, false, false, &mut stdout, &mut stderr).unwrap();
+                assert_eq!(stdout.len(), cap);
+                assert!(stdout == data[..cap]);
+                let warnings = String::from_utf8(stderr).unwrap();
+                assert_eq!(
+                    warnings.matches("stdout truncated").count(),
+                    usize::from(len > cap)
+                );
+                out.exit_code = 7;
+                assert_eq!(cli_run_exit_code(&out, false), 7);
+            }
+        }
+        std::fs::remove_file(dir.join("payload.bin")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[tokio::test]
@@ -1879,7 +2100,7 @@ mod tests {
                 "jsonrpc": "2.0", "id": 4, "method": "tools/call",
                 "params": {"name": "session", "arguments": {
                     "action": "start",
-                    "cmd": "cmd /c type big.rs",
+                    "cmd": if cfg!(windows) { "cmd /c type big.rs" } else { "/bin/cat big.rs" },
                     "cwd": cwd_str,
                     "wait_for": "func_350",
                     "timeout_ms": 5000

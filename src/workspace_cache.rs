@@ -127,17 +127,13 @@ pub struct CachedFileEntry {
     pub is_symlink: bool,
 }
 
-#[allow(dead_code)]
 pub struct TreeRecord {
     pub root: PathBuf,
-    pub hidden: bool,
-    pub no_ignore: bool,
-    pub max_depth: Option<usize>,
     pub entries: Arc<Vec<CachedFileEntry>>,
     pub skipped_ignored: usize,
+    pub applied_default_noise: bool,
     pub dirty: Arc<AtomicBool>,
     pub watcher_epoch: u64,
-    pub built_at: Instant,
 }
 
 #[derive(Hash, PartialEq, Eq, Clone)]
@@ -178,7 +174,6 @@ struct ContentLru {
     max_bytes: usize,
 }
 
-#[allow(dead_code)]
 impl ContentLru {
     fn new(max_bytes: usize) -> Self {
         Self {
@@ -364,6 +359,7 @@ impl ContentLru {
     }
 
     /// Never serves unwatched entries (`watcher_id == 0`) or binary sentinels.
+    #[cfg(test)]
     fn get_unchecked(&self, key: &str) -> Option<Arc<Vec<u8>>> {
         let hit = self.map.get(key)?;
         if hit.watcher_id == 0 || hit.is_binary {
@@ -522,6 +518,7 @@ impl ContentLru {
         }
     }
 
+    #[cfg(test)]
     fn clear(&mut self) {
         self.map.clear();
         self.order.clear();
@@ -587,7 +584,7 @@ impl Drop for DirWatcher {
 }
 
 pub struct WorkspaceCache {
-    enabled: AtomicBool,
+    enabled: bool,
     trees: TreeCache,
     in_flight_trees: Arc<Mutex<InFlightTreeMap>>,
     watchers: RwLock<VecDeque<WatchedRoot>>,
@@ -780,7 +777,7 @@ impl WorkspaceCache {
             (max_content_bytes / CACHE_SHARD_COUNT).max(1)
         };
         Self {
-            enabled: AtomicBool::new(enabled),
+            enabled,
             trees: TreeCache {
                 map: RwLock::new(HashMap::new()),
                 hits: AtomicU64::new(0),
@@ -826,19 +823,11 @@ impl WorkspaceCache {
     }
 
     pub fn is_enabled(&self) -> bool {
-        self.enabled.load(Ordering::Relaxed)
+        self.enabled
     }
 
-    #[allow(dead_code)]
-    pub fn set_enabled(&self, val: bool) {
-        self.enabled.store(val, Ordering::Relaxed);
-        if !val {
-            self.clear_all();
-        }
-    }
-
-    #[allow(dead_code)]
-    pub fn clear_all(&self) {
+    #[cfg(test)]
+    fn clear_all(&self) {
         self.trees.map.write().clear();
         let stopped: Vec<Arc<DirWatcher>> = {
             let mut w = self.watchers.write();
@@ -852,7 +841,6 @@ impl WorkspaceCache {
         }
     }
 
-    #[allow(dead_code)]
     pub fn unwatch_root(&self, root: &Path) {
         let key_root = canonical_key(root);
         self.trees
@@ -958,6 +946,87 @@ impl WorkspaceCache {
         self.remove_content_under(&raw_k);
         if canon_k != raw_k {
             self.remove_content_under(&canon_k);
+        }
+    }
+
+    /// External-process exit path: an unknown external may have written
+    /// anywhere under `path`. Instead of deleting every cached byte and tree
+    /// (which forced a full re-read and re-walk after even a no-op external
+    /// such as `py -c "print(1)"`), trust the directory watcher the same way
+    /// out-of-band edits are already trusted: while the external ran, the
+    /// watcher evicted the exact keys it changed (modified files, removed
+    /// prefixes) and bumped `tree_epoch` for structural events. What remains
+    /// here is closing the tail race where an event generated just before
+    /// process exit has not been applied yet:
+    ///
+    /// 1. Bump `mutation_seq` first, so a concurrent reader that snapshotted
+    ///    epochs before the exit cannot re-insert watched-tagged bytes read
+    ///    before the bump.
+    /// 2. Wait (bounded) for covering watchers to apply their pending
+    ///    batches: exit only when both epoch counters stay stable for a
+    ///    short quiescence window (no batch landed recently), or at the
+    ///    deadline. There is deliberately no early exit on the first settled
+    ///    batch: a burst writer can leave later batches queued in the watcher
+    ///    buffer, and watched hits serve bytes without a stat check, so
+    ///    leaving early could serve stale entries until the next batch lands.
+    ///    Each landed batch resets the quiescence timer. A no-op external
+    ///    produces no batches, so it pays only the quiescence window.
+    ///
+    /// Events the OS posts after the quiescence window are covered by the
+    /// same watcher latency the watched fast path already accepts for edits
+    /// made entirely outside fastsh. Built-in writes keep the synchronous
+    /// path in `invalidate_file_mutation`, which removes the mutated key
+    /// itself without relying on the watcher.
+    pub fn invalidate_tree_external(&self, path: &Path) {
+        if !self.is_enabled() {
+            return;
+        }
+        let canon = canonical_key(path);
+        let canon_k = lru_key(&canon);
+        let canon_clean = canon_k.trim_end_matches('\\');
+        let canon_slash = format!("{canon_clean}\\");
+        let mut settle_watchers: Vec<Arc<DirWatcher>> = Vec::new();
+        {
+            let watchers = self.watchers.read();
+            for wr in watchers.iter() {
+                if lkey_is_under(canon_clean, &wr.lkey, &wr.lkey_slash)
+                    || lkey_is_under(&wr.lkey, canon_clean, &canon_slash)
+                {
+                    wr.watcher.mutation_seq.fetch_add(1, Ordering::AcqRel);
+                    settle_watchers.push(wr.watcher.clone());
+                }
+            }
+        }
+        if settle_watchers.is_empty() {
+            return;
+        }
+        let snapshot = |watchers: &[Arc<DirWatcher>]| -> Vec<(u64, u64)> {
+            watchers
+                .iter()
+                .map(|dw| {
+                    (
+                        dw.settled_seq.load(Ordering::Acquire),
+                        dw.mutation_seq.load(Ordering::Acquire),
+                    )
+                })
+                .collect()
+        };
+        let deadline = Instant::now() + Duration::from_millis(15);
+        let mut last_seen = snapshot(&settle_watchers);
+        let mut stable_since = Instant::now();
+        loop {
+            let cur = snapshot(&settle_watchers);
+            let now = Instant::now();
+            if cur != last_seen {
+                last_seen = cur;
+                stable_since = now;
+            } else if stable_since.elapsed() >= Duration::from_millis(2) {
+                break;
+            }
+            if now >= deadline {
+                break;
+            }
+            std::thread::sleep(Duration::from_micros(250));
         }
     }
 
@@ -1107,6 +1176,7 @@ impl WorkspaceCache {
         max_depth: Option<usize>,
         mut entries: Vec<CachedFileEntry>,
         skipped_ignored: usize,
+        applied_default_noise: bool,
         walk_ticket: Option<(Arc<DirWatcher>, u64)>,
     ) {
         if !self.is_enabled() || entries.len() > MAX_CACHED_TREE_ENTRIES {
@@ -1153,16 +1223,23 @@ impl WorkspaceCache {
         };
         let rec = Arc::new(TreeRecord {
             root: canon_root,
-            hidden,
-            no_ignore,
-            max_depth,
             entries: Arc::new(entries),
             skipped_ignored,
+            applied_default_noise,
             dirty: Arc::new(AtomicBool::new(false)),
             watcher_epoch: walk_epoch,
-            built_at: Instant::now(),
         });
         let mut trees = self.trees.map.write();
+        // Defense in depth: never replace a complete tree with an empty one
+        // under the same key. A genuine empty-directory record still inserts
+        // when no complete record exists.
+        if rec.entries.is_empty() {
+            if let Some(existing) = trees.get(&key) {
+                if !existing.entries.is_empty() {
+                    return;
+                }
+            }
+        }
         if trees.len() >= 24 && !trees.contains_key(&key) {
             trees.clear();
         }
@@ -1476,7 +1553,7 @@ impl WorkspaceCache {
             return fs::read(path).map(Arc::new);
         }
         let canon = canonical_key(path);
-        if is_symlink_or_reparse(&canon) {
+        if canon != path && is_symlink_or_reparse(&canon) {
             return fs::read(&canon).map(Arc::new);
         }
         enum WalkLookup {
@@ -1533,10 +1610,7 @@ impl WorkspaceCache {
             return Ok(Arc::new(raw));
         }
         let bytes = Arc::new(raw);
-        if bytes.len() <= MAX_SINGLE_CACHED_FILE_BYTES
-            && bytes.len() as u64 == size
-            && !is_binary_sample(&bytes[..bytes.len().min(8192)])
-        {
+        if bytes.len() as u64 == size && !is_binary_sample(&bytes[..bytes.len().min(8192)]) {
             if let (Some(dw), Some((wid, pre_reset, pre_mut))) = (dw_opt, pre_tag) {
                 if dw.is_unchanged(pre_reset, pre_mut) {
                     shard
@@ -1603,21 +1677,43 @@ impl WorkspaceCache {
             }
         };
 
-        let mut file = fs::File::open(&canon)?;
-        let meta = file.metadata()?;
-        let (size, mtime_ns) = metadata_sig(&meta);
-
-        if let Some((0, _, cached_sz, cached_mt, is_bin, cached_bytes)) = unwatched_peek {
-            if cached_sz == size && cached_mt == mtime_ns && (!is_bin || !text_mode) {
+        // Unwatched entries are only served after a metadata signature
+        // check. Stat first so a verified hit avoids opening the file at all.
+        if let Some((0, _, cached_sz, cached_mt, is_bin, cached_bytes)) = &unwatched_peek {
+            let verified = fs::symlink_metadata(&canon).is_ok_and(|m| {
+                m.is_file()
+                    && !m.file_type().is_symlink()
+                    && (m.file_attributes() & 0x0400) == 0
+                    && metadata_sig(&m) == (*cached_sz, *cached_mt)
+            });
+            if verified && (!*is_bin || !text_mode) {
                 shard.lru.read().mark_referenced(&key);
                 shard.hits.fetch_add(1, Ordering::Relaxed);
-                return Ok(if is_bin {
+                // Signature matched disk, so re-promote to the covering
+                // watcher and restore the zero-syscall fast path.
+                if let (Some(dw), Some((wid, pre_reset, pre_mut))) = (&dw_opt, pre_tag) {
+                    if dw.is_unchanged(pre_reset, pre_mut) {
+                        shard.lru.write().insert(
+                            key.clone(),
+                            *cached_sz,
+                            *cached_mt,
+                            wid,
+                            pre_reset,
+                            cached_bytes.clone(),
+                        );
+                    }
+                }
+                return Ok(if *is_bin {
                     SearchReadResult::SkipBinary
                 } else {
-                    SearchReadResult::Bytes(cached_bytes)
+                    SearchReadResult::Bytes(cached_bytes.clone())
                 });
             }
         }
+
+        let mut file = fs::File::open(&canon)?;
+        let meta = file.metadata()?;
+        let (size, mtime_ns) = metadata_sig(&meta);
 
         shard.misses.fetch_add(1, Ordering::Relaxed);
         if size > MAX_SINGLE_CACHED_FILE_BYTES as u64 {
@@ -1857,7 +1953,7 @@ impl WorkspaceCache {
             items,
             &watchers_snap,
             |(p, size, mtime_ns, bytes), snap| {
-                if bytes.len() > MAX_SINGLE_CACHED_FILE_BYTES {
+                if bytes.len() as u64 != size || bytes.len() > MAX_SINGLE_CACHED_FILE_BYTES {
                     return None;
                 }
                 let (idx, key, dw, pre_reset, pre_mut) =
@@ -1916,7 +2012,7 @@ impl WorkspaceCache {
             std::array::from_fn(|_| Vec::new());
         let mut any = false;
         for (p, size, mtime_ns, bytes) in items {
-            if bytes.len() > MAX_SINGLE_CACHED_FILE_BYTES {
+            if bytes.len() as u64 != size || bytes.len() > MAX_SINGLE_CACHED_FILE_BYTES {
                 continue;
             }
             let key = lru_key(&p);
@@ -2489,6 +2585,7 @@ mod tests {
                 is_symlink: false,
             }],
             0,
+            false,
             Some(ticket),
         );
         assert!(cache.get_tree(&base, false, false, None).is_none());
@@ -2577,7 +2674,7 @@ mod tests {
             file.clone(),
             old_sz,
             old_mt,
-            Arc::new(b"stale_bytes\n".to_vec()),
+            Arc::new(vec![b'x'; old_sz as usize]),
         )]);
 
         assert!(
@@ -2844,6 +2941,7 @@ mod tests {
                 })
                 .collect(),
             0,
+            false,
             Some(ticket),
         );
 
@@ -3027,6 +3125,7 @@ mod tests {
                 is_symlink: false,
             }],
             0,
+            false,
             Some(ticket),
         );
         drop(guard);
@@ -3156,6 +3255,39 @@ mod tests {
     }
 
     #[test]
+    fn walk_byte_batches_reject_short_and_growing_reads_with_valid_metadata() {
+        let raw = std::env::temp_dir().join(format!("fastsh_batch_size_{}", std::process::id()));
+        fs::create_dir_all(&raw).unwrap();
+        let base = canonical_key(&raw);
+        let file = base.join("note.txt");
+        fs::write(&file, b"data").unwrap();
+        let (size, mtime) = metadata_sig(&fs::metadata(&file).unwrap());
+        let cache = WorkspaceCache::with_capacity(true, MAX_CACHE_CONTENT_BYTES);
+        let (watcher, _) = cache.begin_watched_walk(&base).unwrap();
+
+        for fast in [false, true] {
+            let insert = |bytes: &[u8]| {
+                let batch = vec![(file.clone(), size, mtime, Arc::new(bytes.to_vec()))];
+                if fast {
+                    let (reset, mutation) = watcher.snapshot_epochs();
+                    cache.put_watched_walk_bytes_batch(&watcher, reset, mutation, batch);
+                } else {
+                    cache.put_file_bytes_batch(batch);
+                }
+            };
+            for bytes in ["", "dat", "data!"] {
+                insert(bytes.as_bytes());
+                assert!(cache.probe_raw_watched_bytes(&file).is_none(), "fast={fast}");
+            }
+            insert(b"data");
+            assert_eq!(&*cache.probe_raw_watched_bytes(&file).unwrap(), b"data");
+            cache.invalidate_file_mutation(&file, false);
+        }
+        cache.unwatch_root(&base);
+        fs::remove_dir_all(&raw).unwrap();
+    }
+
+    #[test]
     fn watched_walk_fast_batch_inserts_and_rejects_stale_epoch() {
         let raw = std::env::temp_dir().join(format!(
             "fastsh_wcache_walk_fast_{}",
@@ -3180,14 +3312,14 @@ mod tests {
             &dw,
             reset_ep + 99,
             mut_seq,
-            vec![(f1.clone(), s1, m1, Arc::new(b"stale\n".to_vec()))],
+            vec![(f1.clone(), s1, m1, Arc::new(vec![b'x'; s1 as usize]))],
         );
         assert!(cache.probe_raw_watched_bytes(&f1).is_none());
         cache.put_watched_walk_bytes_batch(
             &dw,
             reset_ep,
             mut_seq + 99,
-            vec![(f1.clone(), s1, m1, Arc::new(b"stale\n".to_vec()))],
+            vec![(f1.clone(), s1, m1, Arc::new(vec![b'x'; s1 as usize]))],
         );
         assert!(cache.probe_raw_watched_bytes(&f1).is_none());
 

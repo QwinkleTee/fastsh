@@ -26,11 +26,101 @@ pub async fn run_batch_with_root(
     run_batch_with_opts(jobs, max_concurrency, root, false).await
 }
 
-#[derive(Clone)]
 struct JobDone {
     ok: bool,
     out_val: String,
-    file_val: Option<PathBuf>,
+    file: DependencyFile,
+}
+
+enum DependencyFile {
+    NotRequested,
+    Ready(PathBuf),
+    Failed(String),
+}
+
+impl DependencyFile {
+    async fn save(payload: String) -> Self {
+        tokio::task::spawn_blocking(move || match output::save_dependency_file(&payload) {
+            Ok(path) => Self::Ready(canonicalize_clean(&path).unwrap_or(path)),
+            Err(err) => Self::Failed(err.to_string()),
+        })
+        .await
+        .unwrap_or_else(|err| Self::Failed(format!("writer task failed: {err}")))
+    }
+}
+
+// The job state owns its file, including when a pending writer outlives cancellation.
+impl Drop for DependencyFile {
+    fn drop(&mut self) {
+        if let Self::Ready(path) = self {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn variable_delimiter(c: char) -> bool {
+    !c.is_ascii_alphanumeric() && c != '_'
+}
+
+/// Generate files conservatively so native programs can read the environment.
+fn references_file(cmd: &str, id: &str) -> bool {
+    cmd.split(variable_delimiter).any(|word| {
+        word.len() == 5 + id.len()
+            && word[..5].eq_ignore_ascii_case("FILE_")
+            && word[5..].eq_ignore_ascii_case(id)
+    })
+}
+
+/// A failed save is not grounds to skip a literal filename or quoted text.
+/// Recognize explicit expansions and simple printenv lookups, not dynamic commands.
+fn needs_file(cmd: &str, id: &str) -> bool {
+    let key = format!("FILE_{id}");
+    let mut words = cmd.split_ascii_whitespace();
+    if words
+        .next()
+        .is_some_and(|s| s.eq_ignore_ascii_case("printenv"))
+        && words
+            .take_while(|s| !s.contains([';', '|', '&', '#']))
+            .any(|s| s.trim_matches(['\'', '"']).eq_ignore_ascii_case(&key))
+    {
+        return true;
+    }
+    let mut chars = cmd.char_indices();
+    let mut double_quoted = false;
+    while let Some((i, ch)) = chars.next() {
+        match ch {
+            '\\' => {
+                chars.next();
+            }
+            '"' => double_quoted = !double_quoted,
+            '\'' if !double_quoted => {
+                chars.find(|&(_, c)| c == '\'');
+            }
+            '#' if !double_quoted && (i == 0 || cmd.as_bytes()[i - 1].is_ascii_whitespace()) => {
+                chars.find(|&(_, c)| c == '\n');
+            }
+            '$' | '%' => {
+                let rest = chars.as_str();
+                let (name, end) = match ch {
+                    '%' => (rest, "%"),
+                    _ if rest.starts_with('{') => (&rest[1..], "}"),
+                    _ => (rest, ""),
+                };
+                let word = name.split(variable_delimiter).next().unwrap_or_default();
+                if word.eq_ignore_ascii_case(&key) && name[word.len()..].starts_with(end) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// OUT_<id> receives a trimmed UTF-8 prefix, not a copy of the full file payload.
+fn dependency_value(stdout: &str) -> &str {
+    let trimmed = stdout.trim_end();
+    &trimmed[..output::floor_char_boundary(trimmed, 16_384)]
 }
 
 enum DepResolution {
@@ -78,14 +168,22 @@ fn resolve_ready_deps(
                 OsString::from(format!("OUT_{dep_id}")),
                 OsString::from(&st.out_val),
             );
-            if let Some(ref fp) = st.file_val {
-                dep_env.insert(
-                    OsString::from(format!("FILE_{dep_id}")),
-                    fp.as_os_str().to_os_string(),
-                );
-                if seen_files.insert(fp.clone()) {
-                    dep_allowed_files.push(fp.clone());
+            match &st.file {
+                DependencyFile::Ready(path) => {
+                    dep_env.insert(
+                        OsString::from(format!("FILE_{dep_id}")),
+                        path.as_os_str().to_os_string(),
+                    );
+                    if seen_files.insert(path.clone()) {
+                        dep_allowed_files.push(path.clone());
+                    }
                 }
+                DependencyFile::Failed(reason) if needs_file(&job.cmd, dep_id) => {
+                    return DepResolution::Skip(format!(
+                        "skipped: FILE_{dep_id} unavailable: {reason}"
+                    ));
+                }
+                _ => {}
             }
         }
     }
@@ -100,17 +198,6 @@ struct AbortOnDrop(tokio::task::JoinHandle<()>);
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
-    }
-}
-
-struct BatchTempCleaner(Arc<parking_lot::Mutex<Vec<PathBuf>>>);
-
-impl Drop for BatchTempCleaner {
-    fn drop(&mut self) {
-        let paths = std::mem::take(&mut *self.0.lock());
-        for p in paths {
-            let _ = fs::remove_file(p);
-        }
     }
 }
 
@@ -188,6 +275,18 @@ pub async fn run_batch_with_opts_cancel(
     fail_fast: bool,
     cancel: Option<CancelHandle>,
 ) -> BatchOutput {
+    run_batch_borrowed(&jobs, max_concurrency, root, fail_fast, cancel).await
+}
+
+/// The CLI and MCP still need the jobs for rendering and metrics. All job
+/// futures are joined here, so they can borrow the original list.
+pub(crate) async fn run_batch_borrowed(
+    jobs: &[BatchJob],
+    max_concurrency: Option<usize>,
+    root: Option<&Path>,
+    fail_fast: bool,
+    cancel: Option<CancelHandle>,
+) -> BatchOutput {
     let start = Instant::now();
     let default_conc = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -201,17 +300,25 @@ pub async fn run_batch_with_opts_cancel(
 
     if !has_dag && !fail_fast {
         let sem = Arc::new(tokio::sync::Semaphore::new(conc));
-        let futs = jobs.into_iter().map(|job| {
+        let futs = jobs.iter().map(|job| {
             let sem = sem.clone();
             let cancel = cancel.clone();
             async move {
                 if cancel.as_ref().is_some_and(CancelHandle::is_cancelled) {
                     return Err("cancelled".to_string());
                 }
-                let _permit = sem
-                    .acquire()
-                    .await
-                    .map_err(|e| format!("semaphore error: {e}"))?;
+                let _permit = match cancel.as_ref() {
+                    Some(c) => {
+                        tokio::select! {
+                            p = sem.acquire() => p.map_err(|e| format!("semaphore error: {e}"))?,
+                            _ = c.cancelled() => return Err("cancelled".to_string()),
+                        }
+                    }
+                    None => sem
+                        .acquire()
+                        .await
+                        .map_err(|e| format!("semaphore error: {e}"))?,
+                };
                 if cancel.as_ref().is_some_and(CancelHandle::is_cancelled) {
                     return Err("cancelled".to_string());
                 }
@@ -233,7 +340,7 @@ pub async fn run_batch_with_opts_cancel(
         };
     }
 
-    if let Err(err) = validate_batch_dag(&jobs) {
+    if let Err(err) = validate_batch_dag(jobs) {
         let results = jobs.iter().map(|_| Err(err.clone())).collect();
         return BatchOutput {
             results,
@@ -267,36 +374,27 @@ pub async fn run_batch_with_opts_cancel(
             .filter_map(|(i, j)| j.id.as_ref().map(|id| (id.clone(), i)))
             .collect(),
     );
-    // Match `FILE_<dep>` case-insensitively because Windows env vars & shell var
-    // names are case-insensitive (`exec.rs` uppercases `$file_a` -> `FILE_A`).
-    let file_referenced_ids: Arc<HashSet<usize>> = Arc::new(
-        jobs.iter()
-            .flat_map(|j| {
-                let cmd_upper = j.cmd.to_ascii_uppercase();
-                j.after
-                    .iter()
-                    .chain(j.after_any.iter())
-                    .filter(move |dep| {
-                        cmd_upper.contains(&format!("FILE_{}", dep.to_ascii_uppercase()))
-                    })
-                    .filter_map(|dep| id_map.get(dep).copied())
-            })
-            .collect(),
-    );
-    let temp_files = Arc::new(parking_lot::Mutex::new(Vec::<PathBuf>::new()));
-    let _temp_cleaner = BatchTempCleaner(temp_files.clone());
+    let file_referenced_ids: HashSet<usize> = jobs
+        .iter()
+        .flat_map(|job| {
+            job.after
+                .iter()
+                .chain(&job.after_any)
+                .filter(|id| references_file(&job.cmd, id))
+                .map(|id| id_map[id])
+        })
+        .collect();
     let done_states: Arc<parking_lot::Mutex<Vec<Option<JobDone>>>> =
-        Arc::new(parking_lot::Mutex::new(vec![None; n]));
+        Arc::new(parking_lot::Mutex::new((0..n).map(|_| None).collect()));
 
-    let futs = jobs.into_iter().map(|job| {
+    let futs = jobs.iter().map(|job| {
         let sem = sem.clone();
         let notify = notify.clone();
         let aborted = aborted.clone();
         let batch_cancel = batch_cancel.clone();
         let cancel = cancel.clone();
         let id_map = id_map.clone();
-        let file_referenced_ids = file_referenced_ids.clone();
-        let temp_files = temp_files.clone();
+        let file_referenced_ids = &file_referenced_ids;
         let done_states = done_states.clone();
         let my_idx = job.id.as_ref().and_then(|id| id_map.get(id).copied());
 
@@ -319,7 +417,7 @@ pub async fn run_batch_with_opts_cancel(
                     notified.as_mut().enable();
                     let resolution = {
                         let guard = done_states.lock();
-                        resolve_ready_deps(&job, &id_map, &guard)
+                        resolve_ready_deps(job, &id_map, &guard)
                     };
                     match resolution {
                         DepResolution::Ready {
@@ -375,72 +473,66 @@ pub async fn run_batch_with_opts_cancel(
             } else if fail_fast && !has_after_any && aborted.load(Ordering::Acquire) {
                 Err("skipped: fail_fast aborted batch".to_string())
             } else {
-                let _permit = sem
-                    .acquire()
-                    .await
-                    .map_err(|e| format!("semaphore error: {e}"))?;
-                if cancel.as_ref().is_some_and(CancelHandle::is_cancelled) {
-                    Err("cancelled".to_string())
+                let maybe_permit = match job_cancel.as_ref() {
+                    Some(jc) => {
+                        tokio::select! {
+                            p = sem.acquire() => Some(p.map_err(|e| format!("semaphore error: {e}"))?),
+                            _ = jc.cancelled() => None,
+                        }
+                    }
+                    None => Some(
+                        sem.acquire()
+                            .await
+                            .map_err(|e| format!("semaphore error: {e}"))?,
+                    ),
+                };
+                if let Some(_permit) = maybe_permit {
+                    if cancel.as_ref().is_some_and(CancelHandle::is_cancelled) {
+                        Err("cancelled".to_string())
+                    } else if fail_fast && !has_after_any && aborted.load(Ordering::Acquire) {
+                        Err("skipped: fail_fast aborted batch".to_string())
+                    } else {
+                        run_command_with_root_env_and_files_cancel(
+                            &job.cmd,
+                            job.cwd.as_deref(),
+                            job.timeout_ms,
+                            root,
+                            if dep_env.is_empty() { None } else { Some(&dep_env) },
+                            dep_allowed_files,
+                            job_cancel.clone(),
+                        )
+                        .await
+                        .map_err(|e| e.to_string())
+                    }
                 } else if fail_fast && !has_after_any && aborted.load(Ordering::Acquire) {
                     Err("skipped: fail_fast aborted batch".to_string())
                 } else {
-                    run_command_with_root_env_and_files_cancel(
-                        &job.cmd,
-                        job.cwd.as_deref(),
-                        job.timeout_ms,
-                        root,
-                        if dep_env.is_empty() { None } else { Some(&dep_env) },
-                        dep_allowed_files,
-                        job_cancel.clone(),
-                    )
-                    .await
-                    .map_err(|e| e.to_string())
+                    Err("cancelled".to_string())
                 }
             };
 
-            let ok = res
-                .as_ref()
-                .map(|r| r.exit_code == 0 && !r.timed_out)
-                .unwrap_or(false);
+            let ok = res.as_ref().is_ok_and(|run| !run.failed());
             if fail_fast && !ok {
                 aborted.store(true, Ordering::Release);
                 batch_cancel.cancel();
             }
 
             if let Some(idx) = my_idx {
-                let (out_val, file_val) = match &res {
-                    Ok(r) => {
-                        let trimmed = r.stdout.trim_end().to_string();
-                        let file_opt = if file_referenced_ids.contains(&idx) {
-                            let payload = r.stdout.clone();
-                            tokio::task::spawn_blocking(move || {
-                                crate::output::save_overflow_file(&payload)
-                                    .ok()
-                                    .map(|p| canonicalize_clean(&p).unwrap_or(p))
-                            })
-                            .await
-                            .ok()
-                            .flatten()
-                            .inspect(|canon| {
-                                temp_files.lock().push(canon.clone());
-                            })
-                        } else {
-                            None
-                        };
-                        let env_val = if trimmed.len() > 16_384 {
-                            trimmed[..output::floor_char_boundary(&trimmed, 16_384)].to_string()
-                        } else {
-                            trimmed
-                        };
-                        (env_val, file_opt)
+                let out_val = res
+                    .as_ref()
+                    .map(|run| dependency_value(&run.stdout).to_owned())
+                    .unwrap_or_default();
+                let file = if file_referenced_ids.contains(&idx) {
+                    match &res {
+                        Ok(run) => DependencyFile::save(run.stdout.clone()).await,
+                        // Nothing to save: `after` consumers are skipped anyway, and
+                        // `after_any` cleanup must run with FILE_<id> unset.
+                        Err(_) => DependencyFile::NotRequested,
                     }
-                    Err(_) => (String::new(), None),
+                } else {
+                    DependencyFile::NotRequested
                 };
-                done_states.lock()[idx] = Some(JobDone {
-                    ok,
-                    out_val,
-                    file_val,
-                });
+                done_states.lock()[idx] = Some(JobDone { ok, out_val, file });
                 notify.notify_waiters();
             } else if fail_fast && !ok {
                 notify.notify_waiters();
@@ -454,5 +546,93 @@ pub async fn run_batch_with_opts_cancel(
     BatchOutput {
         results,
         total_elapsed_ms: start.elapsed().as_millis(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dependency_file_names_are_case_insensitive_and_exact() {
+        for cmd in [
+            "cat $file_a",
+            "cat ${FILE_A}",
+            "echo %FILE_a%",
+            "printenv FILE_a",
+        ] {
+            assert!(references_file(cmd, "a"), "{cmd}");
+            assert!(needs_file(cmd, "a"), "{cmd}");
+        }
+        for cmd in [
+            "cat $FILE_aa",
+            "cat $FILE_a_1",
+            "echo $OUT_a",
+            "echo PROFILE_a",
+        ] {
+            assert!(!references_file(cmd, "a"), "{cmd}");
+            assert!(!needs_file(cmd, "a"), "{cmd}");
+        }
+    }
+
+    #[test]
+    fn failed_artifact_skips_only_consumers_of_that_file() {
+        let states = [Some(JobDone {
+            ok: true,
+            out_val: "payload".into(),
+            file: DependencyFile::Failed("disk full".into()),
+        })];
+        let ids = HashMap::from([("a".to_owned(), 0)]);
+        let mut job = BatchJob {
+            cmd: "cat $FILE_a".into(),
+            id: None,
+            cwd: None,
+            timeout_ms: None,
+            after: vec!["a".into()],
+            after_any: vec![],
+        };
+        for _ in 0..2 {
+            for cmd in [r#"cat "$FILE_a""#, "cat ${file_a}", "printenv 'FILE_a'"] {
+                job.cmd = cmd.into();
+                assert!(matches!(
+                    resolve_ready_deps(&job, &ids, &states),
+                    DepResolution::Skip(msg) if msg.contains("FILE_a") && msg.contains("disk full")
+                ));
+            }
+            for cmd in [
+                "echo 'FILE_a'",
+                "cat FILE_a.txt",
+                "echo '$FILE_a'",
+                r"echo \$FILE_a",
+                "echo ok # $FILE_a",
+                "echo $OUT_a",
+                "cat $FILE_aa",
+            ] {
+                job.cmd = cmd.into();
+                assert!(
+                    matches!(
+                        resolve_ready_deps(&job, &ids, &states),
+                        DepResolution::Ready { .. }
+                    ),
+                    "{cmd}"
+                );
+            }
+            std::mem::swap(&mut job.after, &mut job.after_any);
+        }
+        job.cmd = "echo $OUT_a".into();
+        let DepResolution::Ready { dep_env, .. } = resolve_ready_deps(&job, &ids, &states) else {
+            panic!("an OUT consumer should not require a file");
+        };
+        assert_eq!(dep_env[&OsString::from("OUT_a")], "payload");
+    }
+
+    #[test]
+    fn dependency_value_trims_before_clipping_at_a_utf8_boundary() {
+        assert_eq!(dependency_value("value \t\r\n"), "value");
+        let exact = format!("{}日", "a".repeat(16_381));
+        assert_eq!(dependency_value(&exact), exact);
+        let prefix = format!("{} ", "a".repeat(16_382));
+        let long = format!("{prefix}日\n");
+        assert_eq!(dependency_value(&long), prefix);
     }
 }
