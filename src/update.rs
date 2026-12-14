@@ -13,6 +13,7 @@
 
 use std::fs::{self, File};
 use std::io::Write;
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -141,9 +142,58 @@ fn check_updatable_exe_path(exe_path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Best-effort sweep of leftover `fastsh.exe.old.<pid>` and `fastsh.exe.tmp.<pid>` artifacts
-/// next to `exe_path` (locked files still held by an older running MCP server are skipped safely).
+fn regular_binary(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| {
+        m.is_file() && !crate::shell::fence::is_reparse_or_symlink(&m)
+    })
+}
+
+// The legacy .exe.tmp.<pid> / .exe.old.<pid> naming convention belongs
+// only to an .exe destination; a differently named sibling must not claim it.
+fn owns_pid_names(exe_path: &Path) -> bool {
+    exe_path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case(std::ffi::OsStr::new("exe")))
+        && regular_binary(exe_path)
+}
+
+fn remove_unlocked_artifact(path: &Path) {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileDispositionInfo, SetFileInformationByHandle, DELETE, FILE_DISPOSITION_INFO,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+    };
+
+    // Do not remove a running image, active staging file, or link. Even an
+    // existing reader that permits shared deletion should block this sweep.
+    let Ok(file) = File::options().access_mode(DELETE | FILE_READ_ATTRIBUTES).share_mode(0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path) else { return };
+    if !file.metadata().is_ok_and(|m| m.is_file() && !crate::shell::fence::is_reparse_or_symlink(&m)) {
+        return;
+    }
+    // Retire exactly the checked file. Do not reopen the name or override
+    // read-only/image protection; any failure leaves replacement fail-closed.
+    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle(), FileDispositionInfo, std::ptr::from_ref(&info).cast(),
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        );
+    }
+}
+
+/// Only retire the colliding backup from a previous use of our PID. The new
+/// temporary file is already staged and must not be included in this sweep.
+pub(crate) fn prepare_install_swap(exe_path: &Path) {
+    if owns_pid_names(exe_path) {
+        remove_unlocked_artifact(&exe_path.with_extension(format!("exe.old.{}", std::process::id())));
+    }
+}
+
+/// Best-effort sweep of leftover `fastsh.exe.old.<pid>` and `fastsh.exe.tmp.<pid>` artifacts.
 pub(crate) fn cleanup_stale_exe_artifacts(exe_path: &Path) {
+    // A failed rollback can leave the backup as the only recoverable binary.
+    if !regular_binary(exe_path) {
+        return;
+    }
     let Some(dir) = exe_path.parent() else {
         return;
     };
@@ -157,10 +207,31 @@ pub(crate) fn cleanup_stale_exe_artifacts(exe_path: &Path) {
     };
     for entry in rd.flatten() {
         let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-        if name.starts_with(&prefix_old) || name.starts_with(&prefix_tmp) {
-            let _ = fs::remove_file(entry.path());
+        let Some(suffix) = name.strip_prefix(&prefix_old).or_else(|| name.strip_prefix(&prefix_tmp)) else {
+            continue;
+        };
+        if suffix.starts_with('0') || !suffix.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        let Ok(pid) = suffix.parse::<u32>() else { continue };
+        if pid == std::process::id() || owner_exited(pid) {
+            remove_unlocked_artifact(&entry.path());
         }
     }
+}
+
+fn owner_exited(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{GetLastError, ERROR_INVALID_PARAMETER};
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+
+    // An active peer can briefly close a staged file during verification.
+    // Skip it on access denied or any other inconclusive result.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return unsafe { GetLastError() } == ERROR_INVALID_PARAMETER;
+    }
+    drop(crate::runner_win::OwnedHandle(handle));
+    false
 }
 
 async fn pinned_get(url_str: &str, accept: &str, send_auth: bool) -> Result<reqwest::Response, String> {
@@ -273,35 +344,45 @@ async fn stream_download_to_file(
     Ok(total)
 }
 
-fn replace_exe_atomic(tmp_exe: &Path, target_exe: &Path) -> Result<(), String> {
-    let pid = std::process::id();
-    let old_exe = target_exe.with_extension(format!("exe.old.{pid}"));
-    let _ = fs::remove_file(&old_exe);
-
-    let moved_old = if target_exe.exists() {
-        if let Err(e) = fs::rename(target_exe, &old_exe) {
-            return Err(format!(
-                "failed to rotate existing binary '{}': {e}",
-                target_exe.display()
-            ));
+/// The running Windows executable may be renamed but not overwritten in place.
+/// Both install and update stage a complete sibling before calling this helper.
+pub(crate) fn replace_exe_atomic(tmp_exe: &Path, target_exe: &Path) -> Result<(), String> {
+    let backup = target_exe.with_extension(format!("exe.old.{}", std::process::id()));
+    let moved_old = match fs::symlink_metadata(target_exe) {
+        Ok(meta) if meta.is_file() && !crate::shell::fence::is_reparse_or_symlink(&meta) => {
+            match fs::symlink_metadata(&backup) {
+                Ok(_) => return Err(format!("refusing to overwrite an existing backup '{}'", backup.display())),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(format!("cannot check '{}': {e}", backup.display())),
+            }
+            fs::rename(target_exe, &backup).map_err(|e| {
+                format!("failed to rotate existing binary '{}': {e}", target_exe.display())
+            })?;
+            Some(backup.as_path())
         }
-        true
-    } else {
-        false
+        Ok(_) => return Err(format!("not a regular binary: '{}'", target_exe.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("cannot inspect binary '{}': {e}", target_exe.display())),
     };
+    finish_exe_swap(tmp_exe, target_exe, moved_old)
+}
 
+fn finish_exe_swap(tmp_exe: &Path, target_exe: &Path, backup: Option<&Path>) -> Result<(), String> {
     if let Err(e) = fs::rename(tmp_exe, target_exe) {
-        if moved_old {
-            let _ = fs::rename(&old_exe, target_exe);
+        let failure = format!("failed to install new binary '{}': {e}", target_exe.display());
+        if let Some(old) = backup {
+            if let Err(restore) = fs::rename(old, target_exe) {
+                return Err(format!(
+                    "{failure}; rollback failed: {restore}. Restore the previous binary from '{}'.",
+                    old.display()
+                ));
+            }
         }
-        return Err(format!(
-            "failed to install new binary '{}': {e}",
-            target_exe.display()
-        ));
+        return Err(failure);
     }
-
-    if moved_old {
-        let _ = fs::remove_file(&old_exe);
+    if let Some(old) = backup {
+        // An older process may still hold its image open. A later sweep retries cleanup.
+        let _ = fs::remove_file(old);
     }
     Ok(())
 }
@@ -391,7 +472,7 @@ pub async fn run_update(check_only: bool) -> Result<String, String> {
     .await?;
     let dl_bytes = stream_download_to_file(bin_resp, &tmp_exe, MAX_BINARY_BYTES).await?;
 
-    let actual_sha = match hash_ops::sha256_file(&tmp_exe) {
+    let actual_sha = match File::open(&tmp_exe).and_then(hash_ops::sha256_reader) {
         Ok(h) => h,
         Err(e) => {
             let _ = fs::remove_file(&tmp_exe);
@@ -406,6 +487,7 @@ pub async fn run_update(check_only: bool) -> Result<String, String> {
         ));
     }
 
+    prepare_install_swap(&exe_path);
     if let Err(e) = replace_exe_atomic(&tmp_exe, &exe_path) {
         let _ = fs::remove_file(&tmp_exe);
         return Err(e);
@@ -459,27 +541,61 @@ mod tests {
 
     #[test]
     fn replace_exe_atomic_swaps_and_cleans_stale_artifacts() {
-        let dir = std::env::temp_dir().join(format!("fastsh_update_swap_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("fastsh_pr132_swap_{pid}"));
+        fs::create_dir(&dir).unwrap();
 
         let target = dir.join("fastsh.exe");
-        let tmp = dir.join("fastsh.exe.tmp.999");
-        let stale_old = dir.join("fastsh.exe.old.123");
-        let keep_other = dir.join("other.txt");
+        let tmp = dir.join(format!("fastsh.exe.tmp.{pid}"));
+        let backup = dir.join(format!("fastsh.exe.old.{pid}"));
+        let keep_backup = dir.join("fastsh.exe.old.personal");
         fs::write(&target, b"old_bin").unwrap();
         fs::write(&tmp, b"new_bin").unwrap();
-        fs::write(&stale_old, b"stale").unwrap();
-        fs::write(&keep_other, b"keep").unwrap();
+        fs::write(&backup, b"previous").unwrap();
+        fs::write(&keep_backup, b"not installer-owned").unwrap();
 
+        let held = File::open(&backup).unwrap();
+        prepare_install_swap(&target);
+        assert!(replace_exe_atomic(&tmp, &target).is_err());
+        drop(held);
+        assert_eq!(fs::read(&target).unwrap(), b"old_bin");
+        assert_eq!(fs::read(&backup).unwrap(), b"previous");
+
+        prepare_install_swap(&target);
+        assert!(!backup.exists());
+        assert_eq!(fs::read(&tmp).unwrap(), b"new_bin");
+        let hash = File::open(&tmp).and_then(hash_ops::sha256_reader).unwrap();
+        assert_eq!(hash, hash_ops::sha256_bytes(b"new_bin").unwrap());
         replace_exe_atomic(&tmp, &target).unwrap();
         assert_eq!(fs::read(&target).unwrap(), b"new_bin");
         assert!(!tmp.exists());
 
+        fs::write(&tmp, b"stale").unwrap();
         cleanup_stale_exe_artifacts(&target);
-        assert!(!stale_old.exists(), "stale .old.* artifact must be swept");
-        assert!(keep_other.exists(), "unrelated files must remain untouched");
+        assert!(!tmp.exists());
+        assert_eq!(fs::read(&keep_backup).unwrap(), b"not installer-owned");
+        fs::remove_dir_all(dir).unwrap();
+    }
 
-        let _ = fs::remove_dir_all(&dir);
+    #[test]
+    fn failed_swap_keeps_a_recoverable_binary() {
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("fastsh_pr132_rollback_{pid}"));
+        fs::create_dir(&dir).unwrap();
+        let target = dir.join("fastsh.exe");
+        let backup = dir.join(format!("fastsh.exe.old.{pid}"));
+        let missing = dir.join("absent.exe.tmp");
+        fs::write(&backup, b"old_bin").unwrap();
+
+        prepare_install_swap(&target);
+        cleanup_stale_exe_artifacts(&target);
+        assert_eq!(fs::read(&backup).unwrap(), b"old_bin");
+        fs::rename(&backup, &target).unwrap();
+        let error = replace_exe_atomic(&missing, &target).unwrap_err();
+        assert!(error.contains("failed to install new binary"));
+        assert!(!error.contains("rollback failed"));
+        assert_eq!(fs::read(&target).unwrap(), b"old_bin");
+
+        fs::remove_dir_all(dir).unwrap();
     }
 }
