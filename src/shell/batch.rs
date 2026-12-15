@@ -193,7 +193,7 @@ pub async fn run_batch_with_opts_cancel(
         .map(|n| n.get())
         .unwrap_or(8)
         .min(32);
-    let conc = max_concurrency.unwrap_or(default_conc).clamp(1, 32);
+    let conc = max_concurrency.unwrap_or(default_conc).clamp(1, jobs.len().max(1));
 
     let has_dag = jobs
         .iter()

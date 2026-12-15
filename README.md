@@ -79,6 +79,24 @@ See [`BENCHMARKS.md`](BENCHMARKS.md) for reproducible commands, recorded video r
 
 ---
 
+### Group calls without hiding failures
+
+`run_batch` can take all ready jobs in one call. By default it runs at most 32 workers (or the CPU count if lower). Explicit `max_concurrency` can go up to the job count. Keep it low for expensive commands. `compact: true` omits repeated commands and timings for successful jobs in a multi-job reply, but keeps IDs, errors, and the summary. The dashboard compares batch calls with running each job separately; this is not a measure of token or billing savings.
+
+Use `session` with `action: "batch"` for **ordered** work. For example, start an interactive shell, write a command, wait for exit, and release it:
+
+```json
+{"action":"batch","steps":[
+  {"action":"start","cmd":"cmd /q"},
+  {"action":"write","input":"echo ready\\r\\nexit\\r\\n","wait_for":"process:exit"},
+  {"action":"kill"}
+]}
+```
+
+Missing IDs use the latest start within this batch only. Wait on a regex, `port:<N>` or `process:exit` on start, read, or write (10 s default, 300 s maximum, subject to host timeouts). Exit is not a success-code check. Use `(?:process:exit)` to match that literal text. A step error or unmet wait stops the sequence and includes prior results. Cancellation closes sessions started by that batch, not earlier ones.
+
+`words: true` on `run` or `run_batch` optionally shortens repeated identifiers when the result including its legend is smaller. For `#w SC static_cast`, read only whole, case-sensitive `SC` identifiers as `static_cast` in that reply. Commands and files are unchanged. Leave this off for exact output.
+
 ## 5-Second Install (Previewable & Reversible)
 
 Download `fastsh-windows-x86_64.exe` (Intel/AMD) or `fastsh-windows-arm64.exe` (Snapdragon / Windows on ARM) from [GitHub Releases](../../releases), verify `SHA256SUMS.txt`, and run:

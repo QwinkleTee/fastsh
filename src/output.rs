@@ -3122,10 +3122,16 @@ pub fn format_budgeted_batch_measured(
     let mut error_count = 0usize;
     let mut skipped_count = 0usize;
 
-    let build_headers = |limit: usize| -> Vec<String> {
+    let build_headers = |limit: usize, brief: bool| -> Vec<String> {
         jobs.iter()
             .enumerate()
             .map(|(i, job)| {
+                if brief && matches!(batch.results.get(i), Some(Ok(run)) if run.exit_code == 0 && !run.timed_out) {
+                    return match &job.id {
+                        Some(id) => format!("=== [{} · {id}] ===\n", i + 1),
+                        None => format!("=== [{}] ===\n", i + 1),
+                    };
+                }
                 let short_cmd = truncate_cmd_header(&job.cmd, limit);
                 match &job.id {
                     Some(id) => format!("=== [{} · {id}] {short_cmd} ===\n", i + 1),
@@ -3134,7 +3140,7 @@ pub fn format_budgeted_batch_measured(
             })
             .collect()
     };
-    headers.extend(build_headers(MAX_CMD_HEADER_CHARS));
+    headers.extend(build_headers(MAX_CMD_HEADER_CHARS, false));
 
     for (idx, res) in batch.results.iter().enumerate() {
         let codec = codecs.get(idx).unwrap_or(&OutputCodec::Auto);
@@ -3194,6 +3200,11 @@ pub fn format_budgeted_batch_measured(
         + jobs.len().saturating_sub(1) * 2
         + batch_footer.len();
 
+    let brief = compact && jobs.len() > 1;
+    let omit = |i: usize| brief && !exit_failed_flags[i];
+    let timing: usize = footers.iter().enumerate()
+        .filter(|(i, _)| omit(*i)).map(|(_, v)| v.len()).sum();
+
     let assemble_with = |hdrs: &[String], cur_bodies: &[String], extra_note: Option<&str>| -> String {
         let mut out = String::new();
         for i in 0..jobs.len() {
@@ -3208,7 +3219,7 @@ pub fn format_budgeted_batch_measured(
                     out.push('\n');
                 }
             }
-            out.push_str(&footers[i]);
+            if !omit(i) { out.push_str(&footers[i]); }
         }
         out.push_str(&batch_footer);
         if let Some(note) = extra_note {
@@ -3218,7 +3229,11 @@ pub fn format_budgeted_batch_measured(
         out
     };
 
-    if total_budget == 0 || raw_len <= total_budget {
+    let labels = brief.then(|| build_headers(MAX_CMD_HEADER_CHARS, true));
+    let sent_headers = labels.as_deref().unwrap_or(&headers);
+    let saved = timing + headers.iter().zip(sent_headers)
+        .map(|(a, b)| a.len().saturating_sub(b.len())).sum::<usize>();
+    if total_budget == 0 || raw_len.saturating_sub(saved) <= total_budget {
         // Same bytes as `assemble_with` over rendered bodies, without per-job body copies
         // (combined bodies always end with `\n` when non-empty).
         let mut text = String::with_capacity(raw_len);
@@ -3226,15 +3241,15 @@ pub fn format_budgeted_batch_measured(
             if i > 0 {
                 text.push_str("\n\n");
             }
-            text.push_str(&headers[i]);
+            text.push_str(&sent_headers[i]);
             streams_list[i].push_combined_into(&mut text);
-            text.push_str(&footers[i]);
+            if !omit(i) { text.push_str(&footers[i]); }
         }
         text.push_str(&batch_footer);
         let len = text.len();
         return FormattedOutput {
             text,
-            raw_bytes: len,
+            raw_bytes: len + saved,
             sent_bytes: len,
             spilled: false,
         };
@@ -3282,16 +3297,19 @@ pub fn format_budgeted_batch_measured(
 
     let calc_fixed_overhead = |hdrs: &[String]| -> usize {
         hdrs.iter().map(|h| h.len()).sum::<usize>()
-            + footers.iter().map(|f| f.len() + 1).sum::<usize>()
+            + footers.iter().map(|f| f.len() + 1).sum::<usize>().saturating_sub(timing)
             + jobs.len().saturating_sub(1) * 2
             + batch_footer.len()
             + footer_hint.len()
             + 8
     };
 
+    if let Some(labels) = labels {
+        headers = labels;
+    }
     let mut fixed_overhead = calc_fixed_overhead(&headers);
-    if fixed_overhead.saturating_mul(2) > total_budget && jobs.len() >= 8 {
-        headers = build_headers(COMPACT_CMD_HEADER_CHARS);
+    if fixed_overhead.saturating_mul(2) > total_budget {
+        headers = build_headers(COMPACT_CMD_HEADER_CHARS, brief);
         fixed_overhead = calc_fixed_overhead(&headers);
     }
 
@@ -3601,6 +3619,25 @@ mod tests {
         );
         assert!(folded.contains("FAILED tests/test_mod0.py::test_case_0"), "{folded}");
         assert!(folded.len() < 800, "pytest log should fold to a few lines, got {}", folded.len());
+    }
+
+    #[test]
+    fn compact_batch_preserves_job_id_failure_command_and_output() {
+        let jobs: Vec<_> = ["success_command", "failed_command"].into_iter().map(|cmd| BatchJob {
+            id: Some(cmd[..2].into()), cmd: cmd.into(), cwd: None, timeout_ms: None,
+            after: vec![], after_any: vec![], reserve_output_bytes: None,
+        }).collect();
+        let mut failure = mk_run("issue in second job\n");
+        failure.exit_code = 1;
+        let b = BatchOutput { results: vec![Ok(mk_run("kept ✓\n")), Ok(failure)], total_elapsed_ms: 7 };
+        let long = format_budgeted_batch(&b, &jobs, 8800, false);
+        let short = format_budgeted_batch_measured(&b, &jobs, 8800, true);
+        assert!(!short.text.contains("success_command") && short.text.contains("1 · su"));
+        assert!(short.text.contains("kept ✓") && short.text.contains("failed_command"));
+        assert!(short.text.contains("issue in second job") && short.text.contains("1 failed"));
+        assert_eq!(short.raw_bytes, long.len());
+        assert_eq!(short.sent_bytes, short.text.len());
+        assert!(short.sent_bytes < long.len());
     }
 
     #[test]

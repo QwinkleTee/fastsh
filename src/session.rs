@@ -15,6 +15,9 @@ use crate::output;
 use crate::runner_win::{self, ChildHooks, ChildMode, ManagedChild, OwnedHandle, PipeSink};
 use crate::shell::{self, BatchJob};
 use crate::workspace_cache;
+use crate::{SessionArgs, SessionStep};
+
+const MAX_WAIT_FOR_MS: u64 = 300_000;
 
 const MAX_SESSION_BUF_BYTES: usize = 1024 * 1024;
 const EOF_DRAIN_GRACE_MS: u64 = 100;
@@ -45,8 +48,21 @@ fn wait_timeout_unpoisoned<'a, T>(
 }
 
 enum WaitForSpec {
+    Exit,
     Port(u16),
     Regex(Arc<RegexMatcher>),
+}
+
+struct StepOutput {
+    text: String,
+    started: Option<String>,
+    matched: bool,
+}
+
+impl From<String> for StepOutput {
+    fn from(text: String) -> Self {
+        Self { text, started: None, matched: true }
+    }
 }
 
 enum SessionLaunch {
@@ -546,7 +562,7 @@ impl SessionManager {
     /// repeat the same `wait_for` skip recompiling. `port:` specs and patterns over
     /// `WAIT_FOR_CACHE_MAX_PATTERN_BYTES` bypass the cache; invalid patterns are never cached.
     fn parse_wait_for_cached(&self, wait_for: &str) -> Result<WaitForSpec, String> {
-        if wait_for.starts_with("port:") || wait_for.len() > WAIT_FOR_CACHE_MAX_PATTERN_BYTES {
+        if wait_for == "process:exit" || wait_for.starts_with("port:") || wait_for.len() > WAIT_FOR_CACHE_MAX_PATTERN_BYTES {
             return parse_wait_for(wait_for);
         }
         if let Some(matcher) = lock_unpoisoned(&self.wait_for_cache).get(wait_for) {
@@ -609,6 +625,116 @@ impl SessionManager {
         Ok(())
     }
 
+    pub(super) fn execute(&self, a: &SessionArgs, r: Option<&Path>, c: &AtomicBool, cap: usize) -> Result<String, String> {
+        if a.op.action != "batch" {
+            if a.steps.is_some() {
+                return Err("steps require action=batch".into());
+            }
+            return self.op(&a.op, None, r, c, cap).map(|s| s.text);
+        }
+        let b = &a.op;
+        if b.cmd.is_some() || b.cwd.is_some() || b.id.is_some() || b.input.is_some()
+            || b.wait_for.is_some() || b.wait_ms.is_some() || b.timeout_ms.is_some()
+        {
+            return Err("put session arguments inside each batch step".into());
+        }
+        let ss = a.steps.as_deref().filter(|s| !s.is_empty()).ok_or("session batch requires steps")?;
+        let mut id = false;
+        for (i, s) in ss.iter().enumerate() {
+            if is_cancelled(Some(c)) {
+                return Err("session request cancelled".into());
+            }
+            let e = |m: &str| format!("session step {}: {m}", i + 1);
+            match s.action.as_str() {
+                "start" => {
+                    if s.cmd.as_deref().is_none_or(|v| v.trim().is_empty()) {
+                        return Err(e("start requires cmd"));
+                    }
+                    id = true;
+                }
+                "read" | "write" | "kill" => {
+                    if s.id.is_none() && !id {
+                        return Err(e("missing id or preceding start"));
+                    }
+                    if s.action == "write" && s.input.is_none() {
+                        return Err(e("write requires input"));
+                    }
+                    if s.action == "kill" && s.id.is_none() {
+                        id = false;
+                    }
+                }
+                "list" => {}
+                _ => return Err(e("expected start, read, write, kill or list")),
+            }
+            if let Some(w) = s.wait_for.as_deref() {
+                if matches!(s.action.as_str(), "list" | "kill") {
+                    return Err(e("wait_for requires start, read or write"));
+                }
+                self.parse_wait_for_cached(w).map_err(|m| e(&m))?;
+            }
+        }
+        let mut ids = Vec::new();
+        let mut id = None;
+        let mut t = String::new();
+        for (i, s) in ss.iter().enumerate() {
+            let v = self.op(s, id.as_deref(), r, c, cap);
+            if let Ok(StepOutput { started: Some(k), .. }) = &v {
+                ids.push(k.clone());
+                id = Some(k.clone());
+            }
+            if is_cancelled(Some(c)) {
+                for k in ids {
+                    let _ = self.kill(&k);
+                }
+                return Err("session request cancelled".into());
+            }
+            if i > 0 {
+                t.push('\n');
+            }
+            t.push_str(&format!("[{} {}] ", i + 1, s.action));
+            match v {
+                Err(e) => {
+                    t.push_str(&e);
+                    return Err(t);
+                }
+                Ok(v) => {
+                    t.push_str(&v.text);
+                    if s.wait_for.is_some() && !v.matched {
+                        t.push_str("\nbatch stopped: wait_for not satisfied");
+                        return Err(t);
+                    }
+                }
+            }
+            if s.action == "kill" && (s.id.is_none() || s.id == id) {
+                id = None;
+            }
+        }
+        Ok(t)
+    }
+
+    fn op(&self, s: &SessionStep, id: Option<&str>, r: Option<&Path>, c: &AtomicBool, cap: usize) -> Result<StepOutput, String> {
+        let c = Some(c);
+        if is_cancelled(c) {
+            return Err("session request cancelled".into());
+        }
+        let id = || s.id.as_deref().or(id).ok_or_else(|| format!("session {} requires `id`", s.action));
+        let w = s.wait_for.as_deref();
+        match s.action.as_str() {
+            "start" => self.start_with_root_opts_cancel_cap(
+                s.cmd.as_deref().ok_or("session start requires `cmd`")?,
+                s.cwd.as_deref(), r, w, s.timeout_ms.or(s.wait_ms), c, Some(cap),
+            ),
+            "read" => self.read_opts_cancel_cap(id()?, s.wait_ms, w, s.timeout_ms, c, Some(cap)),
+            "write" => self.write_opts_cancel_cap(
+                id()?, s.input.as_deref().ok_or("session write requires `input`")?,
+                s.wait_ms, w, s.timeout_ms, c, Some(cap),
+            ),
+            "kill" => self.kill_cap(id()?, Some(cap)).map(Into::into),
+            "list" => self.list().map(Into::into),
+            a => Err(format!("unknown session action '{a}' (expected start, read, write, kill, list or batch)")),
+        }
+    }
+
     pub fn list(&self) -> Result<String, String> {
         let t0 = Instant::now();
         let snap: Vec<SessionSnapshotRow> = {
@@ -667,11 +793,11 @@ impl SessionManager {
         timeout_ms: Option<u64>,
         cancel: Option<&AtomicBool>,
     ) -> Result<String, String> {
-        self.start_with_root_opts_cancel_cap(cmd, cwd, root, wait_for, timeout_ms, cancel, None)
+        self.start_with_root_opts_cancel_cap(cmd, cwd, root, wait_for, timeout_ms, cancel, None).map(|s| s.text)
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn start_with_root_opts_cancel_cap(
+    fn start_with_root_opts_cancel_cap(
         &self,
         cmd: &str,
         cwd: Option<&str>,
@@ -680,7 +806,7 @@ impl SessionManager {
         timeout_ms: Option<u64>,
         cancel: Option<&AtomicBool>,
         max_output_bytes: Option<usize>,
-    ) -> Result<String, String> {
+    ) -> Result<StepOutput, String> {
         if is_cancelled(cancel) {
             return Err("session request cancelled".to_string());
         }
@@ -872,7 +998,7 @@ impl SessionManager {
         let wait_outcome = {
             let _consumer = initial_consumer;
             if let Some(spec) = wait_spec.as_ref() {
-                let cap_ms = timeout_ms.unwrap_or(10_000).clamp(50, 30_000);
+                let cap_ms = timeout_ms.unwrap_or(10_000).clamp(50, MAX_WAIT_FOR_MS);
                 let deadline = wait_t0 + Duration::from_millis(cap_ms);
                 wait_for_session_condition_deadline(&shared, spec, deadline, None, cancel)
             } else {
@@ -918,7 +1044,7 @@ impl SessionManager {
             }
         }
         out.push_str(&footer);
-        Ok(out)
+        Ok(StepOutput { text: out, started: Some(id), matched })
     }
 
     #[cfg(test)]
@@ -941,10 +1067,10 @@ impl SessionManager {
         timeout_ms: Option<u64>,
         cancel: Option<&AtomicBool>,
     ) -> Result<String, String> {
-        self.read_opts_cancel_cap(id, wait_ms, wait_for, timeout_ms, cancel, None)
+        self.read_opts_cancel_cap(id, wait_ms, wait_for, timeout_ms, cancel, None).map(|s| s.text)
     }
 
-    pub fn read_opts_cancel_cap(
+    fn read_opts_cancel_cap(
         &self,
         id: &str,
         wait_ms: Option<u64>,
@@ -952,7 +1078,7 @@ impl SessionManager {
         timeout_ms: Option<u64>,
         cancel: Option<&AtomicBool>,
         max_output_bytes: Option<usize>,
-    ) -> Result<String, String> {
+    ) -> Result<StepOutput, String> {
         let t0 = Instant::now();
         let wait_spec = match wait_for {
             Some(pattern) => Some(self.parse_wait_for_cached(pattern)?),
@@ -967,7 +1093,7 @@ impl SessionManager {
         };
 
         let cap_ms = if wait_spec.is_some() {
-            timeout_ms.or(wait_ms).unwrap_or(10_000).clamp(50, 30_000)
+            timeout_ms.or(wait_ms).unwrap_or(10_000).clamp(50, MAX_WAIT_FOR_MS)
         } else {
             wait_ms.or(timeout_ms).unwrap_or(0).min(10_000)
         };
@@ -984,9 +1110,9 @@ impl SessionManager {
                 // Plain poll while another consumer owns the output: consume nothing, say why.
                 let ms = t0.elapsed().as_millis();
                 let status = format_session_status(id, None, exited, exit_code, false);
-                return Ok(format!(
+                return Ok(StepOutput { text: format!(
                     "[{ms}ms · session {id} · {status} · busy — another read/write is consuming output; retry]"
-                ));
+                ), started: None, matched: false });
             }
         };
         // Admission and output wait have separate budgets: time spent queued behind another
@@ -1029,7 +1155,7 @@ impl SessionManager {
             }
         }
         out.push_str(&footer);
-        Ok(out)
+        Ok(StepOutput { text: out, started: None, matched })
     }
 
     #[cfg(test)]
@@ -1059,11 +1185,11 @@ impl SessionManager {
         timeout_ms: Option<u64>,
         cancel: Option<&AtomicBool>,
     ) -> Result<String, String> {
-        self.write_opts_cancel_cap(id, input, wait_ms, wait_for, timeout_ms, cancel, None)
+        self.write_opts_cancel_cap(id, input, wait_ms, wait_for, timeout_ms, cancel, None).map(|s| s.text)
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn write_opts_cancel_cap(
+    fn write_opts_cancel_cap(
         &self,
         id: &str,
         input: &str,
@@ -1072,7 +1198,7 @@ impl SessionManager {
         timeout_ms: Option<u64>,
         cancel: Option<&AtomicBool>,
         max_output_bytes: Option<usize>,
-    ) -> Result<String, String> {
+    ) -> Result<StepOutput, String> {
         let t0 = Instant::now();
         let wait_spec = match wait_for {
             Some(pattern) => Some(self.parse_wait_for_cached(pattern)?),
@@ -1095,11 +1221,11 @@ impl SessionManager {
                 "wrote {} bytes to session {id}\n[{ms}ms · session {id} · wrote {} bytes]",
                 input.len(),
                 input.len()
-            ));
+            ).into());
         }
 
         let cap_ms = if wait_spec.is_some() {
-            timeout_ms.or(wait_ms).unwrap_or(10_000).clamp(50, 30_000)
+            timeout_ms.or(wait_ms).unwrap_or(10_000).clamp(50, MAX_WAIT_FOR_MS)
         } else {
             wait_ms.or(timeout_ms).unwrap_or(200).min(10_000)
         };
@@ -1166,7 +1292,7 @@ impl SessionManager {
             }
         }
         out.push_str(&footer);
-        Ok(out)
+        Ok(StepOutput { text: out, started: None, matched })
     }
 
     pub fn kill(&self, id: &str) -> Result<String, String> {
@@ -1241,6 +1367,9 @@ fn format_session_status(
 }
 
 fn parse_wait_for(wait_for: &str) -> Result<WaitForSpec, String> {
+    if wait_for == "process:exit" {
+        return Ok(WaitForSpec::Exit);
+    }
     if let Some(port_str) = wait_for.strip_prefix("port:") {
         let port: u16 = port_str
             .trim()
@@ -1577,6 +1706,18 @@ fn wait_for_session_condition_inner(
     let (lock, cvar) = &**shared;
 
     match spec {
+        WaitForSpec::Exit => {
+            let mut g = lock_unpoisoned(lock);
+            while !g.exited && !g.aborts_consumers() && !is_cancelled(cancel) {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                (g, _) = wait_timeout_unpoisoned(cvar, g, remaining.min(Duration::from_millis(50)));
+            }
+            let exited = g.exited;
+            finish_wait(drain_eof_grace(g, cvar, cancel), cancel, exited)
+        }
         WaitForSpec::Port(port) => {
             let addr_v4 = SocketAddr::from((Ipv4Addr::LOCALHOST, *port));
             let addr_v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, *port));
@@ -2175,6 +2316,78 @@ pub async fn run_doctor() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sequence(steps: serde_json::Value) -> SessionArgs {
+        serde_json::from_value(serde_json::json!({"action":"batch", "steps": steps})).unwrap()
+    }
+
+    #[test]
+    fn batch_validates_every_step_before_launching() {
+        let mgr = SessionManager::new();
+        let flag = AtomicBool::new(false);
+        for steps in [
+            serde_json::json!([]),
+            serde_json::json!([{"action":"read"}]),
+            serde_json::json!([{"action":"start","cmd":"cmd /q"},{"action":"write"}]),
+            serde_json::json!([{"action":"start","cmd":"cmd /q"},{"action":"read","wait_for":"["}]),
+            serde_json::json!([{"action":"list","wait_for":"process:exit"}]),
+            serde_json::json!([{"action":"batch"}]),
+        ] {
+            assert!(mgr.execute(&sequence(steps), None, &flag, 8800).is_err());
+            assert!(lock_unpoisoned(&mgr.sessions).is_empty());
+        }
+    }
+
+    #[test]
+    fn batch_routes_implicit_id_and_drains_exit() {
+        let mgr = SessionManager::new();
+        let args = sequence(serde_json::json!([
+            {"action":"start","cmd":"cmd /q"},
+            {"action":"write","input":"echo SECOND_STEP\r\n","wait_for":"SECOND_STEP"},
+            {"action":"write","input":"echo DRAIN_BEFORE_EXIT\r\nexit\r\n","wait_for":"process:exit"},
+            {"action":"kill"}
+        ]));
+        let text = mgr.execute(&args, None, &AtomicBool::new(false), 8800).unwrap();
+        assert!(text.contains("[2 write]") && text.contains("SECOND_STEP"));
+        assert!(text.contains("DRAIN_BEFORE_EXIT") && text.contains("[4 kill]"));
+        assert!(lock_unpoisoned(&mgr.sessions).is_empty());
+    }
+
+    #[test]
+    fn batch_stops_on_unmet_wait_and_preserves_earlier_output() {
+        let mgr = SessionManager::new();
+        let args = sequence(serde_json::json!([
+            {"action":"start","cmd":"cmd /q"},
+            {"action":"read","wait_for":"process:exit","timeout_ms":60},
+            {"action":"kill"}
+        ]));
+        let text = mgr.execute(&args, None, &AtomicBool::new(false), 8800).unwrap_err();
+        assert!(text.contains("[1 start]") && text.contains("batch stopped"));
+        assert!(!text.contains("[3 kill]") && lock_unpoisoned(&mgr.sessions).len() == 1);
+    }
+
+    #[test]
+    fn cancelling_batch_closes_only_its_own_sessions() {
+        let mgr = SessionManager::new();
+        let prior = mgr.start_with_root_opts("cmd /q", None, None, None, Some(80)).unwrap();
+        let id = prior.split_whitespace().nth(1).unwrap();
+        let args = sequence(serde_json::json!([
+            {"action":"start","cmd":"cmd /q"},
+            {"action":"read","wait_for":"process:exit","timeout_ms":5000}
+        ]));
+        let flag = AtomicBool::new(false);
+        std::thread::scope(|s| {
+            let work = s.spawn(|| mgr.execute(&args, None, &flag, 8800));
+            let deadline = Instant::now() + Duration::from_secs(4);
+            while lock_unpoisoned(&mgr.sessions).len() < 2 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            flag.store(true, Ordering::Relaxed);
+            assert!(work.join().unwrap().unwrap_err().contains("cancelled"));
+        });
+        assert_eq!(lock_unpoisoned(&mgr.sessions).len(), 1);
+        mgr.kill(id).unwrap();
+    }
 
     #[test]
     fn session_start_wait_for_banner_and_kill_work() {
@@ -3385,7 +3598,7 @@ mod tests {
     fn expect_regex(pat: &str) -> Arc<RegexMatcher> {
         match parse_wait_for(pat).unwrap_or_else(|e| panic!("{pat}: {e}")) {
             WaitForSpec::Regex(m) => m,
-            WaitForSpec::Port(_) => panic!("expected regex for {pat}"),
+            WaitForSpec::Port(_) | WaitForSpec::Exit => panic!("expected regex for {pat}"),
         }
     }
 

@@ -16,7 +16,18 @@ mod shell;
 mod ui;
 mod update;
 mod web;
+mod words;
 mod workspace_cache;
+
+fn encode_words(out: &mut output::FormattedOutput, enable: Option<bool>) {
+    if enable == Some(true) {
+        if let Some(s) = words::pack(&out.text) {
+            out.sent_bytes = s.len();
+            out.text = s;
+        }
+    }
+}
+
 
 use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
@@ -63,7 +74,7 @@ enum Commands {
         /// Default working directory for all jobs
         #[arg(long)]
         cwd: Option<String>,
-        /// Maximum parallel concurrency (default: CPU count, capped at 32)
+        /// Workers up to job count (default CPU count capped at 32)
         #[arg(long)]
         max_concurrency: Option<usize>,
         /// Default per-job timeout in milliseconds
@@ -181,6 +192,8 @@ struct RunArgs {
     timeout_ms: Option<u64>,
     /// Fold repetitive build/test chatter and duplicate lines (default false)
     compact: Option<bool>,
+    /// Shorten repeated identifiers with a reversible #w legend (default false).
+    words: Option<bool>,
     /// Max response bytes before content-typed framing + %TEMP% spill (default 8800 on Antigravity/unknown, 16384 on Claude/Codex/Cursor; >9500 spills in Antigravity; 0 disables)
     max_output_bytes: Option<usize>,
 }
@@ -216,12 +229,14 @@ struct RunBatchArgs {
     cwd: Option<String>,
     /// Default per-job timeout in milliseconds
     timeout_ms: Option<u64>,
-    /// Maximum concurrent jobs (defaults to CPU count, up to 32)
+    /// Workers up to job count; default CPU count capped at 32
     max_concurrency: Option<usize>,
     /// Total batch response byte cap (default 8800; >9500 spills in Antigravity; 0 disables)
     max_output_bytes: Option<usize>,
     /// Fold repetitive build/test chatter and duplicate lines (default false)
     compact: Option<bool>,
+    /// Shorten repeated identifiers with a reversible #w legend (default false).
+    words: Option<bool>,
     /// Cancel unstarted jobs on first failure (default false)
     fail_fast: Option<bool>,
 }
@@ -229,17 +244,24 @@ struct RunBatchArgs {
 fn session_action_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
     schemars::json_schema!({
         "type": "string",
-        "enum": ["start", "read", "write", "kill", "list"],
-        "description": "Session action: start, read, write, kill, or list"
+        "enum": ["start", "read", "write", "kill", "list", "batch"],
+        "description": "Session action. Use batch only at the top level."
     })
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct SessionArgs {
-    /// Session action: "start", "read", "write", "kill", or "list"
+    #[serde(flatten)]
+    op: SessionStep,
+    /// Ordered actions for batch only. Missing IDs use the most recent start in this batch.
+    steps: Option<Vec<SessionStep>>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct SessionStep {
     #[schemars(schema_with = "session_action_schema")]
     action: String,
-    /// Session ID returned by "start" (required for read, write, kill)
+    /// Session ID for read/write/kill. Defaults to the latest start within a batch.
     id: Option<String>,
     /// Command to launch (required for "start")
     cmd: Option<String>,
@@ -249,9 +271,9 @@ struct SessionArgs {
     input: Option<String>,
     /// Optional wait time in milliseconds for "read" / "write" when buffer is empty (max 10000)
     wait_ms: Option<u64>,
-    /// Wait until output matches this regex OR `port:<N>` accepts TCP before returning (usable on start, read, write)
+    /// Wait on start/read/write for regex, port:<N> or process:exit
     wait_for: Option<String>,
-    /// Max milliseconds to wait for `wait_for` (default 10000, max 30000)
+    /// Max milliseconds to wait for `wait_for` (default 10000, max 300000)
     timeout_ms: Option<u64>,
 }
 
@@ -418,8 +440,9 @@ impl FastshMcp {
         {
             Ok(mut out) => {
                 metrics::attach_replaceable_hint(&mut out, &args.cmd);
-                let measured =
+                let mut measured =
                     output::format_capped_run_measured_for_cmd(&out, Some(&args.cmd), cap, compact);
+                encode_words(&mut measured, args.words);
                 let ev = metrics::build_run_event(
                     &client,
                     "run",
@@ -476,7 +499,7 @@ impl FastshMcp {
         }
     }
 
-    #[tool(description = "Run N commands in parallel (or DAG `after` order) using shorthand `cmds` + top-level `cwd` or `jobs` objects, enforcing a compact total response budget.")]
+    #[tool(description = "Group all ready commands in one call, in parallel (or DAG `after` order) using shorthand `cmds` + top-level `cwd` or `jobs` objects, enforcing a compact total response budget.")]
     async fn run_batch(
         &self,
         ctx: rmcp::service::RequestContext<rmcp::RoleServer>,
@@ -530,7 +553,8 @@ impl FastshMcp {
         )
         .await;
         metrics::attach_replaceable_hints(&mut batch_out, &jobs);
-        let measured = output::format_budgeted_batch_measured(&batch_out, &jobs, budget, compact);
+        let mut measured = output::format_budgeted_batch_measured(&batch_out, &jobs, budget, compact);
+        encode_words(&mut measured, args.words);
         let ev = metrics::build_batch_event(&client, "batch", &jobs, &batch_out, &measured);
         self.metrics_writer.record(ev);
         let all_failed = !batch_out.results.is_empty()
@@ -545,7 +569,7 @@ impl FastshMcp {
         }
     }
 
-    #[tool(description = "Manage long-running background processes or REPL sessions (start, read, write, kill, list) with optional `wait_for` regex or `port:<N>` readiness check. Multi-line `wait_for` regexes (`\\r?\\n`, `(?s)`) must start within the last 16 KiB before new output.")]
+    #[tool(description = "Manage processes: start, read, write, kill, list, or batch with ordered steps. Wait for a regex (16 KiB lookback), port:<N> or process:exit. Batch stops on error or unmet wait.")]
     async fn session(
         &self,
         ctx: rmcp::service::RequestContext<rmcp::RoleServer>,
@@ -553,8 +577,8 @@ impl FastshMcp {
     ) -> Result<CallToolResult, McpError> {
         let t0 = Instant::now();
         let client = self.client_for(&ctx);
-        let action_name = args.action.clone();
-        let action_cwd = args.cwd.clone();
+        let action_name = args.op.action.clone();
+        let action_cwd = args.op.cwd.clone();
         if ctx.ct.is_cancelled() {
             let elapsed_ms = t0.elapsed().as_millis() as u64;
             let msg = format!("session request cancelled\n[{elapsed_ms}ms · error]");
@@ -583,75 +607,20 @@ impl FastshMcp {
         let cancel_for_blocking = cancel_flag.clone();
         let session_cap = self.default_run_cap_for_client(&client);
         let res = tokio::task::spawn_blocking(move || {
-            let cancel_ref = Some(cancel_for_blocking.as_ref());
-            match args.action.as_str() {
-                "start" => {
-                    let cmd = args
-                        .cmd
-                        .as_deref()
-                        .ok_or_else(|| "session start requires `cmd`".to_string())?;
-                    sessions.start_with_root_opts_cancel_cap(
-                        cmd,
-                        args.cwd.as_deref(),
-                        root.as_deref(),
-                        args.wait_for.as_deref(),
-                        args.timeout_ms.or(args.wait_ms),
-                        cancel_ref,
-                        Some(session_cap),
-                    )
-                }
-                "read" => {
-                    let id = args
-                        .id
-                        .as_deref()
-                        .ok_or_else(|| "session read requires `id`".to_string())?;
-                    sessions.read_opts_cancel_cap(
-                        id,
-                        args.wait_ms,
-                        args.wait_for.as_deref(),
-                        args.timeout_ms,
-                        cancel_ref,
-                        Some(session_cap),
-                    )
-                }
-                "write" => {
-                    let id = args
-                        .id
-                        .as_deref()
-                        .ok_or_else(|| "session write requires `id`".to_string())?;
-                    let input = args
-                        .input
-                        .as_deref()
-                        .ok_or_else(|| "session write requires `input`".to_string())?;
-                    sessions.write_opts_cancel_cap(
-                        id,
-                        input,
-                        args.wait_ms,
-                        args.wait_for.as_deref(),
-                        args.timeout_ms,
-                        cancel_ref,
-                        Some(session_cap),
-                    )
-                }
-                "kill" => {
-                    let id = args
-                        .id
-                        .as_deref()
-                        .ok_or_else(|| "session kill requires `id`".to_string())?;
-                    sessions.kill_cap(id, Some(session_cap))
-                }
-                "list" => sessions.list(),
-                other => Err(format!(
-                    "unknown session action '{other}' (expected start, read, write, kill, or list)"
-                )),
-            }
+            sessions.execute(&args, root.as_deref(), cancel_for_blocking.as_ref(), session_cap)
         })
         .await;
         cancel_watcher.abort();
+        let cap = |s| if action_name == "batch" {
+            output::cap_mcp_output(s, self.default_batch_cap())
+        } else {
+            s
+        };
 
         let elapsed_ms = t0.elapsed().as_millis() as u64;
         match res {
             Ok(Ok(text)) => {
+                let text = cap(text);
                 let ev = metrics::build_session_event(
                     &client,
                     &action_name,
@@ -664,7 +633,7 @@ impl FastshMcp {
                 Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
             }
             Ok(Err(err)) => {
-                let msg = format!("{err}\n[{elapsed_ms}ms · error]");
+                let msg = cap(format!("{err}\n[{elapsed_ms}ms · error]"));
                 let ev = metrics::build_session_event(
                     &client,
                     &action_name,
@@ -677,7 +646,7 @@ impl FastshMcp {
                 Ok(CallToolResult::error(vec![ContentBlock::text(msg)]))
             }
             Err(e) => {
-                let msg = format!("session task error: {e}\n[{elapsed_ms}ms · error]");
+                let msg = cap(format!("session task error: {e}\n[{elapsed_ms}ms · error]"));
                 let ev = metrics::build_session_event(
                     &client,
                     &action_name,
@@ -697,7 +666,7 @@ impl FastshMcp {
 impl ServerHandler for FastshMcp {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            "Fast cached Windows shell MCP (subset POSIX parser — no if/for/while/case loops, shell functions, or PowerShell cmdlets; built-in `ls` emits no `total` header line). Prefer `run_batch` with top-level `cwd` + `cmds: [...]` (or `jobs` with `id`/`after` DAG) instead of shell loops. In-process built-ins: `rg --counts`, `fd --max-results N`, `fd | xargs wc -l`, `awk`, `jq`, `cut`, `tr`, `outline`, `slice a:1-80 b:20-90`, `diff`, `fetch --find/--section/--lines`, and `session(wait_for=...)`.",
+            "Fast cached Windows shell MCP (subset POSIX parser — no if/for/while/case loops, shell functions, or PowerShell cmdlets; built-in `ls` emits no `total` header line). Prefer `run_batch` with top-level `cwd` + `cmds: [...]` (or `jobs` with `id`/`after` DAG) instead of shell loops. In-process built-ins: `rg --counts`, `fd --max-results N`, `fd | xargs wc -l`, `awk`, `jq`, `cut`, `tr`, `outline`, `slice a:1-80 b:20-90`, `diff`, `fetch --find/--section/--lines`, and `session(wait_for=...)`. Use session action=batch for ordered steps.",
         )
     }
 

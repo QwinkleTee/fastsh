@@ -1329,7 +1329,10 @@
       "hero.moneyTipTrim": "Est. @ ${rate}/M · {trimmed} trimmed tok",
       "hero.contextSaved": "Context saved",
       "hero.compBreakdown": "Context compression breakdown",
-      "hero.ctxSub": "{bytes} trimmed",
+      "hero.ctxSub": "{bytes} output trimmed",
+      "hero.batchSize": "{avg} jobs/batch · {pct}% with 1–2",
+      "hero.batchCalls": "{avg} jobs/batch · {pct}% fewer calls",
+      "hero.ctxTip": "Output bytes only. Grouped calls count under Turns saved.",
       "hero.turnsSaved": "Turns saved",
       "hero.turnsSub": "{cmds} · {batches}",
       "hero.turnsTip": "{pct}% native · {med}ms median",
@@ -2528,7 +2531,7 @@
       $("barSent").style.width = "0%";
     }
     $("heroCtxSub1").textContent = tr("hero.ctxSub", { bytes: fmtBytes(savedB) });
-    $("heroCtxCell").title = `${fmtBytes(rawB)} → ${fmtBytes(sentB)}`;
+    $("heroCtxCell").title = `${fmtBytes(rawB)} → ${fmtBytes(sentB)}\n${tr("hero.ctxTip")}`;
 
     // 4. TURNS SAVED
     const batches = Number(t.batches) || 0;
@@ -2537,11 +2540,22 @@
     const medMs = Math.round(Number(t.median_ms) || 0);
 
     $("heroTurns").textContent = fmtInt(t.turns_avoided);
-    $("heroTurnsSub1").textContent = tr("hero.turnsSub", {
+    const detail = tr("hero.turnsSub", {
       cmds: fmtUnit("command", cmds),
       batches: fmtUnit("batch", batches)
     });
-    $("heroTurnsCell").title = tr("hero.turnsTip", { pct: builtinPct, med: medMs });
+    const avg = Number(t.avg_batch_size) || 0;
+    const size = batches && t.small_batches != null
+      ? tr("hero.batchSize", {
+          avg: avg.toFixed(1),
+          pct: Math.round(100 * t.small_batches / batches)
+        })
+      : "";
+    $("heroTurnsSub1").textContent = batches && avg >= 1
+      ? tr("hero.batchCalls", { avg: avg.toFixed(1), pct: Math.floor(1000 * (avg - 1) / avg) / 10 })
+      : detail;
+    $("heroTurnsCell").title = [detail, size, tr("hero.turnsTip", { pct: builtinPct, med: medMs })]
+      .filter(Boolean).join("\n");
   }
 
   function renderHostsTab(snap) {

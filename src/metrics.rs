@@ -346,6 +346,7 @@ pub struct MeasuredTotals {
     pub events: u64,
     pub commands: u64,
     pub batches: u64,
+    pub small_batches: u64,
     pub dag_batches: u64,
     pub turns_avoided: u64,
     pub avg_batch_size: f64,
@@ -3067,6 +3068,9 @@ fn aggregate_inner(
         totals.commands += e.jobs as u64;
         if e.tool == "batch" {
             totals.batches += 1;
+            if (1..=2).contains(&e.jobs) {
+                totals.small_batches += 1;
+            }
             batch_jobs_sum += e.jobs as u64;
             if e.dag {
                 totals.dag_batches += 1;
@@ -6226,6 +6230,20 @@ mod tests {
 
         let _ = fs::remove_file(&path);
         let _ = fs::remove_file(ledger_lock_path(&path));
+    }
+
+    #[test]
+    fn count_small_batches_without_single_command_calls() {
+        let now = 2_000_000_000_000u64;
+        let mut events = vec![make_dated_event(now, "other", "fixture")];
+        for n in [1, 2, 3, 10] {
+            let mut ev = make_dated_event(now, "other", "fixture");
+            ev.tool = "batch".into();
+            ev.jobs = n;
+            events.push(ev);
+        }
+        let t = aggregate(&events, TimeWindow::H24, None, None, Vec::new(), now).totals;
+        assert_eq!((t.batches, t.small_batches, t.avg_batch_size), (4, 2, 4.0));
     }
 
     #[test]

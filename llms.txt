@@ -25,9 +25,10 @@
 
 ## MCP Tools (`0` `anyOf`/`oneOf`)
 
-- `run(cmd, cwd?, timeout_ms?, compact?, max_output_bytes?)`: Single command (`16,384 B` default cap; spills to `%TEMP%\fastsh-out-*.txt`)
-- `run_batch(cmds? | jobs?, cwd?, timeout_ms?, max_concurrency?, max_output_bytes?, compact?, fail_fast?)`: Parallel or DAG batch (`8,800 B` proportional cap; optional per-job `reserve_output_bytes`)
-- `session(action: start|read|write|kill, id?, cmd?, cwd?, input?, wait_ms?, wait_for?, timeout_ms?)`: Persistent servers/REPLs
+- `run(cmd, cwd?, timeout_ms?, compact?, words?, max_output_bytes?)`: Single command (`16,384 B` default cap; spills to `%TEMP%\fastsh-out-*.txt`)
+- `run_batch(cmds? | jobs?, cwd?, timeout_ms?, max_concurrency?, max_output_bytes?, compact?, words?, fail_fast?)`: Parallel or DAG batch (`8,800 B` proportional cap; optional per-job `reserve_output_bytes`)
+- `session(action: start|read|write|kill|list|batch, steps?, id?, cmd?, cwd?, input?, wait_ms?, wait_for?, timeout_ms?)`: Persistent servers/REPLs. Ordered batch steps share the last started ID. Use wait_for on start/read/write (regex, port:<N>, process:exit; 10 s default, 300 s maximum).
+- Optional words=true: decode the current #w CODE identifier legend on whole identifiers only. Compact batch output retains IDs and failures.
 
 ## Built-Ins & Env Vars
 
