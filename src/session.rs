@@ -645,6 +645,20 @@ impl SessionManager {
                 return Err("session request cancelled".into());
             }
             let e = |m: &str| format!("session step {}: {m}", i + 1);
+            if let Some(id) = s.id.as_deref() {
+                if id.trim().is_empty() || !matches!(s.action.as_str(), "read" | "write" | "kill") {
+                    return Err(e("id must be nonempty and only applies to read, write or kill"));
+                }
+            }
+            if s.action != "start" && (s.cmd.is_some() || s.cwd.is_some()) {
+                return Err(e("cmd and cwd only apply to start"));
+            }
+            if s.action != "write" && s.input.is_some() {
+                return Err(e("input only applies to write"));
+            }
+            if matches!(s.action.as_str(), "list" | "kill") && (s.wait_ms.is_some() || s.timeout_ms.is_some()) {
+                return Err(e("wait_ms and timeout_ms require start, read or write"));
+            }
             match s.action.as_str() {
                 "start" => {
                     if s.cmd.as_deref().is_none_or(|v| v.trim().is_empty()) {
@@ -2335,6 +2349,41 @@ mod tests {
         ] {
             assert!(mgr.execute(&sequence(steps), None, &flag, 8800).is_err());
             assert!(lock_unpoisoned(&mgr.sessions).is_empty());
+        }
+    }
+
+    #[test]
+    fn batch_rejects_blank_ids_before_the_first_step() {
+        let mgr = SessionManager::new();
+        let flag = AtomicBool::new(false);
+        for id in ["", " \t "] {
+            for action in ["read", "write", "kill"] {
+                let mut bad = serde_json::json!({"action":action, "id":id});
+                if action == "write" {
+                    bad["input"] = "hello".into();
+                }
+                let args = sequence(serde_json::json!([{"action":"list"}, bad]));
+                let err = mgr.execute(&args, None, &flag, 8800).unwrap_err();
+                assert!(err.starts_with("session step 2:") && err.contains("id"), "{err}");
+            }
+        }
+    }
+
+    #[test]
+    fn batch_rejects_misplaced_step_fields_before_launch() {
+        let mgr = SessionManager::new();
+        let flag = AtomicBool::new(false);
+        for bad in [
+            serde_json::json!({"action":"start", "cmd":"cmd /q", "id":"other"}),
+            serde_json::json!({"action":"read", "id":"s1", "input":"not a write"}),
+            serde_json::json!({"action":"list", "cmd":"not a start"}),
+            serde_json::json!({"action":"write", "id":"s1", "input":"", "cwd":"."}),
+            serde_json::json!({"action":"kill", "id":"s1", "wait_ms":1}),
+            serde_json::json!({"action":"list", "timeout_ms":1}),
+        ] {
+            let args = sequence(serde_json::json!([{"action":"list"}, bad]));
+            let err = mgr.execute(&args, None, &flag, 8800).unwrap_err();
+            assert!(err.starts_with("session step 2:"), "{err}");
         }
     }
 

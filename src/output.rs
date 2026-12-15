@@ -3641,6 +3641,22 @@ mod tests {
     }
 
     #[test]
+    fn compact_batch_keeps_timeouts_and_multibyte_headers() {
+        let jobs: Vec<_> = ["read ok", "slow command"].into_iter().map(|cmd| BatchJob {
+            id: Some(format!("job-π-{cmd}")), cmd: cmd.into(), cwd: None, timeout_ms: None,
+            after: vec![], after_any: vec![], reserve_output_bytes: None,
+        }).collect();
+        let mut slow = mk_run("partial output\n");
+        slow.timed_out = true;
+        let b = BatchOutput { results: vec![Ok(mk_run("✓\n")), Ok(slow)], total_elapsed_ms: 9 };
+        let out = format_budgeted_batch_measured(&b, &jobs, 8800, true);
+        assert!(out.text.contains("[1 · job-π-read ok] ==="), "{}", out.text);
+        assert!(out.text.contains("] slow command ==="), "{}", out.text);
+        assert!(out.text.contains("partial output") && out.text.contains("1 failed"), "{}", out.text);
+        assert_eq!(out.sent_bytes, out.text.len());
+    }
+
+    #[test]
     fn budgeted_batch_preserves_short_jobs_and_caps_total() {
         let jobs = vec![
             BatchJob { id: None, cmd: "short_one".into(), cwd: None, timeout_ms: None, after: vec![], after_any: vec![], reserve_output_bytes: None },

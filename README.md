@@ -93,7 +93,7 @@ Use `session` with `action: "batch"` for **ordered** work. For example, start an
 ]}
 ```
 
-Missing IDs use the latest start within this batch only. Wait on a regex, `port:<N>` or `process:exit` on start, read, or write (10 s default, 300 s maximum, subject to host timeouts). Exit is not a success-code check. Use `(?:process:exit)` to match that literal text. A step error or unmet wait stops the sequence and includes prior results. Cancellation closes sessions started by that batch, not earlier ones.
+Batch steps are checked before execution. Omit unused fields: `cmd` and `cwd` are for start, `input` is for write, and explicit nonblank IDs are for read, write or kill. Missing IDs use the latest start within this batch only. Wait on a regex, `port:<N>` or `process:exit` on start, read, or write (10 s default, 300 s maximum, subject to host timeouts). Exit is not a success-code check. Use `(?:process:exit)` to match that literal text. A step error or unmet wait stops the sequence and includes prior results. Cancellation closes sessions started by that batch, not earlier ones.
 
 `words: true` on `run` or `run_batch` optionally shortens repeated identifiers when the result including its legend is smaller. For `#w SC static_cast`, read only whole, case-sensitive `SC` identifiers as `static_cast` in that reply. Commands and files are unchanged. Leave this off for exact output.
 
