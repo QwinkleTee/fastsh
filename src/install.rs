@@ -3754,9 +3754,21 @@ fn json_servers_has_fastsh(raw: &str, path: &[&str], shape: JsonServerShape) -> 
             entry.get("enabled").and_then(|b| b.as_bool()) != Some(false)
                 && entry
                     .get("transport")
+                    .and_then(|t| t.get("type"))
+                    .and_then(Value::as_str)
+                    == Some("stdio")
+                && entry
+                    .get("transport")
                     .and_then(|t| t.get("command"))
                     .and_then(Value::as_str)
                     .is_some_and(|s| !s.trim().is_empty())
+                && entry
+                    .get("transport")
+                    .and_then(|t| t.get("args"))
+                    .is_none_or(|v| {
+                        v.as_array()
+                            .is_some_and(|args| args.iter().all(Value::is_string))
+                    })
         }
     }
 }
@@ -9140,6 +9152,33 @@ model:
             JsonServerShape::T3Stdio
         ));
 
+        // Wrong or missing transport type, or a non-string args entry, is not
+        // the stdio shape T3 launches, so it must not count as configured.
+        let cases: [fn(&mut Value); 3] = [
+            |v: &mut Value| {
+                v["mcpServers"]["fastsh"]["transport"]["type"] = json!("sse");
+            },
+            |v: &mut Value| {
+                v["mcpServers"]["fastsh"]["transport"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("type");
+            },
+            |v: &mut Value| {
+                v["mcpServers"]["fastsh"]["transport"]["args"] = json!([1]);
+            },
+        ];
+        for mutate in cases {
+            let mut bad = val3.clone();
+            mutate(&mut bad);
+            let raw_bad = serde_json::to_string_pretty(&bad).unwrap();
+            assert!(!json_servers_has_fastsh(
+                &raw_bad,
+                &["mcpServers"],
+                JsonServerShape::T3Stdio
+            ));
+        }
+
         // Removal drops only the fastsh entry.
         let _ = remove_json_servers(&cfg_path, &["mcpServers"]).unwrap();
         let after5 = fs::read_to_string(&cfg_path).unwrap();
@@ -9147,6 +9186,58 @@ model:
         assert!(val5["mcpServers"].get("fastsh").is_none());
         assert_eq!(val5["ui"]["theme"], "dark");
         assert_eq!(val5["mcpServers"]["other"]["transport"]["command"], "other.exe");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn t3_code_install_uninstall_roundtrip_via_filtered_installer() {
+        let (base, homes) = temp_homes("t3_code_e2e");
+        let t3_dir = homes.t3code_home.join("userdata");
+        fs::create_dir_all(&t3_dir).unwrap();
+        let cfg_path = t3_dir.join("settings.json");
+        fs::write(
+            &cfg_path,
+            r#"{"ui":{"theme":"dark"},"mcpServers":{"other":{"enabled":true,"transport":{"type":"stdio","command":"other.exe","args":[],"env":[]}}}}"#,
+        )
+        .unwrap();
+        let exe = std::env::current_exe().unwrap();
+        let out = run_install_filtered(
+            &homes,
+            &exe,
+            false,
+            None,
+            false,
+            false,
+            Some(&["t3-code".to_string()]),
+        )
+        .unwrap();
+        assert!(out.contains("T3 Code"), "out: {out}");
+        assert!(t3_dir.join("settings.json.fastsh.bak").is_file());
+        let raw = fs::read_to_string(&cfg_path).unwrap();
+        assert!(json_servers_has_fastsh(
+            &raw,
+            &["mcpServers"],
+            JsonServerShape::T3Stdio
+        ));
+        let val = parse_json_str(&raw).unwrap();
+        let f = &val["mcpServers"]["fastsh"];
+        assert_eq!(f["enabled"], true);
+        assert_eq!(f["transport"]["type"], "stdio");
+        assert_eq!(f["transport"]["args"], json!(["mcp"]));
+        assert_eq!(f["transport"]["env"], json!([]));
+        let cmd = f["transport"]["command"].as_str().unwrap();
+        assert!(cmd.ends_with("fastsh.exe"), "cmd: {cmd}");
+        assert_eq!(val["ui"]["theme"], "dark");
+        assert_eq!(val["mcpServers"]["other"]["transport"]["command"], "other.exe");
+
+        let out = run_uninstall_with_paths(&homes, false).unwrap();
+        assert!(out.contains("T3 Code"), "out: {out}");
+        let raw2 = fs::read_to_string(&cfg_path).unwrap();
+        let val2 = parse_json_str(&raw2).unwrap();
+        assert!(val2["mcpServers"].get("fastsh").is_none());
+        assert_eq!(val2["ui"]["theme"], "dark");
+        assert_eq!(val2["mcpServers"]["other"]["transport"]["command"], "other.exe");
 
         let _ = fs::remove_dir_all(&base);
     }
