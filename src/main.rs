@@ -222,7 +222,9 @@ struct RunBatchArgs {
     max_output_bytes: Option<usize>,
     /// Fold repetitive build/test chatter and duplicate lines (default false)
     compact: Option<bool>,
-    /// Cancel unstarted jobs on first failure (default false)
+    /// On first failure, skip jobs that have not started yet (default false). Already-running
+    /// jobs finish, `after_any` dependents still run, and strict `after` dependents of a failed
+    /// job are skipped
     fail_fast: Option<bool>,
 }
 
