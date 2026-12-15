@@ -73,6 +73,8 @@ pub struct HomePaths {
     pub strata_home: PathBuf,
     /// AtomCode home directory: `ATOMCODE_HOME` (with `~` expansion), else `%USERPROFILE%\.atomcode`.
     pub atomcode_home: PathBuf,
+    /// T3 Code home directory: `T3CODE_HOME` (with `~` expansion), else `%USERPROFILE%\.t3`.
+    pub t3code_home: PathBuf,
     /// Optional explicit DSH profile name (`DSH_PROFILE` or `--profile <name>`).
     pub dsh_profile: Option<String>,
 }
@@ -423,6 +425,11 @@ impl HomePaths {
             std::env::var("ATOMCODE_HOME").ok().as_deref(),
             ".atomcode",
         );
+        let t3code_home = resolve_env_home(
+            &user_profile,
+            std::env::var("T3CODE_HOME").ok().as_deref(),
+            ".t3",
+        );
         let dsh_profile = std::env::var("DSH_PROFILE")
             .ok()
             .and_then(|v| validate_dsh_profile_name(&v));
@@ -447,6 +454,7 @@ impl HomePaths {
             qoder_home,
             strata_home,
             atomcode_home,
+            t3code_home,
             dsh_profile,
         })
     }
@@ -471,6 +479,7 @@ impl HomePaths {
             HomeBase::QoderHome => &self.qoder_home,
             HomeBase::StrataHome => &self.strata_home,
             HomeBase::AtomCodeHome => &self.atomcode_home,
+            HomeBase::T3CodeHome => &self.t3code_home,
         }
     }
 
@@ -3741,6 +3750,14 @@ fn json_servers_has_fastsh(raw: &str, path: &[&str], shape: JsonServerShape) -> 
         JsonServerShape::LocalArgv | JsonServerShape::AntigravityEager => {
             entry.get("disabled").and_then(|b| b.as_bool()) != Some(true)
         }
+        JsonServerShape::T3Stdio => {
+            entry.get("enabled").and_then(|b| b.as_bool()) != Some(false)
+                && entry
+                    .get("transport")
+                    .and_then(|t| t.get("command"))
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+        }
     }
 }
 
@@ -3865,6 +3882,31 @@ fn upsert_json_servers(
                     .or_insert_with(|| json!({ "eager": true }));
             }
             entry.insert("tools".to_string(), Value::Object(tools));
+        }
+        JsonServerShape::T3Stdio => {
+            let mut transport = entry
+                .get("transport")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            transport.insert("type".to_string(), Value::String("stdio".to_string()));
+            transport.insert(
+                "command".to_string(),
+                Value::String(command.to_string_lossy().into_owned()),
+            );
+            transport.insert(
+                "args".to_string(),
+                Value::Array(args.iter().cloned().map(Value::String).collect()),
+            );
+            transport.entry("env".to_string()).or_insert_with(|| json!([]));
+            entry.insert("transport".to_string(), Value::Object(transport));
+            entry.insert("enabled".to_string(), Value::Bool(true));
+            entry.remove("command");
+            entry.remove("args");
+            entry.remove("type");
+            if entry.get("disabled").and_then(|b| b.as_bool()) == Some(true) {
+                entry.remove("disabled");
+            }
         }
     }
     let fastsh_val = Value::Object(entry);
@@ -5566,6 +5608,7 @@ mod tests {
                 qoder_home: up.join(".qoder"),
                 strata_home: up.join(".strata"),
                 atomcode_home: up.join(".atomcode"),
+                t3code_home: up.join(".t3"),
                 dsh_profile: None,
             },
         )
@@ -9018,6 +9061,92 @@ model:
         assert_eq!(f["tools"]["run_batch"]["eager"], true);
         assert_eq!(f["tools"]["session"]["eager"], true);
         assert_eq!(val["mcpServers"]["other"]["command"], "other.exe");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn t3_stdio_upsert_preserves_settings_env_and_other_servers() {
+        let (base, _homes) = temp_homes("t3_stdio_upsert");
+        let cfg_dir = base.join("userdata");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        let cfg_path = cfg_dir.join("settings.json");
+        let initial = concat!(
+            "{\n",
+            "  \"ui\": { \"theme\": \"dark\" },\n",
+            "  \"mcpServers\": {\n",
+            "    \"other\": { \"enabled\": true, \"transport\": { \"type\": \"stdio\", \"command\": \"other.exe\", \"args\": [], \"env\": [] } }\n",
+            "  }\n",
+            "}\n"
+        );
+        fs::write(&cfg_path, initial).unwrap();
+        assert!(!json_servers_has_fastsh(
+            initial,
+            &["mcpServers"],
+            JsonServerShape::T3Stdio
+        ));
+        upsert_json_servers(
+            &cfg_path,
+            &["mcpServers"],
+            JsonServerShape::T3Stdio,
+            None,
+            Path::new(r"C:\fastsh\fastsh.exe"),
+            &["mcp".into()],
+        )
+        .unwrap();
+        let after = fs::read_to_string(&cfg_path).unwrap();
+        assert!(json_servers_has_fastsh(&after, &["mcpServers"], JsonServerShape::T3Stdio));
+        let val = parse_json_str(&after).unwrap();
+        let f = &val["mcpServers"]["fastsh"];
+        assert_eq!(
+            f,
+            &json!({"enabled": true, "transport": {"type": "stdio", "command": r"C:\fastsh\fastsh.exe", "args": ["mcp"], "env": []}})
+        );
+        assert_eq!(val["ui"]["theme"], "dark");
+        assert_eq!(val["mcpServers"]["other"]["transport"]["command"], "other.exe");
+
+        // Re-upsert preserves user transport env entries and updates the command.
+        let mut val2 = val.clone();
+        val2["mcpServers"]["fastsh"]["transport"]["env"] =
+            json!([{ "name": "X_FASTSH", "value": "1" }]);
+        fs::write(&cfg_path, serde_json::to_string_pretty(&val2).unwrap()).unwrap();
+        upsert_json_servers(
+            &cfg_path,
+            &["mcpServers"],
+            JsonServerShape::T3Stdio,
+            None,
+            Path::new(r"D:\tools\fastsh.exe"),
+            &["mcp".into()],
+        )
+        .unwrap();
+        let after2 = fs::read_to_string(&cfg_path).unwrap();
+        let val3 = parse_json_str(&after2).unwrap();
+        assert_eq!(
+            val3["mcpServers"]["fastsh"]["transport"]["command"],
+            r"D:\tools\fastsh.exe"
+        );
+        assert_eq!(
+            val3["mcpServers"]["fastsh"]["transport"]["env"],
+            json!([{ "name": "X_FASTSH", "value": "1" }])
+        );
+
+        // A disabled entry does not count as configured.
+        let mut val4 = val3.clone();
+        val4["mcpServers"]["fastsh"]["enabled"] = json!(false);
+        let raw4 = serde_json::to_string_pretty(&val4).unwrap();
+        assert!(!json_servers_has_fastsh(
+            &raw4,
+            &["mcpServers"],
+            JsonServerShape::T3Stdio
+        ));
+
+        // Removal drops only the fastsh entry.
+        let _ = remove_json_servers(&cfg_path, &["mcpServers"]).unwrap();
+        let after5 = fs::read_to_string(&cfg_path).unwrap();
+        let val5 = parse_json_str(&after5).unwrap();
+        assert!(val5["mcpServers"].get("fastsh").is_none());
+        assert_eq!(val5["ui"]["theme"], "dark");
+        assert_eq!(val5["mcpServers"]["other"]["transport"]["command"], "other.exe");
 
         let _ = fs::remove_dir_all(&base);
     }

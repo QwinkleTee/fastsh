@@ -18,6 +18,10 @@ pub enum JsonServerShape {
     /// "run_batch": {"eager": true}, "session": {"eager": true} } }` so `mcp_fastsh_*` load directly.
     /// Existing user entries in `tools` are preserved; install clears `"disabled": true`.
     AntigravityEager,
+    /// T3 Code: `{ "enabled": true, "transport": { "type": "stdio", "command": "<exe>",
+    /// "args": [...], "env": [...] } }` in the top-level `mcpServers` map of
+    /// `~/.t3/userdata/settings.json`. An existing `transport.env` is preserved.
+    T3Stdio,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,6 +49,8 @@ pub enum HomeBase {
     StrataHome,
     /// AtomCode home directory: `ATOMCODE_HOME` if set, else `%USERPROFILE%\.atomcode`.
     AtomCodeHome,
+    /// T3 Code home directory: `T3CODE_HOME` if set, else `%USERPROFILE%\.t3`.
+    T3CodeHome,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -208,7 +214,7 @@ const DEVIN_BASE: HomeBase = if cfg!(windows) {
     HomeBase::XdgConfig
 };
 
-/// Canonical registry of all 23 supported coding agents.
+/// Canonical registry of all 24 supported coding agents.
 /// Ordering matters: `claude-code` MUST precede `claude-desktop`, `devin` MUST precede `windsurf`,
 /// and `oh-my-pi` MUST precede `pi`.
 pub const AGENTS: &[AgentSpec] = &[
@@ -1043,6 +1049,35 @@ pub const AGENTS: &[AgentSpec] = &[
             rel_path: &["hooks.json"],
         }),
     },
+    // 24. T3 Code
+    AgentSpec {
+        id: "t3-code",
+        display_name: "T3 Code",
+        default_preset: None,
+        client_matchers: &[
+            ClientMatcher::Contains("t3 code"),
+            ClientMatcher::Contains("t3-code"),
+            ClientMatcher::Contains("t3code"),
+        ],
+        runtime_env_rules: &[],
+        config: AgentConfigSpec {
+            label: "T3 Code",
+            base: HomeBase::T3CodeHome,
+            rel_dir: &["userdata"],
+            detect_rel_dir: None,
+            file_name: "settings.json",
+            preferred_alt_file_name: None,
+            legacy_file_name: None,
+            detect_mode: DetectMode::FileOrDir,
+            kind: ConfigKindSpec::JsonServers {
+                path: MCP_SERVERS_PATH,
+                shape: JsonServerShape::T3Stdio,
+                ensure_schema_version: None,
+            },
+        },
+        rules: &[],
+        hook: None,
+    },
 ];
 
 pub fn find_agent(id: &str) -> Option<&'static AgentSpec> {
@@ -1409,8 +1444,8 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn registry_has_23_unique_agents_in_canonical_order() {
-        assert_eq!(AGENTS.len(), 23);
+    fn registry_has_24_unique_agents_in_canonical_order() {
+        assert_eq!(AGENTS.len(), 24);
         let ids: Vec<&str> = AGENTS.iter().map(|a| a.id).collect();
         assert_eq!(
             ids,
@@ -1438,14 +1473,15 @@ mod tests {
                 "qoder-cli",
                 "strata",
                 "atomcode",
+                "t3-code",
             ]
         );
 
         let unique_ids: HashSet<&str> = ids.iter().copied().collect();
-        assert_eq!(unique_ids.len(), 23);
+        assert_eq!(unique_ids.len(), 24);
 
         let unique_names: HashSet<&str> = AGENTS.iter().map(|a| a.display_name).collect();
-        assert_eq!(unique_names.len(), 23);
+        assert_eq!(unique_names.len(), 24);
     }
 
     #[test]
