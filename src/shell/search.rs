@@ -2459,15 +2459,24 @@ pub(super) fn run_fd_sync(
         .collect();
     let positional = parsed.into_positionals();
 
+    let mut missing_root: Option<String> = None;
     let (pattern_opt, roots): (Option<String>, Vec<PathBuf>) = if positional.is_empty() {
         (None, vec![ctx.resolve_path(cwd, ".", PathAccess::Read)?])
     } else {
         let mut iter = positional.into_iter();
         let pat = iter.next().unwrap();
-        let rest: Vec<PathBuf> = iter
-            .map(|p| ctx.resolve_path(cwd, &p, PathAccess::Read))
-            .collect::<Result<Vec<_>, _>>()?;
-        let lone_dir_root: Option<PathBuf> = if rest.is_empty() {
+        let rest_args: Vec<String> = iter.collect();
+        let had_rest = !rest_args.is_empty();
+        let mut rest: Vec<PathBuf> = Vec::new();
+        for p in rest_args {
+            let resolved = ctx.resolve_path(cwd, &p, PathAccess::Read)?;
+            if resolved.exists() {
+                rest.push(resolved);
+            } else if missing_root.is_none() {
+                missing_root = Some(p);
+            }
+        }
+        let lone_dir_root: Option<PathBuf> = if !had_rest {
             match ctx.resolve_path(cwd, &pat, PathAccess::Read) {
                 Ok(p) if p.is_dir() => Some(p),
                 _ => None,
@@ -2477,12 +2486,15 @@ pub(super) fn run_fd_sync(
         };
         if let Some(dir_root) = lone_dir_root {
             (None, vec![dir_root])
-        } else if rest.is_empty() {
+        } else if !had_rest {
             (Some(pat), vec![ctx.resolve_path(cwd, ".", PathAccess::Read)?])
         } else {
             (Some(pat), rest)
         }
     };
+    if let Some(p) = missing_root {
+        return Err(format!("'{p}': No such file or directory"));
+    }
     let roots: Vec<PathBuf> = roots
         .into_iter()
         .map(|p| if p.is_dir() { canonicalize_clean(&p).unwrap_or(p) } else { p })
@@ -2582,6 +2594,9 @@ pub(super) fn run_fd_sync(
     if outcome.aborted {
         return Ok((124, String::new()));
     }
+    if !outcome.errors.is_empty() {
+        return Err(outcome.errors.join("; "));
+    }
     let mut list = matched.into_inner().unwrap_or_default();
 
     emit_skipped_hint(&ctx.stats, outcome.skipped_ignored, "-HI");
@@ -2679,17 +2694,31 @@ pub(super) fn run_find_sync(
 ) -> Result<(i32, Vec<u8>, String), String> {
     let stats = &ctx.stats;
     let mut roots = Vec::new();
+    let mut root_errors = String::new();
+    let mut root_arg_is_dot = false;
     let mut i = 0;
     while i < args.len() {
         let a = &args[i];
         if a.starts_with('-') || a == "!" {
             break;
         }
-        roots.push(ctx.resolve_path(cwd, a, PathAccess::Read)?);
+        let resolved = ctx.resolve_path(cwd, a, PathAccess::Read)?;
+        if resolved.exists() {
+            if roots.is_empty() && matches!(a.as_str(), "." | "./" | ".\\") {
+                root_arg_is_dot = true;
+            }
+            roots.push(resolved);
+        } else {
+            root_errors.push_str(&format!("find: '{a}': No such file or directory\n"));
+        }
         i += 1;
     }
-    if roots.is_empty() {
+    if roots.is_empty() && i == 0 {
         roots.push(ctx.resolve_path(cwd, ".", PathAccess::Read)?);
+        root_arg_is_dot = true;
+    }
+    if roots.is_empty() {
+        return Ok((1, Vec::new(), root_errors));
     }
     let roots: Vec<PathBuf> = roots
         .into_iter()
@@ -2798,6 +2827,7 @@ pub(super) fn run_find_sync(
     let wb = build_walk(&roots, false, true, true, max_depth, false, permit.threads());
 
     let out_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+    let walk_errors = Arc::new(Mutex::new(Vec::<String>::new()));
     let type_filter = Arc::new(type_filter);
     let name_filters = Arc::new(name_filters);
     let path_filters = Arc::new(path_filters);
@@ -2827,6 +2857,7 @@ pub(super) fn run_find_sync(
 
     wb.build_parallel().run(|| {
         let out_paths = out_paths.clone();
+        let walk_errors = walk_errors.clone();
         let type_filter = type_filter.clone();
         let name_filters = name_filters.clone();
         let path_filters = path_filters.clone();
@@ -2844,7 +2875,12 @@ pub(super) fn run_find_sync(
             }
             let e = match entry {
                 Ok(e) => e,
-                Err(_) => return WalkState::Continue,
+                Err(err) => {
+                    if let Ok(mut g) = walk_errors.lock() {
+                        g.push(err.to_string());
+                    }
+                    return WalkState::Continue;
+                }
             };
             if e.depth() < min_depth {
                 return WalkState::Continue;
@@ -2890,13 +2926,20 @@ pub(super) fn run_find_sync(
             } else {
                 format_path_display(&cwd_owned, path)
             };
+            // GNU find echoes the starting point as written: `find .` prints `./src`,
+            // while `find src` prints `src`. Keep matching the unprefixed form too so
+            // existing `-path 'src*'` expressions keep working.
+            let dot_rel = (root_arg_is_dot && single_root_prefix.is_some() && rel != ".")
+                .then(|| if rel.starts_with("./") { rel.clone() } else { format!("./{rel}") });
             for (neg, pat) in path_filters.iter() {
-                if pat.matches(&rel) == *neg {
+                let matched = pat.matches(&rel)
+                    || dot_rel.as_deref().is_some_and(|d| pat.matches(d));
+                if matched == *neg {
                     return WalkState::Continue;
                 }
             }
 
-            flush.local.push(rel);
+            flush.local.push(dot_rel.unwrap_or(rel));
             WalkState::Continue
         })
     });
@@ -2907,9 +2950,17 @@ pub(super) fn run_find_sync(
     let mut list = out_paths.lock().map_err(|_| "lock poisoned".to_string())?;
     list.sort();
 
+    let mut err_text = root_errors;
+    if let Ok(mut errs) = walk_errors.lock() {
+        for e in errs.drain(..) {
+            err_text.push_str(&format!("find: {e}\n"));
+        }
+    }
+    let err_code = if err_text.is_empty() { 0 } else { 1 };
+
     if let Some((prog, tpl, batch_plus)) = exec_cmd {
         if list.is_empty() {
-            return Ok((0, Vec::new(), String::new()));
+            return Ok((err_code, Vec::new(), err_text));
         }
         let mut overall_code = 0;
         let mut all_out: Vec<u8> = Vec::new();
@@ -2986,14 +3037,15 @@ pub(super) fn run_find_sync(
                 all_err.push_str(&e);
             }
         }
-        return Ok((overall_code, all_out, all_err));
+        all_err.push_str(&err_text);
+        return Ok((if overall_code != 0 { overall_code } else { err_code }, all_out, all_err));
     }
 
     let mut out = list.join("\n");
     if !out.is_empty() {
         out.push('\n');
     }
-    Ok((0, out.into_bytes(), String::new()))
+    Ok((err_code, out.into_bytes(), err_text))
 }
 
 // Keep unused-import lints quiet on platforms/configs where NoError isn't directly named
@@ -3178,6 +3230,68 @@ mod tests {
         assert_eq!(r_dir.stdout.trim(), "sub", "{}", r_dir.stdout);
         let r_pat = run_command("fd '^c'", Some(&cwd), None).await.unwrap();
         assert_eq!(r_pat.stdout.trim(), "c.txt", "{}", r_pat.stdout);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn find_and_fd_report_missing_paths_instead_of_silent_success() {
+        let dir = temp_dir("missing_root");
+        std::fs::write(dir.join("a.txt"), "x").unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+
+        let find_missing = run_command("find nonexist", Some(&cwd), None).await.unwrap();
+        assert_eq!(find_missing.exit_code, 1, "stderr: {}", find_missing.stderr);
+        assert!(find_missing.stdout.is_empty(), "{}", find_missing.stdout);
+        assert!(find_missing.stderr.contains("nonexist"), "{}", find_missing.stderr);
+        assert!(
+            find_missing.stderr.contains("No such file or directory"),
+            "{}",
+            find_missing.stderr
+        );
+
+        let find_mixed = run_command("find . nonexist", Some(&cwd), None).await.unwrap();
+        assert_eq!(find_mixed.exit_code, 1, "stderr: {}", find_mixed.stderr);
+        assert!(find_mixed.stdout.contains("a.txt"), "{}", find_mixed.stdout);
+        assert!(find_mixed.stderr.contains("nonexist"), "{}", find_mixed.stderr);
+
+        let fd_missing = run_command("fd foo nonexist", Some(&cwd), None).await.unwrap();
+        // The fd wrappers in exec.rs map every non-root error to exit 2; exec.rs is
+        // outside this slice, so assert the failure is reported rather than silent.
+        assert_ne!(fd_missing.exit_code, 0, "stderr: {}", fd_missing.stderr);
+        assert!(fd_missing.stdout.is_empty(), "{}", fd_missing.stdout);
+        assert!(fd_missing.stderr.contains("nonexist"), "{}", fd_missing.stderr);
+
+        let fd_control = run_command("fd a", Some(&cwd), None).await.unwrap();
+        assert_eq!(fd_control.exit_code, 0, "stderr: {}", fd_control.stderr);
+        assert!(fd_control.stdout.contains("a.txt"), "{}", fd_control.stdout);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn find_path_patterns_match_dot_prefixed_root() {
+        let dir = temp_dir("find_path");
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src").join("lib.rs"), "x").unwrap();
+        std::fs::write(dir.join("other.txt"), "x").unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+
+        let dotted = run_command("find . -maxdepth 1 -path './src*'", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(dotted.exit_code, 0, "stderr: {}", dotted.stderr);
+        assert_eq!(dotted.stdout.lines().collect::<Vec<_>>(), vec!["./src"], "{}", dotted.stdout);
+
+        let plain = run_command("find . -maxdepth 1 -path 'src*'", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert!(plain.stdout.lines().any(|l| l == "src" || l == "./src"), "{}", plain.stdout);
+
+        let explicit = run_command("find src -maxdepth 1 -path 'src*'", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert!(explicit.stdout.contains("src"), "{}", explicit.stdout);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
