@@ -28,7 +28,7 @@ Strictly **3 tools** (zero `anyOf`/`oneOf`):
 | `build.rs` + `assets/fastsh.ico` | Zero-crate Win32 `.res` icon embedding for `fastsh.exe` |
 | `src/main.rs` | Clap CLI + `rmcp` stdio MCP server (`run`, `run_batch`, `session` with `_meta.anthropic/alwaysLoad` + `2026-07-28` `clientInfo`) |
 | `src/shell/` | `deno_task_shell` POSIX execution (`exec`, `batch`, `fs_ops`, `search`, `text_ops`, `fence`, `preprocess`), Windows paths, `--root` fence, DAG `run_batch` |
-| `src/builtins_text.rs`, `src/builtins_code.rs`, `src/diff.rs`, `src/encoding.rs`, `src/hash_ops.rs` | `awk`, `xargs`, `jq`, `outline` (incl. C#/Java/Kotlin/Markdown), `slice`, Myers `diff`, `iconv` & `rg -E`/`sed -i` transcoding, native Windows CNG `md5sum`/`sha*sum`, `fold`, `compact` |
+| `src/builtins_text.rs`, `src/builtins_code.rs`, `src/diff.rs`, `src/encoding.rs`, `src/hash_ops.rs` | `awk`, `xargs`, `jq`, `outline` (incl. C#/Java/Kotlin/Ruby/Markdown), `slice`, Myers `diff`, `iconv` & `rg -E`/`sed -i` transcoding, native Windows CNG `md5sum`/`sha*sum`, `fold`, `compact` |
 | `src/runner_win.rs` | Isolated `CreateProcessW`, Job Objects, 150 ms orphan-pipe close, `NTFS`/`ReFS` check |
 | `src/workspace_cache.rs` | 64 MB LRU cache + overlapped `ReadDirectoryChangesW` watcher (`FASTSH_NO_CACHE=1` disables) |
 | `src/session.rs` | Background `SessionManager` + `fastsh doctor` |

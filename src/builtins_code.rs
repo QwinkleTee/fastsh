@@ -2875,6 +2875,7 @@ fn has_outline_rules(ext: &str) -> bool {
         ext,
         "rs" | "py"
             | "pyi"
+            | "rb"
             | "ts"
             | "tsx"
             | "js"
@@ -3170,6 +3171,62 @@ fn is_kotlin_declaration(line: &str) -> bool {
     }
 }
 
+/// Ruby skeleton lines: `class`/`module` constant declarations and `def` methods
+/// (including singleton `def self.x`, operator methods, and `private def x`).
+fn is_ruby_declaration(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return false;
+    }
+    // Ruby nests 2 spaces per level: module > module > class > def lands at 6.
+    if line.len() - trimmed.len() > 6 {
+        return false;
+    }
+    let decl = strip_leading_keywords(
+        trimmed,
+        &["private", "protected", "public", "module_function"],
+    );
+    let Some((keyword, rest)) = decl.split_once(char::is_whitespace) else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    match keyword {
+        "class" | "module" => ruby_const_name_tail(rest).is_some(),
+        "def" => ruby_method_name_tail(rest).is_some(),
+        _ => false,
+    }
+}
+
+/// Consumes `Foo` / `Foo::Bar` and returns the remaining tail (e.g. ` < Base`).
+fn ruby_const_name_tail(s: &str) -> Option<&str> {
+    let mut rest = s;
+    loop {
+        if !rest.chars().next()?.is_uppercase() {
+            return None;
+        }
+        let end = rest
+            .find(|c: char| !(c.is_alphanumeric() || c == '_'))
+            .unwrap_or(rest.len());
+        rest = &rest[end..];
+        match rest.strip_prefix("::") {
+            Some(after) if after.chars().next().is_some_and(char::is_uppercase) => rest = after,
+            _ => return Some(rest),
+        }
+    }
+}
+
+/// Consumes one Ruby method name: `foo`, `foo?`, `foo=`, `self.foo`, `==`, `[]=`, ...
+fn ruby_method_name_tail(s: &str) -> Option<&str> {
+    let name = s
+        .split(|c: char| c.is_whitespace() || c == '(')
+        .next()
+        .unwrap_or("");
+    if name.is_empty() || name.starts_with('#') {
+        return None;
+    }
+    Some(&s[name.len()..])
+}
+
 fn is_markdown_heading(line: &str) -> bool {
     // CommonMark: only up to 3 leading *spaces*; a tab-indented `#` is a code block.
     let trimmed = line.trim_start_matches(' ');
@@ -3196,6 +3253,9 @@ pub(crate) fn is_outline_line(ext: &str, line: &str) -> bool {
     }
     if matches!(ext, "kt" | "kts") {
         return is_kotlin_declaration(line);
+    }
+    if ext == "rb" {
+        return is_ruby_declaration(line);
     }
     let trimmed = line.trim_start();
     if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with('#') || trimmed.starts_with("--") {
@@ -3280,6 +3340,7 @@ pub(crate) fn looks_like_code_symbol(line: &str) -> bool {
     // Keep Markdown `#` headings strictly out of `looks_like_code_symbol` (used by `digest.rs`).
     is_outline_line("rs", line)
         || is_outline_line("py", line)
+        || is_outline_line("rb", line)
         || is_outline_line("ts", line)
         || is_outline_line("go", line)
         || is_outline_line("luau", line)
@@ -4140,6 +4201,95 @@ mod tests {
         assert!(
             out.is_empty() && err.contains("regex") && !err.contains("missing.rs"),
             "{err}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn outline_ruby_declarations_nested_modules_methods_and_operators() {
+        let base = std::env::temp_dir().join(format!("fastsh_outline_ruby_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let source = [
+            "# def commented_out",         // 1
+            "module Billing",              // 2
+            "  class Invoice < Record",     // 3
+            "    def initialize(total)",    // 4
+            "      @total = total",         // 5
+            "    end",                     // 6
+            "",                            // 7
+            "    def self.build = new(0)",  // 8
+            "    private def recalculate!", // 9
+            "    end",                     // 10
+            "",                            // 11
+            "    def ==(other)",            // 12
+            "    end",                     // 13
+            "",                            // 14
+            "    def []=(key, value)",      // 15
+            "    end",                     // 16
+            "  end",                       // 17
+            "end",                         // 18
+            "",                            // 19
+            "  def orphan_helper",         // 20
+            "  end",                       // 21
+            "",                            // 22
+            "        def too_deep",        // 23
+            "      end",                   // 24
+            "  module NestedModule",       // 25
+            "    class InnerClass",        // 26
+            "      def deeply_nested",     // 27
+            "      end",                   // 28
+            "    end",                     // 29
+            "  end",                       // 30
+        ]
+        .join("\n");
+        fs::write(base.join("app.rb"), format!("{source}\n")).unwrap();
+        let ctx = test_ctx();
+
+        assert!(has_outline_rules("rb"));
+        assert!(is_outline_line("rb", "  def nested_method"));
+        assert!(is_outline_line("rb", "    class Nested; end"));
+        assert!(is_outline_line("rb", "module A::B"));
+        assert!(is_outline_line("rb", "def ==(other)"));
+        assert!(is_outline_line("rb", "def []=(key, value)"));
+        assert!(!is_outline_line("rb", "class << self"));
+        assert!(!is_outline_line("rb", "# def commented"));
+        assert!(!is_outline_line("rb", "module_function :helper"));
+        assert!(!is_outline_line("rb", "definitely_not_a_declaration = 1"));
+        assert!(is_outline_line("rb", "      def six_space_method"));
+        assert!(!is_outline_line("rb", "        def too_deep"));
+
+        let (code, out, err) = run_outline_sync(&["app.rb".into()], &base, &ctx);
+        assert_eq!(code, 0, "err={err}");
+        assert_eq!(err, "");
+        assert_eq!(
+            out,
+            "app.rb:2: module Billing\n\
+             app.rb:3:   class Invoice < Record\n\
+             app.rb:4:     def initialize(total)\n\
+             app.rb:8:     def self.build = new(0)\n\
+             app.rb:9:     private def recalculate!\n\
+             app.rb:12:     def ==(other)\n\
+             app.rb:15:     def []=(key, value)\n\
+             app.rb:20:   def orphan_helper\n\
+             app.rb:25:   module NestedModule\n\
+             app.rb:26:     class InnerClass\n\
+             app.rb:27:       def deeply_nested\n"
+        );
+
+        let (code, out, err) =
+            run_outline_sync(&["--match".into(), "def ".into(), "app.rb".into()], &base, &ctx);
+        assert_eq!(code, 0, "err={err}");
+        assert_eq!(
+            out,
+            "app.rb:4:     def initialize(total)\n\
+             app.rb:8:     def self.build = new(0)\n\
+             app.rb:9:     private def recalculate!\n\
+             app.rb:12:     def ==(other)\n\
+             app.rb:15:     def []=(key, value)\n\
+             app.rb:20:   def orphan_helper\n\
+             app.rb:27:       def deeply_nested\n"
         );
 
         let _ = fs::remove_dir_all(&base);
