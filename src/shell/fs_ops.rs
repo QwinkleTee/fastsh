@@ -2203,11 +2203,12 @@ pub(super) fn run_cp_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
         );
     }
     let wants_dir = raw_implies_dir_target(&dst_raw);
+    let dst_is_null = is_null_device(&dst_raw);
     let dst = match ctx.resolve_path(cwd, &dst_raw, PathAccess::Write) {
         Ok(p) => p,
         Err(msg) => return (1, String::new(), format!("{msg}\n")),
     };
-    if let Err(e) = validate_safe_write_path_components(&dst, false) {
+    if let Err(e) = validate_safe_write_path_components(&dst, dst_is_null) {
         return (1, String::new(), format!("cp: {dst_raw}: {e}\n"));
     }
     if paths.len() > 1 && !dst.is_dir() {
@@ -2262,7 +2263,7 @@ pub(super) fn run_cp_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
             },
             None => target_cand,
         };
-        if let Err(e) = validate_safe_write_path_components(&target, false) {
+        if let Err(e) = validate_safe_write_path_components(&target, dst_is_null) {
             err.push_str(&format!("cp: {src_raw}: {e}\n"));
             code = 1;
             continue;
@@ -2471,11 +2472,12 @@ pub(super) fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
         );
     }
     let wants_dir = raw_implies_dir_target(&dst_raw);
+    let dst_is_null = is_null_device(&dst_raw);
     let dst = match ctx.resolve_path(cwd, &dst_raw, PathAccess::Write) {
         Ok(p) => p,
         Err(msg) => return (1, String::new(), format!("{msg}\n")),
     };
-    if let Err(e) = validate_safe_write_path_components(&dst, false) {
+    if let Err(e) = validate_safe_write_path_components(&dst, dst_is_null) {
         return (1, String::new(), format!("mv: {dst_raw}: {e}\n"));
     }
     if paths.len() > 1 && !dst.is_dir() {
@@ -2555,7 +2557,7 @@ pub(super) fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
             },
             None => target_cand,
         };
-        if let Err(e) = validate_safe_write_path_components(&target, false) {
+        if let Err(e) = validate_safe_write_path_components(&target, dst_is_null) {
             err.push_str(&format!("mv: {src_raw}: {e}\n"));
             code = 1;
             continue;
@@ -2592,6 +2594,11 @@ pub(super) fn run_mv_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
         workspace_cache::global().invalidate_file_mutation(&canon_src, true);
         let rename_res = match fs::rename(&src, &target) {
             Ok(()) => Ok(()),
+            Err(_) if dst_is_null => {
+                // Win32 cannot rename onto the NUL device; discard the data like
+                // coreutils' cross-device fallback and drop the source.
+                copy_file_with_force(&src, &target, force).and_then(|()| fs::remove_file(&src))
+            }
             Err(e) if force && e.kind() == io::ErrorKind::PermissionDenied => {
                 if let Ok(tmeta) = fs::symlink_metadata(&target) {
                     if !tmeta.is_dir() && !is_reparse_or_symlink(&tmeta) {
@@ -2778,6 +2785,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r_root.exit_code, 0, "{}", r_root.stderr);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cp_and_mv_accept_dev_null_destination() {
+        let dir = temp_dir("devnull_dst");
+        fs::write(dir.join("f.txt"), "payload").unwrap();
+        let cwd_s = dir.to_string_lossy().into_owned();
+
+        let r_cp = crate::shell::run_command("cp f.txt /dev/null", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(r_cp.exit_code, 0, "cp: {}", r_cp.stderr);
+        assert_eq!(fs::read_to_string(dir.join("f.txt")).unwrap(), "payload");
+
+        let r_mv = crate::shell::run_command("mv f.txt /dev/null", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(r_mv.exit_code, 0, "mv: {}", r_mv.stderr);
+        assert!(!dir.join("f.txt").exists(), "mv to the null device consumes the source");
+
+        // Control: redirection to /dev/null already worked.
+        let r_redir = crate::shell::run_command("echo x > /dev/null", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(r_redir.exit_code, 0, "redirect: {}", r_redir.stderr);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -863,6 +863,21 @@ impl RegexClassState {
             self.in_class = false;
         }
     }
+
+    /// Advance the state for an escaped member (`\X`) inside a bracket expression.
+    /// The escape never opens a class, never closes it, and never starts a POSIX
+    /// sub-expression, but it does end the leading `[` / `[^` position so that a
+    /// following `]` terminates the class (e.g. `[\.]`, `[\/]`, `[^\.]`).
+    pub(crate) fn step_escape(&mut self, escaped: char) {
+        if !self.in_class {
+            return;
+        }
+        if let Some(marker) = self.posix_inner {
+            self.posix_closing = escaped == marker;
+        }
+        self.at_start = false;
+        self.after_caret = false;
+    }
 }
 
 fn parse_sed_regex_addr<'a>(
@@ -884,6 +899,7 @@ fn parse_sed_regex_addr<'a>(
                     pat.push('\\');
                 }
                 pat.push(next_ch);
+                class_state.step_escape(next_ch);
             }
         } else if ch == '/' && !class_state.in_class() {
             end_idx = Some(idx + 1);
@@ -981,6 +997,9 @@ fn parse_delimited_part(
                 } else {
                     out.push('\\');
                     out.push(next_ch);
+                }
+                if track_classes {
+                    class_state.step_escape(next_ch);
                 }
             } else {
                 out.push('\\');
@@ -1907,5 +1926,21 @@ mod tests {
             assert_eq!(after, b"a\xff\nb\n", "lossless rewrite must keep raw bytes");
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn sed_regex_class_starting_with_escape_parses() {
+        for (cmd, expected) in [
+            ("echo a.b | sed 's/[\\.]/X/'", "aXb"),
+            ("echo a/b | sed 's/[\\/]/X/'", "aXb"),
+            ("echo a.b | sed 's/[^\\.]/X/g'", "X.X"),
+            ("printf 'a.b\\naxb\\n' | sed -n '/[\\.]/p'", "a.b"),
+            // Control: an unescaped class member already worked.
+            ("echo a.b | sed 's/[.]/X/'", "aXb"),
+        ] {
+            let r = crate::shell::run_command(cmd, None, None).await.unwrap();
+            assert_eq!(r.exit_code, 0, "{cmd}: {}", r.stderr);
+            assert_eq!(r.stdout.trim_end(), expected, "{cmd}: {}", r.stdout);
+        }
     }
 }

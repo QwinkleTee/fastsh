@@ -1751,7 +1751,9 @@ pub(crate) fn run_touch_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32
                 code = 1;
                 continue;
             }
-            if let Err(e) = validate_safe_write_path_components(&clean, false) {
+            if let Err(e) =
+                validate_safe_write_path_components(&clean, crate::shell::fence::is_null_device(&a))
+            {
                 err.push_str(&format!("touch: {a}: {e}\n"));
                 code = 1;
                 continue;
@@ -4686,6 +4688,7 @@ fn tokenize_awk(src: &str) -> Result<Vec<AwkTok>, String> {
                         r.push('\\');
                     }
                     r.push(n);
+                    class_state.step_escape(n);
                 } else {
                     let next_c = src[i..].chars().next();
                     class_state.step(c, next_c);
@@ -6943,5 +6946,29 @@ mod tests {
         assert_eq!(utc_offset_label(-28_800), "UTC-08:00");
         assert_eq!(days_from_civil(1970, 1, 1), 0);
         assert_eq!(days_from_civil(2000, 3, 1), 11_017);
+    }
+
+    #[tokio::test]
+    async fn awk_regex_class_starting_with_escape_parses() {
+        let dir = std::env::temp_dir().join(format!("fastsh_awk_esc_class_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("f.txt"), "a.b\naxb\n").unwrap();
+        let cwd_s = dir.to_string_lossy().into_owned();
+        let r = crate::shell::run_command("awk '/[\\.]/' f.txt", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr);
+        assert_eq!(r.stdout, "a.b\n");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn touch_accepts_dev_null() {
+        for cmd in ["touch /dev/null", "touch NUL"] {
+            let r = crate::shell::run_command(cmd, None, None).await.unwrap();
+            assert_eq!(r.exit_code, 0, "{cmd}: {}", r.stderr);
+            assert!(r.stderr.is_empty(), "{cmd}: {}", r.stderr);
+        }
     }
 }
