@@ -12,6 +12,31 @@ use super::exec::{run_command_with_root_cancel, run_command_with_root_env_and_fi
 use super::fence::canonicalize_clean;
 use super::{BatchJob, BatchOutput, CancelHandle, RunOutput};
 
+/// `$OUT_<id>` is capped so one job cannot blow up the environment of every
+/// dependent; `$FILE_<id>` always keeps the full text.
+const BATCH_OUT_ENV_CAP: usize = 16_384;
+
+/// Strips trailing newlines (and the `\r` of CRLF) like shell command
+/// substitution, leaving trailing spaces and tabs intact.
+fn trim_trailing_newlines(mut s: &str) -> &str {
+    loop {
+        let Some(rest) = s.strip_suffix('\n') else {
+            return s;
+        };
+        s = rest.strip_suffix('\r').unwrap_or(rest);
+    }
+}
+
+/// Truncation marker matching the `output.rs` `[capped: ...]` style.
+fn out_cap_marker(id: &str, total: usize) -> String {
+    let marker = format!("\n... [capped: {total}B; use $FILE_{id}] ...");
+    if marker.len() < BATCH_OUT_ENV_CAP {
+        marker
+    } else {
+        "\n... [capped] ...".to_string()
+    }
+}
+
 /// Runs N independent commands in parallel across CPU threads.
 pub async fn run_batch(jobs: Vec<BatchJob>, max_concurrency: Option<usize>) -> BatchOutput {
     run_batch_with_root(jobs, max_concurrency, None).await
@@ -71,16 +96,17 @@ fn resolve_ready_deps(
     let mut dep_env: HashMap<OsString, OsString> = HashMap::new();
     let mut dep_allowed_files: Vec<PathBuf> = Vec::new();
     let mut seen_files: HashSet<PathBuf> = HashSet::new();
-    for dep_id in job.after.iter().chain(job.after_any.iter()) {
-        let d_idx = id_map[dep_id];
-        if let Some(st) = &done_states[d_idx] {
+    // Every already-completed job is visible, not only direct `after`/`after_any`
+    // dependencies, so `$OUT_<id>` / `$FILE_<id>` resolve for any finished job.
+    for (id, idx) in id_map {
+        if let Some(st) = &done_states[*idx] {
             dep_env.insert(
-                OsString::from(format!("OUT_{dep_id}")),
+                OsString::from(format!("OUT_{id}")),
                 OsString::from(&st.out_val),
             );
             if let Some(ref fp) = st.file_val {
                 dep_env.insert(
-                    OsString::from(format!("FILE_{dep_id}")),
+                    OsString::from(format!("FILE_{id}")),
                     fp.as_os_str().to_os_string(),
                 );
                 if seen_files.insert(fp.clone()) {
@@ -89,10 +115,64 @@ fn resolve_ready_deps(
             }
         }
     }
+    // A reference to an unknown or not-yet-completed id must never silently
+    // expand to an empty string.
+    if let Some(err) = validate_output_refs(job, id_map, done_states) {
+        return DepResolution::Skip(err);
+    }
     DepResolution::Ready {
         dep_env,
         dep_allowed_files,
     }
+}
+
+/// Extracts `$<prefix><id>` / `${<prefix><id>}` references from an upper-cased
+/// command (e.g. `$OUT_a`, `${FILE_b}`), returning the id text.
+fn referenced_ids(cmd_upper: &str, prefix: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut search = 0usize;
+    while let Some(rel) = cmd_upper[search..].find(prefix) {
+        let pos = search + rel;
+        let id_start = pos + prefix.len();
+        let id_end = cmd_upper[id_start..]
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+            .map(|n| id_start + n)
+            .unwrap_or(cmd_upper.len());
+        let before = &cmd_upper[..pos];
+        if (before.ends_with('$') || before.ends_with("${")) && id_end > id_start {
+            ids.push(cmd_upper[id_start..id_end].to_string());
+        }
+        search = id_start;
+    }
+    ids
+}
+
+/// Returns a clear error when a command references an `$OUT_`/`$FILE_` id that
+/// does not exist in this batch or whose job has not finished yet.
+fn validate_output_refs(
+    job: &BatchJob,
+    id_map: &HashMap<String, usize>,
+    done_states: &[Option<JobDone>],
+) -> Option<String> {
+    let cmd_upper = job.cmd.to_ascii_uppercase();
+    for prefix in ["OUT_", "FILE_"] {
+        for raw_id in referenced_ids(&cmd_upper, prefix) {
+            let Some((id, idx)) = id_map
+                .iter()
+                .find(|(id, _)| id.eq_ignore_ascii_case(&raw_id))
+            else {
+                return Some(format!(
+                    "error: ${prefix}{raw_id} references unknown job id '{raw_id}' (no such id in this batch)"
+                ));
+            };
+            if done_states[*idx].is_none() {
+                return Some(format!(
+                    "error: ${prefix}{raw_id} is not available yet: job '{id}' has not completed (add after: [\"{id}\"])"
+                ));
+            }
+        }
+    }
+    None
 }
 
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
@@ -195,9 +275,16 @@ pub async fn run_batch_with_opts_cancel(
         .min(32);
     let conc = max_concurrency.unwrap_or(default_conc).clamp(1, 32);
 
-    let has_dag = jobs
-        .iter()
-        .any(|j| !j.after.is_empty() || !j.after_any.is_empty() || j.id.is_some());
+    let has_dag = jobs.iter().any(|j| {
+        !j.after.is_empty()
+            || !j.after_any.is_empty()
+            || j.id.is_some()
+            || {
+                let cmd_upper = j.cmd.to_ascii_uppercase();
+                !referenced_ids(&cmd_upper, "OUT_").is_empty()
+                    || !referenced_ids(&cmd_upper, "FILE_").is_empty()
+            }
+    });
 
     if !has_dag && !fail_fast {
         let sem = Arc::new(tokio::sync::Semaphore::new(conc));
@@ -267,22 +354,26 @@ pub async fn run_batch_with_opts_cancel(
             .filter_map(|(i, j)| j.id.as_ref().map(|id| (id.clone(), i)))
             .collect(),
     );
-    // Match `FILE_<dep>` case-insensitively because Windows env vars & shell var
-    // names are case-insensitive (`exec.rs` uppercases `$file_a` -> `FILE_A`).
-    let file_referenced_ids: Arc<HashSet<usize>> = Arc::new(
-        jobs.iter()
-            .flat_map(|j| {
-                let cmd_upper = j.cmd.to_ascii_uppercase();
-                j.after
+    // A spill file is kept for every id a command references through
+    // `$OUT_<id>` or `$FILE_<id>` (case-insensitively: Windows env vars and
+    // shell variable names are case-insensitive, `exec.rs` uppercases
+    // `$file_a` -> `FILE_A`), so a truncated `$OUT_` can always point at the
+    // full text via `$FILE_`.
+    let mut referenced_file_ids: HashSet<usize> = HashSet::new();
+    for j in &jobs {
+        let cmd_upper = j.cmd.to_ascii_uppercase();
+        for prefix in ["OUT_", "FILE_"] {
+            for raw_id in referenced_ids(&cmd_upper, prefix) {
+                if let Some((_, idx)) = id_map
                     .iter()
-                    .chain(j.after_any.iter())
-                    .filter(move |dep| {
-                        cmd_upper.contains(&format!("FILE_{}", dep.to_ascii_uppercase()))
-                    })
-                    .filter_map(|dep| id_map.get(dep).copied())
-            })
-            .collect(),
-    );
+                    .find(|(id, _)| id.eq_ignore_ascii_case(&raw_id))
+                {
+                    referenced_file_ids.insert(*idx);
+                }
+            }
+        }
+    }
+    let file_referenced_ids: Arc<HashSet<usize>> = Arc::new(referenced_file_ids);
     let temp_files = Arc::new(parking_lot::Mutex::new(Vec::<PathBuf>::new()));
     let _temp_cleaner = BatchTempCleaner(temp_files.clone());
     let done_states: Arc<parking_lot::Mutex<Vec<Option<JobDone>>>> =
@@ -368,6 +459,24 @@ pub async fn run_batch_with_opts_cancel(
                 }
             }
 
+            // Jobs without dependency edges still resolve `$OUT_`/`$FILE_`
+            // from every already-completed job, and get a clear error for
+            // unknown or unfinished ids instead of an empty expansion.
+            if job.after.is_empty() && !has_after_any && skip_reason.is_none() {
+                let guard = done_states.lock();
+                match resolve_ready_deps(&job, &id_map, &guard) {
+                    DepResolution::Ready {
+                        dep_env: ready_env,
+                        dep_allowed_files: ready_files,
+                    } => {
+                        dep_env = ready_env;
+                        dep_allowed_files = ready_files;
+                    }
+                    DepResolution::Skip(reason) => skip_reason = Some(reason),
+                    DepResolution::Pending => {}
+                }
+            }
+
             let res: Result<RunOutput, String> = if let Some(reason) = skip_reason {
                 Err(reason)
             } else if cancel.as_ref().is_some_and(CancelHandle::is_cancelled) {
@@ -410,7 +519,9 @@ pub async fn run_batch_with_opts_cancel(
             if let Some(idx) = my_idx {
                 let (out_val, file_val) = match &res {
                     Ok(r) => {
-                        let trimmed = r.stdout.trim_end().to_string();
+                        // Shell convention: strip trailing newlines only. Trailing
+                        // spaces/tabs are data and must survive.
+                        let trimmed = trim_trailing_newlines(&r.stdout);
                         let file_opt = if file_referenced_ids.contains(&idx) {
                             let payload = r.stdout.clone();
                             tokio::task::spawn_blocking(move || {
@@ -427,10 +538,14 @@ pub async fn run_batch_with_opts_cancel(
                         } else {
                             None
                         };
-                        let env_val = if trimmed.len() > 16_384 {
-                            trimmed[..output::floor_char_boundary(&trimmed, 16_384)].to_string()
+                        let env_val = if trimmed.len() > BATCH_OUT_ENV_CAP {
+                            let id = job.id.as_deref().unwrap_or("");
+                            let marker = out_cap_marker(id, trimmed.len());
+                            let budget = BATCH_OUT_ENV_CAP.saturating_sub(marker.len());
+                            let cut = output::floor_char_boundary(trimmed, budget);
+                            format!("{}{}", &trimmed[..cut], marker)
                         } else {
-                            trimmed
+                            trimmed.to_string()
                         };
                         (env_val, file_opt)
                     }
@@ -454,5 +569,112 @@ pub async fn run_batch_with_opts_cancel(
     BatchOutput {
         results,
         total_elapsed_ms: start.elapsed().as_millis(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job(id: &str, cmd: &str, after: &[&str]) -> BatchJob {
+        BatchJob {
+            id: Some(id.into()),
+            cmd: cmd.into(),
+            cwd: None,
+            timeout_ms: Some(60_000),
+            after: after.iter().map(|s| (*s).to_string()).collect(),
+            after_any: Vec::new(),
+            reserve_output_bytes: None,
+        }
+    }
+
+    #[test]
+    fn trailing_newlines_are_stripped_but_spaces_and_tabs_survive() {
+        assert_eq!(trim_trailing_newlines("x   \n"), "x   ");
+        assert_eq!(trim_trailing_newlines("x\t\t\n\n"), "x\t\t");
+        assert_eq!(trim_trailing_newlines("x   \r\n"), "x   ");
+        assert_eq!(trim_trailing_newlines("x\r"), "x\r");
+        assert_eq!(trim_trailing_newlines("x \t "), "x \t ");
+    }
+
+    #[tokio::test]
+    async fn out_env_preserves_trailing_spaces_and_trims_only_newlines() {
+        let out = run_batch_with_opts(
+            vec![
+                job("a", "echo 'x   '", &[]),
+                job("b", "echo \"[$OUT_a]\"", &["a"]),
+            ],
+            Some(2),
+            None,
+            false,
+        )
+        .await;
+        let b = out.results[1].as_ref().unwrap();
+        assert_eq!(b.stdout.trim_end_matches('\n'), "[x   ]");
+    }
+
+    #[tokio::test]
+    async fn out_env_over_cap_is_marked_and_file_keeps_full_text() {
+        let out = run_batch_with_opts(
+            vec![
+                job(
+                    "big",
+                    "awk 'BEGIN { for (i = 0; i < 20000; i++) printf \"x\" }'",
+                    &[],
+                ),
+                job("show", "echo \"$OUT_big\"", &["big"]),
+                job("size", "cat \"$FILE_big\" | wc -c", &["big"]),
+            ],
+            Some(3),
+            None,
+            false,
+        )
+        .await;
+        let shown = out.results[1].as_ref().unwrap();
+        assert!(
+            shown.stdout.contains("[capped: ") && shown.stdout.contains("use $FILE_big"),
+            "silent cut, stdout: {:?}",
+            shown.stdout
+        );
+        assert!(
+            shown.stdout.trim_end_matches('\n').len() <= BATCH_OUT_ENV_CAP,
+            "marker must stay inside the cap, got {} bytes",
+            shown.stdout.len()
+        );
+        let sized = out.results[2].as_ref().unwrap();
+        assert_eq!(sized.stdout.trim(), "20000");
+    }
+
+    #[tokio::test]
+    async fn out_env_is_visible_to_indirect_references() {
+        let out = run_batch_with_opts(
+            vec![
+                job("a", "echo alpha", &[]),
+                job("b", "echo beta", &["a"]),
+                job("c", "echo \"$OUT_a\"", &["b"]),
+            ],
+            Some(3),
+            None,
+            false,
+        )
+        .await;
+        let c = out.results[2].as_ref().unwrap();
+        assert_eq!(c.stdout.trim_end_matches('\n'), "alpha");
+    }
+
+    #[tokio::test]
+    async fn out_env_unknown_id_is_a_clear_error_not_empty_success() {
+        let out = run_batch_with_opts(
+            vec![job("a", "echo \"$OUT_missing\"", &[])],
+            Some(1),
+            None,
+            false,
+        )
+        .await;
+        let err = out.results[0].as_ref().unwrap_err();
+        assert!(
+            err.contains("unknown job id 'MISSING'"),
+            "expected a clear error, got: {err}"
+        );
     }
 }
