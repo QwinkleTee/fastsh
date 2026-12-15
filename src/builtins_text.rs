@@ -3353,11 +3353,18 @@ enum AwkExpr {
     Ternary { cond: Box<AwkExpr>, then_e: Box<AwkExpr>, else_e: Box<AwkExpr> },
     Assign { target: AwkLValue, op: AwkAssignOp, rhs: Box<AwkExpr> },
     Call { name: String, args: Vec<AwkExpr> },
+    Getline { target: Option<AwkLValue>, file: Box<AwkExpr> },
+}
+
+#[derive(Clone, Debug)]
+struct AwkRedirect {
+    append: bool,
+    target: AwkExpr,
 }
 
 #[derive(Clone, Debug)]
 enum AwkStmt {
-    Print(Vec<AwkExpr>),
+    Print(Vec<AwkExpr>, Option<AwkRedirect>),
     Printf(Vec<AwkExpr>),
     Delete { arr: String, keys: Option<Vec<AwkExpr>> },
     If { cond: AwkExpr, then_b: Vec<AwkStmt>, else_b: Vec<AwkStmt> },
@@ -3418,6 +3425,12 @@ impl Drop for AwkExpr {
                 AwkExpr::Call { args, .. } => {
                     stack.extend(std::mem::take(args));
                 }
+                AwkExpr::Getline { target, file } => {
+                    if let Some(lv) = target {
+                        drain_lvalue(lv, stack);
+                    }
+                    stack.push(std::mem::replace(file.as_mut(), AwkExpr::Num(0.0)));
+                }
             }
         }
         let mut stack = Vec::new();
@@ -3448,7 +3461,7 @@ impl Drop for AwkStmt {
                     }
                     stack.extend(std::mem::take(body));
                 }
-                AwkStmt::Print(_)
+                AwkStmt::Print(..)
                 | AwkStmt::Printf(_)
                 | AwkStmt::Delete { .. }
                 | AwkStmt::Break
@@ -3640,6 +3653,11 @@ const MAX_AWK_REGEX_CACHE: usize = 256;
 /// unbounded field vector (`$2000000000 = 1` would otherwise OOM).
 const MAX_AWK_FIELD_IDX: usize = 1_000_000;
 
+struct AwkGetlineFile {
+    lines: Vec<String>,
+    next: usize,
+}
+
 struct AwkVm {
     vars: HashMap<String, AwkVal>,
     arrays: HashMap<String, HashMap<String, AwkVal>>,
@@ -3658,6 +3676,10 @@ struct AwkVm {
     exit_code: Option<i32>,
     regex_cache: HashMap<String, Result<Arc<grep_regex::RegexMatcher>, String>>,
     stats: Option<Arc<ExecStats>>,
+    cwd: PathBuf,
+    exec_ctx: Option<ExecCtx>,
+    getline_files: HashMap<String, AwkGetlineFile>,
+    out_files: HashMap<PathBuf, File>,
 }
 
 impl Default for AwkVm {
@@ -3680,6 +3702,10 @@ impl Default for AwkVm {
             exit_code: None,
             regex_cache: HashMap::new(),
             stats: None,
+            cwd: PathBuf::new(),
+            exec_ctx: None,
+            getline_files: HashMap::new(),
+            out_files: HashMap::new(),
         }
     }
 }
@@ -4115,6 +4141,25 @@ impl AwkVm {
                     Ok(AwkVal::Num(v))
                 }
             },
+            AwkExpr::Getline { target, file } => {
+                let name = self.eval_expr(file, depth + 1)?.to_awk_str().into_owned();
+                let (status, record) = self.getline_record(&name);
+                if status == 1 {
+                    match target {
+                        Some(lv) => {
+                            let (_, key_opt, idx_opt) = self.eval_lvalue_get(lv, depth + 1)?;
+                            self.eval_lvalue_set(
+                                lv,
+                                key_opt,
+                                idx_opt,
+                                AwkVal::from_input(record),
+                            )?;
+                        }
+                        None => self.split_fields(&record),
+                    }
+                }
+                Ok(AwkVal::Num(status as f64))
+            }
             AwkExpr::Call { name, args } => self.call_builtin(name, args, depth + 1),
         }
     }
@@ -4347,6 +4392,68 @@ impl AwkVm {
         }
     }
 
+    /// Writes one `print` line to a redirect target (`> file` or `>> file`).
+    /// The first `>` open truncates; later writes reuse the handle, as awk does.
+    fn write_redirect(&mut self, name: &str, append: bool, text: &str) -> Result<(), String> {
+        let Some(ctx) = self.exec_ctx.as_ref() else {
+            return Err("awk: print redirection is unavailable".into());
+        };
+        let full = ctx
+            .resolve_path(&self.cwd, name, PathAccess::Write)
+            .map_err(|e| format!("awk: {name}: {e}"))?;
+        if !self.out_files.contains_key(&full) {
+            let mut opts = OpenOptions::new();
+            opts.write(true).create(true);
+            if append {
+                opts.append(true);
+            } else {
+                opts.truncate(true);
+            }
+            let file = opts.open(&full).map_err(|e| format!("awk: {name}: {e}"))?;
+            self.out_files.insert(full.clone(), file);
+        }
+        let file = self.out_files.get_mut(&full).expect("redirect file inserted");
+        file.write_all(text.as_bytes())
+            .map_err(|e| format!("awk: {name}: {e}"))?;
+        workspace_cache::global().invalidate_file_mutation(&full, true);
+        Ok(())
+    }
+
+    /// Reads one record for `getline [var] < file`: 1 on a record, 0 at EOF, -1 on error.
+    fn getline_record(&mut self, name: &str) -> (i32, String) {
+        if name.is_empty() {
+            return (-1, String::new());
+        }
+        if !self.getline_files.contains_key(name) {
+            let Some(ctx) = self.exec_ctx.as_ref() else {
+                return (-1, String::new());
+            };
+            let Ok(full) = ctx.resolve_path(&self.cwd, name, PathAccess::Read) else {
+                return (-1, String::new());
+            };
+            let Ok(bytes) = workspace_cache::global().read_file_verified(&full) else {
+                return (-1, String::new());
+            };
+            let dec = crate::encoding::decode_bytes_smart(&bytes, ctx.fallback_preference(), true);
+            ctx.record_lossy_replacements(dec.invalid_sequences);
+            let lines = dec
+                .text
+                .lines()
+                .map(|l| l.trim_end_matches('\r').to_string())
+                .collect::<Vec<_>>();
+            self.getline_files
+                .insert(name.to_string(), AwkGetlineFile { lines, next: 0 });
+        }
+        let file = self.getline_files.get_mut(name).expect("getline file inserted");
+        if file.next >= file.lines.len() {
+            (0, String::new())
+        } else {
+            let record = file.lines[file.next].clone();
+            file.next += 1;
+            (1, record)
+        }
+    }
+
     fn exec_block(&mut self, stmts: &[AwkStmt], depth: usize) -> Result<(), String> {
         if depth > MAX_EVAL_DEPTH {
             return Err("awk: statement nesting exceeds maximum depth".into());
@@ -4362,18 +4469,24 @@ impl AwkVm {
             }
             match stmt {
                 AwkStmt::Noop => {}
-                AwkStmt::Print(exprs) => {
+                AwkStmt::Print(exprs, redirect) => {
+                    let mut line = String::new();
                     if exprs.is_empty() {
-                        let f0 = self.field_str(0).into_owned();
-                        self.out.push_str(&f0);
-                        self.out.push('\n');
+                        line.push_str(self.field_str(0).as_ref());
                     } else {
                         let mut vals = Vec::with_capacity(exprs.len());
                         for e in exprs {
                             vals.push(self.eval_expr(e, 0)?.to_awk_str().into_owned());
                         }
-                        self.out.push_str(&vals.join(&self.ofs));
-                        self.out.push('\n');
+                        line.push_str(&vals.join(&self.ofs));
+                    }
+                    line.push('\n');
+                    match redirect {
+                        None => self.out.push_str(&line),
+                        Some(rd) => {
+                            let name = self.eval_expr(&rd.target, 0)?.to_awk_str().into_owned();
+                            self.write_redirect(&name, rd.append, &line)?;
+                        }
                     }
                 }
                 AwkStmt::Printf(exprs) => {
@@ -5179,9 +5292,43 @@ impl<'a> AwkExprParser<'a> {
     }
 
     #[inline(never)]
+    fn parse_getline(&mut self, depth: usize) -> Result<(AwkExpr, usize), String> {
+        let mut height = 1usize;
+        let target = match self.peek() {
+            Some(AwkTok::Ident(id)) if !matches!(id.as_str(), "in" | "else") => {
+                let (operand, h) = self.parse_atom(false, depth + 1)?;
+                height = height.max(h);
+                Some(expr_to_lvalue(operand)?)
+            }
+            Some(AwkTok::Sym(s)) if s == "$" => {
+                let (operand, h) = self.parse_atom(false, depth + 1)?;
+                height = height.max(h);
+                Some(expr_to_lvalue(operand)?)
+            }
+            _ => None,
+        };
+        if !self.eat_sym("<") {
+            return Err(
+                "awk: unsupported getline form (only 'getline [var] < file' is supported)".into(),
+            );
+        }
+        let (file, file_h) = self.parse_expr(14, depth + 1)?;
+        Ok((
+            AwkExpr::Getline {
+                target,
+                file: Box::new(file),
+            },
+            Self::check_height(1 + height.max(file_h))?,
+        ))
+    }
+
+    #[inline(never)]
     fn parse_ident_atom(&mut self, name: String, depth: usize) -> Result<(AwkExpr, usize), String> {
         if matches!(name.as_str(), "in" | "else") {
             return Err(format!("awk: unexpected keyword '{name}'"));
+        }
+        if name == "getline" {
+            return self.parse_getline(depth);
         }
         if self.eat_sym("(") {
             self.parse_call_args(name, depth)
@@ -5373,7 +5520,7 @@ fn parse_awk_program(src: &str) -> Result<Vec<AwkRule>, String> {
         } else {
             rules.push(AwkRule {
                 pat,
-                body: vec![AwkStmt::Print(Vec::new())],
+                body: vec![AwkStmt::Print(Vec::new(), None)],
             });
             if matches!(toks.get(i), Some(AwkTok::Sym(s)) if s == ";")
                 || matches!(toks.get(i), Some(AwkTok::Newline))
@@ -5579,6 +5726,28 @@ fn parse_single_or_block(
     }
 }
 
+/// Splits a `print` argument list at a top-level `>` / `>>` output redirect.
+/// `print (a > b)` keeps the comparison because it is parenthesized.
+fn split_awk_print_redirect(toks: &[AwkTok]) -> (&[AwkTok], Option<(bool, &[AwkTok])>) {
+    let mut paren = 0i32;
+    let mut brack = 0i32;
+    for (i, tok) in toks.iter().enumerate() {
+        match tok {
+            AwkTok::Sym(s) if s == "(" => paren += 1,
+            AwkTok::Sym(s) if s == ")" => paren -= 1,
+            AwkTok::Sym(s) if s == "[" => brack += 1,
+            AwkTok::Sym(s) if s == "]" => brack -= 1,
+            AwkTok::Sym(s) if s == ">" && paren == 0 && brack == 0 => {
+                let append = matches!(toks.get(i + 1), Some(AwkTok::Sym(n)) if n == ">");
+                let target = if append { i + 2 } else { i + 1 };
+                return (&toks[..i], Some((append, &toks[target..])));
+            }
+            _ => {}
+        }
+    }
+    (toks, None)
+}
+
 fn parse_awk_simple(toks: &[AwkTok]) -> Result<AwkStmt, String> {
     if toks.is_empty() {
         return Ok(AwkStmt::Noop);
@@ -5640,26 +5809,41 @@ fn parse_awk_simple(toks: &[AwkTok]) -> Result<AwkStmt, String> {
             Ok(AwkStmt::Exit(expr))
         }
         AwkTok::Ident(id) if id == "print" => {
-            let arg_toks = &toks[1..];
-            if arg_toks.is_empty() {
-                return Ok(AwkStmt::Print(Vec::new()));
-            }
-            let inner = if matches!(arg_toks.first(), Some(AwkTok::Sym(s)) if s == "(")
-                && matching_close(arg_toks, 0, "(", ")") == Some(arg_toks.len() - 1)
-            {
-                &arg_toks[1..arg_toks.len() - 1]
+            let (arg_toks, redirect) = split_awk_print_redirect(&toks[1..]);
+            let exprs = if arg_toks.is_empty() {
+                Vec::new()
             } else {
-                arg_toks
+                let inner = if matches!(arg_toks.first(), Some(AwkTok::Sym(s)) if s == "(")
+                    && matching_close(arg_toks, 0, "(", ")") == Some(arg_toks.len() - 1)
+                {
+                    &arg_toks[1..arg_toks.len() - 1]
+                } else {
+                    arg_toks
+                };
+                if inner.is_empty() {
+                    Vec::new()
+                } else {
+                    let groups = split_top_commas(inner)?;
+                    let mut exprs = Vec::with_capacity(groups.len());
+                    for g in groups {
+                        exprs.push(parse_awk_expr(&g)?);
+                    }
+                    exprs
+                }
             };
-            if inner.is_empty() {
-                return Ok(AwkStmt::Print(Vec::new()));
-            }
-            let groups = split_top_commas(inner)?;
-            let mut exprs = Vec::with_capacity(groups.len());
-            for g in groups {
-                exprs.push(parse_awk_expr(&g)?);
-            }
-            Ok(AwkStmt::Print(exprs))
+            let redirect = match redirect {
+                Some((append, target_toks)) => {
+                    if target_toks.is_empty() {
+                        return Err("awk: print redirect requires a target".into());
+                    }
+                    Some(AwkRedirect {
+                        append,
+                        target: parse_awk_expr(target_toks)?,
+                    })
+                }
+                None => None,
+            };
+            Ok(AwkStmt::Print(exprs, redirect))
         }
         AwkTok::Ident(id) if id == "printf" => {
             let arg_toks = &toks[1..];
@@ -5729,6 +5913,8 @@ pub(crate) fn run_awk_sync(
         fs: " ".to_string(),
         ofs: " ".to_string(),
         stats: Some(ctx.stats.clone()),
+        cwd: cwd.to_path_buf(),
+        exec_ctx: Some(ctx.clone()),
         ..Default::default()
     };
 
@@ -5925,6 +6111,8 @@ pub(crate) fn run_awk_sync(
     }
 
     let pending_exit = vm.exit_code.take();
+    // `next` on the last record must not leak into END: END always runs its rules.
+    vm.next_flag = false;
     if !vm.aborted() {
         for r in &rules {
             if vm.exit_code.is_some() || vm.aborted() {
@@ -6899,6 +7087,60 @@ mod tests {
         .unwrap();
         assert_eq!(r_split.exit_code, 0, "{}", r_split.stderr);
         assert_eq!(r_split.stdout.trim(), "2 a b");
+    }
+
+    #[tokio::test]
+    async fn awk_next_on_last_record_still_runs_end() {
+        // Issue #165: a `next` on the final record must not skip END.
+        let r = crate::shell::run_command(
+            "printf 'a\\nb\\na\\n' | awk '$1~/^a$/{n++;next} END{print n}'",
+            None,
+            Some(10_000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
+        assert_eq!(r.stdout.replace("\r\n", "\n"), "2\n");
+    }
+
+    #[tokio::test]
+    async fn awk_getline_reads_file_and_terminates() {
+        // Issue #165: `getline var < file` returns 1 per record and 0 at EOF.
+        let dir = std::env::temp_dir().join(format!("fastsh_awk_getline_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("f1"), "l1\nl2\nl3\n").unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+        let r = crate::shell::run_command(
+            "awk -v f=f1 'BEGIN{while ((getline l < f) > 0) n++; print n}'",
+            Some(&cwd),
+            Some(10_000),
+        )
+        .await
+        .unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
+        assert_eq!(r.stdout.trim(), "3");
+    }
+
+    #[tokio::test]
+    async fn awk_print_redirect_writes_file_instead_of_comparing() {
+        // Issue #165: `print 7 > "f"` redirects to a file, it is not a comparison.
+        let dir = std::env::temp_dir().join(format!("fastsh_awk_redirect_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+        let r = crate::shell::run_command(
+            "awk 'BEGIN{print 7 > \"f\"}'",
+            Some(&cwd),
+            Some(10_000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
+        assert!(r.stdout.is_empty(), "stdout: {}", r.stdout);
+        assert_eq!(fs::read_to_string(dir.join("f")).unwrap(), "7\n");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
