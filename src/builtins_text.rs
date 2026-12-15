@@ -933,11 +933,18 @@ pub(crate) fn run_xargs_sync(
         if trace {
             let _ = stderr.write_all(format_trace(&cmd_name, &base_args).as_bytes());
         }
-        let (code, o, e, used_ext) = dispatch_subcommand(&cmd_name, &base_args, cwd, env, ctx, None);
+        let ((code, o, e, used_ext), raw) = crate::encoding::capture_nested_raw_stdout(|| {
+            dispatch_subcommand(&cmd_name, &base_args, cwd, env, ctx, None)
+        });
         if used_ext {
             ctx.stats.used_external.store(true, Ordering::Relaxed);
         }
-        pipe_bytes(stdout, stderr, o.as_bytes(), e.as_bytes());
+        pipe_bytes(
+            stdout,
+            stderr,
+            raw.as_deref().unwrap_or(o.as_bytes()),
+            e.as_bytes(),
+        );
         return if ctx.stats.abort_flag.load(Ordering::Relaxed) {
             124
         } else {
@@ -973,11 +980,18 @@ pub(crate) fn run_xargs_sync(
             if trace {
                 let _ = stderr.write_all(format_trace(&inv_cmd, &inv_args).as_bytes());
             }
-            let (code, o, e, used_ext) = dispatch_subcommand(&inv_cmd, &inv_args, cwd, env, ctx, None);
+            let ((code, o, e, used_ext), raw) = crate::encoding::capture_nested_raw_stdout(|| {
+                dispatch_subcommand(&inv_cmd, &inv_args, cwd, env, ctx, None)
+            });
             if used_ext {
                 ctx.stats.used_external.store(true, Ordering::Relaxed);
             }
-            pipe_bytes(stdout, stderr, o.as_bytes(), e.as_bytes());
+            pipe_bytes(
+                stdout,
+                stderr,
+                raw.as_deref().unwrap_or(o.as_bytes()),
+                e.as_bytes(),
+            );
             if ctx.stats.abort_flag.load(Ordering::Relaxed) {
                 return 124;
             }
@@ -988,7 +1002,8 @@ pub(crate) fn run_xargs_sync(
     } else {
         let workers = max_procs.min(invocations.len());
         let queue = parking_lot::Mutex::new(invocations.into_iter().enumerate().collect::<VecDeque<_>>());
-        let results = parking_lot::Mutex::new(Vec::<(usize, i32, String, String, bool)>::new());
+        type XargsResult = (usize, i32, String, String, bool, Option<Vec<u8>>);
+        let results = parking_lot::Mutex::new(Vec::<XargsResult>::new());
         std::thread::scope(|s| {
             for _ in 0..workers {
                 s.spawn(|| loop {
@@ -1002,24 +1017,31 @@ pub(crate) fn run_xargs_sync(
                     } else {
                         String::new()
                     };
-                    let (code, o, e, used_ext) =
-                        dispatch_subcommand(&inv_cmd, &inv_args, cwd, env, ctx, None);
+                    let ((code, o, e, used_ext), raw) =
+                        crate::encoding::capture_nested_raw_stdout(|| {
+                            dispatch_subcommand(&inv_cmd, &inv_args, cwd, env, ctx, None)
+                        });
                     let combined_err = if trace_prefix.is_empty() {
                         e
                     } else {
                         format!("{trace_prefix}{e}")
                     };
-                    results.lock().push((idx, code, o, combined_err, used_ext));
+                    results.lock().push((idx, code, o, combined_err, used_ext, raw));
                 });
             }
         });
         let mut done = results.into_inner();
         done.sort_by_key(|r| r.0);
-        for (_, code, o, e, used_ext) in done {
+        for (_, code, o, e, used_ext, raw) in done {
             if used_ext {
                 ctx.stats.used_external.store(true, Ordering::Relaxed);
             }
-            pipe_bytes(stdout, stderr, o.as_bytes(), e.as_bytes());
+            pipe_bytes(
+                stdout,
+                stderr,
+                raw.as_deref().unwrap_or(o.as_bytes()),
+                e.as_bytes(),
+            );
             if code != 0 {
                 overall_code = code;
             }
@@ -2464,12 +2486,18 @@ pub(crate) fn run_env_sync(
     if cmd_idx < pos.len() {
         let cmd_name = &pos[cmd_idx];
         let cmd_args = &pos[cmd_idx + 1..];
-        let (code, o, e, used_ext) =
-            dispatch_subcommand(cmd_name, cmd_args, cwd, &env_map, ctx, stdin);
+        let ((code, o, e, used_ext), raw) = crate::encoding::capture_nested_raw_stdout(|| {
+            dispatch_subcommand(cmd_name, cmd_args, cwd, &env_map, ctx, stdin)
+        });
         if used_ext {
             ctx.stats.used_external.store(true, Ordering::Relaxed);
         }
-        pipe_bytes(stdout, stderr, o.as_bytes(), e.as_bytes());
+        pipe_bytes(
+            stdout,
+            stderr,
+            raw.as_deref().unwrap_or(o.as_bytes()),
+            e.as_bytes(),
+        );
         code
     } else {
         let mut pairs: Vec<(String, String)> = env_map

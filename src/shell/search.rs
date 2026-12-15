@@ -2620,7 +2620,7 @@ impl ShellCommand for FindCommand {
                 match run_find_sync(&args, &cwd, &env, &ctx) {
                     Ok((code, out, err)) => {
                         if !out.is_empty() {
-                            let _ = stdout.write_all(out.as_bytes());
+                            let _ = stdout.write_all(&out);
                         }
                         if !err.is_empty() {
                             let _ = stderr.write_all(err.as_bytes());
@@ -2676,7 +2676,7 @@ pub(super) fn run_find_sync(
     cwd: &Path,
     env: &HashMap<OsString, OsString>,
     ctx: &ExecCtx,
-) -> Result<(i32, String, String), String> {
+) -> Result<(i32, Vec<u8>, String), String> {
     let stats = &ctx.stats;
     let mut roots = Vec::new();
     let mut i = 0;
@@ -2902,17 +2902,17 @@ pub(super) fn run_find_sync(
     });
 
     if stats.abort_flag.load(Ordering::Relaxed) {
-        return Ok((124, String::new(), String::new()));
+        return Ok((124, Vec::new(), String::new()));
     }
     let mut list = out_paths.lock().map_err(|_| "lock poisoned".to_string())?;
     list.sort();
 
     if let Some((prog, tpl, batch_plus)) = exec_cmd {
         if list.is_empty() {
-            return Ok((0, String::new(), String::new()));
+            return Ok((0, Vec::new(), String::new()));
         }
         let mut overall_code = 0;
-        let mut all_out = String::new();
+        let mut all_out: Vec<u8> = Vec::new();
         let mut all_err = String::new();
         if batch_plus {
             const FIND_BATCH_CMD_BUDGET: usize = 16_384;
@@ -2955,15 +2955,16 @@ pub(super) fn run_find_sync(
                     full_args.extend(tpl.iter().cloned());
                     full_args.extend(chunk.iter().cloned());
                 }
-                let (code, o, e, used_ext) =
-                    dispatch_subcommand(&prog, &full_args, cwd, env, ctx, None);
+                let ((code, o, e, used_ext), raw) = crate::encoding::capture_nested_raw_stdout(|| {
+                    dispatch_subcommand(&prog, &full_args, cwd, env, ctx, None)
+                });
                 if used_ext {
                     stats.used_external.store(true, Ordering::Relaxed);
                 }
                 if code != 0 {
                     overall_code = code;
                 }
-                all_out.push_str(&o);
+                all_out.extend_from_slice(raw.as_deref().unwrap_or(o.as_bytes()));
                 all_err.push_str(&e);
             }
         } else {
@@ -2972,15 +2973,16 @@ pub(super) fn run_find_sync(
                     return Ok((124, all_out, all_err));
                 }
                 let full_args: Vec<String> = tpl.iter().map(|t| t.replace("{}", item)).collect();
-                let (code, o, e, used_ext) =
-                    dispatch_subcommand(&prog, &full_args, cwd, env, ctx, None);
+                let ((code, o, e, used_ext), raw) = crate::encoding::capture_nested_raw_stdout(|| {
+                    dispatch_subcommand(&prog, &full_args, cwd, env, ctx, None)
+                });
                 if used_ext {
                     stats.used_external.store(true, Ordering::Relaxed);
                 }
                 if code != 0 {
                     overall_code = code;
                 }
-                all_out.push_str(&o);
+                all_out.extend_from_slice(raw.as_deref().unwrap_or(o.as_bytes()));
                 all_err.push_str(&e);
             }
         }
@@ -2991,7 +2993,7 @@ pub(super) fn run_find_sync(
     if !out.is_empty() {
         out.push('\n');
     }
-    Ok((0, out, String::new()))
+    Ok((0, out.into_bytes(), String::new()))
 }
 
 // Keep unused-import lints quiet on platforms/configs where NoError isn't directly named

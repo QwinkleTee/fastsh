@@ -401,7 +401,17 @@ fn d_find(
     _stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
     match run_find_sync(args, cwd, env, ctx) {
-        Ok((code, out, err)) => (code, out, err),
+        Ok((code, out, err)) => {
+            let (dec, raw) = crate::encoding::decode_vec_smart_preserving_binary(
+                out,
+                ctx.fallback_preference(),
+                true,
+                true,
+            );
+            ctx.record_lossy_replacements(dec.invalid_sequences);
+            crate::encoding::publish_nested_raw_stdout(raw);
+            (code, dec.text, err)
+        }
         Err(e) => (
             if e.starts_with("[blocked by --root") { 1 } else { 2 },
             String::new(),
@@ -5885,15 +5895,28 @@ where
         let (out_bytes, out_dropped) = t_out.join().unwrap_or_default();
         let (err_bytes, err_dropped) = t_err.join().unwrap_or_default();
         let pref = ctx.fallback_preference();
+        let preserve_for_cli = ctx.stats.ephemeral;
+        // Always keep the exact bytes available to a nested forwarder; only the
+        // CLI redirect path exposes them as the run's raw stdout.
         let (dec_out, raw_bin) = crate::encoding::decode_vec_smart_preserving_binary(
             out_bytes,
             pref,
             true,
-            ctx.stats.ephemeral,
+            true,
         );
-        ctx.stats.meta.lock().raw_stdout_bytes = raw_bin;
+        // Raw bytes are forwarded by nested `xargs`/`env`/`find -exec`, so the
+        // replacement counter only reflects stdout that is actually re-encoded.
+        let lost_out = if preserve_for_cli && raw_bin.is_some() {
+            0
+        } else {
+            dec_out.invalid_sequences
+        };
+        if preserve_for_cli {
+            ctx.stats.meta.lock().raw_stdout_bytes = raw_bin.clone();
+        }
+        crate::encoding::publish_nested_raw_stdout(raw_bin);
         let dec_err = crate::encoding::decode_vec_smart(err_bytes, pref, true);
-        ctx.record_lossy_replacements(dec_out.invalid_sequences + dec_err.invalid_sequences);
+        ctx.record_lossy_replacements(lost_out + dec_err.invalid_sequences);
         let mut err_text = dec_err.text;
         append_capture_notice(
             &mut err_text,
@@ -6146,5 +6169,53 @@ mod tests {
         let free = glob_expand_blocking(abs, &root, opts, None).unwrap();
         assert_eq!(free.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn issue161_binary_stdout_survives_xargs_env_find_exec_and_late_nul_probe() {
+        let base = std::env::temp_dir().join(format!(
+            "fastsh_issue161_bin_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+
+        // 256-byte fixture 0x00..=0xFF and a late-NUL file (70,000 x 0xFF + NUL).
+        let bin: Vec<u8> = (0u8..=255).collect();
+        std::fs::write(base.join("bin.dat"), &bin).unwrap();
+        let mut late_nul = vec![0xFFu8; 70_000];
+        late_nul.push(0);
+        std::fs::write(base.join("ff.dat"), &late_nul).unwrap();
+
+        let cases: [(&str, &[u8]); 6] = [
+            ("cat bin.dat", &bin),
+            ("echo bin.dat | xargs cat", &bin),
+            ("env cat bin.dat", &bin),
+            ("find . -name bin.dat -exec cat {} \\;", &bin),
+            ("cat ff.dat", &late_nul),
+            ("tail -c 100 bin.dat", &bin[156..]),
+        ];
+        for (cmd, expected) in cases {
+            let out = run_cli_command_with_root(cmd, Some(&cwd), Some(20_000), None)
+                .await
+                .unwrap();
+            assert_eq!(out.exit_code, 0, "{cmd}: stderr={}", out.stderr);
+            let got = out
+                .raw_stdout_bytes
+                .as_deref()
+                .unwrap_or(out.stdout.as_bytes());
+            assert_eq!(got, expected, "{cmd}: stdout bytes differ");
+            assert!(
+                !out.stderr.contains("[encoding:"),
+                "{cmd}: unexpected encoding warning: {}",
+                out.stderr
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

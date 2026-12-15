@@ -470,8 +470,11 @@ pub(crate) fn decode_bytes_with_system_fallback(
         .saturating_add(FALLBACK_PROBE_BYTES)
         .min(bytes.len());
     let non_utf8_probe = &bytes[err_offset..tail_end];
-    let has_nul =
-        memchr::memchr(0, head_probe).is_some() || memchr::memchr(0, non_utf8_probe).is_some();
+    // A NUL past the probe window (or past the first invalid sequence) still marks
+    // the payload binary (#161); the probes only short-circuit the full scan.
+    let has_nul = memchr::memchr(0, head_probe).is_some()
+        || memchr::memchr(0, non_utf8_probe).is_some()
+        || memchr::memchr(0, bytes).is_some();
 
     match pref {
         FallbackPreference::Explicit(enc) => {
@@ -619,8 +622,11 @@ fn decode_bytes_with_system_fallback_and_encoding(
         .saturating_add(FALLBACK_PROBE_BYTES)
         .min(bytes.len());
     let non_utf8_probe = &bytes[err_offset..tail_end];
-    let has_nul =
-        memchr::memchr(0, head_probe).is_some() || memchr::memchr(0, non_utf8_probe).is_some();
+    // A NUL past the probe window (or past the first invalid sequence) still marks
+    // the payload binary (#161); the probes only short-circuit the full scan.
+    let has_nul = memchr::memchr(0, head_probe).is_some()
+        || memchr::memchr(0, non_utf8_probe).is_some()
+        || memchr::memchr(0, bytes).is_some();
 
     match pref {
         FallbackPreference::Explicit(enc) => {
@@ -758,9 +764,10 @@ pub(crate) fn decode_vec_smart(
     decode_vec_smart_preserving_binary(bytes, pref, allow_os_codepage, false).0
 }
 
-/// Like `decode_vec_smart`, and when `preserve_binary` is `true` and the payload is
-/// binary (invalid UTF-8 containing NUL bytes, not UTF-16 text), also returns the
-/// untouched raw bytes so non-TTY CLI stdout can pass binary streams through intact.
+/// Like `decode_vec_smart`, and when `preserve_binary` is `true` and the payload
+/// is binary (invalid UTF-8 containing NUL bytes, not UTF-16 text) or was
+/// lossily decoded, also returns the untouched raw bytes so non-TTY CLI stdout
+/// can pass binary streams through intact instead of re-encoding `U+FFFD`.
 pub(crate) fn decode_vec_smart_preserving_binary(
     bytes: Vec<u8>,
     pref: FallbackPreference,
@@ -794,14 +801,48 @@ pub(crate) fn decode_vec_smart_preserving_binary(
             Err(err) => {
                 let raw = err.into_bytes();
                 let dec = decode_bytes_smart(&raw, pref, allow_os_codepage);
-                let kept = (preserve_binary && dec.is_binary).then_some(raw);
+                let kept = (preserve_binary && (dec.is_binary || dec.invalid_sequences > 0))
+                    .then_some(raw);
                 return (dec, kept);
             }
         }
     }
     let dec = decode_bytes_smart(&bytes, pref, allow_os_codepage);
-    let kept = (preserve_binary && dec.is_binary).then_some(bytes);
+    let kept =
+        (preserve_binary && (dec.is_binary || dec.invalid_sequences > 0)).then_some(bytes);
     (dec, kept)
+}
+
+thread_local! {
+    /// Raw binary stdout captured by the most recent nested built-in dispatch on
+    /// this thread. `run_with_captured_pipes` publishes it so `xargs`, `env` and
+    /// `find -exec` can forward exact bytes instead of `U+FFFD`-decoded text.
+    /// Thread-local keeps parallel `xargs -P` workers from stealing each other's
+    /// payload.
+    static NESTED_RAW_STDOUT: std::cell::Cell<Option<Vec<u8>>> =
+        const { std::cell::Cell::new(None) };
+    /// Nesting depth of [`capture_nested_raw_stdout`] scopes on this thread;
+    /// captures outside a scope are ignored so a long-lived process never
+    /// retains an unrelated command's payload.
+    static NESTED_RAW_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn publish_nested_raw_stdout(raw: Option<Vec<u8>>) {
+    if NESTED_RAW_DEPTH.with(std::cell::Cell::get) > 0 {
+        NESTED_RAW_STDOUT.with(|slot| slot.set(raw));
+    }
+}
+
+/// Runs a nested subcommand dispatch and returns its output together with the
+/// raw binary stdout the command captured, if any, so `xargs`/`env`/`find -exec`
+/// can forward exact bytes instead of re-encoded `U+FFFD` text (#161).
+pub(crate) fn capture_nested_raw_stdout<T>(dispatch: impl FnOnce() -> T) -> (T, Option<Vec<u8>>) {
+    // Drop any stale payload left by an earlier unrelated capture on this thread.
+    NESTED_RAW_STDOUT.with(|slot| slot.set(None));
+    NESTED_RAW_DEPTH.with(|depth| depth.set(depth.get() + 1));
+    let out = dispatch();
+    NESTED_RAW_DEPTH.with(|depth| depth.set(depth.get() - 1));
+    (out, NESTED_RAW_STDOUT.with(|slot| slot.take()))
 }
 
 /// Appends a single actionable stderr diagnostic when invalid non-UTF-8 text bytes were
@@ -2491,5 +2532,35 @@ mod tests {
         let (_, enc_bin) =
             decode_bytes_with_system_fallback_and_encoding(&bin, FallbackPreference::Unset, None);
         assert_eq!(enc_bin, SourceEncoding::Utf8);
+    }
+
+    #[test]
+    fn binary_nul_probe_sees_late_nuls_and_raw_preserves_nul_free_slices() {
+        // #161: a NUL past the 64 KiB probe window still marks the payload binary,
+        // so it is never lossily decoded as text or reported as a text encoding error.
+        let mut late_nul = vec![0xFFu8; FALLBACK_PROBE_BYTES + 1234];
+        late_nul.push(0);
+        let dec = decode_bytes_with_system_fallback(&late_nul, FallbackPreference::Unset, None);
+        assert!(dec.is_binary, "late NUL must be detected as binary");
+        assert_eq!(dec.invalid_sequences, 0, "binary payloads emit no text warning");
+
+        // A NUL-free binary slice cannot be told apart from text by content alone,
+        // but a redirected stdout keeps the exact bytes instead of re-encoding them.
+        let slice: Vec<u8> = (156u8..=255).collect();
+        let (dec, raw) =
+            decode_vec_smart_preserving_binary(slice.clone(), FallbackPreference::Unset, false, true);
+        assert!(dec.invalid_sequences > 0);
+        assert_eq!(raw.as_deref(), Some(slice.as_slice()));
+
+        // Genuinely decodable text keeps its decoded text (no raw passthrough).
+        let gbk = convert_bytes("中文测试\n".as_bytes(), UTF_8, encoding_rs::GBK, false).unwrap();
+        let (dec, raw) = decode_vec_smart_preserving_binary(
+            gbk,
+            FallbackPreference::Explicit(encoding_rs::GBK),
+            false,
+            true,
+        );
+        assert_eq!(dec.text, "中文测试\n");
+        assert_eq!(raw, None);
     }
 }
