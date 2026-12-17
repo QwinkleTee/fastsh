@@ -684,7 +684,6 @@ impl SessionManager {
         if is_cancelled(cancel) {
             return Err("session request cancelled".to_string());
         }
-        let t0 = Instant::now();
         let resolved_cwd = match (root, cwd) {
             (Some(r), None) => shell::canonicalize_clean(r).unwrap_or_else(|_| r.to_path_buf()),
             (Some(r), Some(raw)) if raw.trim().is_empty() => {
@@ -867,7 +866,7 @@ impl SessionManager {
         }
 
         // The initial wait budget starts AFTER registration so spawn/validation/probe latency
-        // never eats into `timeout_ms` (`t0` still drives the total elapsed footer).
+        // never eats into `timeout_ms`.
         let wait_t0 = Instant::now();
         let wait_outcome = {
             let _consumer = initial_consumer;
@@ -895,7 +894,6 @@ impl SessionManager {
             }
         };
 
-        let ms = t0.elapsed().as_millis();
         let status = format_session_status(
             &id,
             Some(pid),
@@ -904,7 +902,7 @@ impl SessionManager {
             wait_for.is_some() && !matched,
         );
         let header = format!("session {id} started (pid {pid})\n");
-        let footer = format!("[{ms}ms · session {id} · {status}]");
+        let footer = format!("[{id} · {status}]");
         let clean = cap_session_body(
             initial_output,
             max_output_bytes,
@@ -982,11 +980,8 @@ impl SessionManager {
             }
             ConsumerAcquire::TimedOut { exited, exit_code } => {
                 // Plain poll while another consumer owns the output: consume nothing, say why.
-                let ms = t0.elapsed().as_millis();
                 let status = format_session_status(id, None, exited, exit_code, false);
-                return Ok(format!(
-                    "[{ms}ms · session {id} · {status} · busy — another read/write is consuming output; retry]"
-                ));
+                return Ok(format!("[{id} · {status} · busy]"));
             }
         };
         // Admission and output wait have separate budgets: time spent queued behind another
@@ -1011,7 +1006,6 @@ impl SessionManager {
             }
         };
 
-        let ms = t0.elapsed().as_millis();
         let status = format_session_status(
             id,
             None,
@@ -1019,7 +1013,7 @@ impl SessionManager {
             exit_code,
             wait_for.is_some() && !matched,
         );
-        let footer = format!("[{ms}ms · session {id} · {status}]");
+        let footer = format!("[{id} · {status}]");
         let clean = cap_session_body(text, max_output_bytes, footer.len() + 2);
         let mut out = String::new();
         if !clean.is_empty() {
@@ -1090,12 +1084,7 @@ impl SessionManager {
         // queue so a caller can send stdin to wake a concurrently blocked `read(wait_for)`.
         if wait_for.is_none() && wait_ms.is_none() && timeout_ms.is_none() {
             write_session_input(id, input, &stdin_arc, &shared, None, cancel)?;
-            let ms = t0.elapsed().as_millis();
-            return Ok(format!(
-                "wrote {} bytes to session {id}\n[{ms}ms · session {id} · wrote {} bytes]",
-                input.len(),
-                input.len()
-            ));
+            return Ok(format!("wrote {} bytes to session {id}\n[{id}]", input.len()));
         }
 
         let cap_ms = if wait_spec.is_some() {
@@ -1148,7 +1137,6 @@ impl SessionManager {
             }
         };
 
-        let ms = t0.elapsed().as_millis();
         let status = format_session_status(
             id,
             None,
@@ -1156,7 +1144,7 @@ impl SessionManager {
             exit_code,
             wait_for.is_some() && !matched,
         );
-        let footer = format!("[{ms}ms · session {id} · {status}]");
+        let footer = format!("[{id} · {status}]");
         let clean = cap_session_body(text, max_output_bytes, footer.len() + 2);
         let mut out = String::new();
         if !clean.is_empty() {
@@ -1174,7 +1162,6 @@ impl SessionManager {
     }
 
     pub fn kill_cap(&self, id: &str, max_output_bytes: Option<usize>) -> Result<String, String> {
-        let t0 = Instant::now();
         let sess = {
             let mut guard = lock_unpoisoned(&self.sessions);
             guard
@@ -1182,7 +1169,6 @@ impl SessionManager {
                 .ok_or_else(|| format!("unknown session '{id}'"))?
         };
 
-        let pid = sess.pid;
         let shared = sess.shared.clone();
         shutdown_session(sess, CloseReason::Killed);
 
@@ -1191,8 +1177,7 @@ impl SessionManager {
             let mut guard = lock_unpoisoned(lock);
             guard.drain_string()
         };
-        let ms = t0.elapsed().as_millis();
-        let footer = format!("session {id} (pid {pid}) killed\n[{ms}ms · session {id} killed]");
+        let footer = format!("session {id} killed\n[{id} · killed]");
         let clean_tail = cap_session_body(tail, max_output_bytes, footer.len() + 2);
 
         let mut out = String::new();
@@ -1207,17 +1192,142 @@ impl SessionManager {
     }
 }
 
+fn fold_session_lines(text: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let raw: Vec<String> = text
+        .lines()
+        .map(|raw_line| {
+            let visible = match raw_line.rfind('\r') {
+                Some(pos) => &raw_line[pos + 1..],
+                None => raw_line,
+            };
+            visible.trim_end_matches([' ', '\t', '\r']).to_string()
+        })
+        .collect();
+    let mut i = 0usize;
+    while i < raw.len() {
+        let line = &raw[i];
+        if line.trim().is_empty() {
+            while i < raw.len() && raw[i].trim().is_empty() {
+                i += 1;
+            }
+            if i < raw.len() {
+                out.push(String::new());
+            }
+            continue;
+        }
+        let mut rep = 1usize;
+        while i + rep < raw.len() && raw[i + rep] == *line {
+            rep += 1;
+        }
+        if rep >= 2 {
+            out.push(format!("{line} [×{rep}]"));
+        } else {
+            out.push(line.clone());
+        }
+        i += rep;
+    }
+    out.join("\n")
+}
+
 fn cap_session_body(text: String, max_output_bytes: Option<usize>, overhead: usize) -> String {
+    // ANSI stripping + CR/blank/duplicate folding are unconditional (even uncapped).
+    let folded = fold_session_lines(&output::strip_ansi(&text));
     let max_bytes = max_output_bytes
         .unwrap_or_else(|| output::configured_max_output_bytes(output::DEFAULT_RUN_MAX_OUTPUT_BYTES));
     if max_bytes == 0 {
-        return text;
+        return folded;
     }
     let body_budget = max_bytes.saturating_sub(overhead);
     if body_budget == 0 {
         return String::new();
     }
-    output::cap_mcp_output(text, body_budget)
+    if folded.len() <= body_budget {
+        return folded;
+    }
+    let spill_marker = match output::save_overflow_file(&folded) {
+        Ok(p) => format!("[full: {}]", p.display()),
+        Err(_) => "[capped]".to_string(),
+    };
+    let lines: Vec<&str> = folded.lines().collect();
+    // Priority: signal (error/warning) lines, then head, then tail.
+    let mut priority: Vec<usize> = Vec::with_capacity(lines.len());
+    for (i, l) in lines.iter().enumerate() {
+        if output::classify_signal_line(l.trim()) != output::SignalLevel::None {
+            priority.push(i);
+        }
+    }
+    let signal_count = priority.len();
+    for i in 0..lines.len() {
+        if !priority[..signal_count].contains(&i) {
+            priority.push(i);
+        }
+    }
+    let reserve = spill_marker.len() + 40;
+    let avail = body_budget.saturating_sub(reserve);
+    let mut selected: Vec<bool> = vec![false; lines.len()];
+    let mut used = 0usize;
+    for &i in &priority {
+        if selected[i] {
+            continue;
+        }
+        let add = lines[i].len() + 1;
+        if used + add <= avail {
+            selected[i] = true;
+            used += add;
+        }
+    }
+    // If head consumed everything, tail signal-adjacent lines still missed;
+    // swap: re-run reserving the last quarter of budget for the last lines.
+    if signal_count == 0 && lines.len() > 8 {
+        let tail_budget = avail / 4;
+        let mut tail_used = 0usize;
+        let mut tail_selected: Vec<bool> = vec![false; lines.len()];
+        for i in (0..lines.len()).rev() {
+            let add = lines[i].len() + 1;
+            if tail_used + add <= tail_budget {
+                tail_selected[i] = true;
+                tail_used += add;
+            }
+        }
+        if tail_used > 0 {
+            // Drop middle selected lines (lowest value) to honor the tail reserve.
+            let mut excess = used + tail_used;
+            let mid = lines.len() / 2;
+            for i in mid..lines.len() {
+                if excess <= avail || i == 0 {
+                    break;
+                }
+                if selected[i] && !tail_selected[i] {
+                    selected[i] = false;
+                    excess -= lines[i].len() + 1;
+                }
+            }
+            for i in 0..lines.len() {
+                if tail_selected[i] {
+                    selected[i] = true;
+                }
+            }
+        }
+    }
+    let omitted = selected.iter().filter(|&&s| !s).count();
+    let mut assembled: Vec<String> = Vec::new();
+    let mut marker_inserted = false;
+    for (i, l) in lines.iter().enumerate() {
+        if selected[i] {
+            assembled.push((*l).to_string());
+        } else if !marker_inserted {
+            assembled.push(format!("... [omitted {omitted} lines]"));
+            marker_inserted = true;
+        }
+    }
+    assembled.push(spill_marker);
+    let joined = assembled.join("\n");
+    if joined.len() <= body_budget {
+        joined
+    } else {
+        output::fit_utf8_fence_safe(&joined, body_budget, output::CutMode::HeadTail)
+    }
 }
 
 fn format_session_status(
@@ -1227,16 +1337,11 @@ fn format_session_status(
     exit_code: Option<i32>,
     wait_for_timed_out: bool,
 ) -> String {
-    match (exited, exit_code, wait_for_timed_out, pid) {
-        (true, code, _, _) => format!("exited {}", code.unwrap_or(1)),
-        (false, _, true, Some(p)) => format!(
-            "pid {p} · wait_for timed out — session still running; call session(action=\"kill\", id=\"{id}\") to stop"
-        ),
-        (false, _, true, None) => format!(
-            "running · wait_for timed out — session still running; call session(action=\"kill\", id=\"{id}\") to stop"
-        ),
-        (false, _, false, Some(p)) => format!("pid {p}"),
-        (false, _, false, None) => "running".to_string(),
+    let _ = (id, pid);
+    match (exited, exit_code, wait_for_timed_out) {
+        (true, code, _) => format!("exited {}", code.unwrap_or(1)),
+        (false, _, true) => "running · wait_for timed out (kill to stop)".to_string(),
+        (false, _, false) => "running".to_string(),
     }
 }
 
@@ -2408,21 +2513,14 @@ mod tests {
             .unwrap();
         let id = started.split_whitespace().nth(1).unwrap().to_string();
         assert!(started.contains("wait_for timed out"), "got: {started:?}");
-        assert!(started.contains("session still running"), "got: {started:?}");
-        assert!(
-            started.contains(&format!("session(action=\"kill\", id=\"{id}\")")),
-            "got: {started:?}"
-        );
+        assert!(started.contains("kill to stop"), "got: {started:?}");
+        assert!(started.contains(&format!("[{id} · running")), "got: {started:?}");
 
         let read_out = mgr
             .read_opts(&id, None, Some("NEVER_MATCHES"), Some(80))
             .unwrap();
         assert!(read_out.contains("wait_for timed out"), "got: {read_out:?}");
-        assert!(read_out.contains("session still running"), "got: {read_out:?}");
-        assert!(
-            read_out.contains(&format!("session(action=\"kill\", id=\"{id}\")")),
-            "got: {read_out:?}"
-        );
+        assert!(read_out.contains("kill to stop"), "got: {read_out:?}");
         mgr.kill(&id).unwrap();
 
         let repl = mgr
@@ -2439,11 +2537,7 @@ mod tests {
             )
             .unwrap();
         assert!(write_out.contains("wait_for timed out"), "got: {write_out:?}");
-        assert!(write_out.contains("session still running"), "got: {write_out:?}");
-        assert!(
-            write_out.contains(&format!("session(action=\"kill\", id=\"{repl_id}\")")),
-            "got: {write_out:?}"
-        );
+        assert!(write_out.contains("kill to stop"), "got: {write_out:?}");
         mgr.kill(&repl_id).unwrap();
 
         // Exited process must report `exited <code>`, never `session still running`.
@@ -3732,7 +3826,7 @@ mod tests {
         let idle_zero = mgr
             .write_opts(&id, "echo ZERO_OK\r\n", Some(0), None, None)
             .expect("explicit wait_ms=0 write on idle session should succeed");
-        assert!(idle_zero.contains("session"), "got: {idle_zero}");
+        assert!(idle_zero.contains("[s1 ·"), "got: {idle_zero}");
         let tail = mgr
             .write_opts(&id, "echo AFTER_ZERO\r\n", None, Some("AFTER_ZERO"), Some(3_000))
             .expect("after zero-wait checks");
@@ -4200,5 +4294,49 @@ mod tests {
         if let Some(id2) = s2.split_whitespace().nth(1) {
             let _ = mgr.kill(id2);
         }
+    }
+
+    #[test]
+    fn cap_session_body_strips_ansi_folds_and_prioritizes_errors() {
+        // ANSI stripped + CR spinner collapsed + blank/dup folding even when uncapped.
+        let raw = "\x1b[31mred\x1b[0m bar\rfinal bar\n\n\n\nsame line\nsame line\nsame line\n".to_string();
+        let folded = cap_session_body(raw, Some(0), 0);
+        assert_eq!(folded, "final bar\n\nsame line [×3]");
+        assert!(!folded.contains('\x1b'), "{folded:?}");
+        assert!(folded.contains("final bar"), "{folded}");
+        assert!(!folded.contains("red bar"), "{folded}");
+        assert!(folded.contains("same line [×3]"), "{folded}");
+        assert!(!folded.contains("\n\n\n"), "{folded}");
+
+        // Over budget: error lines survive even when buried in noise.
+        let mut noisy = String::new();
+        for i in 0..200 {
+            noisy.push_str(&format!("noise line number {i} with padding text\n"));
+        }
+        noisy.push_str("error[E0308]: BURIED_ERROR_SENTINEL\n");
+        for i in 200..400 {
+            noisy.push_str(&format!("noise line number {i} with padding text\n"));
+        }
+        let capped = cap_session_body(noisy, Some(1200), 20);
+        assert!(capped.len() <= 1180, "got {}B", capped.len());
+        assert!(capped.contains("BURIED_ERROR_SENTINEL"), "{capped}");
+        assert!(capped.contains("[full: "), "{capped}");
+        if let Some(start) = capped.find("[full: ") {
+            let rest = &capped[start + "[full: ".len()..];
+            let end = rest.find(']').unwrap_or(rest.len());
+            let _ = std::fs::remove_file(rest[..end].trim());
+        }
+    }
+
+    #[test]
+    fn session_status_is_slim() {
+        assert_eq!(
+            format_session_status("s1", None, false, None, false),
+            "running"
+        );
+        assert!(
+            format_session_status("s1", Some(42), false, None, true)
+                .contains("wait_for timed out")
+        );
     }
 }

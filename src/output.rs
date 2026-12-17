@@ -12,7 +12,7 @@ use crate::web;
 pub const DEFAULT_RUN_MAX_OUTPUT_BYTES: usize = 16_384;
 pub const DEFAULT_BATCH_MAX_OUTPUT_BYTES: usize = 8_800;
 pub const DEFAULT_CONSERVATIVE_MCP_MTU_BYTES: usize = 8_800;
-const MAX_CMD_HEADER_CHARS: usize = 72;
+const MAX_CMD_HEADER_CHARS: usize = 48;
 const COMPACT_CMD_HEADER_CHARS: usize = 28;
 const OVERFLOW_RETENTION_SECS: u64 = 6 * 3600;
 const OVERFLOW_MAX_FILES: usize = 256;
@@ -404,7 +404,23 @@ fn is_build_chatter_shape(trimmed: &str, lower: &str) -> bool {
         || trimmed.starts_with("Blocking waiting for file lock")
         || trimmed.starts_with("Locking ")
         || trimmed.starts_with("Fresh ")
-        || trimmed.starts_with("Checking ");
+        || trimmed.starts_with("Checking ")
+        || trimmed.starts_with("Resolving ")
+        || trimmed.starts_with("Fetching ")
+        || trimmed.starts_with("Extracting ")
+        || trimmed.starts_with("Linking ")
+        || trimmed.starts_with("go: downloading ")
+        || trimmed.starts_with("Progress: resolved")
+        || trimmed.starts_with("Progress: downloaded")
+        || (trimmed.starts_with("added ") && trimmed.contains("package"))
+        || (trimmed.starts_with("removed ") && trimmed.contains("package"))
+        || trimmed.starts_with("make[")
+        || (trimmed.starts_with('#')
+            && trimmed[1..].starts_with(|c: char| c.is_ascii_digit())
+            && trimmed.contains("]"))
+        || (trimmed.starts_with("Step ")
+            && trimmed.contains('/')
+            && trimmed.contains(':'));
     prefix_match
         && !lower.contains("error:")
         && !lower.contains("error[")
@@ -415,14 +431,22 @@ fn is_build_chatter_shape(trimmed: &str, lower: &str) -> bool {
 }
 
 fn is_passing_test_shape(trimmed: &str, lower: &str) -> bool {
-    let pass_shape = (trimmed.starts_with("test ") && trimmed.ends_with("... ok"))
+    let dot_run = trimmed.len() >= 2
+        && trimmed.bytes().all(|b| matches!(b, b'.' | b's' | b'x'))
+        && trimmed.matches('.').count() >= 2;
+    let pass_shape = dot_run
+        || (trimmed.starts_with("test ") && trimmed.ends_with("... ok"))
         || trimmed.starts_with("PASS ")
+        || trimmed == "PASS"
         || trimmed.starts_with("PASSED ")
         || trimmed.ends_with(" PASSED")
         || (trimmed.contains(" PASSED [") && trimmed.ends_with("%]"))
         || trimmed.starts_with("--- PASS")
         || (trimmed.starts_with("ok  ") && trimmed.contains('\t'))
-        || trimmed.starts_with("✓ ");
+        || trimmed.starts_with("ok\t")
+        || trimmed.starts_with("✓ ")
+        || trimmed.starts_with("✔ ")
+        || (trimmed.contains("Test #") && trimmed.ends_with("Passed"));
     pass_shape
         && !contains_keyword_outside_zero_count(trimmed, lower, "failed", false)
         && !has_signal_word(trimmed, lower, "panic", &["", "s", "ked", "king"])
@@ -668,32 +692,131 @@ fn is_passing_test_line_buf(trimmed: &str, lower_buf: &mut String) -> bool {
     is_passing_test_shape(trimmed, lower_buf.as_str())
 }
 
+fn is_stack_frame_line(trimmed: &str) -> bool {
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.starts_with("at ") || trimmed.starts_with("File \"") {
+        return true;
+    }
+    // Rust backtrace: `   0: std::panicking::...`
+    let digits: usize = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digits > 0 && trimmed[digits..].starts_with(": ") {
+        return true;
+    }
+    // Go goroutine frames: `main.foo(0x1)` / `created by ...`
+    trimmed.starts_with("created by ")
+        || (trimmed.contains('(')
+            && trimmed.ends_with(')')
+            && trimmed.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+            && !trimmed.contains(' '))
+}
+
+fn normalize_fold_lines(input: &str) -> Vec<String> {
+    input
+        .lines()
+        .map(|raw| {
+            let visible = match raw.rfind('\r') {
+                Some(pos) => &raw[pos + 1..],
+                None => raw,
+            };
+            visible.trim_end_matches([' ', '\t', '\r']).to_string()
+        })
+        .collect()
+}
+
 /// Deterministic CLI noise compressor: folds verbose build/test chatter and exact duplicates
 /// while preserving 100% of failure/error/panic diagnostics.
 pub fn fold_compact(input: &str) -> String {
-    let raw_lines: Vec<&str> = input.lines().collect();
+    fold_compact_with_warnings(input, true)
+}
+
+pub(crate) fn fold_compact_with_warnings(input: &str, preserve_warnings: bool) -> String {
+    use std::collections::{HashMap, HashSet};
+    let had_trailing_nl = input.ends_with('\n');
+    let raw_lines = normalize_fold_lines(input);
     if raw_lines.is_empty() {
         return String::new();
     }
+
+    // Pre-count eligible non-consecutive repeats (long boilerplate lines; errors always
+    // kept verbatim, warnings only when not preserved).
+    let mut totals: HashMap<String, usize> = HashMap::new();
+    {
+        let mut buf = String::with_capacity(128);
+        for line in &raw_lines {
+            let trimmed = line.trim();
+            if trimmed.len() < 16 || is_stack_frame_line(trimmed) {
+                continue;
+            }
+            if is_build_chatter_buf(trimmed, &mut buf) || is_passing_test_line_buf(trimmed, &mut buf)
+            {
+                continue;
+            }
+            let sig = analyze_signal_line_with_buf(trimmed, &mut buf);
+            if sig.level == SignalLevel::Error {
+                continue;
+            }
+            if preserve_warnings && sig.level == SignalLevel::Warning {
+                continue;
+            }
+            *totals.entry(line.clone()).or_insert(0) += 1;
+        }
+    }
+    let mut seen_repeat: HashSet<String> = HashSet::new();
 
     let mut out: Vec<String> = Vec::with_capacity(raw_lines.len());
     let mut lower_buf = String::with_capacity(128);
     let mut i = 0;
     while i < raw_lines.len() {
-        let trimmed = raw_lines[i].trim();
+        let line = &raw_lines[i];
+        let trimmed = line.trim();
 
-        if is_build_chatter_buf(trimmed, &mut lower_buf) {
+        if trimmed.is_empty() {
             let start = i;
-            while i < raw_lines.len() && is_build_chatter_buf(raw_lines[i].trim(), &mut lower_buf) {
+            while i < raw_lines.len() && raw_lines[i].trim().is_empty() {
+                i += 1;
+            }
+            // Collapse >1 blank to 1; drop a trailing blank run entirely.
+            if i < raw_lines.len() && i - start >= 1 {
+                out.push(String::new());
+            }
+            continue;
+        }
+
+        if is_stack_frame_line(trimmed) {
+            let start = i;
+            while i < raw_lines.len() && is_stack_frame_line(raw_lines[i].trim()) {
                 i += 1;
             }
             let count = i - start;
-            if count > 4 {
-                out.push(format!("[folded {count} build/compile progress lines]"));
+            if count > 12 {
+                for l in &raw_lines[start..start + 6] {
+                    out.push(l.clone());
+                }
+                out.push(format!("... [+{} frames]", count - 8));
+                for l in &raw_lines[i - 2..i] {
+                    out.push(l.clone());
+                }
             } else {
                 for l in &raw_lines[start..i] {
-                    out.push((*l).to_string());
+                    out.push(l.clone());
                 }
+            }
+            continue;
+        }
+
+        if is_build_chatter_buf(trimmed, &mut lower_buf) {
+            let start = i;
+            while i < raw_lines.len() && is_build_chatter_buf(raw_lines[i].trim(), &mut lower_buf)
+            {
+                i += 1;
+            }
+            let count = i - start;
+            if count >= 2 {
+                out.push(format!("[folded {count} build/compile progress lines]"));
+            } else {
+                out.push(raw_lines[start].clone());
             }
             continue;
         }
@@ -706,32 +829,52 @@ pub fn fold_compact(input: &str) -> String {
                 i += 1;
             }
             let count = i - start;
-            if count > 5 {
+            if count >= 2 {
                 out.push(format!("[folded {count} passing test lines]"));
             } else {
-                for l in &raw_lines[start..i] {
-                    out.push((*l).to_string());
-                }
+                out.push(raw_lines[start].clone());
             }
             continue;
         }
 
-        let line = raw_lines[i];
+        // Consecutive duplicates.
         let mut rep = 1usize;
-        while i + rep < raw_lines.len() && raw_lines[i + rep] == line {
+        while i + rep < raw_lines.len() && raw_lines[i + rep] == *line {
             rep += 1;
         }
-        out.push(line.to_string());
-        if rep > 2 {
-            out.push(format!("... [repeated {} more times]", rep - 1));
-        } else if rep == 2 {
-            out.push(line.to_string());
+        if rep >= 2 {
+            if let Some(&total) = totals.get(line) {
+                if total >= rep && seen_repeat.insert(line.clone()) {
+                    out.push(format!("{line} [×{total}]"));
+                    i += rep;
+                    continue;
+                }
+            }
+            out.push(format!("{line} [×{rep}]"));
+            i += rep;
+            continue;
         }
-        i += rep;
+
+        // Non-consecutive eligible repeat: annotate first, suppress the rest.
+        if let Some(&total) = totals.get(line) {
+            if total >= 2 {
+                if seen_repeat.contains(line) {
+                    i += 1;
+                    continue;
+                }
+                seen_repeat.insert(line.clone());
+                out.push(format!("{line} [×{total}]"));
+                i += 1;
+                continue;
+            }
+        }
+
+        out.push(line.clone());
+        i += 1;
     }
 
     let mut joined = out.join("\n");
-    if input.ends_with('\n') && !joined.is_empty() {
+    if had_trailing_nl && !joined.is_empty() {
         joined.push('\n');
     }
     joined
@@ -1090,6 +1233,7 @@ pub(crate) fn truncate_head_tail_strict(text: &str, max_bytes: usize, note: &str
     fit_head_tail_with_note(text, max_bytes, note)
 }
 
+#[allow(dead_code)]
 pub fn cap_mcp_output(text: String, max_bytes: usize) -> String {
     // No ESC byte: reuse the owned input instead of copying it.
     let cleaned = if text.as_bytes().contains(&0x1b) {
@@ -1690,13 +1834,14 @@ impl<'a> StreamBody<'a> {
         codec: &OutputCodec,
     ) -> Self {
         let fold_stdout = compact && !codec.is_exact();
+        let preserve_warnings = codec.preserve_warnings();
         let clean_stream = |raw: &'a str, do_fold: bool| -> Cow<'a, str> {
             if raw.is_empty() {
                 return Cow::Borrowed("");
             }
             let cleaned = strip_ansi_cow(raw);
             if do_fold {
-                Cow::Owned(fold_compact(&cleaned))
+                Cow::Owned(fold_compact_with_warnings(&cleaned, preserve_warnings))
             } else {
                 cleaned
             }
@@ -1768,6 +1913,7 @@ impl<'a> StreamBody<'a> {
         !self.stdout.is_empty() && !self.stderr.is_empty()
     }
 
+    #[allow(dead_code)]
     pub(crate) fn ends_with_newline(&self) -> bool {
         !self.is_empty()
     }
@@ -1812,7 +1958,7 @@ impl<'a> StreamBody<'a> {
 pub(crate) fn render_source_ref(src: &SourceRef, body: &str, budget: usize) -> String {
     let hint = JumpHint::Web {
         url: src.url.clone(),
-        compact_only: budget < 1_500,
+        compact_only: budget < 1_500 || src.url.len() > 100,
     };
     let is_raw = src.kind == "raw";
     let kind_hint = Some(src.kind.as_str());
@@ -1838,6 +1984,1117 @@ pub(crate) fn render_source_ref(src: &SourceRef, body: &str, budget: usize) -> S
         fit_utf8_fence_safe(&rendered, budget, CutMode::HeadTail)
     } else {
         rendered
+    }
+}
+
+/// True pre-ANSI, pre-fold, pre-reducer combined length (+ separators + timing footer).
+fn true_raw_run_bytes(out: &RunOutput, timing_footer: &str) -> usize {
+    let mut len = 0usize;
+    if !out.stdout.is_empty() {
+        len += out.stdout.len();
+        if !out.stdout.ends_with('\n') {
+            len += 1;
+        }
+    }
+    if !out.stderr.is_empty() {
+        if !out.stdout.is_empty() {
+            len += "[stderr]\n".len();
+        }
+        len += out.stderr.len();
+        if !out.stderr.ends_with('\n') {
+            len += 1;
+        }
+    }
+    len + timing_footer.len()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SemanticKind {
+    SearchGrouped,
+    GitDiff,
+    GitStatus,
+    GitLog,
+    PathList,
+    OutlineKind,
+    JsonCompact,
+    DiskUsage,
+    BuildLogReduce,
+}
+
+impl SemanticKind {
+    pub(crate) fn soft_threshold(self) -> usize {
+        match self {
+            SemanticKind::BuildLogReduce => 1_200,
+            _ => 600,
+        }
+    }
+}
+
+fn cmd_verb_args(cmd: &str) -> (String, Vec<String>) {
+    let cmds = split_shell_top_level(cmd, false);
+    let Some(&last_cmd) = cmds.last() else {
+        return (String::new(), Vec::new());
+    };
+    let stages = split_shell_top_level(last_cmd, true);
+    let Some(&final_stage) = stages.last() else {
+        return (String::new(), Vec::new());
+    };
+    let tokens = tokenize_stage_without_redirects(final_stage);
+    let mut idx = 0usize;
+    loop {
+        while idx < tokens.len() && is_env_assignment_tok(&tokens[idx]) {
+            idx += 1;
+        }
+        if idx >= tokens.len() {
+            return (String::new(), Vec::new());
+        }
+        match normalize_cmd_verb(&tokens[idx]).as_str() {
+            "env" | "command" | "exec" | "nohup" | "time" => {
+                idx += 1;
+                while idx < tokens.len() && tokens[idx].starts_with('-') {
+                    idx += 1;
+                }
+            }
+            "timeout" => {
+                idx += 1;
+                while idx < tokens.len() && tokens[idx].starts_with('-') {
+                    idx += 1;
+                }
+                if idx < tokens.len() {
+                    idx += 1;
+                }
+            }
+            _ => break,
+        }
+    }
+    if idx >= tokens.len() {
+        return (String::new(), Vec::new());
+    }
+    (
+        normalize_cmd_verb(&tokens[idx]),
+        tokens[idx + 1..].to_vec(),
+    )
+}
+
+fn git_subcommand(args: &[String]) -> Option<String> {
+    let mut i = 0;
+    while i < args.len() {
+        let a = &args[i];
+        if matches!(a.as_str(), "-C" | "-c" | "--git-dir" | "--work-tree" | "--namespace") {
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return Some(a.to_ascii_lowercase());
+    }
+    None
+}
+
+pub(crate) fn semantic_kind_for(
+    cmd: Option<&str>,
+    codec: &OutputCodec,
+    body: &str,
+) -> Option<SemanticKind> {
+    let (verb, args) = cmd.map(cmd_verb_args).unwrap_or_default();
+    let has_flag = |f: &str| args.iter().any(|a| a == f);
+    if verb == "jq" {
+        return Some(SemanticKind::JsonCompact);
+    }
+    if verb == "du" {
+        return Some(SemanticKind::DiskUsage);
+    }
+    if verb == "outline" {
+        return Some(SemanticKind::OutlineKind);
+    }
+    if verb == "git" {
+        return match git_subcommand(&args).as_deref() {
+            Some("grep") => {
+                if has_flag("--json") || has_flag("-o") || has_flag("--only-matching") {
+                    None
+                } else {
+                    Some(SemanticKind::SearchGrouped)
+                }
+            }
+            Some("diff") | Some("show") => Some(SemanticKind::GitDiff),
+            Some("status") => Some(SemanticKind::GitStatus),
+            Some("log") => Some(SemanticKind::GitLog),
+            Some("ls-files") => Some(SemanticKind::PathList),
+            _ => None,
+        };
+    }
+    if verb == "rg" || verb == "grep" || verb == "egrep" || verb == "fgrep" {
+        if has_flag("--files") {
+            return Some(SemanticKind::PathList);
+        }
+        if has_flag("--json") || has_flag("-o") || has_flag("--only-matching") {
+            return None;
+        }
+        return Some(SemanticKind::SearchGrouped);
+    }
+    if matches!(verb.as_str(), "fd" | "find" | "ls" | "dir") {
+        return Some(SemanticKind::PathList);
+    }
+    if verb == "diff" {
+        return Some(SemanticKind::GitDiff);
+    }
+    match codec {
+        OutputCodec::Search => Some(SemanticKind::SearchGrouped),
+        OutputCodec::ExactRead { kind, .. } if *kind == ExactReadKind::Diff => {
+            Some(SemanticKind::GitDiff)
+        }
+        OutputCodec::BuildLog { .. } => Some(SemanticKind::BuildLogReduce),
+        _ => {
+            let t = body.trim_start();
+            if (t.starts_with('{') || t.starts_with('[')) && body.len() > 600 {
+                Some(SemanticKind::JsonCompact)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+fn parse_search_line(line: &str) -> Option<(String, Option<usize>, String)> {
+    // file:line:text — scan colon positions for `:digits:` (text may contain colons,
+    // and Windows paths contain a drive colon that is not followed by digits).
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b':' && i > 0 {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 1 && (j == bytes.len() || bytes[j] == b':') && !line[..i].is_empty() {
+                if let Ok(n) = line[i + 1..j].parse::<usize>() {
+                    let text = if j < bytes.len() {
+                        line[j + 1..].to_string()
+                    } else {
+                        String::new()
+                    };
+                    return Some((line[..i].to_string(), Some(n), text));
+                }
+            }
+        }
+        i += 1;
+    }
+    // file:text (no line number; file must look path-like)
+    if let Some(pos) = line.find(':') {
+        let file = &line[..pos];
+        if file.contains('/') || file.contains('\\') || file.contains('.') {
+            return Some((
+                file.to_string(),
+                None,
+                line[pos + 1..].to_string(),
+            ));
+        }
+    }
+    None
+}
+
+fn reduce_search_grouped(body: &str) -> Option<String> {
+    let lines: Vec<&str> = body.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let mut parsed: Vec<(String, Option<usize>, String)> = Vec::with_capacity(lines.len());
+    let mut matched = 0usize;
+    for l in &lines {
+        match parse_search_line(l) {
+            Some(p) => {
+                matched += 1;
+                parsed.push(p);
+            }
+            None => parsed.push((String::new(), None, (*l).to_string())),
+        }
+    }
+    if matched * 100 < lines.len() * 60 {
+        return None;
+    }
+    let total_matches = matched;
+    let mut order: Vec<String> = Vec::new();
+    let mut groups: std::collections::HashMap<String, Vec<(Option<usize>, String)>> =
+        std::collections::HashMap::new();
+    let mut seen_in_group: std::collections::HashMap<String, std::collections::HashSet<(Option<usize>, String)>> =
+        std::collections::HashMap::new();
+    for (file, num, text) in &parsed {
+        if file.is_empty() {
+            continue;
+        }
+        if !groups.contains_key(file) {
+            order.push(file.clone());
+        }
+        let key = (*num, text.clone());
+        if seen_in_group.entry(file.clone()).or_default().insert(key.clone()) {
+            groups.entry(file.clone()).or_default().push(key);
+        }
+    }
+    let mut out = String::new();
+    for file in &order {
+        let entries = &groups[file];
+        out.push_str(&format!("{} ({})\n", file, entries.len()));
+        let cap = if total_matches > 24 { 4 } else { usize::MAX };
+        for (num, text) in entries.iter().take(cap) {
+            match num {
+                Some(n) => {
+                    if text.starts_with(' ') {
+                        out.push_str(&format!("L{n}:{text}\n"));
+                    } else {
+                        out.push_str(&format!("L{n}: {text}\n"));
+                    }
+                }
+                None => out.push_str(&format!("{text}\n")),
+            }
+        }
+        if entries.len() > cap {
+            out.push_str(&format!("... +{} more\n", entries.len() - cap));
+        }
+    }
+    Some(out.trim_end_matches('\n').to_string())
+}
+
+fn is_generated_path(path: &str) -> bool {
+    let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    matches!(
+        base,
+        "Cargo.lock"
+            | "package-lock.json"
+            | "pnpm-lock.yaml"
+            | "yarn.lock"
+            | "bun.lockb"
+            | "composer.lock"
+            | "Pipfile.lock"
+            | "poetry.lock"
+            | "go.sum"
+    ) || base.ends_with(".min.js")
+        || base.ends_with(".min.css")
+        || base.ends_with(".svg")
+}
+
+fn parse_diff_b_path(header: &str, body: &str) -> String {
+    // `diff --git a/x b/y` -> y; fall back to `+++ b/y` in section.
+    if let Some(rest) = header.strip_prefix("diff --git ") {
+        let parts: Vec<&str> = rest.split_whitespace().collect();
+        if parts.len() >= 2 {
+            return parts[1].strip_prefix("b/").unwrap_or(parts[1]).to_string();
+        }
+    }
+    for line in body.lines() {
+        if let Some(p) = line.strip_prefix("+++ ") {
+            return p.strip_prefix("b/").unwrap_or(p).trim().to_string();
+        }
+    }
+    header.to_string()
+}
+
+fn reduce_git_diff(body: &str) -> Option<String> {
+    if !body.contains("@@") && !body.contains("diff --git") && !body.starts_with("---") {
+        return None;
+    }
+    let trim_context = body.len() > 1_500;
+    // Split into file sections on `diff --git` (or whole body when absent).
+    let mut sections: Vec<Vec<&str>> = Vec::new();
+    for line in body.lines() {
+        if line.starts_with("diff --git ") || sections.is_empty() {
+            sections.push(Vec::new());
+        }
+        sections.last_mut().unwrap().push(line);
+    }
+    let mut out_lines: Vec<String> = Vec::new();
+    for sec in &sections {
+        if sec.is_empty() {
+            continue;
+        }
+        let header = sec[0];
+        let sec_text = sec.join("\n");
+        let path = parse_diff_b_path(header, &sec_text);
+        if is_generated_path(&path) {
+            let added = sec
+                .iter()
+                .filter(|l| l.starts_with('+') && !l.starts_with("+++"))
+                .count();
+            let removed = sec
+                .iter()
+                .filter(|l| l.starts_with('-') && !l.starts_with("---"))
+                .count();
+            if header.starts_with("diff --git") {
+                out_lines.push(header.to_string());
+            }
+            out_lines.push(format!(
+                "[omitted generated/lockfile: +{added}/-{removed} lines] {path}"
+            ));
+            continue;
+        }
+        let mut kept: Vec<String> = Vec::with_capacity(sec.len());
+        let mut idx = 0usize;
+        while idx < sec.len() {
+            let line = sec[idx];
+            if line.starts_with("index ") && line.contains("..") {
+                idx += 1;
+                continue;
+            }
+            if trim_context && line.starts_with(' ') {
+                // Context run: keep first 1 (plus last 1 at hunk end/next @@).
+                let start = idx;
+                while idx < sec.len() && sec[idx].starts_with(' ') && !sec[idx].starts_with("---") {
+                    idx += 1;
+                }
+                kept.push(sec[start].to_string());
+                let at_hunk_end =
+                    idx >= sec.len() || sec[idx].starts_with("@@") || sec[idx].starts_with("diff ");
+                if at_hunk_end && idx - start > 1 {
+                    kept.push(sec[idx - 1].to_string());
+                }
+                continue;
+            }
+            kept.push(line.to_string());
+            idx += 1;
+        }
+        out_lines.extend(kept);
+    }
+    let out = out_lines.join("\n");
+    if out.len() >= body.len() {
+        None
+    } else {
+        Some(out)
+    }
+}
+
+fn parent_dir_of(path: &str) -> (String, String) {
+    match path.rfind(['/', '\\']) {
+        Some(pos) => (path[..pos].to_string(), path[pos + 1..].to_string()),
+        None => (String::new(), path.to_string()),
+    }
+}
+
+fn reduce_git_status(body: &str) -> Option<String> {
+    let mut order: Vec<String> = Vec::new();
+    let mut groups: std::collections::HashMap<String, Vec<(String, String)>> =
+        std::collections::HashMap::new();
+    let mut passthrough: Vec<String> = Vec::new();
+    let mut entries = 0usize;
+    let mut parsed = 0usize;
+    for line in body.lines() {
+        entries += 1;
+        let t = line.trim();
+        // Porcelain: `XY path` or `XY orig -> new`.
+        if line.len() >= 4 && line.as_bytes().get(2) == Some(&b' ') {
+            let status = line[..2].trim().to_string();
+            let path = line[3..].trim();
+            let display = match path.split_once(" -> ") {
+                Some((_, new)) => new.to_string(),
+                None => path.to_string(),
+            };
+            if !status.is_empty() && !display.is_empty() {
+                let (dir, base) = parent_dir_of(&display);
+                if !groups.contains_key(&dir) {
+                    order.push(dir.clone());
+                }
+                groups.entry(dir).or_default().push((status, base));
+                parsed += 1;
+                continue;
+            }
+        }
+        // Long format: `modified:   path`
+        let long_statuses = [
+            "modified", "new file", "deleted", "renamed", "typechange", "copied",
+        ];
+        let mut hit = false;
+        for kw in long_statuses {
+            if let Some(rest) = t.strip_prefix(kw).and_then(|r| r.strip_prefix(':')) {
+                let path = rest.trim();
+                let (dir, base) = parent_dir_of(path);
+                if !groups.contains_key(&dir) {
+                    order.push(dir.clone());
+                }
+                groups
+                    .entry(dir)
+                    .or_default()
+                    .push((kw.to_string(), base));
+                parsed += 1;
+                hit = true;
+                break;
+            }
+        }
+        if !hit {
+            passthrough.push(line.to_string());
+        }
+    }
+    if entries == 0 || parsed * 100 < entries * 50 {
+        return None;
+    }
+    let mut out: Vec<String> = Vec::new();
+    out.extend(passthrough);
+    for dir in &order {
+        let items = &groups[dir];
+        let label = if dir.is_empty() { ".".to_string() } else { dir.clone() };
+        if items.len() > 8 {
+            let first3: Vec<String> = items.iter().take(3).map(|(_, b)| b.clone()).collect();
+            out.push(format!(
+                "{label}/: {} entries ({})",
+                items.len(),
+                first3.join(", ")
+            ));
+        } else {
+            if !dir.is_empty() {
+                out.push(format!("{label}/:"));
+            }
+            for (st, base) in items {
+                out.push(format!("  {st} {base}"));
+            }
+        }
+    }
+    let joined = out.join("\n");
+    if joined.len() >= body.len() {
+        None
+    } else {
+        Some(joined)
+    }
+}
+
+fn compact_log_date(raw: &str) -> String {
+    let t = raw.trim();
+    if t.len() >= 10 && t.as_bytes().get(4) == Some(&b'-') && t.as_bytes().get(7) == Some(&b'-') {
+        return t[..10].to_string();
+    }
+    let months = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let toks: Vec<&str> = t.split_whitespace().collect();
+    for (i, tok) in toks.iter().enumerate() {
+        if let Some(m) = months.iter().position(|&m| m == *tok) {
+            let day = toks.get(i + 1).unwrap_or(&"");
+            let year = toks.iter().rev().find(|x| x.len() == 4 && x.bytes().all(|b| b.is_ascii_digit()));
+            if let (Some(y), Ok(d)) = (year, day.parse::<u32>()) {
+                return format!("{y}-{:02}-{d:02}", m + 1);
+            }
+        }
+    }
+    t.chars().take(16).collect()
+}
+
+fn reduce_git_log(body: &str) -> Option<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut hash: Option<String> = None;
+    let mut author = String::new();
+    let mut date = String::new();
+    let mut subject: Vec<String> = Vec::new();
+    let mut saw_header = false;
+    let mut flush = |out: &mut Vec<String>,
+                     hash: &mut Option<String>,
+                     author: &mut String,
+                     date: &mut String,
+                     subject: &mut Vec<String>| {
+        if let Some(h) = hash.take() {
+            saw_header = true;
+            let subj = subject.join(" ");
+            let subj: String = subj.chars().take(120).collect();
+            let mut parts: Vec<String> = vec![h.chars().take(8).collect()];
+            if !date.is_empty() {
+                parts.push(date.clone());
+            }
+            if !author.is_empty() {
+                parts.push(format!("{author}:"));
+            }
+            if !subj.is_empty() {
+                parts.push(subj);
+            }
+            out.push(parts.join(" "));
+            author.clear();
+            date.clear();
+            subject.clear();
+        }
+    };
+    for line in body.lines() {
+        if let Some(rest) = line.strip_prefix("commit ") {
+            flush(&mut out, &mut hash, &mut author, &mut date, &mut subject);
+            hash = Some(rest.split_whitespace().next().unwrap_or("").to_string());
+        } else if hash.is_some() && line.starts_with("Author:") {
+            author = line[7..].trim().to_string();
+        } else if hash.is_some() && line.starts_with("Date:") {
+            date = compact_log_date(&line[5..]);
+        } else if hash.is_some() && (line.starts_with(' ') || line.starts_with('\t')) {
+            let t = line.trim();
+            if !t.is_empty() {
+                subject.push(t.to_string());
+            }
+        } else if hash.is_some() && line.trim().is_empty() {
+            // separator inside commit block; ignore
+        } else {
+            flush(&mut out, &mut hash, &mut author, &mut date, &mut subject);
+            if !line.trim().is_empty() {
+                out.push(line.to_string());
+            }
+        }
+    }
+    flush(&mut out, &mut hash, &mut author, &mut date, &mut subject);
+    if !saw_header {
+        return None;
+    }
+    let joined = out.join("\n");
+    if joined.len() >= body.len() {
+        None
+    } else {
+        Some(joined)
+    }
+}
+
+fn reduce_path_list(body: &str) -> Option<String> {
+    let lines: Vec<&str> = body.lines().filter(|l| !l.trim().is_empty()).collect();
+    if lines.len() <= 10 {
+        return None;
+    }
+    // `ls -l` long format: strip uniform perm/owner/group columns.
+    let is_long = |l: &str| -> bool {
+        let b = l.as_bytes();
+        b.len() > 10
+            && matches!(b[0], b'-' | b'd' | b'l' | b'b' | b'c' | b'p' | b's')
+            && b[1..10].iter().all(|&c| matches!(c, b'r' | b'w' | b'x' | b'-' | b's' | b'S' | b't' | b'T'))
+    };
+    if lines.iter().filter(|l| is_long(l)).count() * 100 >= lines.len() * 90 {
+        let rows: Vec<Vec<&str>> = lines.iter().map(|l| l.split_whitespace().collect()).collect();
+        if rows.iter().all(|r| r.len() >= 9) {
+            let uniform = |col: usize| -> bool {
+                rows.iter().all(|r| r[col] == rows[0][col])
+            };
+            let drop_cols: Vec<usize> = [0usize, 1, 2, 3]
+                .into_iter()
+                .filter(|&c| uniform(c))
+                .collect();
+            if !drop_cols.is_empty() {
+                let out: Vec<String> = rows
+                    .iter()
+                    .map(|r| {
+                        r.iter()
+                            .enumerate()
+                            .filter(|(i, _)| !drop_cols.contains(i))
+                            .map(|(_, f)| *f)
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .collect();
+                let joined = out.join("\n");
+                if joined.len() < body.len() {
+                    return Some(joined);
+                }
+            }
+        }
+        return None;
+    }
+    // Common directory prefix hoisting + grouping by next directory.
+    let first = lines[0];
+    let mut common = first.len();
+    for l in &lines[1..] {
+        let mut n = 0usize;
+        for (a, b) in first.bytes().zip(l.bytes()) {
+            if a == b {
+                n += 1;
+            } else {
+                break;
+            }
+        }
+        common = common.min(n);
+    }
+    let prefix = match first[..common.min(first.len())].rfind(['/', '\\']) {
+        Some(p) => &first[..p + 1],
+        None => "",
+    };
+    let mut order: Vec<String> = Vec::new();
+    let mut groups: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    for l in &lines {
+        let rest = l.strip_prefix(prefix).unwrap_or(l);
+        let (dir, base) = parent_dir_of(rest);
+        let key = if dir.is_empty() {
+            prefix.to_string()
+        } else {
+            format!("{prefix}{dir}/")
+        };
+        if !groups.contains_key(&key) {
+            order.push(key.clone());
+        }
+        groups.entry(key).or_default().push(base);
+    }
+    let mut out: Vec<String> = Vec::new();
+    for key in &order {
+        let bases = &groups[key];
+        let header = if key.is_empty() { "./".to_string() } else { key.clone() };
+        out.push(format!("{header}: {}", bases.join(", ")));
+    }
+    let joined = out.join("\n");
+    if joined.len() >= body.len() {
+        None
+    } else {
+        Some(joined)
+    }
+}
+
+fn reduce_outline(body: &str) -> Option<String> {
+    let mut order: Vec<String> = Vec::new();
+    let mut groups: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    let mut matched = 0usize;
+    let mut total = 0usize;
+    for line in body.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        total += 1;
+        match parse_search_line(line) {
+            Some((file, num, text)) if num.is_some() => {
+                matched += 1;
+                if !groups.contains_key(&file) {
+                    order.push(file.clone());
+                }
+                groups
+                    .entry(file)
+                    .or_default()
+                    .push(format!("L{}: {}", num.unwrap(), text.trim()));
+            }
+            _ => return None,
+        }
+    }
+    if total == 0 || matched * 100 < total * 60 {
+        return None;
+    }
+    let mut out: Vec<String> = Vec::new();
+    for file in &order {
+        out.push(format!("{file}:"));
+        for e in &groups[file] {
+            out.push(format!("  {e}"));
+        }
+    }
+    let joined = out.join("\n");
+    if joined.len() >= body.len() {
+        None
+    } else {
+        Some(joined)
+    }
+}
+
+fn minify_json_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_str = false;
+    let mut esc = false;
+    for c in input.chars() {
+        if in_str {
+            out.push(c);
+            if esc {
+                esc = false;
+            } else if c == '\\' {
+                esc = true;
+            } else if c == '"' {
+                in_str = false;
+            }
+        } else if c == '"' {
+            in_str = true;
+            out.push(c);
+        } else if !c.is_whitespace() {
+            out.push(c);
+        }
+    }
+    out
+}
+
+#[derive(Debug)]
+enum JsonVal {
+    Null,
+    Bool(bool),
+    Num(String),
+    Str(String),
+    Arr(Vec<JsonVal>),
+    Obj(Vec<(String, JsonVal)>),
+}
+
+struct JsonParser<'a> {
+    chars: std::iter::Peekable<std::str::Chars<'a>>,
+}
+
+impl<'a> JsonParser<'a> {
+    fn ws(&mut self) {
+        while matches!(self.chars.peek(), Some(c) if c.is_whitespace()) {
+            self.chars.next();
+        }
+    }
+    fn parse_value(&mut self) -> Option<JsonVal> {
+        self.ws();
+        match self.chars.next()? {
+            '{' => {
+                let mut obj = Vec::new();
+                self.ws();
+                if self.chars.peek() == Some(&'}') {
+                    self.chars.next();
+                    return Some(JsonVal::Obj(obj));
+                }
+                loop {
+                    self.ws();
+                    let key = match self.parse_value()? {
+                        JsonVal::Str(s) => s,
+                        _ => return None,
+                    };
+                    self.ws();
+                    if self.chars.next()? != ':' {
+                        return None;
+                    }
+                    let val = self.parse_value()?;
+                    obj.push((key, val));
+                    self.ws();
+                    match self.chars.next()? {
+                        ',' => continue,
+                        '}' => break,
+                        _ => return None,
+                    }
+                }
+                Some(JsonVal::Obj(obj))
+            }
+            '[' => {
+                let mut arr = Vec::new();
+                self.ws();
+                if self.chars.peek() == Some(&']') {
+                    self.chars.next();
+                    return Some(JsonVal::Arr(arr));
+                }
+                loop {
+                    arr.push(self.parse_value()?);
+                    self.ws();
+                    match self.chars.next()? {
+                        ',' => continue,
+                        ']' => break,
+                        _ => return None,
+                    }
+                }
+                Some(JsonVal::Arr(arr))
+            }
+            '"' => {
+                let mut s = String::new();
+                loop {
+                    match self.chars.next()? {
+                        '"' => break,
+                        '\\' => {
+                            let e = self.chars.next()?;
+                            if e == 'u' {
+                                let hex: String = self.chars.by_ref().take(4).collect();
+                                let cp = u32::from_str_radix(&hex, 16).ok()?;
+                                s.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
+                            } else {
+                                s.push(match e {
+                                    'n' => '\n',
+                                    't' => '\t',
+                                    'r' => '\r',
+                                    _ => e,
+                                });
+                            }
+                        }
+                        c => s.push(c),
+                    }
+                }
+                Some(JsonVal::Str(s))
+            }
+            't' => self.lit("rue", JsonVal::Bool(true)),
+            'f' => self.lit("alse", JsonVal::Bool(false)),
+            'n' => self.lit("ull", JsonVal::Null),
+            c if c == '-' || c.is_ascii_digit() => {
+                let mut s = c.to_string();
+                while matches!(self.chars.peek(), Some(c) if c.is_ascii_digit() || matches!(c, '.'|'e'|'E'|'+'|'-')) {
+                    s.push(self.chars.next().unwrap());
+                }
+                Some(JsonVal::Num(s))
+            }
+            _ => None,
+        }
+    }
+    fn lit(&mut self, rest: &str, v: JsonVal) -> Option<JsonVal> {
+        for expected in rest.chars() {
+            if self.chars.next()? != expected {
+                return None;
+            }
+        }
+        Some(v)
+    }
+}
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn render_json_skeleton(v: &JsonVal) -> String {
+    match v {
+        JsonVal::Null => "null".to_string(),
+        JsonVal::Bool(b) => b.to_string(),
+        JsonVal::Num(n) => n.clone(),
+        JsonVal::Str(s) => {
+            if s.chars().count() > 120 {
+                let cut: String = s.chars().take(117).collect();
+                json_escape(&format!("{cut}…(+{} chars)", s.chars().count() - 117))
+            } else {
+                json_escape(s)
+            }
+        }
+        JsonVal::Arr(a) => {
+            if a.len() > 5 {
+                let mut parts: Vec<String> =
+                    a.iter().take(3).map(render_json_skeleton).collect();
+                parts.push(json_escape(&format!("+{} more", a.len() - 3)));
+                format!("[{}]", parts.join(","))
+            } else {
+                format!(
+                    "[{}]",
+                    a.iter().map(render_json_skeleton).collect::<Vec<_>>().join(",")
+                )
+            }
+        }
+        JsonVal::Obj(o) => {
+            let mut parts: Vec<String> = o
+                .iter()
+                .take(8)
+                .map(|(k, val)| format!("{}:{}", json_escape(k), render_json_skeleton(val)))
+                .collect();
+            if o.len() > 8 {
+                parts.push(format!("\"_more\":{}", o.len() - 8));
+            }
+            format!("{{{}}}", parts.join(","))
+        }
+    }
+}
+
+fn reduce_json(body: &str) -> Option<String> {
+    let t = body.trim();
+    if !(t.starts_with('{') || t.starts_with('[')) {
+        return None;
+    }
+    let minified = minify_json_text(body);
+    if minified.len() <= 2_000 {
+        if minified.len() < body.len() {
+            return Some(minified);
+        }
+        return None;
+    }
+    let mut parser = JsonParser {
+        chars: body.chars().peekable(),
+    };
+    let val = parser.parse_value()?;
+    let mut out = render_json_skeleton(&val);
+    // Trailing concatenated JSON values (jq streams): append minified rest.
+    let rest: String = parser.chars.collect();
+    let rest = rest.trim();
+    if !rest.is_empty() {
+        out.push('\n');
+        out.push_str(&minify_json_text(rest));
+    }
+    if out.len() < body.len() {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+fn parse_du_size(s: &str) -> Option<u64> {
+    let mut mult: u64 = 1;
+    let mut digits = s;
+    if let Some(last) = s.chars().last() {
+        match last {
+            'K' | 'k' => {
+                mult = 1024;
+                digits = &s[..s.len() - 1];
+            }
+            'M' | 'm' => {
+                mult = 1024 * 1024;
+                digits = &s[..s.len() - 1];
+            }
+            'G' | 'g' => {
+                mult = 1024 * 1024 * 1024;
+                digits = &s[..s.len() - 1];
+            }
+            'T' | 't' => {
+                mult = 1024u64 * 1024 * 1024 * 1024;
+                digits = &s[..s.len() - 1];
+            }
+            _ => {}
+        }
+    }
+    let n: u64 = digits.trim().parse().ok()?;
+    Some(n.saturating_mul(mult))
+}
+
+fn reduce_disk_usage(body: &str) -> Option<String> {
+    let mut rows: Vec<(u64, String)> = Vec::new();
+    let mut total = 0usize;
+    for line in body.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        total += 1;
+        let mut parts = line.splitn(2, [' ', '\t']);
+        let size_s = parts.next().unwrap_or("").trim();
+        let path = parts.next().unwrap_or("").trim();
+        match (parse_du_size(size_s), path.is_empty()) {
+            (Some(n), false) => rows.push((n, line.trim_end().to_string())),
+            _ => return None,
+        }
+    }
+    if total == 0 || rows.len() * 100 < total * 80 {
+        return None;
+    }
+    rows.sort_by_key(|r| std::cmp::Reverse(r.0));
+    let keep = rows.len().min(15);
+    let mut out: Vec<String> = rows[..keep].iter().map(|(_, l)| l.clone()).collect();
+    if rows.len() > keep {
+        out.push(format!("[+{} smaller dirs]", rows.len() - keep));
+    }
+    let joined = out.join("\n");
+    if joined.len() >= body.len() {
+        None
+    } else {
+        Some(joined)
+    }
+}
+
+fn is_summary_line(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    lower.contains("test result:")
+        || lower.contains("tests:") && lower.contains("passed")
+        || lower.contains("passed;")
+        || (lower.starts_with('=') && lower.contains("passed"))
+        || lower.starts_with("finished")
+        || lower.starts_with("build finished")
+        || lower.contains("could not compile")
+        || (lower.starts_with("running ") && lower.contains("test"))
+}
+
+fn reduce_build_log(body: &str, preserve_warnings: bool) -> Option<String> {
+    let lines: Vec<&str> = body.lines().collect();
+    let mut keep: Vec<bool> = vec![false; lines.len()];
+    let mut warn_folded = 0usize;
+    let mut first_warn_fold: Option<usize> = None;
+    let mut lower_buf = String::with_capacity(256);
+    let mut last_error_idx: Option<usize> = None;
+    for (i, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let sig = analyze_signal_line_with_buf(trimmed, &mut lower_buf);
+        if sig.is_chatter_or_pass && !is_summary_line(trimmed) {
+            if sig.level == SignalLevel::Warning {
+                warn_folded += 1;
+            }
+            continue;
+        }
+        match sig.level {
+            SignalLevel::Error => {
+                keep[i] = true;
+                last_error_idx = Some(i);
+            }
+            SignalLevel::Warning => {
+                if preserve_warnings {
+                    keep[i] = true;
+                    last_error_idx = Some(i);
+                } else {
+                    warn_folded += 1;
+                    if first_warn_fold.is_none() {
+                        first_warn_fold = Some(out_placeholder_index(keep.len(), i));
+                    }
+                }
+            }
+            SignalLevel::None => {
+                if is_summary_line(trimmed) {
+                    keep[i] = true;
+                } else if let Some(eidx) = last_error_idx {
+                    // Continuation/context within 3 lines after an error block.
+                    if i - eidx <= 3
+                        && (line.starts_with(' ')
+                            || line.starts_with('\t')
+                            || trimmed.starts_with("-->")
+                            || trimmed.starts_with('|')
+                            || trimmed.starts_with("note:")
+                            || trimmed.starts_with("help:")
+                            || trimmed.starts_with("="))
+                    {
+                        keep[i] = true;
+                    }
+                }
+            }
+        }
+    }
+    // If nothing signal-bearing was found, fall back to keeping lines verbatim
+    // minus chatter (fold_compact already handled most of that).
+    let any_keep = keep.iter().any(|&k| k);
+    if !any_keep {
+        let stripped: Vec<&str> = lines
+            .iter()
+            .copied()
+            .filter(|l| {
+                let t = l.trim();
+                !is_build_chatter(l.trim()) && !is_passing_test_line(t)
+            })
+            .collect();
+        let joined = stripped.join("\n");
+        if joined.len() < body.len() && !joined.trim().is_empty() {
+            return Some(joined);
+        }
+        return None;
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut inserted_warn = false;
+    for (i, line) in lines.iter().enumerate() {
+        if !preserve_warnings && first_warn_fold == Some(i) && !inserted_warn {
+            out.push(format!("[{warn_folded} warning(s) folded]"));
+            inserted_warn = true;
+        }
+        if keep[i] {
+            out.push((*line).to_string());
+        }
+    }
+    if !preserve_warnings && warn_folded > 0 && !inserted_warn {
+        out.push(format!("[{warn_folded} warning(s) folded]"));
+    }
+    let joined = out.join("\n");
+    if joined.len() >= body.len() {
+        None
+    } else {
+        Some(joined)
+    }
+}
+
+fn out_placeholder_index(_keep_len: usize, i: usize) -> usize {
+    i
+}
+
+pub(crate) fn apply_semantic_reducer(
+    kind: SemanticKind,
+    body: &str,
+    preserve_warnings: bool,
+) -> Option<String> {
+    let reduced = match kind {
+        SemanticKind::SearchGrouped => reduce_search_grouped(body),
+        SemanticKind::GitDiff => reduce_git_diff(body),
+        SemanticKind::GitStatus => reduce_git_status(body),
+        SemanticKind::GitLog => reduce_git_log(body),
+        SemanticKind::PathList => reduce_path_list(body),
+        SemanticKind::OutlineKind => reduce_outline(body),
+        SemanticKind::JsonCompact => reduce_json(body),
+        SemanticKind::DiskUsage => reduce_disk_usage(body),
+        SemanticKind::BuildLogReduce => reduce_build_log(body, preserve_warnings),
+    }?;
+    if reduced.len() < body.len() {
+        Some(reduced)
+    } else {
+        None
     }
 }
 
@@ -1880,11 +3137,57 @@ pub fn format_capped_run_measured_for_cmd(
     let codec = cmd.map(classify_command_codec).unwrap_or(OutputCodec::Auto);
     let streams = StreamBody::from_run_for_codec(out, compact, &codec);
     let timing_footer = out.timing_footer();
-    let body_len = streams.combined_len();
-    let sep_len = usize::from(body_len > 0 && !streams.ends_with_newline());
-    let raw_bytes = body_len + sep_len + timing_footer.len();
+    let raw_bytes = true_raw_run_bytes(out, &timing_footer);
+    let folded_bytes = streams.combined_len() + timing_footer.len();
 
-    if max_bytes == 0 || raw_bytes <= max_bytes {
+    // MCP-only pre-cap semantic reducers at a soft budget (compact mode only).
+    if compact && max_bytes > 0 && out.source_ref.is_none() && !streams.is_empty() {
+        let combined = streams.render_combined();
+        if let Some(kind) = semantic_kind_for(cmd, &codec, &combined) {
+            if combined.len() > kind.soft_threshold() {
+                if let Some(reduced) =
+                    apply_semantic_reducer(kind, &combined, codec.preserve_warnings())
+                {
+                    let spill_path = save_overflow_file_with_writer(|w| {
+                        streams.write_combined_to(w)?;
+                        Ok(())
+                    });
+                    let notice = match &spill_path {
+                        Ok(p) => format!("[full: {}]", p.display()),
+                        Err(_) => "[full: unavailable]".to_string(),
+                    };
+                    let mut text = reduced.trim_end_matches('\n').to_string();
+                    text.push('\n');
+                    text.push_str(&notice);
+                    text.push('\n');
+                    text.push_str(&timing_footer);
+                    if text.len() <= max_bytes
+                        && !(text.contains("```") || text.contains("~~~"))
+                    {
+                        let sent_bytes = text.len();
+                        return FormattedOutput {
+                            text,
+                            raw_bytes,
+                            sent_bytes,
+                            spilled: true,
+                        };
+                    }
+                    if text.len() <= max_bytes {
+                        let fitted = fit_utf8_fence_safe(&text, max_bytes, CutMode::Head);
+                        let sent_bytes = fitted.len();
+                        return FormattedOutput {
+                            text: fitted,
+                            raw_bytes,
+                            sent_bytes,
+                            spilled: true,
+                        };
+                    }
+                }
+            }
+        }
+    }
+
+    if max_bytes == 0 || folded_bytes <= max_bytes {
         let mut text = streams.render_combined();
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
@@ -3049,6 +4352,57 @@ fn allocate_batch_body_budgets(
     BatchBudgetPlan { alloc, reserved }
 }
 
+/// Error-weighted variant: failed jobs are funded before passing jobs (passing jobs
+/// keep a small visibility floor first), falling back to plain fairness otherwise.
+#[cfg(test)]
+fn allocate_batch_body_budgets_weighted(
+    body_lens: &[usize],
+    requests: &[usize],
+    body_budget: usize,
+    failed: &[bool],
+) -> BatchBudgetPlan {
+    allocate_batch_body_budgets_weighted_impl(body_lens, requests, body_budget, failed)
+}
+
+fn allocate_batch_body_budgets_weighted_impl(
+    body_lens: &[usize],
+    requests: &[usize],
+    body_budget: usize,
+    failed: &[bool],
+) -> BatchBudgetPlan {
+    let n = body_lens.len();
+    let any_failed = failed.iter().any(|&f| f);
+    let total_need: usize = body_lens
+        .iter()
+        .zip(requests.iter())
+        .map(|(&len, &req)| req.min(len))
+        .fold(0usize, usize::saturating_add);
+    if !any_failed || total_need > 0 || n == 0 {
+        return allocate_batch_body_budgets(body_lens, requests, body_budget);
+    }
+    let mut alloc = vec![0usize; n];
+    // Visibility floor for passing jobs: up to 128 B each, at most a quarter of budget.
+    let passing: Vec<usize> = (0..n).filter(|&i| !failed[i] && body_lens[i] > 0).collect();
+    let floor_caps: Vec<usize> = body_lens
+        .iter()
+        .enumerate()
+        .map(|(i, &len)| if failed[i] { 0 } else { len.min(128) })
+        .collect();
+    let floor_budget = floor_caps.iter().sum::<usize>().min(body_budget / 4);
+    let floor_left = water_fill_budget(&mut alloc, &floor_caps, passing.clone(), floor_budget);
+    // Fund failed jobs next (fair among themselves) with everything but the floor.
+    let failed_idx: Vec<usize> = (0..n).filter(|&i| failed[i]).collect();
+    let after_floor = body_budget.saturating_sub(floor_budget - floor_left);
+    let fail_left = water_fill_budget(&mut alloc, body_lens, failed_idx, after_floor);
+    // Leftover (incl. any unspent floor) goes to passing jobs.
+    let _ = floor_left;
+    water_fill_budget(&mut alloc, body_lens, passing, fail_left);
+    BatchBudgetPlan {
+        alloc,
+        reserved: vec![0; n],
+    }
+}
+
 /// Raises the lowest `alloc[i]` among `idx` first (max-min fairness), never past `caps[i]`,
 /// until `rem` is spent or every job in `idx` is capped. Returns the unspent bytes.
 fn water_fill_budget(alloc: &mut [usize], caps: &[usize], idx: Vec<usize>, mut rem: usize) -> usize {
@@ -3121,11 +4475,18 @@ pub fn format_budgeted_batch_measured(
     let mut external_count = 0usize;
     let mut error_count = 0usize;
     let mut skipped_count = 0usize;
+    let mut empty_collapse_flags: Vec<bool> = Vec::with_capacity(jobs.len());
 
-    let build_headers = |limit: usize| -> Vec<String> {
+    let build_headers = |limit: usize, collapse: &[bool]| -> Vec<String> {
         jobs.iter()
             .enumerate()
             .map(|(i, job)| {
+                if collapse.get(i).copied().unwrap_or(false) {
+                    return match &job.id {
+                        Some(id) => format!("[{} · {id}] (ok)", i + 1),
+                        None => format!("[{}] (ok)", i + 1),
+                    };
+                }
                 let short_cmd = truncate_cmd_header(&job.cmd, limit);
                 match &job.id {
                     Some(id) => format!("=== [{} · {id}] {short_cmd} ===\n", i + 1),
@@ -3134,7 +4495,6 @@ pub fn format_budgeted_batch_measured(
             })
             .collect()
     };
-    headers.extend(build_headers(MAX_CMD_HEADER_CHARS));
 
     for (idx, res) in batch.results.iter().enumerate() {
         let codec = codecs.get(idx).unwrap_or(&OutputCodec::Auto);
@@ -3150,8 +4510,18 @@ pub fn format_budgeted_batch_measured(
                     error_count += 1;
                 }
                 exit_failed_flags.push(failed);
-                streams_list.push(StreamBody::from_run_for_codec(run, compact, codec));
-                footers.push(run.timing_footer());
+                let streams = StreamBody::from_run_for_codec(run, compact, codec);
+                let is_empty = streams.is_empty();
+                let has_hint = run.hint.as_deref().is_some_and(|h| !h.is_empty());
+                let collapse = is_empty && !failed && !has_hint && !run.timed_out;
+                empty_collapse_flags.push(collapse);
+                let fast_ok = !failed && run.elapsed_ms < 1000 && !run.timed_out;
+                streams_list.push(streams);
+                if collapse || fast_ok {
+                    footers.push(String::new());
+                } else {
+                    footers.push(run.timing_footer());
+                }
                 src_refs.push(run.source_ref.as_ref());
             }
             Err(err) => {
@@ -3160,12 +4530,84 @@ pub fn format_budgeted_batch_measured(
                     skipped_count += 1;
                 }
                 exit_failed_flags.push(true);
+                empty_collapse_flags.push(false);
                 streams_list.push(StreamBody::from_error(err));
                 footers.push("[0ms · error]".to_string());
                 src_refs.push(None);
             }
         }
     }
+
+    headers.extend(build_headers(
+        MAX_CMD_HEADER_CHARS,
+        &empty_collapse_flags,
+    ));
+
+    // Intra-batch dedup: identical non-empty bodies collapse to `[same as #k]`.
+    let mut dup_of: Vec<Option<usize>> = vec![None; streams_list.len()];
+    for i in 0..streams_list.len() {
+        if streams_list[i].is_empty() || empty_collapse_flags.get(i).copied().unwrap_or(false) {
+            continue;
+        }
+        for j in 0..i {
+            if streams_list[j].combined_len() == streams_list[i].combined_len()
+                && streams_list[j].stdout == streams_list[i].stdout
+                && streams_list[j].stderr == streams_list[i].stderr
+            {
+                dup_of[i] = Some(j);
+                break;
+            }
+        }
+    }
+
+    // MCP-only semantic reducers (compact) for jobs over their soft threshold.
+    let semantic_reduced: Vec<Option<String>> = (0..jobs.len())
+        .map(|i| {
+            if !compact || i >= streams_list.len() {
+                return None;
+            }
+            let codec = codecs.get(i).unwrap_or(&OutputCodec::Auto);
+            let combined_len = streams_list[i].combined_len();
+            if combined_len <= 600 {
+                return None;
+            }
+            let combined = streams_list[i].render_combined();
+            let kind = semantic_kind_for(Some(&jobs[i].cmd), codec, &combined)?;
+            if combined_len <= kind.soft_threshold() {
+                return None;
+            }
+            apply_semantic_reducer(kind, &combined, codec.preserve_warnings())
+        })
+        .collect();
+    let any_semantic = semantic_reduced.iter().any(|r| r.is_some());
+
+    // True pre-fold raw length for metrics (original run bytes + lean framing).
+    let true_raw_len: usize = {
+        let mut total_raw = 0usize;
+        for (i, res) in batch.results.iter().enumerate() {
+            total_raw += headers.get(i).map(|h| h.len()).unwrap_or(0);
+            match res {
+                Ok(run) => {
+                    let f = if empty_collapse_flags.get(i).copied().unwrap_or(false)
+                        || footers.get(i).is_some_and(|x| x.is_empty())
+                    {
+                        String::new()
+                    } else {
+                        run.timing_footer()
+                    };
+                    total_raw += true_raw_run_bytes(run, &f);
+                }
+                Err(_) => {
+                    total_raw += streams_list[i].combined_len()
+                        + footers.get(i).map(|f| f.len()).unwrap_or(0);
+                }
+            }
+            if i > 0 {
+                total_raw += 1;
+            }
+        }
+        total_raw
+    };
 
     let total = batch.results.len();
     let mut footer_parts = vec![
@@ -3185,20 +4627,20 @@ pub fn format_budgeted_batch_measured(
     if skipped_count > 0 {
         footer_parts.push(format!("{skipped_count} skipped"));
     }
-    let batch_footer = format!("\n\n[{}]", footer_parts.join(" · "));
+    let batch_footer = format!("\n[{}]", footer_parts.join(" · "));
 
     let body_lens: Vec<usize> = streams_list.iter().map(|s| s.combined_len()).collect();
     let raw_len: usize = headers.iter().map(|h| h.len()).sum::<usize>()
         + body_lens.iter().sum::<usize>()
-        + footers.iter().map(|f| f.len() + 1).sum::<usize>()
-        + jobs.len().saturating_sub(1) * 2
+        + footers.iter().map(|f| f.len()).sum::<usize>()
+        + jobs.len().saturating_sub(1)
         + batch_footer.len();
 
     let assemble_with = |hdrs: &[String], cur_bodies: &[String], extra_note: Option<&str>| -> String {
         let mut out = String::new();
         for i in 0..jobs.len() {
             if i > 0 {
-                out.push_str("\n\n");
+                out.push('\n');
             }
             out.push_str(&hdrs[i]);
             let b = &cur_bodies[i];
@@ -3219,25 +4661,68 @@ pub fn format_budgeted_batch_measured(
     };
 
     if total_budget == 0 || raw_len <= total_budget {
-        // Same bytes as `assemble_with` over rendered bodies, without per-job body copies
-        // (combined bodies always end with `\n` when non-empty).
-        let mut text = String::with_capacity(raw_len);
-        for i in 0..jobs.len() {
-            if i > 0 {
-                text.push_str("\n\n");
+        if any_semantic {
+            // Lossy pre-cap reduction: spill the raw lean batch first.
+            let spill = save_overflow_file_with_writer(|w| {
+                for i in 0..jobs.len() {
+                    if i > 0 {
+                        w.write_all(b"\n")?;
+                    }
+                    w.write_all(headers[i].as_bytes())?;
+                    streams_list[i].write_combined_to(&mut *w)?;
+                    w.write_all(footers[i].as_bytes())?;
+                }
+                w.write_all(batch_footer.as_bytes())
+            });
+            let notice = match &spill {
+                Ok(p) => format!("[full: {}]", p.display()),
+                Err(_) => "[full: unavailable]".to_string(),
+            };
+            let bodies: Vec<String> = (0..jobs.len())
+                .map(|i| {
+                    if let Some(k) = dup_of[i] {
+                        format!("[same as #{}]", k + 1)
+                    } else if let Some(red) = &semantic_reduced[i] {
+                        red.clone()
+                    } else {
+                        streams_list[i].render_combined()
+                    }
+                })
+                .collect();
+            let text = assemble_with(&headers, &bodies, Some(&notice));
+            if total_budget == 0 || text.len() <= total_budget {
+                let sent_bytes = text.len();
+                return FormattedOutput {
+                    text,
+                    raw_bytes: true_raw_len + batch_footer.len(),
+                    sent_bytes,
+                    spilled: true,
+                };
             }
-            text.push_str(&headers[i]);
-            streams_list[i].push_combined_into(&mut text);
-            text.push_str(&footers[i]);
+            // Notice pushed us over: fall through to the capped path.
+        } else {
+            let mut text = String::with_capacity(raw_len);
+            for i in 0..jobs.len() {
+                if i > 0 {
+                    text.push('\n');
+                }
+                text.push_str(&headers[i]);
+                if let Some(k) = dup_of[i] {
+                    text.push_str(&format!("[same as #{}]\n", k + 1));
+                } else {
+                    streams_list[i].push_combined_into(&mut text);
+                }
+                text.push_str(&footers[i]);
+            }
+            text.push_str(&batch_footer);
+            let len = text.len();
+            return FormattedOutput {
+                text,
+                raw_bytes: true_raw_len + batch_footer.len(),
+                sent_bytes: len,
+                spilled: false,
+            };
         }
-        text.push_str(&batch_footer);
-        let len = text.len();
-        return FormattedOutput {
-            text,
-            raw_bytes: len,
-            sent_bytes: len,
-            spilled: false,
-        };
     }
 
     // Record the exact 0-based line offset of each job body, then stream the raw output straight
@@ -3247,22 +4732,18 @@ pub fn format_budgeted_batch_measured(
     let mut cur_lines = 0usize;
     for i in 0..jobs.len() {
         if i > 0 {
-            cur_lines += 2;
+            cur_lines += 1;
         }
         cur_lines += headers[i].bytes().filter(|&c| c == b'\n').count();
         job_line_offsets.push(cur_lines);
         cur_lines += streams_list[i].combined_line_count();
         cur_lines += footers[i].bytes().filter(|&c| c == b'\n').count();
     }
-    let raw_full_bytes = headers.iter().map(|h| h.len()).sum::<usize>()
-        + body_lens.iter().sum::<usize>()
-        + footers.iter().map(|f| f.len()).sum::<usize>()
-        + jobs.len().saturating_sub(1) * 2
-        + batch_footer.len();
+    let raw_full_bytes = true_raw_len + batch_footer.len();
     let spill_path = save_overflow_file_with_writer(|w| {
         for i in 0..jobs.len() {
             if i > 0 {
-                w.write_all(b"\n\n")?;
+                w.write_all(b"\n")?;
             }
             w.write_all(headers[i].as_bytes())?;
             streams_list[i].write_combined_to(&mut *w)?;
@@ -3278,12 +4759,12 @@ pub fn format_budgeted_batch_measured(
         Err(e) => (None, format!("failed to save batch: {e}")),
     };
     let footer_hint =
-        format!("[batch output capped at {total_budget}B from {raw_len}B — {spill_note}]");
+        format!("[capped {total_budget}B/{raw_len}B · {spill_note}]");
 
     let calc_fixed_overhead = |hdrs: &[String]| -> usize {
         hdrs.iter().map(|h| h.len()).sum::<usize>()
             + footers.iter().map(|f| f.len() + 1).sum::<usize>()
-            + jobs.len().saturating_sub(1) * 2
+            + jobs.len().saturating_sub(1)
             + batch_footer.len()
             + footer_hint.len()
             + 8
@@ -3291,7 +4772,7 @@ pub fn format_budgeted_batch_measured(
 
     let mut fixed_overhead = calc_fixed_overhead(&headers);
     if fixed_overhead.saturating_mul(2) > total_budget && jobs.len() >= 8 {
-        headers = build_headers(COMPACT_CMD_HEADER_CHARS);
+        headers = build_headers(COMPACT_CMD_HEADER_CHARS, &empty_collapse_flags);
         fixed_overhead = calc_fixed_overhead(&headers);
     }
 
@@ -3301,7 +4782,12 @@ pub fn format_budgeted_batch_measured(
         .iter()
         .map(|j| j.reserve_output_bytes.unwrap_or(0))
         .collect();
-    let mut plan = allocate_batch_body_budgets(&body_lens, &requests, body_budget);
+    let mut plan = allocate_batch_body_budgets_weighted_impl(
+        &body_lens,
+        &requests,
+        body_budget,
+        &exit_failed_flags,
+    );
     let has_reservations = plan.reserved.iter().any(|&r| r > 0);
     let hint = match spill_path_str {
         Some(path) => JumpHint::SpillFile {
@@ -3313,8 +4799,19 @@ pub fn format_budgeted_batch_measured(
     let render_body = |i: usize, share: usize| {
         let s = &streams_list[i];
         let codec = codecs.get(i).unwrap_or(&OutputCodec::Auto);
+        if let Some(k) = dup_of[i] {
+            let marker = format!("[same as #{}]", k + 1);
+            if share >= marker.len() {
+                return marker;
+            }
+            return String::new();
+        }
         if body_lens[i] <= share {
-            s.render_combined()
+            if let Some(red) = &semantic_reduced[i] {
+                red.clone()
+            } else {
+                s.render_combined()
+            }
         } else if share == 0 {
             String::new()
         } else if let Some(src) = src_refs[i] {
@@ -3444,6 +4941,8 @@ pub fn format_budgeted_batch_measured(
                 || (body_lens[i] <= plan.alloc[i] && b.len() <= BATCH_MIN_VISIBLE_BYTES)
             {
                 b.clone()
+            } else if exit_failed_flags[i] && b.len() > 512 {
+                truncate_head_tail_strict(b, 512, "")
             } else if b.len() > 128 {
                 truncate_head_tail_strict(b, 128, "")
             } else {
@@ -5176,5 +6675,242 @@ test result: FAILED. 11 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;
         assert!(rendered3.len() <= 1024, "exceeded budget: {}", rendered3.len());
         assert!(rendered3.contains("aaaaaaaaaa"), "{rendered3}");
         assert!(rendered3.contains("[truncated mid-line at one.js:L1]"), "{rendered3}");
+    }
+
+    #[test]
+    fn fold_compact_cr_blanks_dups_and_stack_trim() {
+        let input = "progress 10%\rprogress 90% done  \r\n\r\n\r\nsame line here for dedup\r\nsame line here for dedup\r\nsame line here for dedup\n";
+        let folded = fold_compact(input);
+        assert!(folded.contains("progress 90% done"), "{folded}");
+        assert!(!folded.contains("progress 10%"), "{folded}");
+        assert!(folded.contains("same line here for dedup [×3]"), "{folded}");
+        assert!(!folded.contains("\n\n\n"), "{folded}");
+
+        let mut stack = String::from("panic: boom\n");
+        for i in 0..20 {
+            stack.push_str(&format!("   {i}: frame_{i} at src/x.rs:{i}\n"));
+        }
+        stack.push_str("error[E000]: tail\n");
+        let folded = fold_compact(&stack);
+        assert!(folded.contains("[+12 frames]"), "{folded}");
+        assert!(folded.contains("frame_0"), "{folded}");
+        assert!(folded.contains("frame_19"), "{folded}");
+        assert!(!folded.contains("frame_10 at"), "{folded}");
+    }
+
+    #[test]
+    fn fold_compact_folds_at_two_and_nonconsecutive_repeats() {
+        let input = "   Compiling a v1\n   Compiling b v1\ntest x::a ... ok\ntest x::b ... ok\nboilerplate warning style line repeated\nmiddle unique line\nboilerplate warning style line repeated\n";
+        let folded = fold_compact(input);
+        assert!(folded.contains("folded 2 build/compile progress lines"), "{folded}");
+        assert!(folded.contains("folded 2 passing test lines"), "{folded}");
+        assert!(
+            folded.matches("boilerplate warning style line repeated").count() == 1,
+            "{folded}"
+        );
+        assert!(folded.contains("[×2]"), "{folded}");
+        // Warnings preserved verbatim when preserve_warnings is set.
+        let warn = "warning: unused thing here ok\nunique middle line\nwarning: unused thing here ok\n";
+        let kept = fold_compact_with_warnings(warn, true);
+        assert_eq!(kept.matches("warning: unused thing here ok").count(), 2, "{kept}");
+    }
+
+    #[test]
+    fn semantic_search_grouped_caps_and_dedupes() {
+        let mut body = String::new();
+        for f in 0..3 {
+            for i in 0..12 {
+                body.push_str(&format!("src/f{f}.rs:{}: match text {f} {i} padding\n", i + 1));
+            }
+        }
+        body.push_str("src/f0.rs:1: match text 0 0 padding\n");
+        let out = reduce_search_grouped(&body).expect("search reducer");
+        assert!(out.contains("src/f0.rs (12)"), "{out}");
+        assert!(out.contains("L1: match text 0 0 padding"), "{out}");
+        assert!(out.contains("+8 more"), "{out}");
+        assert!(out.len() < body.len() / 2, "{} vs {}", out.len(), body.len());
+    }
+
+    #[test]
+    fn semantic_git_diff_strips_index_context_and_lockfiles() {
+        let mut body = String::from(
+            "diff --git a/src/main.rs b/src/main.rs\nindex abc1234..def5678 100644\n@@ -1,7 +1,7 @@\n ctx1\n ctx2\n ctx3\n-old line here\n+new line here padded text\n ctx4\n ctx5\n ctx6\n",
+        );
+        body.push_str("diff --git a/Cargo.lock b/Cargo.lock\nindex 111..222 100644\n--- a/Cargo.lock\n+++ b/Cargo.lock\n");
+        for i in 0..40 {
+            body.push_str(&format!("+lock line {i} with some content\n"));
+        }
+        // Pad past 1.5KB so context trimming engages.
+        body.push_str("diff --git a/src/big.rs b/src/big.rs\n@@ -1,3 +1,3 @@\n");
+        for i in 0..60 {
+            body.push_str(&format!("+added big line {i} padding text here\n"));
+        }
+        let out = reduce_git_diff(&body).expect("diff reducer");
+        assert!(!out.contains("index abc1234"), "{out}");
+        assert!(out.contains("[omitted generated/lockfile: +40/-0 lines]"), "{out}");
+        assert!(out.contains("+new line here padded text"), "{out}");
+        assert!(out.len() < body.len(), "{} vs {}", out.len(), body.len());
+    }
+
+    #[test]
+    fn semantic_git_status_log_paths_outline_json_du_buildlog() {
+        // PathList
+        let mut paths = String::new();
+        for i in 0..8 {
+            paths.push_str(&format!("src/sub/alpha_{i}.rs\n"));
+        }
+        for i in 0..8 {
+            paths.push_str(&format!("src/beta_{i}.rs\n"));
+        }
+        let out = reduce_path_list(&paths).expect("pathlist");
+        assert!(out.contains("src/sub/:"), "{out}");
+        assert!(out.contains("alpha_0.rs"), "{out}");
+        assert!(out.len() < paths.len(), "{} vs {}", out.len(), paths.len());
+
+        // Outline
+        let outline_body = (0..6)
+            .map(|i| format!("src/lib.rs:{}: pub fn handler_{i}() -> usize", i + 1))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let out = reduce_outline(&outline_body).expect("outline");
+        assert_eq!(out.matches("src/lib.rs:").count(), 1, "{out}");
+        assert!(out.contains("L1: pub fn handler_0"), "{out}");
+
+        // Git log
+        let log_body = "commit abcdef1234567890\nAuthor: Jane Doe <j@x.io>\nDate:   Mon Jan 2 15:04:05 2026 +0000\n\n    Fix the thing\n\ncommit 1234567890abcdef\nAuthor: Bob\nDate:   2026-02-03\n\n    Second fix\n";
+        let out = reduce_git_log(log_body).expect("gitlog");
+        assert!(out.contains("abcdef12 2026-01-02 Jane Doe <j@x.io>: Fix the thing"), "{out}");
+        assert!(out.contains("12345678 2026-02-03 Bob: Second fix"), "{out}");
+
+        // JSON minify + skeleton
+        let pretty = "{\n  \"name\": \"x\",\n  \"items\": [\n    1,\n    2,\n    3\n  ]\n}\n";
+        let out = reduce_json(pretty).expect("json minify");
+        assert_eq!(out, "{\"name\":\"x\",\"items\":[1,2,3]}");
+        let big_items: Vec<String> = (0..50).map(|i| format!("    {{\"id\": {i}, \"pad\": \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}}")).collect();
+        let big = format!("{{\n  \"items\": [\n{}\n  ]\n}}", big_items.join(",\n"));
+        let out = reduce_json(&big).expect("json skeleton");
+        assert!(out.contains("+47 more") || out.contains("_more"), "{out}");
+        assert!(out.len() < big.len() / 3, "{} vs {}", out.len(), big.len());
+
+        // Disk usage
+        let mut du = String::new();
+        for i in 0..40 {
+            du.push_str(&format!("{}\tdir_{i:02}\n", 1000 - i * 10));
+        }
+        let out = reduce_disk_usage(&du).expect("du");
+        assert!(out.starts_with("1000"), "{out}");
+        assert!(out.contains("[+25 smaller dirs]"), "{out}");
+
+        // BuildLog: failing keeps errors, strips passing/chatter; warnings folded unless preserved.
+        let mut log = String::new();
+        for i in 0..30 {
+            log.push_str(&format!("   Compiling crate_{i} v0.1.0\n"));
+            log.push_str(&format!("test mod::t{i} ... ok\n"));
+        }
+        log.push_str("warning: SENTINEL_WARN unused\n");
+        log.push_str("error[E0308]: mismatched types\n");
+        log.push_str("  --> src/lib.rs:42:5\n");
+        log.push_str("test result: FAILED. 30 passed; 1 failed\n");
+        let out = reduce_build_log(&log, false).expect("buildlog");
+        assert!(out.contains("error[E0308]: mismatched types"), "{out}");
+        assert!(out.contains("test result: FAILED"), "{out}");
+        assert!(!out.contains("Compiling crate_3"), "{out}");
+        assert!(!out.contains("SENTINEL_WARN"), "{out}");
+        assert!(out.contains("warning(s) folded"), "{out}");
+        let kept = reduce_build_log(&log, true).expect("buildlog preserve");
+        assert!(kept.contains("SENTINEL_WARN"), "{kept}");
+    }
+
+    #[test]
+    fn raw_bytes_is_true_pre_fold_length() {
+        let mut stdout = String::from("\x1b[31m");
+        for i in 0..20 {
+            stdout.push_str(&format!("   Compiling crate_{i} v0.1.0\n"));
+        }
+        stdout.push_str("\x1b[0m");
+        let run = mk_run(&stdout);
+        let measured = format_capped_run_measured_for_cmd(&run, Some("cargo build"), 16_384, true);
+        assert_eq!(
+            measured.raw_bytes,
+            stdout.len() + 1 + run.timing_footer().len(),
+            "raw_bytes must be pre-ANSI/pre-fold"
+        );
+        assert!(measured.sent_bytes < measured.raw_bytes, "folding should shrink");
+    }
+
+    #[test]
+    fn semantic_reducer_soft_budget_and_compact_escape() {
+        // >600B of rg output under a 16KB cap: grouped in compact mode, verbatim otherwise.
+        let mut body = String::new();
+        for f in 0..4 {
+            for i in 0..15 {
+                body.push_str(&format!(
+                    "very/deep/project/path/module_file_{f}.rs:{}: needle match {f} {i} with padding text\n",
+                    i + 1
+                ));
+            }
+        }
+        let run = mk_run(&body);
+        let compacted = format_capped_run_measured_for_cmd(&run, Some("rg needle src"), 16_384, true);
+        assert!(compacted.text.contains("module_file_0.rs (15)"), "{}", compacted.text);
+        assert!(compacted.text.contains("[full: "), "{}", compacted.text);
+        assert!(compacted.spilled);
+        let verbatim = format_capped_run_measured_for_cmd(&run, Some("rg needle src"), 16_384, false);
+        assert!(verbatim.text.contains("module_file_0.rs:1: needle match 0"), "{}", verbatim.text);
+        assert!(!verbatim.spilled);
+    }
+
+    #[test]
+    fn batch_dedup_empty_collapse_and_error_weighted_alloc() {
+        let plan = allocate_batch_body_budgets_weighted(
+            &[5000, 5000],
+            &[0, 0],
+            1000,
+            &[true, false],
+        );
+        assert!(plan.alloc[0] > plan.alloc[1], "failed job must win: {plan:?}", plan = plan.alloc);
+
+        let jobs = vec![
+            BatchJob { id: None, cmd: "echo same".into(), cwd: None, timeout_ms: None, after: vec![], after_any: vec![], reserve_output_bytes: None },
+            BatchJob { id: None, cmd: "echo same2".into(), cwd: None, timeout_ms: None, after: vec![], after_any: vec![], reserve_output_bytes: None },
+            BatchJob { id: None, cmd: "true".into(), cwd: None, timeout_ms: None, after: vec![], after_any: vec![], reserve_output_bytes: None },
+        ];
+        let batch = BatchOutput {
+            results: vec![Ok(mk_run("SAME_BODY\n")), Ok(mk_run("SAME_BODY\n")), Ok(mk_run(""))],
+            total_elapsed_ms: 9,
+        };
+        let out = format_budgeted_batch(&batch, &jobs, 4096, false);
+        assert!(out.contains("[same as #1]"), "{out}");
+        assert!(out.contains("[3] (ok)"), "{out}");
+        assert_eq!(out.matches("SAME_BODY").count(), 1, "{out}");
+    }
+
+    #[test]
+    fn batch_semantic_reducer_compacts_search_job() {
+        let mut body = String::new();
+        for f in 0..4 {
+            for i in 0..15 {
+                body.push_str(&format!(
+                    "very/deep/project/path/module_file_{f}.rs:{}: needle {f} {i} padding here\n",
+                    i + 1
+                ));
+            }
+        }
+        let jobs = vec![BatchJob {
+            id: None,
+            cmd: "rg needle".into(),
+            cwd: None,
+            timeout_ms: None,
+            after: vec![],
+            after_any: vec![],
+            reserve_output_bytes: None,
+        }];
+        let batch = BatchOutput {
+            results: vec![Ok(mk_run(&body))],
+            total_elapsed_ms: 9,
+        };
+        let out = format_budgeted_batch(&batch, &jobs, 16_384, true);
+        assert!(out.contains("module_file_0.rs (15)"), "{out}");
+        assert!(out.len() < body.len(), "{} vs {}", out.len(), body.len());
     }
 }

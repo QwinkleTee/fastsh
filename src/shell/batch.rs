@@ -234,7 +234,19 @@ pub async fn run_batch_with_opts_cancel(
     }
 
     if let Err(err) = validate_batch_dag(&jobs) {
-        let results = jobs.iter().map(|_| Err(err.clone())).collect();
+        // Emit the validation error once (job #1); remaining jobs carry a short
+        // pointer instead of a full clone of the same message.
+        let results = jobs
+            .iter()
+            .enumerate()
+            .map(|(i, _)| {
+                if i == 0 {
+                    Err(err.clone())
+                } else {
+                    Err("invalid batch (see #1)".to_string())
+                }
+            })
+            .collect();
         return BatchOutput {
             results,
             total_elapsed_ms: start.elapsed().as_millis(),
@@ -454,5 +466,36 @@ pub async fn run_batch_with_opts_cancel(
     BatchOutput {
         results,
         total_elapsed_ms: start.elapsed().as_millis(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job(id: Option<&str>, cmd: &str) -> BatchJob {
+        BatchJob {
+            id: id.map(|s| s.to_string()),
+            cmd: cmd.to_string(),
+            cwd: None,
+            timeout_ms: None,
+            after: vec![],
+            after_any: vec![],
+            reserve_output_bytes: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn dag_validation_error_emitted_once() {
+        let jobs = vec![job(Some("dup"), "echo a"), job(Some("dup"), "echo b"), job(Some("ok"), "echo c")];
+        let out = run_batch_with_opts(jobs, None, None, false).await;
+        assert_eq!(out.results.len(), 3);
+        let first = out.results[0].as_ref().unwrap_err();
+        assert!(first.contains("duplicate job id"), "{first}");
+        for res in &out.results[1..] {
+            let err = res.as_ref().unwrap_err();
+            assert!(!err.contains("duplicate job id"), "{err}");
+            assert!(err.contains("see #1"), "{err}");
+        }
     }
 }
