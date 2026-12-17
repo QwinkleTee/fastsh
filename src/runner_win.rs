@@ -36,6 +36,7 @@ use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, CreatePipe, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
     PIPE_TYPE_BYTE, PIPE_WAIT,
 };
+use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ};
 use windows_sys::Win32::System::Threading::{
     CreateEventW, CreateProcessW, DeleteProcThreadAttributeList, GetExitCodeProcess,
     InitializeProcThreadAttributeList, OpenProcess, QueryFullProcessImageNameW,
@@ -411,7 +412,65 @@ fn format_command_not_found(raw: &str) -> String {
 }
 
 /// Resolves an external executable name (respecting `PATH`, `PATHEXT`, and `cwd`) with caching.
+///
+/// Bare `bash` uses Git for Windows when `PATH` has no `bash`, or only the WSL launcher while no
+/// WSL distribution is installed, which can do nothing but fail.
 pub fn resolve_executable(
+    cmd_name: &OsStr,
+    cwd: &Path,
+    env: &HashMap<OsString, OsString>,
+) -> Result<PathBuf, String> {
+    let resolved = resolve_on_path(cmd_name, cwd, env);
+    if !cmd_name.eq_ignore_ascii_case("bash") && !cmd_name.eq_ignore_ascii_case("bash.exe") {
+        return resolved;
+    }
+    let unusable = match &resolved {
+        Ok(path) => is_wsl_launcher(path) && !has_wsl_distribution(),
+        Err(_) => true,
+    };
+    if unusable {
+        let git = resolve_on_path(OsStr::new("git"), cwd, env).ok();
+        if let Some(bash) = git.as_deref().and_then(git_bash_beside) {
+            return Ok(bash);
+        }
+    }
+    resolved
+}
+
+/// `bash.exe` in `System32` or `WindowsApps` starts the default WSL distribution.
+fn is_wsl_launcher(path: &Path) -> bool {
+    path.parent().and_then(Path::file_name).is_some_and(|dir| {
+        dir.eq_ignore_ascii_case("System32") || dir.eq_ignore_ascii_case("WindowsApps")
+    })
+}
+
+fn has_wsl_distribution() -> bool {
+    let subkey = to_wide_null(OsStr::new(r"Software\Microsoft\Windows\CurrentVersion\Lxss"));
+    let value = to_wide_null(OsStr::new("DefaultDistribution"));
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+        )
+    };
+    status == 0
+}
+
+/// `<Git>\bin\bash.exe` for a `git.exe` in `<Git>\cmd`, `<Git>\bin`, or `<Git>\mingw64\bin`.
+fn git_bash_beside(git: &Path) -> Option<PathBuf> {
+    git.ancestors()
+        .skip(2)
+        .take(2)
+        .map(|root| root.join("bin").join("bash.exe"))
+        .find(|bash| bash.is_file())
+}
+
+fn resolve_on_path(
     cmd_name: &OsStr,
     cwd: &Path,
     env: &HashMap<OsString, OsString>,
@@ -2234,6 +2293,42 @@ mod tests {
             resolved.file_name().unwrap().to_string_lossy().to_ascii_lowercase(),
             "tool.cmd"
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bare_bash_uses_git_bash_only_when_path_has_no_usable_bash() {
+        let base = std::env::temp_dir().join(format!("fastsh_rw_git_bash_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let touch = |rel: &str| {
+            let path = base.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "").unwrap();
+            path
+        };
+        let git_bash = touch(r"Git\bin\bash.exe");
+        touch(r"Git\cmd\git.exe");
+        touch(r"Git\mingw64\bin\git.exe");
+        let wsl = touch(r"System32\bash.exe");
+        let own_bash = touch(r"tools\bash.exe");
+        let cwd = base.join("cwd");
+        std::fs::create_dir_all(&cwd).unwrap();
+        let resolve = |cmd: &str, dirs: &[&str]| {
+            let path = std::env::join_paths(dirs.iter().map(|d| base.join(d))).unwrap();
+            let env = HashMap::from([
+                (OsString::from("PATH"), path),
+                (OsString::from("PATHEXT"), OsString::from(".EXE")),
+            ]);
+            resolve_executable(OsStr::new(cmd), &cwd, &env).ok()
+        };
+
+        assert_eq!(resolve("bash", &[r"Git\cmd"]), Some(git_bash.clone()));
+        assert_eq!(resolve("bash.exe", &[r"Git\mingw64\bin"]), Some(git_bash.clone()));
+        assert_eq!(resolve("bash", &["tools", r"Git\cmd"]), Some(own_bash));
+        assert_eq!(resolve("sh", &[r"Git\cmd"]), None);
+        assert_eq!(resolve("bash", &["System32"]), Some(wsl.clone()));
+        let expected = if has_wsl_distribution() { wsl } else { git_bash };
+        assert_eq!(resolve("bash", &["System32", r"Git\cmd"]), Some(expected));
         let _ = std::fs::remove_dir_all(&base);
     }
 
