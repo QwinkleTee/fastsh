@@ -204,11 +204,47 @@ impl BatchOutput {
         let mut external_count = 0usize;
         let mut error_count = 0usize;
 
+        // Pre-render bodies so identical outputs can dedup to `[same as #k]`.
+        let mut bodies: Vec<String> = Vec::with_capacity(self.results.len());
+        let mut footers: Vec<String> = Vec::with_capacity(self.results.len());
+        let mut collapses: Vec<bool> = Vec::with_capacity(self.results.len());
+        for res in self.results.iter() {
+            match res {
+                Ok(run) => {
+                    let tf = run.timing_footer();
+                    let full = run.format_output();
+                    let body = full.strip_suffix(&tf).unwrap_or(&full).to_string();
+                    let failed = run.exit_code != 0 || run.timed_out;
+                    let collapse = body.is_empty()
+                        && !failed
+                        && run.hint.as_deref().is_none_or(|h| h.is_empty());
+                    let fast_ok = !failed && run.elapsed_ms < 1000 && !run.timed_out;
+                    collapses.push(collapse);
+                    bodies.push(body);
+                    footers.push(if collapse || fast_ok {
+                        String::new()
+                    } else {
+                        tf
+                    });
+                }
+                Err(err) => {
+                    collapses.push(false);
+                    bodies.push(format!("error: {err}\n"));
+                    footers.push("[0ms · error]".to_string());
+                }
+            }
+        }
+
         for (i, (job, res)) in cmds.iter().zip(self.results.iter()).enumerate() {
             if i > 0 {
-                out.push_str("\n\n");
+                out.push('\n');
             }
-            out.push_str(&format!("=== [{}] {} ===\n", i + 1, job.cmd));
+            if collapses.get(i).copied().unwrap_or(false) {
+                out.push_str(&format!("[{}] (ok)", i + 1));
+                continue;
+            }
+            let short_cmd = crate::output::truncate_cmd_header(&job.cmd, 48);
+            out.push_str(&format!("=== [{}] {short_cmd} ===\n", i + 1));
             match res {
                 Ok(run) => {
                     if run.used_external {
@@ -219,13 +255,22 @@ impl BatchOutput {
                     if run.exit_code != 0 || run.timed_out {
                         error_count += 1;
                     }
-                    out.push_str(&run.format_output());
                 }
-                Err(err) => {
+                Err(_) => {
                     error_count += 1;
-                    out.push_str(&format!("error: {err}\n[0ms · error]"));
                 }
             }
+            let body = &bodies[i];
+            if let Some(k) = (0..i).find(|&j| {
+                !bodies[j].is_empty()
+                    && bodies[j] == *body
+                    && !collapses.get(j).copied().unwrap_or(false)
+            }) {
+                out.push_str(&format!("[same as #{}]\n", k + 1));
+            } else {
+                out.push_str(body);
+            }
+            out.push_str(&footers[i]);
         }
 
         let total = self.results.len();
