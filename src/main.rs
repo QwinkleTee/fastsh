@@ -3,6 +3,7 @@ mod args;
 mod atomic_fs;
 mod builtins_code;
 mod builtins_text;
+mod dedup;
 mod diff;
 mod digest;
 mod encoding;
@@ -179,9 +180,9 @@ struct RunArgs {
     cwd: Option<String>,
     /// Optional timeout in milliseconds
     timeout_ms: Option<u64>,
-    /// Fold repetitive build/test chatter and duplicate lines (default false)
+    /// Fold repetitive chatter and collapse repeats (default true; FASTSH_NO_COMPACT=1 disables)
     compact: Option<bool>,
-    /// Max response bytes before content-typed framing + %TEMP% spill (default 8800 on Antigravity/unknown, 16384 on Claude/Codex/Cursor; >9500 spills in Antigravity; 0 disables)
+    /// Max response bytes before framing + spill (0 disables)
     max_output_bytes: Option<usize>,
 }
 
@@ -218,9 +219,9 @@ struct RunBatchArgs {
     timeout_ms: Option<u64>,
     /// Maximum concurrent jobs (defaults to CPU count, up to 32)
     max_concurrency: Option<usize>,
-    /// Total batch response byte cap (default 8800; >9500 spills in Antigravity; 0 disables)
+    /// Total batch response byte cap (0 disables)
     max_output_bytes: Option<usize>,
-    /// Fold repetitive build/test chatter and duplicate lines (default false)
+    /// Fold repetitive chatter (default true; FASTSH_NO_COMPACT=1 disables)
     compact: Option<bool>,
     /// Cancel unstarted jobs on first failure (default false)
     fail_fast: Option<bool>,
@@ -255,6 +256,114 @@ struct SessionArgs {
     timeout_ms: Option<u64>,
 }
 
+/// `initialize` instructions, tightened to minimize per-turn static tax.
+const MCP_INSTRUCTIONS: &str = "Fast Windows shell MCP (subset POSIX, no loops/PowerShell; `ls` omits `total`). Prefer `run_batch` batching. Built-ins: rg/fd/awk/jq/outline/slice/diff, 2-step fetch, session.";
+
+fn compact_tool_description(tool: &str) -> &'static str {
+    match tool {
+        "run" => "Run one POSIX/bash command: in-process built-ins (rg, fd, awk, jq, outline, slice, fetch…) or isolated external .exe.",
+        "run_batch" => "Run commands in parallel: shorthand `cmds` + `cwd`, or DAG `jobs` with `after`/`$OUT_<id>`.",
+        "session" => "Background sessions (start/read/write/kill/list); `wait_for` regex or `port:<N>` readiness.",
+        _ => "fastsh MCP tool.",
+    }
+}
+
+/// Recursively drop schema keys that only add prompt-visible bytes:
+/// `$schema`, `$defs`, `format`, and numeric bounds. Structure, types
+/// (including `["T","null"]` nullable unions), enums, and required
+/// fields are preserved exactly.
+fn strip_schema_noise(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(map) => {
+            map.retain(|k, _| {
+                !matches!(
+                    k.as_str(),
+                    "$schema" | "$defs" | "format" | "minimum" | "maximum"
+                )
+            });
+            for v in map.values_mut() {
+                strip_schema_noise(v);
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for v in items.iter_mut() {
+                strip_schema_noise(v);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn batch_job_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "required": ["cmd"],
+        "properties": {
+            "id": {"type": ["string", "null"]},
+            "cmd": {"type": "string"},
+            "cwd": {"type": ["string", "null"]},
+            "timeout_ms": {"type": ["integer", "null"]},
+            "after": {"type": ["array", "null"], "items": {"type": "string"}},
+            "after_any": {"type": ["array", "null"], "items": {"type": "string"}},
+            "reserve_output_bytes": {"type": ["integer", "null"]}
+        }
+    })
+}
+
+/// Hand-compacted input schema per tool. Property sets, types,
+/// nullable unions, the session `action` enum, and required fields
+/// mirror the serde argument structs; only descriptions and noise
+/// keys are tightened. Server-side serde deserialization is
+/// unaffected, so omitted and explicit `null` values still parse.
+fn compact_input_schema(tool: &str) -> rmcp::model::JsonObject {
+    let mut value = match tool {
+        "run" => serde_json::json!({
+            "type": "object",
+            "required": ["cmd"],
+            "properties": {
+                "cmd": {"type": "string"},
+                "cwd": {"type": ["string", "null"]},
+                "timeout_ms": {"type": ["integer", "null"]},
+                "compact": {"description": "default true", "type": ["boolean", "null"]},
+                "max_output_bytes": {"type": ["integer", "null"]}
+            }
+        }),
+        "run_batch" => serde_json::json!({
+            "type": "object",
+            "properties": {
+                "cmds": {"type": ["array", "null"], "items": {"type": "string"}},
+                "jobs": {"type": ["array", "null"], "items": batch_job_schema()},
+                "cwd": {"type": ["string", "null"]},
+                "timeout_ms": {"type": ["integer", "null"]},
+                "max_concurrency": {"type": ["integer", "null"]},
+                "max_output_bytes": {"type": ["integer", "null"]},
+                "compact": {"description": "default true", "type": ["boolean", "null"]},
+                "fail_fast": {"type": ["boolean", "null"]}
+            }
+        }),
+        "session" => serde_json::json!({
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+                "action": {"type": "string", "enum": ["start", "read", "write", "kill", "list"]},
+                "id": {"type": ["string", "null"]},
+                "cmd": {"type": ["string", "null"]},
+                "cwd": {"type": ["string", "null"]},
+                "input": {"type": ["string", "null"]},
+                "wait_ms": {"type": ["integer", "null"]},
+                "wait_for": {"type": ["string", "null"]},
+                "timeout_ms": {"type": ["integer", "null"]}
+            }
+        }),
+        _ => serde_json::json!({"type": "object", "properties": {}}),
+    };
+    strip_schema_noise(&mut value);
+    value
+        .as_object()
+        .expect("compact schema is an object")
+        .clone()
+}
+
 #[derive(Clone)]
 struct FastshMcp {
     tool_router: ToolRouter<Self>,
@@ -263,6 +372,7 @@ struct FastshMcp {
     root: Option<PathBuf>,
     env_max_output_bytes: Option<usize>,
     client_name: Arc<OnceLock<String>>,
+    dedup: Arc<std::sync::Mutex<crate::dedup::OutputDedupCache>>,
 }
 
 impl FastshMcp {
@@ -283,6 +393,11 @@ impl FastshMcp {
             serde_json::Value::Bool(true),
         );
         for route in tool_router.map.values_mut() {
+            // Compact the advertised schema at construction so both
+            // `list_all()` and the `list_tools` handler serve it.
+            let tool_name = route.attr.name.as_ref().to_string();
+            route.attr.description = Some(compact_tool_description(&tool_name).into());
+            route.attr.input_schema = Arc::new(compact_input_schema(&tool_name));
             route.attr = route
                 .attr
                 .clone()
@@ -295,6 +410,7 @@ impl FastshMcp {
             root,
             env_max_output_bytes: output::env_max_output_bytes(),
             client_name: Arc::new(OnceLock::new()),
+            dedup: Arc::new(std::sync::Mutex::new(crate::dedup::OutputDedupCache::new())),
         }
     }
 
@@ -322,6 +438,44 @@ impl FastshMcp {
             .map(resolve_client_info)?;
         let _ = self.client_name.set(resolved.clone());
         Some(resolved)
+    }
+
+    /// Presentation-layer repeat dedup for MCP `run`. The command has
+    /// already run fresh; this only swaps `measured.text` for an
+    /// unchanged-note / delta when the fresh body matches the last
+    /// body for the same `(cmd, cwd, root)`. `compact: false` forces
+    /// full output and refreshes the cache entry. The lock is held
+    /// only for the synchronous cache comparison, never across `.await`.
+    fn apply_repeat_dedup(
+        &self,
+        args: &RunArgs,
+        exit_code: i32,
+        compact: bool,
+        measured: &mut output::FormattedOutput,
+    ) {
+        let root_str = self
+            .root
+            .as_deref()
+            .map(|p| p.to_string_lossy().into_owned());
+        let key = crate::dedup::CacheKey::new(
+            &args.cmd,
+            args.cwd.as_deref(),
+            root_str.as_deref(),
+        );
+        let mut guard = self
+            .dedup
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if compact {
+            if !env_flag_truthy("FASTSH_NO_DEDUP") && measured.text.len() > 256 {
+                if let Some(present) = guard.present(key, exit_code, &measured.text) {
+                    measured.sent_bytes = present.len();
+                    measured.text = present;
+                }
+            }
+        } else {
+            guard.store(key, exit_code, &measured.text);
+        }
     }
 
     fn client_for(&self, ctx: &rmcp::service::RequestContext<rmcp::RoleServer>) -> String {
@@ -394,14 +548,14 @@ fn link_mcp_cancel(ctx: &rmcp::service::RequestContext<rmcp::RoleServer>) -> (sh
 
 #[tool_router]
 impl FastshMcp {
-    #[tool(description = "Run a single POSIX/bash command in-process (rg, grep, fd, find, ls, cat, head, tail, wc, sort, uniq, sed, diff, cut, tr, awk, jq, xargs, tee, nl, stat, du, outline, slice, fetch, websearch, mkdir, rm, cp, mv, fold, compact) or isolated Windows external .exe with zero orphan-pipe hangs.")]
+    #[tool(description = "Run one POSIX/bash command: in-process built-ins (rg, fd, awk, jq, outline, slice, fetch…) or isolated external .exe.")]
     async fn run(
         &self,
         ctx: rmcp::service::RequestContext<rmcp::RoleServer>,
         Parameters(args): Parameters<RunArgs>,
     ) -> Result<CallToolResult, McpError> {
         let t0 = Instant::now();
-        let compact = args.compact.unwrap_or(false);
+        let compact = resolve_mcp_compact(args.compact);
         let client = self.client_for(&ctx);
         let cap = args
             .max_output_bytes
@@ -418,8 +572,9 @@ impl FastshMcp {
         {
             Ok(mut out) => {
                 metrics::attach_replaceable_hint(&mut out, &args.cmd);
-                let measured =
+                let mut measured =
                     output::format_capped_run_measured_for_cmd(&out, Some(&args.cmd), cap, compact);
+                self.apply_repeat_dedup(&args, out.exit_code, compact, &mut measured);
                 let ev = metrics::build_run_event(
                     &client,
                     "run",
@@ -476,7 +631,7 @@ impl FastshMcp {
         }
     }
 
-    #[tool(description = "Run N commands in parallel (or DAG `after` order) using shorthand `cmds` + top-level `cwd` or `jobs` objects, enforcing a compact total response budget.")]
+    #[tool(description = "Run commands in parallel: shorthand `cmds` + `cwd`, or DAG `jobs` with `after`/`$OUT_<id>`.")]
     async fn run_batch(
         &self,
         ctx: rmcp::service::RequestContext<rmcp::RoleServer>,
@@ -517,7 +672,7 @@ impl FastshMcp {
         let budget = args
             .max_output_bytes
             .unwrap_or_else(|| self.default_batch_cap());
-        let compact = args.compact.unwrap_or(false);
+        let compact = resolve_mcp_compact(args.compact);
         let fail_fast = args.fail_fast.unwrap_or(false);
         let client = self.client_for(&ctx);
         let (cancel, _guard) = link_mcp_cancel(&ctx);
@@ -545,7 +700,7 @@ impl FastshMcp {
         }
     }
 
-    #[tool(description = "Manage long-running background processes or REPL sessions (start, read, write, kill, list) with optional `wait_for` regex or `port:<N>` readiness check. Multi-line `wait_for` regexes (`\\r?\\n`, `(?s)`) must start within the last 16 KiB before new output.")]
+    #[tool(description = "Background sessions (start/read/write/kill/list); `wait_for` regex or `port:<N>` readiness.")]
     async fn session(
         &self,
         ctx: rmcp::service::RequestContext<rmcp::RoleServer>,
@@ -696,9 +851,8 @@ impl FastshMcp {
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for FastshMcp {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            "Fast cached Windows shell MCP (subset POSIX parser — no if/for/while/case loops, shell functions, or PowerShell cmdlets; built-in `ls` emits no `total` header line). Prefer `run_batch` with top-level `cwd` + `cmds: [...]` (or `jobs` with `id`/`after` DAG) instead of shell loops. In-process built-ins: `rg --counts`, `fd --max-results N`, `fd | xargs wc -l`, `awk`, `jq`, `cut`, `tr`, `outline`, `slice a:1-80 b:20-90`, `diff`, `fetch --find/--section/--lines`, and `session(wait_for=...)`.",
-        )
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_instructions(MCP_INSTRUCTIONS)
     }
 
     async fn initialize(
@@ -830,14 +984,36 @@ fn env_flag_truthy(name: &str) -> bool {
         .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
 }
 
+/// MCP `compact` resolution: explicit caller value wins, otherwise
+/// default-on. `FASTSH_NO_COMPACT=1|true|yes` (case-insensitive) is a
+/// kill-switch that forces `false`. CLI execution never consults this.
+fn resolve_mcp_compact_from(explicit: Option<bool>, no_compact_env: bool) -> bool {
+    if no_compact_env {
+        return false;
+    }
+    explicit.unwrap_or(true)
+}
+
+fn resolve_mcp_compact(explicit: Option<bool>) -> bool {
+    resolve_mcp_compact_from(explicit, env_flag_truthy("FASTSH_NO_COMPACT"))
+}
+
+/// CLI `fetch` digest threshold: `FASTSH_MAX_OUTPUT_BYTES` when set,
+/// otherwise 6,144 B (lowered from 16,384 B). `--raw` stays untouched
+/// because raw sources never enter the digest path.
+fn cli_fetch_digest_cap() -> usize {
+    output::configured_max_output_bytes(6_144)
+}
+
 /// Applies `smart_digest` structural mapping to unpiped, unfiltered CLI `fetch` responses
-/// above the default single-run output cap so CLI `fastsh run "fetch <url>"` matches MCP `run`.
+/// above the CLI digest cap (6,144 B unless `FASTSH_MAX_OUTPUT_BYTES` overrides) so CLI
+/// `fastsh run "fetch <url>"` matches MCP `run`.
 /// Pass `--raw` or `--max-chars 0` (or pipe/redirect `fetch`) for the full body.
 fn apply_cli_fetch_digest(out: &mut shell::RunOutput) -> usize {
     let raw_bytes = out.stdout.len() + out.stderr.len();
     if out.exit_code == 0 {
         if let Some(ref src) = out.source_ref {
-            let cap = output::configured_max_output_bytes(output::DEFAULT_RUN_MAX_OUTPUT_BYTES);
+            let cap = cli_fetch_digest_cap();
             if cap > 0
                 && src.kind != "raw"
                 && !src.filtered
@@ -1197,6 +1373,111 @@ mod tests {
                 "expected _meta.anthropic/alwaysLoad=true on tool {}",
                 tool["name"]
             );
+        }
+    }
+
+    #[test]
+    fn mcp_static_tax_is_compacted_and_schema_invariants_hold() {
+        let srv = FastshMcp::new(None);
+        let tools = srv.tool_router.list_all();
+        assert_eq!(tools.len(), 3);
+        let raw = serde_json::to_string(&tools).unwrap();
+        let instr = srv.get_info().instructions.unwrap_or_default();
+        let total = instr.len() + raw.len();
+        assert!(
+            total <= 2_400,
+            "static tax must be <=2400 B (was 5974 B), got {total} (tools={} instr={})",
+            raw.len(),
+            instr.len()
+        );
+        // AGENTS.md schema invariants.
+        assert!(!raw.contains("\"anyOf\"") && !raw.contains("\"oneOf\""), "{raw}");
+        assert!(!raw.contains("\"$schema\""), "noise key survived: {raw}");
+        assert!(!raw.contains("\"format\""), "noise key survived: {raw}");
+        assert!(!raw.contains("\"minimum\""), "noise key survived: {raw}");
+        let parsed: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap();
+        let names: Vec<&str> = parsed.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(names, vec!["run", "run_batch", "session"]);
+        for tool in &parsed {
+            assert_eq!(tool["_meta"]["anthropic/alwaysLoad"], true, "{tool}");
+        }
+        // Property sets mirror the serde structs; nullable unions kept.
+        let props = |name: &str| -> Vec<String> {
+            let tool = parsed.iter().find(|t| t["name"] == name).unwrap();
+            let mut keys: Vec<String> = tool["inputSchema"]["properties"]
+                .as_object()
+                .unwrap()
+                .keys()
+                .cloned()
+                .collect();
+            keys.sort();
+            keys
+        };
+        assert_eq!(
+            props("run"),
+            vec!["cmd", "compact", "cwd", "max_output_bytes", "timeout_ms"]
+        );
+        assert_eq!(
+            props("run_batch"),
+            vec![
+                "cmds", "compact", "cwd", "fail_fast", "jobs", "max_concurrency",
+                "max_output_bytes", "timeout_ms"
+            ]
+        );
+        assert_eq!(
+            props("session"),
+            vec![
+                "action", "cmd", "cwd", "id", "input", "timeout_ms", "wait_for", "wait_ms"
+            ]
+        );
+        let run_tool = parsed.iter().find(|t| t["name"] == "run").unwrap();
+        assert_eq!(run_tool["inputSchema"]["required"], serde_json::json!(["cmd"]));
+        assert_eq!(
+            run_tool["inputSchema"]["properties"]["cwd"]["type"],
+            serde_json::json!(["string", "null"])
+        );
+        let batch_tool = parsed.iter().find(|t| t["name"] == "run_batch").unwrap();
+        let job_props = batch_tool["inputSchema"]["properties"]["jobs"]["items"]["properties"]
+            .as_object()
+            .unwrap();
+        for expected in ["id", "cmd", "cwd", "timeout_ms", "after", "after_any", "reserve_output_bytes"] {
+            assert!(job_props.contains_key(expected), "missing job prop {expected}");
+        }
+        let sess_tool = parsed.iter().find(|t| t["name"] == "session").unwrap();
+        assert_eq!(
+            sess_tool["inputSchema"]["properties"]["action"]["enum"],
+            serde_json::json!(["start", "read", "write", "kill", "list"])
+        );
+        // Serde still accepts omitted and explicit-null optional fields.
+        let omitted: RunArgs = serde_json::from_str(r#"{"cmd":"echo hi"}"#).unwrap();
+        assert_eq!(omitted.cmd, "echo hi");
+        assert!(omitted.cwd.is_none() && omitted.compact.is_none());
+        let nulls: RunArgs = serde_json::from_str(
+            r#"{"cmd":"echo hi","cwd":null,"timeout_ms":null,"compact":null,"max_output_bytes":null}"#,
+        )
+        .unwrap();
+        assert!(nulls.cwd.is_none() && nulls.timeout_ms.is_none());
+        let batch_nulls: RunBatchArgs = serde_json::from_str(
+            r#"{"cmds":null,"jobs":null,"cwd":null,"compact":null,"fail_fast":null}"#,
+        )
+        .unwrap();
+        assert!(batch_nulls.cmds.is_none() && batch_nulls.jobs.is_none());
+    }
+
+    #[test]
+    fn mcp_compact_defaults_on_and_env_kill_switch_wins() {
+        assert!(resolve_mcp_compact_from(None, false), "default must be on");
+        assert!(resolve_mcp_compact_from(Some(true), false));
+        assert!(!resolve_mcp_compact_from(Some(false), false), "explicit false respected");
+        assert!(!resolve_mcp_compact_from(None, true), "kill-switch forces off");
+        assert!(!resolve_mcp_compact_from(Some(true), true), "kill-switch beats explicit true");
+    }
+
+    #[test]
+    fn cli_fetch_digest_cap_defaults_to_6144_unless_env_overrides() {
+        match output::env_max_output_bytes() {
+            None => assert_eq!(cli_fetch_digest_cap(), 6_144),
+            Some(env_cap) => assert_eq!(cli_fetch_digest_cap(), env_cap),
         }
     }
 
