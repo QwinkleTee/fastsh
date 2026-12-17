@@ -9,6 +9,7 @@ mod encoding;
 mod hash_ops;
 mod install;
 mod metrics;
+mod msys_args;
 mod output;
 mod runner_win;
 mod session;

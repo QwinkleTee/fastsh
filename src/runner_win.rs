@@ -12,6 +12,8 @@ use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use crate::msys_args::{append_msys_arg, is_msys_program, split_long_shell_script};
+
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, SetHandleInformation, ERROR_INVALID_PARAMETER, GENERIC_WRITE,
     HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, STILL_ACTIVE,
@@ -673,12 +675,22 @@ fn build_command_line(program: &Path, args: &[OsString]) -> Result<Vec<u16>, Str
     }
     let mut cmdline = String::new();
     append_quoted_arg(&mut cmdline, program.as_os_str());
-    for a in args {
+    let is_msys = is_msys_program(program);
+    let args = if is_msys {
+        split_long_shell_script(program, args)
+    } else {
+        Cow::Borrowed(args)
+    };
+    for a in args.iter() {
         if has_embedded_nul(a.as_os_str()) {
             return Err("process argument contains embedded NUL".to_string());
         }
         cmdline.push(' ');
-        append_quoted_arg(&mut cmdline, a);
+        if is_msys {
+            append_msys_arg(&mut cmdline, &a.to_string_lossy())?;
+        } else {
+            append_quoted_arg(&mut cmdline, a);
+        }
     }
     let wide: Vec<u16> = cmdline.encode_utf16().chain(std::iter::once(0)).collect();
     if wide.len() > MAX_WIN32_CMDLINE_UTF16 {
