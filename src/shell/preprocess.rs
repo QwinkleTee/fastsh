@@ -536,6 +536,7 @@ fn advance_lex_state(state: &mut LexState, raw_word: &str) {
                     word,
                     "--glob" | "--type" | "--type-not" | "--encoding" | "--enc" | "--after-context"
                         | "--before-context" | "--context" | "--max-count" | "--max-depth"
+                        | "--include" | "--exclude" | "--exclude-dir"
                 ) {
                     *next_arg = GrepNextArg::OtherArg;
                 }

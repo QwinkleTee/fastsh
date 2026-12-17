@@ -21,7 +21,7 @@ use grep_searcher::{
 use ignore::overrides::{Override, OverrideBuilder};
 use ignore::{WalkBuilder, WalkState};
 
-use crate::args::{FlagSpec, ParseOptions, ParsedValue, PosixArgParser};
+use crate::args::{FlagSpec, ParseOptions, ParsedArgs, ParsedValue, PosixArgParser};
 use crate::encoding::{
     fallback_encoding_from_env_map, file_needs_fallback, for_each_decoded_line,
     for_each_decoded_slice_line, probe_needs_fallback, resolve_encoding_mode, to_grep_encoding,
@@ -934,6 +934,9 @@ pub(super) const GREP_FLAGS: &[FlagSpec] = &[
     FlagSpec::str("regexp", Some('e'), Some("regexp")),
     FlagSpec::str("encoding", None, Some("encoding")),
     FlagSpec::flag("no_messages", None, Some("no-messages")),
+    FlagSpec::str("include", None, Some("include")),
+    FlagSpec::str("exclude", None, Some("exclude")),
+    FlagSpec::str("exclude_dir", None, Some("exclude-dir")),
 ];
 
 pub(super) struct SearchCommand {
@@ -1429,6 +1432,34 @@ fn search_one_file(
     Ok(None)
 }
 
+/// Translates GNU `grep` `--include` / `--exclude` / `--exclude-dir` to override globs, where the
+/// last match wins and any positive glob hides files that match nothing.
+fn gnu_file_filter_globs(parsed: &ParsedArgs) -> Vec<String> {
+    let mut globs = Vec::new();
+    for (id, val) in parsed.occurrences() {
+        match (id, val) {
+            ("include", ParsedValue::Str(g)) => globs.push(g.clone()),
+            ("exclude", ParsedValue::Str(g)) => {
+                // Only a leading `--include` hides files that match nothing.
+                if globs.is_empty() {
+                    globs.push("*".to_string());
+                }
+                // `--exclude` skips files, so keep directories of the same name.
+                globs.push(format!("!{g}"));
+                globs.push(format!("{g}/"));
+            }
+            _ => {}
+        }
+    }
+    globs.extend(
+        parsed
+            .strs("exclude_dir")
+            .into_iter()
+            .map(|g| format!("!{}/", g.trim_end_matches('/'))),
+    );
+    globs
+}
+
 pub(super) fn run_search_sync(
     is_rg: bool,
     args: &[String],
@@ -1503,7 +1534,8 @@ pub(super) fn run_search_sync(
             _ => {}
         }
     }
-    let globs: Vec<String> = parsed.strs("glob").into_iter().map(str::to_string).collect();
+    let mut globs: Vec<String> = parsed.strs("glob").into_iter().map(str::to_string).collect();
+    globs.extend(gnu_file_filter_globs(&parsed));
     let mut types: Vec<String> = parsed
         .strs("type")
         .into_iter()
@@ -3134,6 +3166,41 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r_root.exit_code, 0, "{}", r_root.stderr);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn grep_include_exclude_filter_recursive_searches() {
+        let dir = std::env::temp_dir().join(format!("fastsh_grep_include_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::create_dir_all(dir.join("vendor")).unwrap();
+        for f in ["a.go", "a_test.go", "b.rs", "c.md", "sub/d.go", "vendor/e.go", "sub/vendor"] {
+            std::fs::write(dir.join(f), "hit\n").unwrap();
+        }
+        let cwd = dir.to_string_lossy().into_owned();
+        for (args, expected) in [
+            ("--include='*.go'", "a.go a_test.go sub/d.go vendor/e.go"),
+            ("--include=*.go", "a.go a_test.go sub/d.go vendor/e.go"),
+            ("--include '*.rs' --include '*.md'", "b.rs c.md"),
+            ("--include='*.go' --exclude='*_test.go' --exclude-dir=vendor", "a.go sub/d.go"),
+            ("--exclude='*.go' --exclude-dir=vendor/", "b.rs c.md sub/vendor"),
+            ("--exclude-dir=sub --exclude-dir=vendor --exclude='*.go'", "b.rs c.md"),
+            ("--include='*.nope'", ""),
+            ("--exclude=vendor --exclude='*_test.go'", "a.go b.rs c.md sub/d.go vendor/e.go"),
+            ("--exclude='*.go' --include='a.go'", "a.go b.rs c.md sub/vendor"),
+            ("--exclude-dir=vendor --exclude=vendor", "a.go a_test.go b.rs c.md sub/d.go"),
+        ] {
+            let r = run_command(&format!("grep -rl {args} hit ."), Some(&cwd), None).await.unwrap();
+            let mut files: Vec<String> = r
+                .stdout
+                .lines()
+                .map(|l| l.replace('\\', "/").trim_start_matches("./").to_string())
+                .collect();
+            files.sort();
+            assert_eq!(files.join(" "), expected, "{args}: {}", r.stderr);
+            assert_eq!(r.exit_code, i32::from(expected.is_empty()), "{args}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
