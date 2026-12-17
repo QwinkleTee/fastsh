@@ -55,6 +55,10 @@ const METRICS_FLUSH_BATCH_LIMIT: usize = 64;
 
 static ROTATE_TICK: AtomicU64 = AtomicU64::new(0);
 
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MetricEvent {
     pub v: u8,
@@ -83,6 +87,24 @@ pub struct MetricEvent {
     pub slowest_ms: u64,
     #[serde(default)]
     pub slowest_op: Option<String>,
+    /// Bytes removed by compaction / folding / semantic reducers, when the caller
+    /// measured them. Attribution only: these bytes are already inside
+    /// `effective_raw_b - sent_b`, never added on top of it.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub compact_saved_b: u64,
+    /// Bytes removed by repeat dedup / delta encoding. Attribution only, same rule.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub dedup_saved_b: u64,
+    /// Estimated tokens in the raw output, before any trimming.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub tok_in_est: u64,
+    /// Estimated tokens actually sent back to the host.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub tok_out_est: u64,
+    /// Web bytes served from fastsh's cache. Kept apart from savings: a cache hit
+    /// avoids a download but does not shrink what the host reads.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub web_reused_b: u64,
     /// Record-time classification of the external work. Set on every event with `external > 0`;
     /// absent on records written before this field existed (those carry no arguments to classify).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -111,6 +133,99 @@ impl ExternalSummary {
         summary
     }
 }
+
+/// Zero-dependency heuristic token estimator, modelled on BPE segmentation.
+///
+/// Fastsh records bytes, never tokens, so every token count is an estimate. This
+/// estimator is deterministic and deliberately conservative (it over-counts
+/// output tokens rather than under-counting them, which understates savings):
+///
+/// * whitespace separates runs;
+/// * punctuation/symbols form their own short runs;
+/// * each non-ASCII character counts as one token (CJK, emoji);
+/// * identifier boundaries split runs: `camelCase`, `snake_case`, `kebab-case`
+///   and letter↔digit transitions;
+/// * every remaining run is capped at ~4 characters per token, so long
+///   hex/base64/minified runs cost about a quarter of their length.
+pub fn estimate_tokens_bpe(s: &str) -> u64 {
+    let mut tokens = 0u64;
+    let mut word_run = 0usize;
+    let mut punct_run = 0usize;
+    let mut prev_word: Option<char> = None;
+
+    fn flush_run(run: &mut usize, tokens: &mut u64) {
+        if *run > 0 {
+            *tokens += (*run).div_ceil(4) as u64;
+            *run = 0;
+        }
+    }
+
+    for c in s.chars() {
+        if c.is_whitespace() {
+            flush_run(&mut word_run, &mut tokens);
+            flush_run(&mut punct_run, &mut tokens);
+            prev_word = None;
+            continue;
+        }
+        if !c.is_ascii() {
+            flush_run(&mut word_run, &mut tokens);
+            flush_run(&mut punct_run, &mut tokens);
+            tokens += 1;
+            prev_word = None;
+            continue;
+        }
+        if c.is_ascii_alphanumeric() {
+            flush_run(&mut punct_run, &mut tokens);
+            let boundary = prev_word.is_some_and(|p| {
+                (p.is_ascii_lowercase() && c.is_ascii_uppercase())
+                    || (p.is_ascii_alphabetic() && c.is_ascii_digit())
+                    || (p.is_ascii_digit() && c.is_ascii_alphabetic())
+            });
+            if boundary {
+                flush_run(&mut word_run, &mut tokens);
+            }
+            word_run += 1;
+            prev_word = Some(c);
+        } else {
+            // ASCII punctuation/symbol: closes the word run, extends the punct run.
+            flush_run(&mut word_run, &mut tokens);
+            punct_run += 1;
+            prev_word = None;
+        }
+    }
+    flush_run(&mut word_run, &mut tokens);
+    flush_run(&mut punct_run, &mut tokens);
+    tokens
+}
+
+/// Estimated tokens in `raw_b` bytes of output, split by web vs. shell byte ratios.
+///
+/// Byte ratios stay the default for *raw* output because the pre-trim text is not
+/// retained in the ledger; `estimate_tokens_bpe` is used wherever the sent text is
+/// still available.
+pub fn estimate_raw_tokens(raw_b: u64, web_b: u64) -> u64 {
+    let web_b = web_b.min(raw_b);
+    let shell_b = raw_b.saturating_sub(web_b);
+    ((web_b as f64) / DEFAULT_SAVINGS_CONFIG.web_bytes_per_token.max(1.0)
+        + (shell_b as f64) / DEFAULT_SAVINGS_CONFIG.shell_bytes_per_token.max(1.0))
+    .round() as u64
+}
+
+/// Optional attribution for byte savings that the ledger cannot derive on its own.
+///
+/// Callers that measure compaction/dedup work pass it through
+/// [`build_run_event_detailed`] / [`record_run_detailed`]; callers that cannot
+/// leave it at zero, and aggregation never invents attribution it did not receive.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SavingsBreakdown {
+    /// Bytes removed by compaction / folding / semantic reducers.
+    pub compact_saved_b: u64,
+    /// Bytes removed by repeat dedup / delta encoding.
+    pub dedup_saved_b: u64,
+    /// Web bytes served from cache (tracked separately, never counted as savings).
+    pub web_reused_b: u64,
+}
+
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -363,8 +478,26 @@ pub struct MeasuredTotals {
     pub bytes_saved: u64,
     pub web_trimmed_b: u64,
     pub shell_trimmed_b: u64,
+    /// Bytes of `bytes_saved` attributable to compaction/folding/semantic reducers.
+    pub compact_saved_b: u64,
+    /// Bytes of `bytes_saved` attributable to repeat dedup / delta encoding.
+    pub dedup_saved_b: u64,
+    /// Web bytes served from cache. Not part of `bytes_saved`.
+    pub web_reused_b: u64,
+    /// Estimated tokens in raw output (BPE heuristic / byte ratios).
+    pub tok_in_est: u64,
+    /// Estimated tokens sent to the host.
+    pub tok_out_est: u64,
     pub compression_ratio: f64,
+    /// Measured trimmed bytes converted to tokens (never includes turns).
+    pub trim_tokens_saved: u64,
+    /// Modeled turn-replay tokens: turns avoided × configured context per turn.
+    /// Not measured; kept separate so it is never folded into the trimmed number.
+    pub turn_tokens_saved: u64,
+    /// Backward-compatible alias for `trim_tokens_saved` (measured trim only).
     pub est_tokens_saved: u64,
+    /// Honest `1 - sent_tokens / raw_tokens`, in percent (0 when unknown).
+    pub token_reduction_pct: f64,
     pub median_ms: u64,
     pub p95_ms: u64,
     pub total_exec_ms: u64,
@@ -400,6 +533,11 @@ pub struct ClientRow {
     pub bytes_saved: u64,
     pub web_trimmed_b: u64,
     pub shell_trimmed_b: u64,
+    pub compact_saved_b: u64,
+    pub dedup_saved_b: u64,
+    pub tok_in_est: u64,
+    pub tok_out_est: u64,
+    pub token_reduction_pct: f64,
     pub avg_ms: u64,
     pub failed: u64,
 }
@@ -495,6 +633,12 @@ pub struct SavingsEstimate {
     /// Band repricing only the fallback-priced share at min/max preset rates.
     pub low_usd: f64,
     pub high_usd: f64,
+    /// Raw input tokens before trimming (honest denominator).
+    pub raw_tokens: u64,
+    /// Tokens sent to the host after trimming.
+    pub sent_tokens: u64,
+    /// Honest `1 - sent_tokens / raw_tokens` in percent (0 when unknown).
+    pub token_reduction_pct: f64,
 }
 
 impl SavingsConfig {
@@ -610,6 +754,9 @@ impl SavingsConfig {
             mapped_share,
             low_usd,
             high_usd,
+            raw_tokens: totals.tok_in_est,
+            sent_tokens: totals.tok_out_est,
+            token_reduction_pct: totals.token_reduction_pct,
         }
     }
 }
@@ -1175,6 +1322,16 @@ struct MetricEventShape<'a> {
     slowest_ms: u64,
     #[serde(default)]
     slowest_op: Option<String>,
+    #[serde(default)]
+    compact_saved_b: u64,
+    #[serde(default)]
+    dedup_saved_b: u64,
+    #[serde(default)]
+    tok_in_est: u64,
+    #[serde(default)]
+    tok_out_est: u64,
+    #[serde(default)]
+    web_reused_b: u64,
     #[serde(default)]
     ext: Option<ExternalSummary>,
 }
@@ -2703,6 +2860,28 @@ pub fn build_run_event(
     out: &RunOutput,
     formatted: &FormattedOutput,
 ) -> MetricEvent {
+    build_run_event_detailed(
+        client,
+        tool,
+        cmd,
+        cwd,
+        out,
+        formatted,
+        SavingsBreakdown::default(),
+    )
+}
+
+/// [`build_run_event`] with caller-measured compaction/dedup/web-cache attribution.
+#[allow(clippy::too_many_arguments)]
+pub fn build_run_event_detailed(
+    client: &str,
+    tool: &str,
+    cmd: &str,
+    cwd: Option<&str>,
+    out: &RunOutput,
+    formatted: &FormattedOutput,
+    breakdown: SavingsBreakdown,
+) -> MetricEvent {
     let project = sanitize_project(cwd);
     let ops = extract_primary_ops(cmd);
     let op_sig = hash_op_sig(&project, cmd);
@@ -2736,8 +2915,31 @@ pub fn build_run_event(
         ms: out.elapsed_ms as u64,
         slowest_ms: out.elapsed_ms as u64,
         slowest_op,
+        compact_saved_b: breakdown.compact_saved_b,
+        dedup_saved_b: breakdown.dedup_saved_b,
+        tok_in_est: estimate_raw_tokens(effective_raw_b, web_raw_b),
+        tok_out_est: estimate_tokens_bpe(&formatted.text),
+        web_reused_b: breakdown.web_reused_b,
         ext: out.used_external.then(|| ExternalSummary::from_cmd(cmd)),
     }
+}
+
+/// Builds and records one run event, returning the recorded event.
+#[allow(dead_code)] // additive API for callers that can measure compact/dedup attribution
+#[allow(clippy::too_many_arguments)]
+pub fn record_run_detailed(
+    writer: &MetricsWriter,
+    client: &str,
+    tool: &str,
+    cmd: &str,
+    cwd: Option<&str>,
+    out: &RunOutput,
+    formatted: &FormattedOutput,
+    breakdown: SavingsBreakdown,
+) -> MetricEvent {
+    let event = build_run_event_detailed(client, tool, cmd, cwd, out, formatted, breakdown);
+    writer.record(event.clone());
+    event
 }
 
 pub fn build_batch_event(
@@ -2746,6 +2948,25 @@ pub fn build_batch_event(
     jobs: &[BatchJob],
     batch: &BatchOutput,
     formatted: &FormattedOutput,
+) -> MetricEvent {
+    build_batch_event_detailed(
+        client,
+        tool,
+        jobs,
+        batch,
+        formatted,
+        SavingsBreakdown::default(),
+    )
+}
+
+/// [`build_batch_event`] with caller-measured compaction/dedup/web-cache attribution.
+pub fn build_batch_event_detailed(
+    client: &str,
+    tool: &str,
+    jobs: &[BatchJob],
+    batch: &BatchOutput,
+    formatted: &FormattedOutput,
+    breakdown: SavingsBreakdown,
 ) -> MetricEvent {
     let default_cwd = jobs.iter().find_map(|j| j.cwd.as_deref());
     let project = sanitize_project(default_cwd);
@@ -2857,8 +3078,29 @@ pub fn build_batch_event(
         ms: batch.total_elapsed_ms as u64,
         slowest_ms,
         slowest_op,
+        compact_saved_b: breakdown.compact_saved_b,
+        dedup_saved_b: breakdown.dedup_saved_b,
+        tok_in_est: estimate_raw_tokens(effective_raw_b, web_raw_b),
+        tok_out_est: estimate_tokens_bpe(&formatted.text),
+        web_reused_b: breakdown.web_reused_b,
         ext,
     }
+}
+
+/// Builds and records one batch event, returning the recorded event.
+#[allow(dead_code)] // additive API for callers that can measure compact/dedup attribution
+pub fn record_batch_detailed(
+    writer: &MetricsWriter,
+    client: &str,
+    tool: &str,
+    jobs: &[BatchJob],
+    batch: &BatchOutput,
+    formatted: &FormattedOutput,
+    breakdown: SavingsBreakdown,
+) -> MetricEvent {
+    let event = build_batch_event_detailed(client, tool, jobs, batch, formatted, breakdown);
+    writer.record(event.clone());
+    event
 }
 
 pub fn build_session_event(
@@ -2866,6 +3108,26 @@ pub fn build_session_event(
     action: &str,
     cwd: Option<&str>,
     elapsed_ms: u64,
+    sent_b: u64,
+    failed: bool,
+) -> MetricEvent {
+    // Legacy 1:1 form: the caller only knows post-cap bytes, so raw == sent.
+    build_session_event_capped(
+        client, action, cwd, elapsed_ms, sent_b, sent_b, failed,
+    )
+}
+
+/// [`build_session_event`] with the pre-cap raw byte count.
+///
+/// `session` output is capped inside the session manager; passing the raw length
+/// keeps `effective_raw_b` honest instead of hardcoding it to the capped size.
+#[allow(clippy::too_many_arguments)]
+pub fn build_session_event_capped(
+    client: &str,
+    action: &str,
+    cwd: Option<&str>,
+    elapsed_ms: u64,
+    raw_b: u64,
     sent_b: u64,
     failed: bool,
 ) -> MetricEvent {
@@ -2879,6 +3141,7 @@ pub fn build_session_event(
         .collect();
     let op = format!("session:{act_clean}");
     let op_sig = hash_op_sig(&project, &op);
+    let effective_raw_b = raw_b.max(sent_b);
     MetricEvent {
         v: SCHEMA_VERSION,
         ts: now_unix_ms(),
@@ -2896,7 +3159,7 @@ pub fn build_session_event(
         dag: false,
         web_hits: 0,
         web_cached: 0,
-        effective_raw_b: sent_b,
+        effective_raw_b,
         web_raw_b: 0,
         sent_b,
         spilled: false,
@@ -2904,8 +3167,33 @@ pub fn build_session_event(
         ms: elapsed_ms,
         slowest_ms: elapsed_ms,
         slowest_op: Some(op),
+        compact_saved_b: 0,
+        dedup_saved_b: 0,
+        tok_in_est: estimate_raw_tokens(effective_raw_b, 0),
+        tok_out_est: estimate_raw_tokens(sent_b, 0),
+        web_reused_b: 0,
         ext: None,
     }
+}
+
+/// Builds and records one session event with pre-cap raw bytes, returning it.
+#[allow(dead_code)] // additive API for callers that can measure pre-cap session bytes
+#[allow(clippy::too_many_arguments)]
+pub fn record_session_capped(
+    writer: &MetricsWriter,
+    client: &str,
+    action: &str,
+    cwd: Option<&str>,
+    elapsed_ms: u64,
+    raw_b: u64,
+    sent_b: u64,
+    failed: bool,
+) -> MetricEvent {
+    let event = build_session_event_capped(
+        client, action, cwd, elapsed_ms, raw_b, sent_b, failed,
+    );
+    writer.record(event.clone());
+    event
 }
 
 #[cfg(test)]
@@ -2955,6 +3243,38 @@ fn saved_split(e: &MetricEvent) -> (u64, u64) {
     }
     .min(ev_saved);
     (web_trimmed, ev_saved - web_trimmed)
+}
+
+/// Attributes one event's saved bytes to `(compact, dedup)`, clamped so the two
+/// never claim more than `effective_raw_b - sent_b`. Attribution only; the total
+/// saved bytes are always `effective_raw_b - sent_b`.
+fn savings_attribution(e: &MetricEvent) -> (u64, u64) {
+    let ev_saved = e.effective_raw_b.saturating_sub(e.sent_b);
+    let compact = e.compact_saved_b.min(ev_saved);
+    let dedup = e.dedup_saved_b.min(ev_saved - compact);
+    (compact, dedup)
+}
+
+/// Per-event `(raw_tokens, sent_tokens)`. Rows written before `tok_in_est` /
+/// `tok_out_est` existed fall back to byte-ratio estimates so old ledgers still
+/// yield an honest reduction percentage.
+fn event_tokens(e: &MetricEvent) -> (u64, u64) {
+    if e.tok_in_est > 0 || e.tok_out_est > 0 {
+        (e.tok_in_est.max(e.tok_out_est), e.tok_out_est)
+    } else {
+        (
+            estimate_raw_tokens(e.effective_raw_b, e.web_raw_b),
+            estimate_raw_tokens(e.sent_b, 0),
+        )
+    }
+}
+
+fn token_reduction_pct(raw: u64, sent: u64) -> f64 {
+    if raw == 0 {
+        return 0.0;
+    }
+    let sent = sent.min(raw);
+    ((1.0 - sent as f64 / raw as f64) * 100.0).clamp(0.0, 100.0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3091,6 +3411,14 @@ fn aggregate_inner(
         totals.web_trimmed_b += ev_web_trimmed;
         totals.shell_trimmed_b += ev_shell_trimmed;
 
+        let (ev_compact, ev_dedup) = savings_attribution(e);
+        totals.compact_saved_b += ev_compact;
+        totals.dedup_saved_b += ev_dedup;
+        totals.web_reused_b += e.web_reused_b;
+        let (ev_tok_in, ev_tok_out) = event_tokens(e);
+        totals.tok_in_est += ev_tok_in;
+        totals.tok_out_est += ev_tok_out;
+
         totals.total_exec_ms += e.ms;
         if e.spilled {
             totals.spills += 1;
@@ -3114,10 +3442,18 @@ fn aggregate_inner(
     } else {
         totals.compression_ratio = 1.0;
     }
-    totals.est_tokens_saved = ((totals.shell_trimmed_b as f64)
+    totals.trim_tokens_saved = ((totals.shell_trimmed_b as f64)
         / DEFAULT_SAVINGS_CONFIG.shell_bytes_per_token.max(1.0)
         + (totals.web_trimmed_b as f64) / DEFAULT_SAVINGS_CONFIG.web_bytes_per_token.max(1.0))
     .round() as u64;
+    // Backward-compatible alias: measured trimmed tokens only, never turn replay.
+    totals.est_tokens_saved = totals.trim_tokens_saved;
+    // Modeled separately so it is never conflated with the measured trimmed number.
+    totals.turn_tokens_saved = (totals.turns_avoided as f64
+        * DEFAULT_SAVINGS_CONFIG.turn_k_tokens
+        * 1_000.0)
+        .round() as u64;
+    totals.token_reduction_pct = token_reduction_pct(totals.tok_in_est, totals.tok_out_est);
 
     if !latencies.is_empty() {
         latencies.sort_unstable();
@@ -3142,6 +3478,10 @@ fn aggregate_inner(
         bytes_saved: u64,
         web_trimmed_b: u64,
         shell_trimmed_b: u64,
+        compact_saved_b: u64,
+        dedup_saved_b: u64,
+        tok_in_est: u64,
+        tok_out_est: u64,
         ms_sum: u64,
         failed: u64,
     }
@@ -3162,6 +3502,12 @@ fn aggregate_inner(
         ent.bytes_saved += ev_web_trimmed + ev_shell_trimmed;
         ent.web_trimmed_b += ev_web_trimmed;
         ent.shell_trimmed_b += ev_shell_trimmed;
+        let (ev_compact, ev_dedup) = savings_attribution(e);
+        ent.compact_saved_b += ev_compact;
+        ent.dedup_saved_b += ev_dedup;
+        let (ev_tok_in, ev_tok_out) = event_tokens(e);
+        ent.tok_in_est += ev_tok_in;
+        ent.tok_out_est += ev_tok_out;
         ent.ms_sum += e.ms;
         ent.failed += e.failed as u64;
         ent.last_seen = Some(ent.last_seen.map_or(e.ts, |prev| prev.max(e.ts)));
@@ -3198,6 +3544,11 @@ fn aggregate_inner(
                 bytes_saved: acc.bytes_saved,
                 web_trimmed_b: acc.web_trimmed_b,
                 shell_trimmed_b: acc.shell_trimmed_b,
+                compact_saved_b: acc.compact_saved_b,
+                dedup_saved_b: acc.dedup_saved_b,
+                tok_in_est: acc.tok_in_est,
+                tok_out_est: acc.tok_out_est,
+                token_reduction_pct: token_reduction_pct(acc.tok_in_est, acc.tok_out_est),
                 avg_ms: acc.ms_sum.checked_div(acc.events).unwrap_or(0),
                 failed: acc.failed,
             }
@@ -3890,14 +4241,45 @@ pub fn format_stats_cli(snap: &DashboardSnapshot) -> String {
         out.push_str(&format!("Ledger path: {}\n\n", metrics_path().display()));
     } else {
         let t = &snap.totals;
+        let byte_pct = if t.effective_raw_b > 0 {
+            (t.bytes_saved as f64 * 100.0 / t.effective_raw_b as f64).clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        let tok_pct = if t.tok_in_est > 0 {
+            format!("{:.1}%", t.token_reduction_pct)
+        } else {
+            "n/a".to_string()
+        };
         out.push_str(&format!(
-            "Context Trimmed [MEASURED]:  {} -> {} ({:.1}x smaller; {} saved, ~{} tok)\n",
+            "Context Trimmed [MEASURED]:  {} -> {} ({:.1}x smaller; {} saved · {:.1}% bytes · {} est. tokens)\n",
             fmt_bytes(t.effective_raw_b),
             fmt_bytes(t.sent_b),
             t.compression_ratio,
             fmt_bytes(t.bytes_saved),
-            t.est_tokens_saved
+            byte_pct,
+            tok_pct
         ));
+        out.push_str(&format!(
+            "Tokens Trimmed  [MEASURED]:  ~{} tok from trimmed bytes ({} shell · {} web; {:.1} B/tok shell, {:.1} B/tok web)\n",
+            t.trim_tokens_saved,
+            fmt_bytes(t.shell_trimmed_b),
+            fmt_bytes(t.web_trimmed_b),
+            DEFAULT_SAVINGS_CONFIG.shell_bytes_per_token,
+            DEFAULT_SAVINGS_CONFIG.web_bytes_per_token
+        ));
+        out.push_str(&format!(
+            "Turns Avoided   [MODELED]:   ~{} tok replayed context across {} avoided turns ({:.0}K tok/turn — estimate, not measured)\n",
+            t.turn_tokens_saved, t.turns_avoided, DEFAULT_SAVINGS_CONFIG.turn_k_tokens
+        ));
+        if t.compact_saved_b > 0 || t.dedup_saved_b > 0 || t.web_reused_b > 0 {
+            out.push_str(&format!(
+                "Trim Attribution[MEASURED]:  {} compacted · {} deduped · {} web reused (cache hits, not counted as savings)\n",
+                fmt_bytes(t.compact_saved_b),
+                fmt_bytes(t.dedup_saved_b),
+                fmt_bytes(t.web_reused_b)
+            ));
+        }
         out.push_str(&format!(
             "Turns Folded    [MEASURED]:  {} commands in {} batches ({} turns avoided, {:.1}x avg batch, {} DAG)\n",
             t.commands, t.batches, t.turns_avoided, t.avg_batch_size, t.dag_batches
@@ -3930,8 +4312,8 @@ pub fn format_stats_cli(snap: &DashboardSnapshot) -> String {
             String::new()
         };
         out.push_str(&format!(
-            "Savings         [ESTIMATED]: ~{:.1}m agent wait saved · ~${:.2} input-token spend ({} @ ${:.2}/M{}, {:.0}ms/spawn, {:.1}s/turn, {:.0}K tok/turn{})\n",
-            est_mins, est.money_usd, est.preset_label, est.rate_per_m, blended_suffix, cfg.spawn_ms, cfg.turn_s, cfg.turn_k_tokens, range_suffix
+            "Savings         [ESTIMATED]: ~{:.1}m agent wait saved · ~${:.2} input-token spend ({} @ ${:.2}/M{}, {:.0}ms/spawn, {:.1}s/turn, {:.0}K tok/turn{}; ~{} trimmed [measured] + ~{} turn tok [modeled])\n",
+            est_mins, est.money_usd, est.preset_label, est.rate_per_m, blended_suffix, cfg.spawn_ms, cfg.turn_s, cfg.turn_k_tokens, range_suffix, est.trimmed_tokens, est.turn_tokens
         ));
     }
 
@@ -5911,6 +6293,11 @@ mod tests {
             ms: 10,
             slowest_ms: 10,
             slowest_op: None,
+            compact_saved_b: 0,
+            dedup_saved_b: 0,
+            tok_in_est: 0,
+            tok_out_est: 0,
+            web_reused_b: 0,
             ext: None,
         }
     }
@@ -6084,6 +6471,19 @@ mod tests {
                 m.insert("slowest_op".into(), serde_json::json!(null));
             }),
             variant(&|m| {
+                m.insert("compact_saved_b".into(), serde_json::json!(128));
+                m.insert("dedup_saved_b".into(), serde_json::json!(64));
+                m.insert("tok_in_est".into(), serde_json::json!(400));
+                m.insert("tok_out_est".into(), serde_json::json!(90));
+                m.insert("web_reused_b".into(), serde_json::json!(2048));
+            }),
+            variant(&|m| {
+                m.insert("compact_saved_b".into(), serde_json::json!(-1));
+            }),
+            variant(&|m| {
+                m.insert("tok_in_est".into(), serde_json::json!("5"));
+            }),
+            variant(&|m| {
                 m.insert("unknown_future_field".into(), serde_json::json!({ "x": 1 }));
             }),
             "{\"v\":1,\"broken_torn_write\":".to_string(),
@@ -6238,5 +6638,218 @@ mod tests {
         assert_eq!(snap.recent.len(), 50);
         assert!(snap.recent.windows(2).all(|w| w[0].ts >= w[1].ts));
         assert_eq!(snap.recent[0].ts, now - 1_000);
+    }
+
+    #[test]
+    fn estimate_tokens_bpe_splits_boundaries_and_caps_long_runs() {
+        assert_eq!(estimate_tokens_bpe(""), 0);
+        assert_eq!(estimate_tokens_bpe("   \n\t "), 0);
+        assert_eq!(estimate_tokens_bpe("hello world"), 4); // ceil(5/4) + ceil(5/4)
+        assert_eq!(estimate_tokens_bpe("camelCaseIdentifier"), 6); // camel(2) + Case(1) + Identifier(3)
+        assert_eq!(estimate_tokens_bpe("snake_case_name"), 6); // 3 words + 2 separators
+        assert_eq!(estimate_tokens_bpe("a1b2"), 4); // letter<->digit boundaries
+        assert_eq!(estimate_tokens_bpe("let x = foo(bar, baz);"), 9); // `);` groups as one punct run
+        assert_eq!(estimate_tokens_bpe("日本語"), 3); // one token per non-ASCII char
+        assert_eq!(estimate_tokens_bpe("café"), 2);
+
+        // Long runs are capped at ~4 chars/token instead of one token per byte.
+        let hex = "a".repeat(400);
+        assert_eq!(estimate_tokens_bpe(&hex), 100);
+        assert!(estimate_tokens_bpe(&"x".repeat(10_000)) <= 2_600);
+
+        // Deterministic and monotonic: more output never estimates fewer tokens.
+        let small = estimate_tokens_bpe("fn main() { println!(\"hi\"); }");
+        let large = estimate_tokens_bpe(&"fn main() { println!(\"hi\"); }\n".repeat(20));
+        assert!(large > small && small > 0);
+    }
+
+    #[test]
+    fn legacy_metrics_jsonl_rows_deserialize_with_zero_new_fields() {
+        let out = mk_run_out("ok\n", false, 0, 0, 0);
+        let fmt = FormattedOutput {
+            text: "ok\n".into(),
+            raw_bytes: 500,
+            sent_bytes: 100,
+            spilled: false,
+        };
+        let ev = build_run_event("cli", "run", "echo ok", Some("F:\\r\\alpha"), &out, &fmt);
+        assert!(ev.tok_in_est > 0 && ev.tok_out_est > 0);
+        // Zero attribution fields are omitted from new ledger lines to keep them lean.
+        let new_json = serde_json::to_string(&ev).unwrap();
+        assert!(!new_json.contains("\"compact_saved_b\""));
+        assert!(!new_json.contains("\"web_reused_b\""));
+        assert!(new_json.contains("\"tok_in_est\""));
+
+        // Strip every field added after schema v1 to mimic a pre-upgrade ledger line.
+        let mut legacy = serde_json::to_value(&ev).unwrap();
+        let obj = legacy.as_object_mut().unwrap();
+        for key in [
+            "compact_saved_b",
+            "dedup_saved_b",
+            "tok_in_est",
+            "tok_out_est",
+            "web_reused_b",
+            "ext",
+        ] {
+            obj.remove(key);
+        }
+        let line = legacy.to_string();
+        let parsed: MetricEvent = serde_json::from_str(&line).unwrap();
+        assert_eq!(
+            (
+                parsed.compact_saved_b,
+                parsed.dedup_saved_b,
+                parsed.tok_in_est,
+                parsed.tok_out_est,
+                parsed.web_reused_b,
+            ),
+            (0, 0, 0, 0, 0)
+        );
+        // The borrowing shape must accept the exact same legacy line.
+        assert!(serde_json::from_str::<MetricEventShape<'_>>(&line).is_ok());
+
+        // Legacy rows still produce an honest token reduction from byte ratios.
+        let now = now_unix_ms();
+        let mut old = parsed;
+        old.ts = now;
+        let snap = aggregate(&[old], TimeWindow::H24, None, None, Vec::new(), now);
+        assert!(snap.totals.tok_in_est > snap.totals.tok_out_est);
+        assert!(snap.totals.token_reduction_pct > 0.0);
+    }
+
+    #[test]
+    fn trimmed_tokens_and_turn_tokens_stay_separate_and_token_reduction_is_honest() {
+        let now = 2_000_000_000_000u64;
+        let out = mk_run_out("ok\n", false, 0, 0, 0);
+        let fmt = FormattedOutput {
+            text: "x".repeat(1_000),
+            raw_bytes: 10_000,
+            sent_bytes: 1_000,
+            spilled: false,
+        };
+        let mut ev = build_run_event("claude-code", "run", "rg foo", Some("F:\\r\\alpha"), &out, &fmt);
+        ev.ts = now - 10_000;
+        ev.jobs = 3; // 2 turns avoided
+
+        let snap = aggregate(&[ev], TimeWindow::H24, None, None, Vec::new(), now);
+        let t = &snap.totals;
+        assert_eq!(t.bytes_saved, 9_000);
+        assert_eq!(t.trim_tokens_saved, 2_727); // 9000 / 3.3
+        assert_eq!(t.est_tokens_saved, t.trim_tokens_saved, "legacy alias is trim-only");
+        assert_eq!(t.turn_tokens_saved, 20_000); // 2 turns * 10K tok/turn
+        assert_eq!(t.tok_in_est, 3_030); // round(10000 / 3.3)
+        assert_eq!(t.tok_out_est, 250); // BPE of 1000-char run
+        let expected_pct = (1.0 - 250.0 / 3_030.0) * 100.0;
+        assert!((t.token_reduction_pct - expected_pct).abs() < 1e-9);
+
+        let est = &snap.savings_estimate;
+        assert_eq!(est.trimmed_tokens, t.trim_tokens_saved);
+        assert_eq!(est.turn_tokens, t.turn_tokens_saved);
+        assert_eq!(est.total_tokens, t.trim_tokens_saved + t.turn_tokens_saved);
+        assert_eq!(est.raw_tokens, t.tok_in_est);
+        assert_eq!(est.sent_tokens, t.tok_out_est);
+        assert!((est.token_reduction_pct - t.token_reduction_pct).abs() < 1e-9);
+
+        // CLI output shows both percentages and labels measured vs modeled tokens.
+        let cli = format_stats_cli(&snap);
+        assert!(cli.contains("91.7% est. tokens"), "cli:\n{cli}");
+        assert!(cli.contains("Tokens Trimmed  [MEASURED]"), "cli:\n{cli}");
+        assert!(cli.contains("Turns Avoided   [MODELED]"), "cli:\n{cli}");
+        assert!(cli.contains("measured") && cli.contains("modeled"), "cli:\n{cli}");
+
+        // Per-client rows carry the same honest token split.
+        let row = snap.by_client.iter().find(|c| c.id == "claude-code").unwrap();
+        assert_eq!(row.tok_in_est, t.tok_in_est);
+        assert_eq!(row.tok_out_est, t.tok_out_est);
+        assert!((row.token_reduction_pct - t.token_reduction_pct).abs() < 1e-9);
+    }
+
+    #[test]
+    fn compact_dedup_and_web_reuse_attribution_is_clamped_and_separate() {
+        let now = 2_000_000_000_000u64;
+        let out = mk_run_out("ok\n", false, 0, 0, 0);
+        let fmt = FormattedOutput {
+            text: "trimmed".into(),
+            raw_bytes: 10_000,
+            sent_bytes: 2_000,
+            spilled: false,
+        };
+        let mut ev = build_run_event_detailed(
+            "claude-code",
+            "run",
+            "cargo test",
+            Some("F:\\r\\alpha"),
+            &out,
+            &fmt,
+            SavingsBreakdown {
+                compact_saved_b: 5_000,
+                dedup_saved_b: 1_000,
+                web_reused_b: 4_000,
+            },
+        );
+        ev.ts = now - 10_000;
+
+        // Attribution can never claim more than the bytes actually saved (100 B here).
+        let mut over = build_run_event("claude-code", "run", "rg foo", Some("F:\\r\\alpha"), &out, &fmt);
+        over.ts = now - 9_000;
+        over.effective_raw_b = 1_000;
+        over.sent_b = 900;
+        over.compact_saved_b = 500;
+        over.dedup_saved_b = 500;
+        over.web_reused_b = 7_000;
+
+        let snap = aggregate(&[ev, over], TimeWindow::H24, None, None, Vec::new(), now);
+        let t = &snap.totals;
+        // Total saved bytes are raw - sent only; attribution never inflates them.
+        assert_eq!(t.bytes_saved, 8_000 + 100);
+        assert_eq!(t.compact_saved_b, 5_000 + 100);
+        assert_eq!(t.dedup_saved_b, 1_000);
+        // Web cache reuse is tracked separately and never counted as savings.
+        assert_eq!(t.web_reused_b, 4_000 + 7_000);
+        assert!(t.compact_saved_b + t.dedup_saved_b <= t.bytes_saved);
+
+        let row = snap.by_client.iter().find(|c| c.id == "claude-code").unwrap();
+        assert_eq!(row.compact_saved_b, t.compact_saved_b);
+        assert_eq!(row.dedup_saved_b, t.dedup_saved_b);
+
+        // The CLI surfaces attribution only when present.
+        let cli = format_stats_cli(&snap);
+        assert!(cli.contains("Trim Attribution[MEASURED]"), "cli:\n{cli}");
+        assert!(cli.contains("web reused"), "cli:\n{cli}");
+    }
+
+    #[test]
+    fn session_capped_event_tracks_pre_cap_raw_bytes_and_legacy_stays_neutral() {
+        let capped = build_session_event_capped(
+            "claude-code",
+            "read",
+            Some("F:\\r\\alpha"),
+            25,
+            50_000,
+            2_000,
+            false,
+        );
+        assert_eq!(capped.tool, "session");
+        assert_eq!(capped.effective_raw_b, 50_000);
+        assert_eq!(capped.sent_b, 2_000);
+        assert_eq!(capped.tok_in_est, estimate_raw_tokens(50_000, 0));
+        assert_eq!(capped.tok_out_est, estimate_raw_tokens(2_000, 0));
+        assert!(capped.tok_in_est > capped.tok_out_est);
+
+        let now = now_unix_ms();
+        let mut capped = capped;
+        capped.ts = now;
+        let snap = aggregate(&[capped], TimeWindow::H24, None, None, Vec::new(), now);
+        assert_eq!(snap.totals.bytes_saved, 48_000);
+        assert!(snap.totals.token_reduction_pct > 90.0);
+
+        // Legacy builder without pre-cap bytes must not claim any savings.
+        let legacy = build_session_event("claude-code", "read", Some("F:\\r\\alpha"), 25, 2_000, false);
+        assert_eq!(legacy.effective_raw_b, legacy.sent_b);
+        let mut legacy = legacy;
+        legacy.ts = now;
+        let legacy_snap = aggregate(&[legacy], TimeWindow::H24, None, None, Vec::new(), now);
+        assert_eq!(legacy_snap.totals.bytes_saved, 0);
+        assert_eq!(legacy_snap.totals.token_reduction_pct, 0.0);
     }
 }

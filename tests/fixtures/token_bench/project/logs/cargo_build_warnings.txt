@@ -1,0 +1,258 @@
+    Updating crates.io index
+  Downloaded fastrand v2.1.1
+  Downloaded once_cell v1.20.1
+  Downloaded 2 crates (48.7 KB) in 0.42s
+   Compiling proc-macro2 v1.0.89
+   Compiling unicode-ident v1.0.13
+   Compiling quote v1.0.37
+   Compiling syn v2.0.87
+   Compiling serde v1.0.210
+   Compiling serde_derive v1.0.210
+   Compiling serde_json v1.0.128
+   Compiling itoa v1.0.11
+   Compiling ryu v1.0.18
+   Compiling memchr v2.7.4
+   Compiling parking_lot v0.12.3
+   Compiling parking_lot_core v0.9.10
+   Compiling lock_api v0.4.12
+   Compiling smallvec v1.13.2
+   Compiling scopeguard v1.2.0
+   Compiling cfg-if v1.0.0
+   Compiling tempfile v3.13.0
+   Compiling fastrand v2.1.1
+   Compiling once_cell v1.20.1
+   Compiling libc v0.2.159
+   Compiling stream-engine v0.4.2
+warning: unused variable: `retry_budget`
+  --> src/engine.rs:40:13
+   |
+40 |         let retry_budget = self.advance(attempt, frame);
+   |             ^^^^^^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_retry_budget`
+   |
+   = note: `#[warn(unused_variables)]` on by default
+
+warning: unused variable: `attempt`
+  --> src/parser.rs:57:13
+   |
+57 |         let attempt = self.advance(attempt, frame);
+   |             ^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_attempt`
+   |
+   = note: `#[warn(unused_variables)]` on by default
+
+warning: unused variable: `stream`
+  --> src/cache.rs:74:13
+   |
+74 |         let stream = self.advance(attempt, frame);
+   |             ^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_stream`
+   |
+   = note: `#[warn(unused_variables)]` on by default
+
+warning: unused variable: `key`
+  --> src/util.rs:91:13
+   |
+91 |         let key = self.advance(attempt, frame);
+   |             ^^^^^^^ help: if this is intentional, prefix it with an underscore: `_key`
+   |
+   = note: `#[warn(unused_variables)]` on by default
+
+warning: unused variable: `bytes`
+  --> src/net/client.rs:108:13
+   |
+108 |         let bytes = self.advance(attempt, frame);
+   |             ^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_bytes`
+   |
+   = note: `#[warn(unused_variables)]` on by default
+
+warning: unused variable: `policy`
+  --> src/net/server.rs:125:13
+   |
+125 |         let policy = self.advance(attempt, frame);
+   |             ^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_policy`
+   |
+   = note: `#[warn(unused_variables)]` on by default
+
+warning: unused variable: `capacity`
+  --> src/engine.rs:142:13
+   |
+142 |         let capacity = self.advance(attempt, frame);
+   |             ^^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_capacity`
+   |
+   = note: `#[warn(unused_variables)]` on by default
+
+warning: unused variable: `hit_rate`
+  --> src/parser.rs:159:13
+   |
+159 |         let hit_rate = self.advance(attempt, frame);
+   |             ^^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_hit_rate`
+   |
+   = note: `#[warn(unused_variables)]` on by default
+
+warning: unused variable: `stamp`
+  --> src/cache.rs:176:13
+   |
+176 |         let stamp = self.advance(attempt, frame);
+   |             ^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_stamp`
+   |
+   = note: `#[warn(unused_variables)]` on by default
+
+warning: unused variable: `entry`
+  --> src/util.rs:193:13
+   |
+193 |         let entry = self.advance(attempt, frame);
+   |             ^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_entry`
+   |
+   = note: `#[warn(unused_variables)]` on by default
+
+warning: unused variable: `buffer`
+  --> src/net/client.rs:210:13
+   |
+210 |         let buffer = self.advance(attempt, frame);
+   |             ^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_buffer`
+   |
+   = note: `#[warn(unused_variables)]` on by default
+
+warning: unused variable: `timeout`
+  --> src/net/server.rs:227:13
+   |
+227 |         let timeout = self.advance(attempt, frame);
+   |             ^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_timeout`
+   |
+   = note: `#[warn(unused_variables)]` on by default
+
+warning: unused variable: `remaining`
+  --> src/engine.rs:244:13
+   |
+244 |         let remaining = self.advance(attempt, frame);
+   |             ^^^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_remaining`
+   |
+   = note: `#[warn(unused_variables)]` on by default
+
+warning: unused variable: `worker`
+  --> src/parser.rs:261:13
+   |
+261 |         let worker = self.advance(attempt, frame);
+   |             ^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_worker`
+   |
+   = note: `#[warn(unused_variables)]` on by default
+
+warning: unused variable: `backoff`
+  --> src/cache.rs:278:13
+   |
+278 |         let backoff = self.advance(attempt, frame);
+   |             ^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_backoff`
+   |
+   = note: `#[warn(unused_variables)]` on by default
+
+warning: unused variable: `tokens`
+  --> src/util.rs:55:13
+   |
+55 |         let tokens = self.advance(attempt, frame);
+   |             ^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_tokens`
+   |
+   = note: `#[warn(unused_variables)]` on by default
+
+warning: unused variable: `cursor`
+  --> src/net/client.rs:72:13
+   |
+72 |         let cursor = self.advance(attempt, frame);
+   |             ^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_cursor`
+   |
+   = note: `#[warn(unused_variables)]` on by default
+
+warning: unused variable: `pending`
+  --> src/net/server.rs:89:13
+   |
+89 |         let pending = self.advance(attempt, frame);
+   |             ^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_pending`
+   |
+   = note: `#[warn(unused_variables)]` on by default
+
+warning: unused variable: `budget`
+  --> src/engine.rs:106:13
+   |
+106 |         let budget = self.advance(attempt, frame);
+   |             ^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_budget`
+   |
+   = note: `#[warn(unused_variables)]` on by default
+
+warning: unused variable: `latency`
+  --> src/parser.rs:123:13
+   |
+123 |         let latency = self.advance(attempt, frame);
+   |             ^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_latency`
+   |
+   = note: `#[warn(unused_variables)]` on by default
+
+warning: unused variable: `frame`
+  --> src/cache.rs:140:13
+   |
+140 |         let frame = self.advance(attempt, frame);
+   |             ^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_frame`
+   |
+   = note: `#[warn(unused_variables)]` on by default
+
+warning: unused variable: `window`
+  --> src/util.rs:157:13
+   |
+157 |         let window = self.advance(attempt, frame);
+   |             ^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_window`
+   |
+   = note: `#[warn(unused_variables)]` on by default
+
+warning: unused variable: `drain`
+  --> src/net/client.rs:174:13
+   |
+174 |         let drain = self.advance(attempt, frame);
+   |             ^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_drain`
+   |
+   = note: `#[warn(unused_variables)]` on by default
+
+warning: unused variable: `probe`
+  --> src/net/server.rs:191:13
+   |
+191 |         let probe = self.advance(attempt, frame);
+   |             ^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_probe`
+   |
+   = note: `#[warn(unused_variables)]` on by default
+
+warning: unused variable: `guard`
+  --> src/engine.rs:208:13
+   |
+208 |         let guard = self.advance(attempt, frame);
+   |             ^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_guard`
+   |
+   = note: `#[warn(unused_variables)]` on by default
+
+warning: unused variable: `marker`
+  --> src/parser.rs:225:13
+   |
+225 |         let marker = self.advance(attempt, frame);
+   |             ^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_marker`
+   |
+   = note: `#[warn(unused_variables)]` on by default
+
+warning: value assigned to `attempt` is never read
+  --> src/engine.rs:131:17
+   |
+131 |                 attempt += 1;
+    |                 ^^^^^^^
+    |
+    = help: maybe it is overwritten before being read?
+    = note: `#[warn(unused_assignments)]` on by default
+
+warning: this `if` has identical blocks
+  --> src/engine.rs:203:9
+   |
+203 | /         if attempt == 0 {
+204 | |             return 0;
+205 | |         } else {
+206 | |             return 0;
+207 | |         }
+   | |_________^
+   |
+   = note: `#[warn(clippy::if_same_then_else)]` on by default
+   = help: for further information visit https://rust-lang.github.io/rust-clippy/master/index.html#if_same_then_else
+
+warning: `stream-engine` (lib) generated 28 warnings
+warning: `stream-engine` (lib test) generated 28 warnings (28 duplicates)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 34.62s

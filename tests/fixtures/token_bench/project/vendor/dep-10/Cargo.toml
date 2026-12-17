@@ -1,0 +1,4 @@
+[package]
+name = "dep-10"
+version = "0.1.10"
+edition = "2021"

@@ -1,0 +1,3 @@
+[31mred line[0m 
+[1;32mbold green[0m 
+plain tail

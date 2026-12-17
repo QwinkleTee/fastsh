@@ -1,0 +1,1082 @@
+[
+  {
+    "id": 0,
+    "name": "stream-node-00",
+    "kind": "ingest",
+    "tags": ["pipeline", "region-a", "stable"],
+    "metrics": {
+      "latency_ms": 0,
+      "tokens_in": 1000,
+      "tokens_out": 400,
+      "retries": 0,
+      "healthy": true
+    },
+    "endpoints": [
+      { "host": "127.0.0.1", "port": 7000, "weight": 1.0 },
+      { "host": "127.0.0.1", "port": 7001, "weight": 0.5 }
+    ],
+    "config": {
+      "queue_capacity": 256,
+      "retry_policy": { "max_attempts": 4, "base_delay_ms": 10, "exponential": true },
+      "cache_entries": 512
+    },
+    "events": [
+      { "ts": 1710000000, "level": "info", "msg": "scheduled" },
+      { "ts": 1710000012, "level": "debug", "msg": "retry scheduled" },
+      { "ts": 1710000030, "level": "info", "msg": "completed" }
+    ]
+  },
+  {
+    "id": 1,
+    "name": "stream-node-01",
+    "kind": "transform",
+    "tags": ["pipeline", "region-a", "stable"],
+    "metrics": {
+      "latency_ms": 13,
+      "tokens_in": 1037,
+      "tokens_out": 411,
+      "retries": 1,
+      "healthy": true
+    },
+    "endpoints": [
+      { "host": "127.0.0.1", "port": 7000, "weight": 1.0 },
+      { "host": "127.0.0.1", "port": 7001, "weight": 0.5 }
+    ],
+    "config": {
+      "queue_capacity": 256,
+      "retry_policy": { "max_attempts": 4, "base_delay_ms": 10, "exponential": true },
+      "cache_entries": 512
+    },
+    "events": [
+      { "ts": 1710000000, "level": "info", "msg": "scheduled" },
+      { "ts": 1710000012, "level": "debug", "msg": "retry scheduled" },
+      { "ts": 1710000030, "level": "info", "msg": "completed" }
+    ]
+  },
+  {
+    "id": 2,
+    "name": "stream-node-02",
+    "kind": "sink",
+    "tags": ["pipeline", "region-a", "stable"],
+    "metrics": {
+      "latency_ms": 26,
+      "tokens_in": 1074,
+      "tokens_out": 422,
+      "retries": 2,
+      "healthy": true
+    },
+    "endpoints": [
+      { "host": "127.0.0.1", "port": 7000, "weight": 1.0 },
+      { "host": "127.0.0.1", "port": 7001, "weight": 0.5 }
+    ],
+    "config": {
+      "queue_capacity": 256,
+      "retry_policy": { "max_attempts": 4, "base_delay_ms": 10, "exponential": true },
+      "cache_entries": 512
+    },
+    "events": [
+      { "ts": 1710000000, "level": "info", "msg": "scheduled" },
+      { "ts": 1710000012, "level": "debug", "msg": "retry scheduled" },
+      { "ts": 1710000030, "level": "info", "msg": "completed" }
+    ]
+  },
+  {
+    "id": 3,
+    "name": "stream-node-03",
+    "kind": "source",
+    "tags": ["pipeline", "region-a", "stable"],
+    "metrics": {
+      "latency_ms": 39,
+      "tokens_in": 1111,
+      "tokens_out": 433,
+      "retries": 0,
+      "healthy": true
+    },
+    "endpoints": [
+      { "host": "127.0.0.1", "port": 7000, "weight": 1.0 },
+      { "host": "127.0.0.1", "port": 7001, "weight": 0.5 }
+    ],
+    "config": {
+      "queue_capacity": 256,
+      "retry_policy": { "max_attempts": 4, "base_delay_ms": 10, "exponential": true },
+      "cache_entries": 512
+    },
+    "events": [
+      { "ts": 1710000000, "level": "info", "msg": "scheduled" },
+      { "ts": 1710000012, "level": "debug", "msg": "retry scheduled" },
+      { "ts": 1710000030, "level": "info", "msg": "completed" }
+    ]
+  },
+  {
+    "id": 4,
+    "name": "stream-node-04",
+    "kind": "ingest",
+    "tags": ["pipeline", "region-a", "stable"],
+    "metrics": {
+      "latency_ms": 52,
+      "tokens_in": 1148,
+      "tokens_out": 444,
+      "retries": 1,
+      "healthy": true
+    },
+    "endpoints": [
+      { "host": "127.0.0.1", "port": 7000, "weight": 1.0 },
+      { "host": "127.0.0.1", "port": 7001, "weight": 0.5 }
+    ],
+    "config": {
+      "queue_capacity": 256,
+      "retry_policy": { "max_attempts": 4, "base_delay_ms": 10, "exponential": true },
+      "cache_entries": 512
+    },
+    "events": [
+      { "ts": 1710000000, "level": "info", "msg": "scheduled" },
+      { "ts": 1710000012, "level": "debug", "msg": "retry scheduled" },
+      { "ts": 1710000030, "level": "info", "msg": "completed" }
+    ]
+  },
+  {
+    "id": 5,
+    "name": "stream-node-05",
+    "kind": "transform",
+    "tags": ["pipeline", "region-a", "stable"],
+    "metrics": {
+      "latency_ms": 65,
+      "tokens_in": 1185,
+      "tokens_out": 455,
+      "retries": 2,
+      "healthy": true
+    },
+    "endpoints": [
+      { "host": "127.0.0.1", "port": 7000, "weight": 1.0 },
+      { "host": "127.0.0.1", "port": 7001, "weight": 0.5 }
+    ],
+    "config": {
+      "queue_capacity": 256,
+      "retry_policy": { "max_attempts": 4, "base_delay_ms": 10, "exponential": true },
+      "cache_entries": 512
+    },
+    "events": [
+      { "ts": 1710000000, "level": "info", "msg": "scheduled" },
+      { "ts": 1710000012, "level": "debug", "msg": "retry scheduled" },
+      { "ts": 1710000030, "level": "info", "msg": "completed" }
+    ]
+  },
+  {
+    "id": 6,
+    "name": "stream-node-06",
+    "kind": "sink",
+    "tags": ["pipeline", "region-a", "stable"],
+    "metrics": {
+      "latency_ms": 78,
+      "tokens_in": 1222,
+      "tokens_out": 466,
+      "retries": 0,
+      "healthy": true
+    },
+    "endpoints": [
+      { "host": "127.0.0.1", "port": 7000, "weight": 1.0 },
+      { "host": "127.0.0.1", "port": 7001, "weight": 0.5 }
+    ],
+    "config": {
+      "queue_capacity": 256,
+      "retry_policy": { "max_attempts": 4, "base_delay_ms": 10, "exponential": true },
+      "cache_entries": 512
+    },
+    "events": [
+      { "ts": 1710000000, "level": "info", "msg": "scheduled" },
+      { "ts": 1710000012, "level": "debug", "msg": "retry scheduled" },
+      { "ts": 1710000030, "level": "info", "msg": "completed" }
+    ]
+  },
+  {
+    "id": 7,
+    "name": "stream-node-07",
+    "kind": "source",
+    "tags": ["pipeline", "region-a", "stable"],
+    "metrics": {
+      "latency_ms": 91,
+      "tokens_in": 1259,
+      "tokens_out": 477,
+      "retries": 1,
+      "healthy": true
+    },
+    "endpoints": [
+      { "host": "127.0.0.1", "port": 7000, "weight": 1.0 },
+      { "host": "127.0.0.1", "port": 7001, "weight": 0.5 }
+    ],
+    "config": {
+      "queue_capacity": 256,
+      "retry_policy": { "max_attempts": 4, "base_delay_ms": 10, "exponential": true },
+      "cache_entries": 512
+    },
+    "events": [
+      { "ts": 1710000000, "level": "info", "msg": "scheduled" },
+      { "ts": 1710000012, "level": "debug", "msg": "retry scheduled" },
+      { "ts": 1710000030, "level": "info", "msg": "completed" }
+    ]
+  },
+  {
+    "id": 8,
+    "name": "stream-node-08",
+    "kind": "ingest",
+    "tags": ["pipeline", "region-a", "stable"],
+    "metrics": {
+      "latency_ms": 7,
+      "tokens_in": 1296,
+      "tokens_out": 488,
+      "retries": 2,
+      "healthy": true
+    },
+    "endpoints": [
+      { "host": "127.0.0.1", "port": 7000, "weight": 1.0 },
+      { "host": "127.0.0.1", "port": 7001, "weight": 0.5 }
+    ],
+    "config": {
+      "queue_capacity": 256,
+      "retry_policy": { "max_attempts": 4, "base_delay_ms": 10, "exponential": true },
+      "cache_entries": 512
+    },
+    "events": [
+      { "ts": 1710000000, "level": "info", "msg": "scheduled" },
+      { "ts": 1710000012, "level": "debug", "msg": "retry scheduled" },
+      { "ts": 1710000030, "level": "info", "msg": "completed" }
+    ]
+  },
+  {
+    "id": 9,
+    "name": "stream-node-09",
+    "kind": "transform",
+    "tags": ["pipeline", "region-a", "stable"],
+    "metrics": {
+      "latency_ms": 20,
+      "tokens_in": 1333,
+      "tokens_out": 499,
+      "retries": 0,
+      "healthy": true
+    },
+    "endpoints": [
+      { "host": "127.0.0.1", "port": 7000, "weight": 1.0 },
+      { "host": "127.0.0.1", "port": 7001, "weight": 0.5 }
+    ],
+    "config": {
+      "queue_capacity": 256,
+      "retry_policy": { "max_attempts": 4, "base_delay_ms": 10, "exponential": true },
+      "cache_entries": 512
+    },
+    "events": [
+      { "ts": 1710000000, "level": "info", "msg": "scheduled" },
+      { "ts": 1710000012, "level": "debug", "msg": "retry scheduled" },
+      { "ts": 1710000030, "level": "info", "msg": "completed" }
+    ]
+  },
+  {
+    "id": 10,
+    "name": "stream-node-10",
+    "kind": "sink",
+    "tags": ["pipeline", "region-a", "stable"],
+    "metrics": {
+      "latency_ms": 33,
+      "tokens_in": 1370,
+      "tokens_out": 510,
+      "retries": 1,
+      "healthy": true
+    },
+    "endpoints": [
+      { "host": "127.0.0.1", "port": 7000, "weight": 1.0 },
+      { "host": "127.0.0.1", "port": 7001, "weight": 0.5 }
+    ],
+    "config": {
+      "queue_capacity": 256,
+      "retry_policy": { "max_attempts": 4, "base_delay_ms": 10, "exponential": true },
+      "cache_entries": 512
+    },
+    "events": [
+      { "ts": 1710000000, "level": "info", "msg": "scheduled" },
+      { "ts": 1710000012, "level": "debug", "msg": "retry scheduled" },
+      { "ts": 1710000030, "level": "info", "msg": "completed" }
+    ]
+  },
+  {
+    "id": 11,
+    "name": "stream-node-11",
+    "kind": "source",
+    "tags": ["pipeline", "region-a", "stable"],
+    "metrics": {
+      "latency_ms": 46,
+      "tokens_in": 1407,
+      "tokens_out": 521,
+      "retries": 2,
+      "healthy": true
+    },
+    "endpoints": [
+      { "host": "127.0.0.1", "port": 7000, "weight": 1.0 },
+      { "host": "127.0.0.1", "port": 7001, "weight": 0.5 }
+    ],
+    "config": {
+      "queue_capacity": 256,
+      "retry_policy": { "max_attempts": 4, "base_delay_ms": 10, "exponential": true },
+      "cache_entries": 512
+    },
+    "events": [
+      { "ts": 1710000000, "level": "info", "msg": "scheduled" },
+      { "ts": 1710000012, "level": "debug", "msg": "retry scheduled" },
+      { "ts": 1710000030, "level": "info", "msg": "completed" }
+    ]
+  },
+  {
+    "id": 12,
+    "name": "stream-node-12",
+    "kind": "ingest",
+    "tags": ["pipeline", "region-a", "stable"],
+    "metrics": {
+      "latency_ms": 59,
+      "tokens_in": 1444,
+      "tokens_out": 532,
+      "retries": 0,
+      "healthy": true
+    },
+    "endpoints": [
+      { "host": "127.0.0.1", "port": 7000, "weight": 1.0 },
+      { "host": "127.0.0.1", "port": 7001, "weight": 0.5 }
+    ],
+    "config": {
+      "queue_capacity": 256,
+      "retry_policy": { "max_attempts": 4, "base_delay_ms": 10, "exponential": true },
+      "cache_entries": 512
+    },
+    "events": [
+      { "ts": 1710000000, "level": "info", "msg": "scheduled" },
+      { "ts": 1710000012, "level": "debug", "msg": "retry scheduled" },
+      { "ts": 1710000030, "level": "info", "msg": "completed" }
+    ]
+  },
+  {
+    "id": 13,
+    "name": "stream-node-13",
+    "kind": "transform",
+    "tags": ["pipeline", "region-a", "stable"],
+    "metrics": {
+      "latency_ms": 72,
+      "tokens_in": 1481,
+      "tokens_out": 543,
+      "retries": 1,
+      "healthy": true
+    },
+    "endpoints": [
+      { "host": "127.0.0.1", "port": 7000, "weight": 1.0 },
+      { "host": "127.0.0.1", "port": 7001, "weight": 0.5 }
+    ],
+    "config": {
+      "queue_capacity": 256,
+      "retry_policy": { "max_attempts": 4, "base_delay_ms": 10, "exponential": true },
+      "cache_entries": 512
+    },
+    "events": [
+      { "ts": 1710000000, "level": "info", "msg": "scheduled" },
+      { "ts": 1710000012, "level": "debug", "msg": "retry scheduled" },
+      { "ts": 1710000030, "level": "info", "msg": "completed" }
+    ]
+  },
+  {
+    "id": 14,
+    "name": "stream-node-14",
+    "kind": "sink",
+    "tags": ["pipeline", "region-a", "stable"],
+    "metrics": {
+      "latency_ms": 85,
+      "tokens_in": 1518,
+      "tokens_out": 554,
+      "retries": 2,
+      "healthy": true
+    },
+    "endpoints": [
+      { "host": "127.0.0.1", "port": 7000, "weight": 1.0 },
+      { "host": "127.0.0.1", "port": 7001, "weight": 0.5 }
+    ],
+    "config": {
+      "queue_capacity": 256,
+      "retry_policy": { "max_attempts": 4, "base_delay_ms": 10, "exponential": true },
+      "cache_entries": 512
+    },
+    "events": [
+      { "ts": 1710000000, "level": "info", "msg": "scheduled" },
+      { "ts": 1710000012, "level": "debug", "msg": "retry scheduled" },
+      { "ts": 1710000030, "level": "info", "msg": "completed" }
+    ]
+  },
+  {
+    "id": 15,
+    "name": "stream-node-15",
+    "kind": "source",
+    "tags": ["pipeline", "region-a", "stable"],
+    "metrics": {
+      "latency_ms": 1,
+      "tokens_in": 1555,
+      "tokens_out": 565,
+      "retries": 0,
+      "healthy": true
+    },
+    "endpoints": [
+      { "host": "127.0.0.1", "port": 7000, "weight": 1.0 },
+      { "host": "127.0.0.1", "port": 7001, "weight": 0.5 }
+    ],
+    "config": {
+      "queue_capacity": 256,
+      "retry_policy": { "max_attempts": 4, "base_delay_ms": 10, "exponential": true },
+      "cache_entries": 512
+    },
+    "events": [
+      { "ts": 1710000000, "level": "info", "msg": "scheduled" },
+      { "ts": 1710000012, "level": "debug", "msg": "retry scheduled" },
+      { "ts": 1710000030, "level": "info", "msg": "completed" }
+    ]
+  },
+  {
+    "id": 16,
+    "name": "stream-node-16",
+    "kind": "ingest",
+    "tags": ["pipeline", "region-a", "stable"],
+    "metrics": {
+      "latency_ms": 14,
+      "tokens_in": 1592,
+      "tokens_out": 576,
+      "retries": 1,
+      "healthy": true
+    },
+    "endpoints": [
+      { "host": "127.0.0.1", "port": 7000, "weight": 1.0 },
+      { "host": "127.0.0.1", "port": 7001, "weight": 0.5 }
+    ],
+    "config": {
+      "queue_capacity": 256,
+      "retry_policy": { "max_attempts": 4, "base_delay_ms": 10, "exponential": true },
+      "cache_entries": 512
+    },
+    "events": [
+      { "ts": 1710000000, "level": "info", "msg": "scheduled" },
+      { "ts": 1710000012, "level": "debug", "msg": "retry scheduled" },
+      { "ts": 1710000030, "level": "info", "msg": "completed" }
+    ]
+  },
+  {
+    "id": 17,
+    "name": "stream-node-17",
+    "kind": "transform",
+    "tags": ["pipeline", "region-a", "stable"],
+    "metrics": {
+      "latency_ms": 27,
+      "tokens_in": 1629,
+      "tokens_out": 587,
+      "retries": 2,
+      "healthy": true
+    },
+    "endpoints": [
+      { "host": "127.0.0.1", "port": 7000, "weight": 1.0 },
+      { "host": "127.0.0.1", "port": 7001, "weight": 0.5 }
+    ],
+    "config": {
+      "queue_capacity": 256,
+      "retry_policy": { "max_attempts": 4, "base_delay_ms": 10, "exponential": true },
+      "cache_entries": 512
+    },
+    "events": [
+      { "ts": 1710000000, "level": "info", "msg": "scheduled" },
+      { "ts": 1710000012, "level": "debug", "msg": "retry scheduled" },
+      { "ts": 1710000030, "level": "info", "msg": "completed" }
+    ]
+  },
+  {
+    "id": 18,
+    "name": "stream-node-18",
+    "kind": "sink",
+    "tags": ["pipeline", "region-a", "stable"],
+    "metrics": {
+      "latency_ms": 40,
+      "tokens_in": 1666,
+      "tokens_out": 598,
+      "retries": 0,
+      "healthy": true
+    },
+    "endpoints": [
+      { "host": "127.0.0.1", "port": 7000, "weight": 1.0 },
+      { "host": "127.0.0.1", "port": 7001, "weight": 0.5 }
+    ],
+    "config": {
+      "queue_capacity": 256,
+      "retry_policy": { "max_attempts": 4, "base_delay_ms": 10, "exponential": true },
+      "cache_entries": 512
+    },
+    "events": [
+      { "ts": 1710000000, "level": "info", "msg": "scheduled" },
+      { "ts": 1710000012, "level": "debug", "msg": "retry scheduled" },
+      { "ts": 1710000030, "level": "info", "msg": "completed" }
+    ]
+  },
+  {
+    "id": 19,
+    "name": "stream-node-19",
+    "kind": "source",
+    "tags": ["pipeline", "region-a", "stable"],
+    "metrics": {
+      "latency_ms": 53,
+      "tokens_in": 1703,
+      "tokens_out": 609,
+      "retries": 1,
+      "healthy": true
+    },
+    "endpoints": [
+      { "host": "127.0.0.1", "port": 7000, "weight": 1.0 },
+      { "host": "127.0.0.1", "port": 7001, "weight": 0.5 }
+    ],
+    "config": {
+      "queue_capacity": 256,
+      "retry_policy": { "max_attempts": 4, "base_delay_ms": 10, "exponential": true },
+      "cache_entries": 512
+    },
+    "events": [
+      { "ts": 1710000000, "level": "info", "msg": "scheduled" },
+      { "ts": 1710000012, "level": "debug", "msg": "retry scheduled" },
+      { "ts": 1710000030, "level": "info", "msg": "completed" }
+    ]
+  },
+  {
+    "id": 20,
+    "name": "stream-node-20",
+    "kind": "ingest",
+    "tags": ["pipeline", "region-a", "stable"],
+    "metrics": {
+      "latency_ms": 66,
+      "tokens_in": 1740,
+      "tokens_out": 620,
+      "retries": 2,
+      "healthy": true
+    },
+    "endpoints": [
+      { "host": "127.0.0.1", "port": 7000, "weight": 1.0 },
+      { "host": "127.0.0.1", "port": 7001, "weight": 0.5 }
+    ],
+    "config": {
+      "queue_capacity": 256,
+      "retry_policy": { "max_attempts": 4, "base_delay_ms": 10, "exponential": true },
+      "cache_entries": 512
+    },
+    "events": [
+      { "ts": 1710000000, "level": "info", "msg": "scheduled" },
+      { "ts": 1710000012, "level": "debug", "msg": "retry scheduled" },
+      { "ts": 1710000030, "level": "info", "msg": "completed" }
+    ]
+  },
+  {
+    "id": 21,
+    "name": "stream-node-21",
+    "kind": "transform",
+    "tags": ["pipeline", "region-a", "stable"],
+    "metrics": {
+      "latency_ms": 79,
+      "tokens_in": 1777,
+      "tokens_out": 631,
+      "retries": 0,
+      "healthy": true
+    },
+    "endpoints": [
+      { "host": "127.0.0.1", "port": 7000, "weight": 1.0 },
+      { "host": "127.0.0.1", "port": 7001, "weight": 0.5 }
+    ],
+    "config": {
+      "queue_capacity": 256,
+      "retry_policy": { "max_attempts": 4, "base_delay_ms": 10, "exponential": true },
+      "cache_entries": 512
+    },
+    "events": [
+      { "ts": 1710000000, "level": "info", "msg": "scheduled" },
+      { "ts": 1710000012, "level": "debug", "msg": "retry scheduled" },
+      { "ts": 1710000030, "level": "info", "msg": "completed" }
+    ]
+  },
+  {
+    "id": 22,
+    "name": "stream-node-22",
+    "kind": "sink",
+    "tags": ["pipeline", "region-a", "stable"],
+    "metrics": {
+      "latency_ms": 92,
+      "tokens_in": 1814,
+      "tokens_out": 642,
+      "retries": 1,
+      "healthy": true
+    },
+    "endpoints": [
+      { "host": "127.0.0.1", "port": 7000, "weight": 1.0 },
+      { "host": "127.0.0.1", "port": 7001, "weight": 0.5 }
+    ],
+    "config": {
+      "queue_capacity": 256,
+      "retry_policy": { "max_attempts": 4, "base_delay_ms": 10, "exponential": true },
+      "cache_entries": 512
+    },
+    "events": [
+      { "ts": 1710000000, "level": "info", "msg": "scheduled" },
+      { "ts": 1710000012, "level": "debug", "msg": "retry scheduled" },
+      { "ts": 1710000030, "level": "info", "msg": "completed" }
+    ]
+  },
+  {
+    "id": 23,
+    "name": "stream-node-23",
+    "kind": "source",
+    "tags": ["pipeline", "region-a", "stable"],
+    "metrics": {
+      "latency_ms": 8,
+      "tokens_in": 1851,
+      "tokens_out": 653,
+      "retries": 2,
+      "healthy": true
+    },
+    "endpoints": [
+      { "host": "127.0.0.1", "port": 7000, "weight": 1.0 },
+      { "host": "127.0.0.1", "port": 7001, "weight": 0.5 }
+    ],
+    "config": {
+      "queue_capacity": 256,
+      "retry_policy": { "max_attempts": 4, "base_delay_ms": 10, "exponential": true },
+      "cache_entries": 512
+    },
+    "events": [
+      { "ts": 1710000000, "level": "info", "msg": "scheduled" },
+      { "ts": 1710000012, "level": "debug", "msg": "retry scheduled" },
+      { "ts": 1710000030, "level": "info", "msg": "completed" }
+    ]
+  },
+  {
+    "id": 24,
+    "name": "stream-node-24",
+    "kind": "ingest",
+    "tags": ["pipeline", "region-a", "stable"],
+    "metrics": {
+      "latency_ms": 21,
+      "tokens_in": 1888,
+      "tokens_out": 664,
+      "retries": 0,
+      "healthy": true
+    },
+    "endpoints": [
+      { "host": "127.0.0.1", "port": 7000, "weight": 1.0 },
+      { "host": "127.0.0.1", "port": 7001, "weight": 0.5 }
+    ],
+    "config": {
+      "queue_capacity": 256,
+      "retry_policy": { "max_attempts": 4, "base_delay_ms": 10, "exponential": true },
+      "cache_entries": 512
+    },
+    "events": [
+      { "ts": 1710000000, "level": "info", "msg": "scheduled" },
+      { "ts": 1710000012, "level": "debug", "msg": "retry scheduled" },
+      { "ts": 1710000030, "level": "info", "msg": "completed" }
+    ]
+  },
+  {
+    "id": 25,
+    "name": "stream-node-25",
+    "kind": "transform",
+    "tags": ["pipeline", "region-a", "stable"],
+    "metrics": {
+      "latency_ms": 34,
+      "tokens_in": 1925,
+      "tokens_out": 675,
+      "retries": 1,
+      "healthy": true
+    },
+    "endpoints": [
+      { "host": "127.0.0.1", "port": 7000, "weight": 1.0 },
+      { "host": "127.0.0.1", "port": 7001, "weight": 0.5 }
+    ],
+    "config": {
+      "queue_capacity": 256,
+      "retry_policy": { "max_attempts": 4, "base_delay_ms": 10, "exponential": true },
+      "cache_entries": 512
+    },
+    "events": [
+      { "ts": 1710000000, "level": "info", "msg": "scheduled" },
+      { "ts": 1710000012, "level": "debug", "msg": "retry scheduled" },
+      { "ts": 1710000030, "level": "info", "msg": "completed" }
+    ]
+  },
+  {
+    "id": 26,
+    "name": "stream-node-26",
+    "kind": "sink",
+    "tags": ["pipeline", "region-a", "stable"],
+    "metrics": {
+      "latency_ms": 47,
+      "tokens_in": 1962,
+      "tokens_out": 686,
+      "retries": 2,
+      "healthy": true
+    },
+    "endpoints": [
+      { "host": "127.0.0.1", "port": 7000, "weight": 1.0 },
+      { "host": "127.0.0.1", "port": 7001, "weight": 0.5 }
+    ],
+    "config": {
+      "queue_capacity": 256,
+      "retry_policy": { "max_attempts": 4, "base_delay_ms": 10, "exponential": true },
+      "cache_entries": 512
+    },
+    "events": [
+      { "ts": 1710000000, "level": "info", "msg": "scheduled" },
+      { "ts": 1710000012, "level": "debug", "msg": "retry scheduled" },
+      { "ts": 1710000030, "level": "info", "msg": "completed" }
+    ]
+  },
+  {
+    "id": 27,
+    "name": "stream-node-27",
+    "kind": "source",
+    "tags": ["pipeline", "region-a", "stable"],
+    "metrics": {
+      "latency_ms": 60,
+      "tokens_in": 1999,
+      "tokens_out": 697,
+      "retries": 0,
+      "healthy": true
+    },
+    "endpoints": [
+      { "host": "127.0.0.1", "port": 7000, "weight": 1.0 },
+      { "host": "127.0.0.1", "port": 7001, "weight": 0.5 }
+    ],
+    "config": {
+      "queue_capacity": 256,
+      "retry_policy": { "max_attempts": 4, "base_delay_ms": 10, "exponential": true },
+      "cache_entries": 512
+    },
+    "events": [
+      { "ts": 1710000000, "level": "info", "msg": "scheduled" },
+      { "ts": 1710000012, "level": "debug", "msg": "retry scheduled" },
+      { "ts": 1710000030, "level": "info", "msg": "completed" }
+    ]
+  },
+  {
+    "id": 28,
+    "name": "stream-node-28",
+    "kind": "ingest",
+    "tags": ["pipeline", "region-a", "stable"],
+    "metrics": {
+      "latency_ms": 73,
+      "tokens_in": 2036,
+      "tokens_out": 708,
+      "retries": 1,
+      "healthy": true
+    },
+    "endpoints": [
+      { "host": "127.0.0.1", "port": 7000, "weight": 1.0 },
+      { "host": "127.0.0.1", "port": 7001, "weight": 0.5 }
+    ],
+    "config": {
+      "queue_capacity": 256,
+      "retry_policy": { "max_attempts": 4, "base_delay_ms": 10, "exponential": true },
+      "cache_entries": 512
+    },
+    "events": [
+      { "ts": 1710000000, "level": "info", "msg": "scheduled" },
+      { "ts": 1710000012, "level": "debug", "msg": "retry scheduled" },
+      { "ts": 1710000030, "level": "info", "msg": "completed" }
+    ]
+  },
+  {
+    "id": 29,
+    "name": "stream-node-29",
+    "kind": "transform",
+    "tags": ["pipeline", "region-a", "stable"],
+    "metrics": {
+      "latency_ms": 86,
+      "tokens_in": 2073,
+      "tokens_out": 719,
+      "retries": 2,
+      "healthy": true
+    },
+    "endpoints": [
+      { "host": "127.0.0.1", "port": 7000, "weight": 1.0 },
+      { "host": "127.0.0.1", "port": 7001, "weight": 0.5 }
+    ],
+    "config": {
+      "queue_capacity": 256,
+      "retry_policy": { "max_attempts": 4, "base_delay_ms": 10, "exponential": true },
+      "cache_entries": 512
+    },
+    "events": [
+      { "ts": 1710000000, "level": "info", "msg": "scheduled" },
+      { "ts": 1710000012, "level": "debug", "msg": "retry scheduled" },
+      { "ts": 1710000030, "level": "info", "msg": "completed" }
+    ]
+  },
+  {
+    "id": 30,
+    "name": "stream-node-30",
+    "kind": "sink",
+    "tags": ["pipeline", "region-a", "stable"],
+    "metrics": {
+      "latency_ms": 2,
+      "tokens_in": 2110,
+      "tokens_out": 730,
+      "retries": 0,
+      "healthy": true
+    },
+    "endpoints": [
+      { "host": "127.0.0.1", "port": 7000, "weight": 1.0 },
+      { "host": "127.0.0.1", "port": 7001, "weight": 0.5 }
+    ],
+    "config": {
+      "queue_capacity": 256,
+      "retry_policy": { "max_attempts": 4, "base_delay_ms": 10, "exponential": true },
+      "cache_entries": 512
+    },
+    "events": [
+      { "ts": 1710000000, "level": "info", "msg": "scheduled" },
+      { "ts": 1710000012, "level": "debug", "msg": "retry scheduled" },
+      { "ts": 1710000030, "level": "info", "msg": "completed" }
+    ]
+  },
+  {
+    "id": 31,
+    "name": "stream-node-31",
+    "kind": "source",
+    "tags": ["pipeline", "region-a", "stable"],
+    "metrics": {
+      "latency_ms": 15,
+      "tokens_in": 2147,
+      "tokens_out": 741,
+      "retries": 1,
+      "healthy": true
+    },
+    "endpoints": [
+      { "host": "127.0.0.1", "port": 7000, "weight": 1.0 },
+      { "host": "127.0.0.1", "port": 7001, "weight": 0.5 }
+    ],
+    "config": {
+      "queue_capacity": 256,
+      "retry_policy": { "max_attempts": 4, "base_delay_ms": 10, "exponential": true },
+      "cache_entries": 512
+    },
+    "events": [
+      { "ts": 1710000000, "level": "info", "msg": "scheduled" },
+      { "ts": 1710000012, "level": "debug", "msg": "retry scheduled" },
+      { "ts": 1710000030, "level": "info", "msg": "completed" }
+    ]
+  },
+  {
+    "id": 32,
+    "name": "stream-node-32",
+    "kind": "ingest",
+    "tags": ["pipeline", "region-a", "stable"],
+    "metrics": {
+      "latency_ms": 28,
+      "tokens_in": 2184,
+      "tokens_out": 752,
+      "retries": 2,
+      "healthy": true
+    },
+    "endpoints": [
+      { "host": "127.0.0.1", "port": 7000, "weight": 1.0 },
+      { "host": "127.0.0.1", "port": 7001, "weight": 0.5 }
+    ],
+    "config": {
+      "queue_capacity": 256,
+      "retry_policy": { "max_attempts": 4, "base_delay_ms": 10, "exponential": true },
+      "cache_entries": 512
+    },
+    "events": [
+      { "ts": 1710000000, "level": "info", "msg": "scheduled" },
+      { "ts": 1710000012, "level": "debug", "msg": "retry scheduled" },
+      { "ts": 1710000030, "level": "info", "msg": "completed" }
+    ]
+  },
+  {
+    "id": 33,
+    "name": "stream-node-33",
+    "kind": "transform",
+    "tags": ["pipeline", "region-a", "stable"],
+    "metrics": {
+      "latency_ms": 41,
+      "tokens_in": 2221,
+      "tokens_out": 763,
+      "retries": 0,
+      "healthy": true
+    },
+    "endpoints": [
+      { "host": "127.0.0.1", "port": 7000, "weight": 1.0 },
+      { "host": "127.0.0.1", "port": 7001, "weight": 0.5 }
+    ],
+    "config": {
+      "queue_capacity": 256,
+      "retry_policy": { "max_attempts": 4, "base_delay_ms": 10, "exponential": true },
+      "cache_entries": 512
+    },
+    "events": [
+      { "ts": 1710000000, "level": "info", "msg": "scheduled" },
+      { "ts": 1710000012, "level": "debug", "msg": "retry scheduled" },
+      { "ts": 1710000030, "level": "info", "msg": "completed" }
+    ]
+  },
+  {
+    "id": 34,
+    "name": "stream-node-34",
+    "kind": "sink",
+    "tags": ["pipeline", "region-a", "stable"],
+    "metrics": {
+      "latency_ms": 54,
+      "tokens_in": 2258,
+      "tokens_out": 774,
+      "retries": 1,
+      "healthy": true
+    },
+    "endpoints": [
+      { "host": "127.0.0.1", "port": 7000, "weight": 1.0 },
+      { "host": "127.0.0.1", "port": 7001, "weight": 0.5 }
+    ],
+    "config": {
+      "queue_capacity": 256,
+      "retry_policy": { "max_attempts": 4, "base_delay_ms": 10, "exponential": true },
+      "cache_entries": 512
+    },
+    "events": [
+      { "ts": 1710000000, "level": "info", "msg": "scheduled" },
+      { "ts": 1710000012, "level": "debug", "msg": "retry scheduled" },
+      { "ts": 1710000030, "level": "info", "msg": "completed" }
+    ]
+  },
+  {
+    "id": 35,
+    "name": "stream-node-35",
+    "kind": "source",
+    "tags": ["pipeline", "region-a", "stable"],
+    "metrics": {
+      "latency_ms": 67,
+      "tokens_in": 2295,
+      "tokens_out": 785,
+      "retries": 2,
+      "healthy": true
+    },
+    "endpoints": [
+      { "host": "127.0.0.1", "port": 7000, "weight": 1.0 },
+      { "host": "127.0.0.1", "port": 7001, "weight": 0.5 }
+    ],
+    "config": {
+      "queue_capacity": 256,
+      "retry_policy": { "max_attempts": 4, "base_delay_ms": 10, "exponential": true },
+      "cache_entries": 512
+    },
+    "events": [
+      { "ts": 1710000000, "level": "info", "msg": "scheduled" },
+      { "ts": 1710000012, "level": "debug", "msg": "retry scheduled" },
+      { "ts": 1710000030, "level": "info", "msg": "completed" }
+    ]
+  },
+  {
+    "id": 36,
+    "name": "stream-node-36",
+    "kind": "ingest",
+    "tags": ["pipeline", "region-a", "stable"],
+    "metrics": {
+      "latency_ms": 80,
+      "tokens_in": 2332,
+      "tokens_out": 796,
+      "retries": 0,
+      "healthy": true
+    },
+    "endpoints": [
+      { "host": "127.0.0.1", "port": 7000, "weight": 1.0 },
+      { "host": "127.0.0.1", "port": 7001, "weight": 0.5 }
+    ],
+    "config": {
+      "queue_capacity": 256,
+      "retry_policy": { "max_attempts": 4, "base_delay_ms": 10, "exponential": true },
+      "cache_entries": 512
+    },
+    "events": [
+      { "ts": 1710000000, "level": "info", "msg": "scheduled" },
+      { "ts": 1710000012, "level": "debug", "msg": "retry scheduled" },
+      { "ts": 1710000030, "level": "info", "msg": "completed" }
+    ]
+  },
+  {
+    "id": 37,
+    "name": "stream-node-37",
+    "kind": "transform",
+    "tags": ["pipeline", "region-a", "stable"],
+    "metrics": {
+      "latency_ms": 93,
+      "tokens_in": 2369,
+      "tokens_out": 807,
+      "retries": 1,
+      "healthy": true
+    },
+    "endpoints": [
+      { "host": "127.0.0.1", "port": 7000, "weight": 1.0 },
+      { "host": "127.0.0.1", "port": 7001, "weight": 0.5 }
+    ],
+    "config": {
+      "queue_capacity": 256,
+      "retry_policy": { "max_attempts": 4, "base_delay_ms": 10, "exponential": true },
+      "cache_entries": 512
+    },
+    "events": [
+      { "ts": 1710000000, "level": "info", "msg": "scheduled" },
+      { "ts": 1710000012, "level": "debug", "msg": "retry scheduled" },
+      { "ts": 1710000030, "level": "info", "msg": "completed" }
+    ]
+  },
+  {
+    "id": 38,
+    "name": "stream-node-38",
+    "kind": "sink",
+    "tags": ["pipeline", "region-a", "stable"],
+    "metrics": {
+      "latency_ms": 9,
+      "tokens_in": 2406,
+      "tokens_out": 818,
+      "retries": 2,
+      "healthy": true
+    },
+    "endpoints": [
+      { "host": "127.0.0.1", "port": 7000, "weight": 1.0 },
+      { "host": "127.0.0.1", "port": 7001, "weight": 0.5 }
+    ],
+    "config": {
+      "queue_capacity": 256,
+      "retry_policy": { "max_attempts": 4, "base_delay_ms": 10, "exponential": true },
+      "cache_entries": 512
+    },
+    "events": [
+      { "ts": 1710000000, "level": "info", "msg": "scheduled" },
+      { "ts": 1710000012, "level": "debug", "msg": "retry scheduled" },
+      { "ts": 1710000030, "level": "info", "msg": "completed" }
+    ]
+  },
+  {
+    "id": 39,
+    "name": "stream-node-39",
+    "kind": "source",
+    "tags": ["pipeline", "region-a", "stable"],
+    "metrics": {
+      "latency_ms": 22,
+      "tokens_in": 2443,
+      "tokens_out": 829,
+      "retries": 0,
+      "healthy": true
+    },
+    "endpoints": [
+      { "host": "127.0.0.1", "port": 7000, "weight": 1.0 },
+      { "host": "127.0.0.1", "port": 7001, "weight": 0.5 }
+    ],
+    "config": {
+      "queue_capacity": 256,
+      "retry_policy": { "max_attempts": 4, "base_delay_ms": 10, "exponential": true },
+      "cache_entries": 512
+    },
+    "events": [
+      { "ts": 1710000000, "level": "info", "msg": "scheduled" },
+      { "ts": 1710000012, "level": "debug", "msg": "retry scheduled" },
+      { "ts": 1710000030, "level": "info", "msg": "completed" }
+    ]
+  }
+]

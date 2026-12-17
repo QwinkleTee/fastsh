@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Stream Engine Documentation - Retry &amp; Backoff</title>
+  <style>body{font-family:system-ui,sans-serif;margin:0}nav{background:#111;color:#eee}</style>
+</head>
+<body>
+<div class="cookie-banner">We use cookies to improve your experience. <a href="/cookies">Cookie settings</a> <button>Accept all</button></div>
+<header class="site-header"><a class="logo" href="/">Stream Engine</a><input type="search" placeholder="Search docs"><a href="/login">Sign in</a></header>
+<nav class="top-nav">
+  <a href="/docs/getting-started">Getting started</a>
+  <a href="/docs/install">Install</a>
+  <a href="/docs/quick-start">Quick start</a>
+  <a href="/docs/configuration">Configuration</a>
+  <a href="/docs/retry-policy">Retry policy</a>
+  <a href="/docs/backoff">Backoff</a>
+  <a href="/docs/queues">Queues</a>
+  <a href="/docs/backpressure">Backpressure</a>
+  <a href="/docs/caching">Caching</a>
+  <a href="/docs/metrics">Metrics</a>
+  <a href="/docs/tracing">Tracing</a>
+  <a href="/docs/deployment">Deployment</a>
+  <a href="/docs/security">Security</a>
+  <a href="/docs/faq">FAQ</a>
+  <a href="/docs/changelog">Changelog</a>
+  <a href="/docs/api-reference">API reference</a>
+  <a href="/docs/engine">Engine</a>
+  <a href="/docs/parser">Parser</a>
+  <a href="/docs/cache">Cache</a>
+  <a href="/docs/client">Client</a>
+  <a href="/docs/server">Server</a>
+  <a href="/docs/util">Util</a>
+  <a href="/docs/examples">Examples</a>
+  <a href="/docs/benchmarks">Benchmarks</a>
+  <a href="/docs/troubleshooting">Troubleshooting</a>
+  <a href="/docs/migration-guide">Migration guide</a>
+  <a href="/docs/contributing">Contributing</a>
+  <a href="/docs/license">License</a>
+</nav>
+<div class="layout">
+<aside class="sidebar">
+  <h2>On this page</h2>
+  <ul>
+    <li><a href="#getting-started">Getting started</a></li>
+    <li><a href="#install">Install</a></li>
+    <li><a href="#quick-start">Quick start</a></li>
+    <li><a href="#configuration">Configuration</a></li>
+    <li><a href="#retry-policy">Retry policy</a></li>
+    <li><a href="#backoff">Backoff</a></li>
+    <li><a href="#queues">Queues</a></li>
+    <li><a href="#backpressure">Backpressure</a></li>
+    <li><a href="#caching">Caching</a></li>
+    <li><a href="#metrics">Metrics</a></li>
+    <li><a href="#tracing">Tracing</a></li>
+    <li><a href="#deployment">Deployment</a></li>
+    <li><a href="#security">Security</a></li>
+    <li><a href="#faq">FAQ</a></li>
+    <li><a href="#changelog">Changelog</a></li>
+    <li><a href="#api-reference">API reference</a></li>
+    <li><a href="#engine">Engine</a></li>
+    <li><a href="#parser">Parser</a></li>
+    <li><a href="#cache">Cache</a></li>
+    <li><a href="#client">Client</a></li>
+    <li><a href="#server">Server</a></li>
+    <li><a href="#util">Util</a></li>
+    <li><a href="#examples">Examples</a></li>
+    <li><a href="#benchmarks">Benchmarks</a></li>
+    <li><a href="#troubleshooting">Troubleshooting</a></li>
+    <li><a href="#migration-guide">Migration guide</a></li>
+    <li><a href="#contributing">Contributing</a></li>
+    <li><a href="#license">License</a></li>
+  </ul>
+</aside>
+<main class="content">
+  <h1>Retry and backoff</h1>
+  <p class="lead">The engine retries transient failures using a configurable <code>RetryPolicy</code>. Delays are computed per attempt and capped so a single stream cannot stall the queue.</p>
+  <h2 id="configuration">Configuration</h2>
+  <p>Configure retries when constructing the engine:</p>
+  <pre><code class="language-rust">let mut config = EngineConfig::default();
+config.retry_policy = RetryPolicy::exponential(4, 10);
+config.queue_capacity = 256;
+let mut engine = Engine::new(config);</code></pre>
+  <h2 id="retry-policy">Retry policy</h2>
+  <p>A policy is plain data. The first attempt never waits, and <code>delay_for</code> saturates instead of overflowing:</p>
+  <pre><code class="language-rust">assert_eq!(policy.delay_for(1), 0);
+assert_eq!(policy.delay_for(2), 10);
+assert_eq!(policy.delay_for(3), 20);</code></pre>
+  <table><thead><tr><th>Attempt</th><th>Fixed</th><th>Exponential</th></tr></thead><tbody>
+    <tr><td>1</td><td>0 ms</td><td>0 ms</td></tr>
+    <tr><td>2</td><td>25 ms</td><td>10 ms</td></tr>
+    <tr><td>3</td><td>25 ms</td><td>20 ms</td></tr>
+    <tr><td>4</td><td>25 ms</td><td>40 ms</td></tr>
+    <tr><td>5</td><td>25 ms</td><td>80 ms</td></tr>
+    <tr><td>6</td><td>25 ms</td><td>160 ms</td></tr>
+  </tbody></table>
+  <h2 id="backpressure">Backpressure</h2>
+  <p>When the queue is full the engine drops the oldest stream and increments the <code>dropped</code> counter. Prefer a smaller capacity on constrained devices:</p>
+  <pre><code class="language-rust">let engine = constrained_engine(ByteSize::kib(64));
+assert_eq!(engine.config().queue_capacity, 32);</code></pre>
+  <h2 id="caching">Caching</h2>
+  <p>The LRU cache is bounded by <code>cache_entries</code>. A hit returns the previously measured byte count and skips processing:</p>
+  <pre><code class="language-rust">if let Some(&hit) = cache.get(&key) {
+    return Some(hit);
+}</code></pre>
+  <h2 id="metrics">Metrics</h2>
+  <p>Counters are exposed through <code>EngineStats</code>:</p>
+  <ul><li><code>processed</code> - streams completed</li><li><code>retried</code> - retry attempts</li><li><code>dropped</code> - streams evicted or exhausted</li><li><code>cache_hits</code> - cache hits</li></ul>
+  <h2 id="tracing">Tracing</h2>
+  <p>Enable <code>config.trace</code> to emit one line per step. Tracing is disabled by default because it dominates runtime on small targets.</p>
+  <h2 id="deployment">Deployment</h2>
+  <p>Ship the engine as a library. The binary in this repository is only used by integration tests and benchmarks:</p>
+  <pre><code class="language-toml">[dependencies]
+stream-engine = "0.4"</code></pre>
+  <h2 id="security">Security</h2>
+  <p>All network adapters bind to loopback by default. Do not expose <code>EchoServer</code> to untrusted networks without a framing layer.</p>
+  <h2 id="faq">FAQ</h2>
+  <h3>Why is the first delay zero?</h3>
+  <p>The first attempt is immediate; the delay applies between attempts.</p>
+  <h3>Is the cache thread safe?</h3>
+  <p>The engine is single threaded by design. Wrap it externally if you need shared access.</p>
+  <h2 id="api-method-0">API: method_0</h2>
+  <p>method_0 participates in the scheduler pipeline. It accepts a stream and returns the number of bytes processed, or <code>None</code> when the retry budget is exhausted.</p>
+  <pre><code class="language-rust">pub fn method_0(&amp;mut self, stream: TokenStream) -&gt; Option&lt;usize&gt; {
+    let key = stream.fingerprint();
+    self.cache.get(&amp;key).copied()
+}</code></pre>
+  <p>Errors are reported through the engine counters; see <a href="#metrics">Metrics</a> for details.</p>
+  <h2 id="api-method-1">API: method_1</h2>
+  <p>method_1 participates in the scheduler pipeline. It accepts a stream and returns the number of bytes processed, or <code>None</code> when the retry budget is exhausted.</p>
+  <pre><code class="language-rust">pub fn method_1(&amp;mut self, stream: TokenStream) -&gt; Option&lt;usize&gt; {
+    let key = stream.fingerprint();
+    self.cache.get(&amp;key).copied()
+}</code></pre>
+  <p>Errors are reported through the engine counters; see <a href="#metrics">Metrics</a> for details.</p>
+  <h2 id="api-method-2">API: method_2</h2>
+  <p>method_2 participates in the scheduler pipeline. It accepts a stream and returns the number of bytes processed, or <code>None</code> when the retry budget is exhausted.</p>
+  <pre><code class="language-rust">pub fn method_2(&amp;mut self, stream: TokenStream) -&gt; Option&lt;usize&gt; {
+    let key = stream.fingerprint();
+    self.cache.get(&amp;key).copied()
+}</code></pre>
+  <p>Errors are reported through the engine counters; see <a href="#metrics">Metrics</a> for details.</p>
+  <h2 id="api-method-3">API: method_3</h2>
+  <p>method_3 participates in the scheduler pipeline. It accepts a stream and returns the number of bytes processed, or <code>None</code> when the retry budget is exhausted.</p>
+  <pre><code class="language-rust">pub fn method_3(&amp;mut self, stream: TokenStream) -&gt; Option&lt;usize&gt; {
+    let key = stream.fingerprint();
+    self.cache.get(&amp;key).copied()
+}</code></pre>
+  <p>Errors are reported through the engine counters; see <a href="#metrics">Metrics</a> for details.</p>
+  <h2 id="api-method-4">API: method_4</h2>
+  <p>method_4 participates in the scheduler pipeline. It accepts a stream and returns the number of bytes processed, or <code>None</code> when the retry budget is exhausted.</p>
+  <pre><code class="language-rust">pub fn method_4(&amp;mut self, stream: TokenStream) -&gt; Option&lt;usize&gt; {
+    let key = stream.fingerprint();
+    self.cache.get(&amp;key).copied()
+}</code></pre>
+  <p>Errors are reported through the engine counters; see <a href="#metrics">Metrics</a> for details.</p>
+  <h2 id="api-method-5">API: method_5</h2>
+  <p>method_5 participates in the scheduler pipeline. It accepts a stream and returns the number of bytes processed, or <code>None</code> when the retry budget is exhausted.</p>
+  <pre><code class="language-rust">pub fn method_5(&amp;mut self, stream: TokenStream) -&gt; Option&lt;usize&gt; {
+    let key = stream.fingerprint();
+    self.cache.get(&amp;key).copied()
+}</code></pre>
+  <p>Errors are reported through the engine counters; see <a href="#metrics">Metrics</a> for details.</p>
+  <h2 id="api-method-6">API: method_6</h2>
+  <p>method_6 participates in the scheduler pipeline. It accepts a stream and returns the number of bytes processed, or <code>None</code> when the retry budget is exhausted.</p>
+  <pre><code class="language-rust">pub fn method_6(&amp;mut self, stream: TokenStream) -&gt; Option&lt;usize&gt; {
+    let key = stream.fingerprint();
+    self.cache.get(&amp;key).copied()
+}</code></pre>
+  <p>Errors are reported through the engine counters; see <a href="#metrics">Metrics</a> for details.</p>
+  <h2 id="api-method-7">API: method_7</h2>
+  <p>method_7 participates in the scheduler pipeline. It accepts a stream and returns the number of bytes processed, or <code>None</code> when the retry budget is exhausted.</p>
+  <pre><code class="language-rust">pub fn method_7(&amp;mut self, stream: TokenStream) -&gt; Option&lt;usize&gt; {
+    let key = stream.fingerprint();
+    self.cache.get(&amp;key).copied()
+}</code></pre>
+  <p>Errors are reported through the engine counters; see <a href="#metrics">Metrics</a> for details.</p>
+  <h2 id="api-method-8">API: method_8</h2>
+  <p>method_8 participates in the scheduler pipeline. It accepts a stream and returns the number of bytes processed, or <code>None</code> when the retry budget is exhausted.</p>
+  <pre><code class="language-rust">pub fn method_8(&amp;mut self, stream: TokenStream) -&gt; Option&lt;usize&gt; {
+    let key = stream.fingerprint();
+    self.cache.get(&amp;key).copied()
+}</code></pre>
+  <p>Errors are reported through the engine counters; see <a href="#metrics">Metrics</a> for details.</p>
+  <h2 id="api-method-9">API: method_9</h2>
+  <p>method_9 participates in the scheduler pipeline. It accepts a stream and returns the number of bytes processed, or <code>None</code> when the retry budget is exhausted.</p>
+  <pre><code class="language-rust">pub fn method_9(&amp;mut self, stream: TokenStream) -&gt; Option&lt;usize&gt; {
+    let key = stream.fingerprint();
+    self.cache.get(&amp;key).copied()
+}</code></pre>
+  <p>Errors are reported through the engine counters; see <a href="#metrics">Metrics</a> for details.</p>
+  <h2 id="api-method-10">API: method_10</h2>
+  <p>method_10 participates in the scheduler pipeline. It accepts a stream and returns the number of bytes processed, or <code>None</code> when the retry budget is exhausted.</p>
+  <pre><code class="language-rust">pub fn method_10(&amp;mut self, stream: TokenStream) -&gt; Option&lt;usize&gt; {
+    let key = stream.fingerprint();
+    self.cache.get(&amp;key).copied()
+}</code></pre>
+  <p>Errors are reported through the engine counters; see <a href="#metrics">Metrics</a> for details.</p>
+  <h2 id="api-method-11">API: method_11</h2>
+  <p>method_11 participates in the scheduler pipeline. It accepts a stream and returns the number of bytes processed, or <code>None</code> when the retry budget is exhausted.</p>
+  <pre><code class="language-rust">pub fn method_11(&amp;mut self, stream: TokenStream) -&gt; Option&lt;usize&gt; {
+    let key = stream.fingerprint();
+    self.cache.get(&amp;key).copied()
+}</code></pre>
+  <p>Errors are reported through the engine counters; see <a href="#metrics">Metrics</a> for details.</p>
+  <h2 id="api-method-12">API: method_12</h2>
+  <p>method_12 participates in the scheduler pipeline. It accepts a stream and returns the number of bytes processed, or <code>None</code> when the retry budget is exhausted.</p>
+  <pre><code class="language-rust">pub fn method_12(&amp;mut self, stream: TokenStream) -&gt; Option&lt;usize&gt; {
+    let key = stream.fingerprint();
+    self.cache.get(&amp;key).copied()
+}</code></pre>
+  <p>Errors are reported through the engine counters; see <a href="#metrics">Metrics</a> for details.</p>
+  <h2 id="api-method-13">API: method_13</h2>
+  <p>method_13 participates in the scheduler pipeline. It accepts a stream and returns the number of bytes processed, or <code>None</code> when the retry budget is exhausted.</p>
+  <pre><code class="language-rust">pub fn method_13(&amp;mut self, stream: TokenStream) -&gt; Option&lt;usize&gt; {
+    let key = stream.fingerprint();
+    self.cache.get(&amp;key).copied()
+}</code></pre>
+  <p>Errors are reported through the engine counters; see <a href="#metrics">Metrics</a> for details.</p>
+</main>
+</div>
+<footer class="site-footer">
+  <p>&copy; 2026 Stream Engine contributors. Built with care.</p>
+  <ul>
+    <li><a href="/legal/getting-started">Getting started</a></li>
+    <li><a href="/legal/install">Install</a></li>
+    <li><a href="/legal/quick-start">Quick start</a></li>
+    <li><a href="/legal/configuration">Configuration</a></li>
+    <li><a href="/legal/retry-policy">Retry policy</a></li>
+    <li><a href="/legal/backoff">Backoff</a></li>
+    <li><a href="/legal/queues">Queues</a></li>
+    <li><a href="/legal/backpressure">Backpressure</a></li>
+    <li><a href="/legal/caching">Caching</a></li>
+    <li><a href="/legal/metrics">Metrics</a></li>
+    <li><a href="/legal/tracing">Tracing</a></li>
+    <li><a href="/legal/deployment">Deployment</a></li>
+    <li><a href="/legal/security">Security</a></li>
+    <li><a href="/legal/faq">FAQ</a></li>
+    <li><a href="/legal/changelog">Changelog</a></li>
+    <li><a href="/legal/api-reference">API reference</a></li>
+    <li><a href="/legal/engine">Engine</a></li>
+    <li><a href="/legal/parser">Parser</a></li>
+    <li><a href="/legal/cache">Cache</a></li>
+    <li><a href="/legal/client">Client</a></li>
+    <li><a href="/legal/server">Server</a></li>
+    <li><a href="/legal/util">Util</a></li>
+    <li><a href="/legal/examples">Examples</a></li>
+    <li><a href="/legal/benchmarks">Benchmarks</a></li>
+    <li><a href="/legal/troubleshooting">Troubleshooting</a></li>
+    <li><a href="/legal/migration-guide">Migration guide</a></li>
+    <li><a href="/legal/contributing">Contributing</a></li>
+    <li><a href="/legal/license">License</a></li>
+  </ul>
+</footer>
+</body>
+</html>

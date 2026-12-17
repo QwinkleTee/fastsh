@@ -1,0 +1,135 @@
+   Compiling stream-engine v0.4.2
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2m 14s
+     Running unittests src\lib.rs (target\debug\deps\stream_engine-6f1c2a9d4b77e310.exe)
+running 120 tests
+test parser::tests::parses_mixed_stream_with_nested_retry_backoff_and_queue_pressure_case_000 ... ok
+test engine::tests::parses_mixed_stream_with_nested_retry_backoff_and_queue_pressure_case_001 ... ok
+test cache::tests::parses_mixed_stream_with_nested_retry_backoff_and_queue_pressure_case_002 ... ok
+test net::client::tests::parses_mixed_stream_with_nested_retry_backoff_and_queue_pressure_case_003 ... ok
+test net::server::tests::parses_mixed_stream_with_nested_retry_backoff_and_queue_pressure_case_004 ... ok
+test util::tests::parses_mixed_stream_with_nested_retry_backoff_and_queue_pressure_case_005 ... ok
+test scheduler::tests::parses_mixed_stream_with_nested_retry_backoff_and_queue_pressure_case_006 ... ok
+test backpressure::tests::parses_mixed_stream_with_nested_retry_backoff_and_queue_pressure_case_007 ... ok
+test parser::tests::rejects_unterminated_number_with_nested_retry_backoff_and_queue_pressure_case_008 ... ok
+test engine::tests::rejects_unterminated_number_with_nested_retry_backoff_and_queue_pressure_case_009 ... ok
+test cache::tests::rejects_unterminated_number_with_nested_retry_backoff_and_queue_pressure_case_010 ... ok
+test net::client::tests::rejects_unterminated_number_with_nested_retry_backoff_and_queue_pressure_case_011 ... ok
+test net::server::tests::rejects_unterminated_number_with_nested_retry_backoff_and_queue_pressure_case_012 ... ok
+test util::tests::rejects_unterminated_number_with_nested_retry_backoff_and_queue_pressure_case_013 ... ok
+test scheduler::tests::rejects_unterminated_number_with_nested_retry_backoff_and_queue_pressure_case_014 ... ok
+test backpressure::tests::rejects_unterminated_number_with_nested_retry_backoff_and_queue_pressure_case_015 ... ok
+test parser::tests::fixed_policy_never_backs_off_with_nested_retry_backoff_and_queue_pressure_case_016 ... ok
+test engine::tests::fixed_policy_never_backs_off_with_nested_retry_backoff_and_queue_pressure_case_017 ... ok
+test cache::tests::fixed_policy_never_backs_off_with_nested_retry_backoff_and_queue_pressure_case_018 ... ok
+test net::client::tests::fixed_policy_never_backs_off_with_nested_retry_backoff_and_queue_pressure_case_019 ... ok
+test net::server::tests::fixed_policy_never_backs_off_with_nested_retry_backoff_and_queue_pressure_case_020 ... ok
+test util::tests::fixed_policy_never_backs_off_with_nested_retry_backoff_and_queue_pressure_case_021 ... ok
+test scheduler::tests::fixed_policy_never_backs_off_with_nested_retry_backoff_and_queue_pressure_case_022 ... ok
+test backpressure::tests::fixed_policy_never_backs_off_with_nested_retry_backoff_and_queue_pressure_case_023 ... ok
+test parser::tests::exponential_policy_doubles_with_nested_retry_backoff_and_queue_pressure_case_024 ... ok
+test engine::tests::exponential_policy_doubles_with_nested_retry_backoff_and_queue_pressure_case_025 ... ok
+test cache::tests::exponential_policy_doubles_with_nested_retry_backoff_and_queue_pressure_case_026 ... ok
+test net::client::tests::exponential_policy_doubles_with_nested_retry_backoff_and_queue_pressure_case_027 ... ok
+test net::server::tests::exponential_policy_doubles_with_nested_retry_backoff_and_queue_pressure_case_028 ... ok
+test util::tests::exponential_policy_doubles_with_nested_retry_backoff_and_queue_pressure_case_029 ... ok
+test scheduler::tests::exponential_policy_doubles_with_nested_retry_backoff_and_queue_pressure_case_030 ... ok
+test backpressure::tests::exponential_policy_doubles_with_nested_retry_backoff_and_queue_pressure_case_031 ... ok
+test parser::tests::engine_drains_submitted_streams_with_nested_retry_backoff_and_queue_pressure_case_032 ... ok
+test engine::tests::engine_drains_submitted_streams_with_nested_retry_backoff_and_queue_pressure_case_033 ... ok
+test cache::tests::engine_drains_submitted_streams_with_nested_retry_backoff_and_queue_pressure_case_034 ... ok
+test net::client::tests::engine_drains_submitted_streams_with_nested_retry_backoff_and_queue_pressure_case_035 ... ok
+test net::server::tests::engine_drains_submitted_streams_with_nested_retry_backoff_and_queue_pressure_case_036 ... ok
+test util::tests::engine_drains_submitted_streams_with_nested_retry_backoff_and_queue_pressure_case_037 ... ok
+test scheduler::tests::engine_drains_submitted_streams_with_nested_retry_backoff_and_queue_pressure_case_038 ... ok
+test backpressure::tests::engine_drains_submitted_streams_with_nested_retry_backoff_and_queue_pressure_case_039 ... ok
+test parser::tests::drops_oldest_when_full_with_nested_retry_backoff_and_queue_pressure_case_040 ... ok
+test engine::tests::drops_oldest_when_full_with_nested_retry_backoff_and_queue_pressure_case_041 ... ok
+test cache::tests::drops_oldest_when_full_with_nested_retry_backoff_and_queue_pressure_case_042 ... ok
+test net::client::tests::drops_oldest_when_full_with_nested_retry_backoff_and_queue_pressure_case_043 ... ok
+test net::server::tests::drops_oldest_when_full_with_nested_retry_backoff_and_queue_pressure_case_044 ... ok
+test util::tests::drops_oldest_when_full_with_nested_retry_backoff_and_queue_pressure_case_045 ... ok
+test scheduler::tests::drops_oldest_when_full_with_nested_retry_backoff_and_queue_pressure_case_046 ... ok
+test backpressure::tests::drops_oldest_when_full_with_nested_retry_backoff_and_queue_pressure_case_047 ... ok
+test parser::tests::cache_evicts_least_recently_used_entry_with_nested_retry_backoff_and_queue_pressure_case_048 ... ok
+test engine::tests::cache_evicts_least_recently_used_entry_with_nested_retry_backoff_and_queue_pressure_case_049 ... ok
+test cache::tests::cache_evicts_least_recently_used_entry_with_nested_retry_backoff_and_queue_pressure_case_050 ... ok
+test net::client::tests::cache_evicts_least_recently_used_entry_with_nested_retry_backoff_and_queue_pressure_case_051 ... ok
+test net::server::tests::cache_evicts_least_recently_used_entry_with_nested_retry_backoff_and_queue_pressure_case_052 ... ok
+test util::tests::cache_evicts_least_recently_used_entry_with_nested_retry_backoff_and_queue_pressure_case_053 ... ok
+test scheduler::tests::cache_evicts_least_recently_used_entry_with_nested_retry_backoff_and_queue_pressure_case_054 ... ok
+test backpressure::tests::cache_evicts_least_recently_used_entry_with_nested_retry_backoff_and_queue_pressure_case_055 ... ok
+test parser::tests::cache_reports_hit_rate_with_nested_retry_backoff_and_queue_pressure_case_056 ... ok
+test engine::tests::cache_reports_hit_rate_with_nested_retry_backoff_and_queue_pressure_case_057 ... ok
+test cache::tests::cache_reports_hit_rate_with_nested_retry_backoff_and_queue_pressure_case_058 ... ok
+test net::client::tests::cache_reports_hit_rate_with_nested_retry_backoff_and_queue_pressure_case_059 ... ok
+test net::server::tests::cache_reports_hit_rate_with_nested_retry_backoff_and_queue_pressure_case_060 ... ok
+test util::tests::cache_reports_hit_rate_with_nested_retry_backoff_and_queue_pressure_case_061 ... ok
+test scheduler::tests::cache_reports_hit_rate_with_nested_retry_backoff_and_queue_pressure_case_062 ... ok
+test backpressure::tests::cache_reports_hit_rate_with_nested_retry_backoff_and_queue_pressure_case_063 ... ok
+test parser::tests::fingerprint_is_stable_with_nested_retry_backoff_and_queue_pressure_case_064 ... ok
+test engine::tests::fingerprint_is_stable_with_nested_retry_backoff_and_queue_pressure_case_065 ... ok
+test cache::tests::fingerprint_is_stable_with_nested_retry_backoff_and_queue_pressure_case_066 ... ok
+test net::client::tests::fingerprint_is_stable_with_nested_retry_backoff_and_queue_pressure_case_067 ... ok
+test net::server::tests::fingerprint_is_stable_with_nested_retry_backoff_and_queue_pressure_case_068 ... ok
+test util::tests::fingerprint_is_stable_with_nested_retry_backoff_and_queue_pressure_case_069 ... ok
+test scheduler::tests::fingerprint_is_stable_with_nested_retry_backoff_and_queue_pressure_case_070 ... ok
+test backpressure::tests::fingerprint_is_stable_with_nested_retry_backoff_and_queue_pressure_case_071 ... ok
+test parser::tests::fingerprint_changes_with_source_len_with_nested_retry_backoff_and_queue_pressure_case_072 ... ok
+test engine::tests::fingerprint_changes_with_source_len_with_nested_retry_backoff_and_queue_pressure_case_073 ... ok
+test cache::tests::fingerprint_changes_with_source_len_with_nested_retry_backoff_and_queue_pressure_case_074 ... ok
+test net::client::tests::fingerprint_changes_with_source_len_with_nested_retry_backoff_and_queue_pressure_case_075 ... ok
+test net::server::tests::fingerprint_changes_with_source_len_with_nested_retry_backoff_and_queue_pressure_case_076 ... ok
+test util::tests::fingerprint_changes_with_source_len_with_nested_retry_backoff_and_queue_pressure_case_077 ... ok
+test scheduler::tests::fingerprint_changes_with_source_len_with_nested_retry_backoff_and_queue_pressure_case_078 ... ok
+test backpressure::tests::fingerprint_changes_with_source_len_with_nested_retry_backoff_and_queue_pressure_case_079 ... ok
+test parser::tests::lines_keeps_trailing_newline_flag_with_nested_retry_backoff_and_queue_pressure_case_080 ... ok
+test engine::tests::lines_keeps_trailing_newline_flag_with_nested_retry_backoff_and_queue_pressure_case_081 ... ok
+test cache::tests::lines_keeps_trailing_newline_flag_with_nested_retry_backoff_and_queue_pressure_case_082 ... ok
+test net::client::tests::lines_keeps_trailing_newline_flag_with_nested_retry_backoff_and_queue_pressure_case_083 ... ok
+test net::server::tests::lines_keeps_trailing_newline_flag_with_nested_retry_backoff_and_queue_pressure_case_084 ... ok
+test util::tests::lines_keeps_trailing_newline_flag_with_nested_retry_backoff_and_queue_pressure_case_085 ... ok
+test scheduler::tests::lines_keeps_trailing_newline_flag_with_nested_retry_backoff_and_queue_pressure_case_086 ... ok
+test backpressure::tests::lines_keeps_trailing_newline_flag_with_nested_retry_backoff_and_queue_pressure_case_087 ... ok
+test parser::tests::clamps_out_of_range_values_with_nested_retry_backoff_and_queue_pressure_case_088 ... ok
+test engine::tests::clamps_out_of_range_values_with_nested_retry_backoff_and_queue_pressure_case_089 ... ok
+test cache::tests::clamps_out_of_range_values_with_nested_retry_backoff_and_queue_pressure_case_090 ... ok
+test net::client::tests::clamps_out_of_range_values_with_nested_retry_backoff_and_queue_pressure_case_091 ... ok
+test net::server::tests::clamps_out_of_range_values_with_nested_retry_backoff_and_queue_pressure_case_092 ... ok
+test util::tests::clamps_out_of_range_values_with_nested_retry_backoff_and_queue_pressure_case_093 ... ok
+test scheduler::tests::clamps_out_of_range_values_with_nested_retry_backoff_and_queue_pressure_case_094 ... ok
+test backpressure::tests::clamps_out_of_range_values_with_nested_retry_backoff_and_queue_pressure_case_095 ... ok
+test parser::tests::pads_numbers_to_requested_width_with_nested_retry_backoff_and_queue_pressure_case_096 ... ok
+test engine::tests::pads_numbers_to_requested_width_with_nested_retry_backoff_and_queue_pressure_case_097 ... ok
+test cache::tests::pads_numbers_to_requested_width_with_nested_retry_backoff_and_queue_pressure_case_098 ... ok
+test net::client::tests::pads_numbers_to_requested_width_with_nested_retry_backoff_and_queue_pressure_case_099 ... ok
+test net::server::tests::pads_numbers_to_requested_width_with_nested_retry_backoff_and_queue_pressure_case_100 ... ok
+test util::tests::pads_numbers_to_requested_width_with_nested_retry_backoff_and_queue_pressure_case_101 ... ok
+test scheduler::tests::pads_numbers_to_requested_width_with_nested_retry_backoff_and_queue_pressure_case_102 ... ok
+test backpressure::tests::pads_numbers_to_requested_width_with_nested_retry_backoff_and_queue_pressure_case_103 ... ok
+test parser::tests::byte_size_human_formats_units_with_nested_retry_backoff_and_queue_pressure_case_104 ... ok
+test engine::tests::byte_size_human_formats_units_with_nested_retry_backoff_and_queue_pressure_case_105 ... ok
+test cache::tests::byte_size_human_formats_units_with_nested_retry_backoff_and_queue_pressure_case_106 ... ok
+test net::client::tests::byte_size_human_formats_units_with_nested_retry_backoff_and_queue_pressure_case_107 ... ok
+test net::server::tests::byte_size_human_formats_units_with_nested_retry_backoff_and_queue_pressure_case_108 ... ok
+test util::tests::byte_size_human_formats_units_with_nested_retry_backoff_and_queue_pressure_case_109 ... ok
+test scheduler::tests::byte_size_human_formats_units_with_nested_retry_backoff_and_queue_pressure_case_110 ... ok
+test backpressure::tests::byte_size_human_formats_units_with_nested_retry_backoff_and_queue_pressure_case_111 ... ok
+test parser::tests::client_retries_transient_connect_with_nested_retry_backoff_and_queue_pressure_case_112 ... ok
+test engine::tests::client_retries_transient_connect_with_nested_retry_backoff_and_queue_pressure_case_113 ... ok
+test cache::tests::client_retries_transient_connect_with_nested_retry_backoff_and_queue_pressure_case_114 ... ok
+test net::client::tests::client_retries_transient_connect_with_nested_retry_backoff_and_queue_pressure_case_115 ... ok
+test net::server::tests::client_retries_transient_connect_with_nested_retry_backoff_and_queue_pressure_case_116 ... ok
+test util::tests::client_retries_transient_connect_with_nested_retry_backoff_and_queue_pressure_case_117 ... ok
+test scheduler::tests::client_retries_transient_connect_with_nested_retry_backoff_and_queue_pressure_case_118 ... ok
+test backpressure::tests::client_retries_transient_connect_with_nested_retry_backoff_and_queue_pressure_case_119 ... ok
+
+test result: ok. 120 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 8.42s
+
+   Doc-tests stream-engine
+running 4 tests
+test src/lib.rs - (line 12) ... ok
+test src/lib.rs - (line 24) ... ok
+test src/parser.rs - (line 6) ... ok
+test src/engine.rs - (line 18) ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.31s

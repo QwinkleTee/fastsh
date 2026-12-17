@@ -1455,6 +1455,14 @@ mod tests {
         assert_eq!(val["total_ledger_events"], 0);
         assert_eq!(val["buckets"].as_array().unwrap().len(), 24);
         assert_eq!(val["savings_config"]["preset"], "gemini");
+        assert!(val["totals"]["trim_tokens_saved"].is_u64());
+        assert!(val["totals"]["turn_tokens_saved"].is_u64());
+        assert!(val["totals"]["compact_saved_b"].is_u64());
+        assert!(val["totals"]["dedup_saved_b"].is_u64());
+        assert!(val["totals"]["web_reused_b"].is_u64());
+        assert!(val["totals"]["token_reduction_pct"].is_number());
+        assert!(val["savings_estimate"]["token_reduction_pct"].is_number());
+        assert!(val["savings_estimate"]["raw_tokens"].is_u64());
         assert!(val["agents"]
             .as_array()
             .unwrap()
@@ -1511,6 +1519,11 @@ mod tests {
                     ms: 50,
                     slowest_ms: 50,
                     slowest_op: Some("cargo".to_string()),
+                    compact_saved_b: 0,
+                    dedup_saved_b: 0,
+                    tok_in_est: 0,
+                    tok_out_est: 0,
+                    web_reused_b: 0,
                     ext: None,
                 },
             );
@@ -1678,6 +1691,49 @@ mod tests {
     }
 
     #[test]
+    fn ui_html_estimator_defaults_and_formulas_match_rust_savings_config() {
+        let cfg = metrics::DEFAULT_SAVINGS_CONFIG;
+        let html = UI_HTML_TEMPLATE;
+        // JS defaults embedded in ui.html must mirror the Rust SavingsConfig constants.
+        assert!(html.contains(&format!("preset: \"{}\"", cfg.preset)));
+        assert!(html.contains(&format!("customRate: {}", cfg.rate_per_m)));
+        assert!(html.contains(&format!("spawnMs: {}", cfg.spawn_ms)));
+        assert!(html.contains(&format!("turnS: {}", cfg.turn_s)));
+        assert!(html.contains(&format!("shellBpt: {}", cfg.shell_bytes_per_token)));
+        assert!(html.contains(&format!("webBpt: {}", cfg.web_bytes_per_token)));
+        assert!(html.contains(&format!("turnKTok: {}", cfg.turn_k_tokens)));
+        for p in cfg.presets {
+            assert!(html.contains(&format!("id: \"{}\"", p.id)), "missing preset {}", p.id);
+            assert!(html.contains(&format!("rate: {:.2}", p.rate)), "rate drift for {}", p.id);
+        }
+        // JS fallback estimator mirrors Rust: byte ratios, 1 B/tok floor, turn replay, token split.
+        assert!(html.contains("Math.max(1, st.shellBpt)"));
+        assert!(html.contains("Math.max(1, st.webBpt)"));
+        assert!(html.contains("turnsSaved * st.turnKTok * 1000"));
+        assert!(html.contains("trimmedTokens + turnTokens"));
+        assert!(html.contains("serverEst.trimmed_tokens"));
+        assert!(html.contains("serverEst.turn_tokens"));
+        assert!(html.contains("serverEst.token_reduction_pct"));
+        assert!(html.contains("hero.ctxSub"));
+
+        // Numeric sample: Rust estimate matches the JS fallback arithmetic exactly.
+        let totals = metrics::MeasuredTotals {
+            shell_trimmed_b: 3_300,
+            web_trimmed_b: 4_200,
+            turns_avoided: 1,
+            ..Default::default()
+        };
+        let est = cfg.estimate_for(&totals, &[], &[], Some(cfg.rate_per_m));
+        let js_shell = 3_300.0 / cfg.shell_bytes_per_token.max(1.0);
+        let js_web = 4_200.0 / cfg.web_bytes_per_token.max(1.0);
+        let js_trimmed = (js_shell + js_web).round() as u64;
+        let js_turn = (1.0 * cfg.turn_k_tokens * 1000.0).round() as u64;
+        assert_eq!(est.trimmed_tokens, js_trimmed);
+        assert_eq!(est.turn_tokens, js_turn);
+        assert_eq!(est.total_tokens, js_trimmed + js_turn);
+    }
+
+    #[test]
     fn ui_html_exposes_language_selector_and_english_fallback_i18n() {
         assert!(UI_HTML_TEMPLATE.contains("id=\"langSel\""));
         assert!(UI_HTML_TEMPLATE.contains("const I18N = Object.assign(Object.create(null), {"));
@@ -1815,6 +1871,16 @@ mod tests {
         assert!(UI_HTML_TEMPLATE.contains("savings_estimate"));
         assert!(UI_HTML_TEMPLATE.contains("inpShellBpt"));
         assert!(UI_HTML_TEMPLATE.contains("estMeasMapped"));
+        assert!(UI_HTML_TEMPLATE.contains("estMeasTrimTok"));
+        assert!(UI_HTML_TEMPLATE.contains("estMeasTurnTok"));
+        assert!(UI_HTML_TEMPLATE.contains("estMeasCompact"));
+        assert!(UI_HTML_TEMPLATE.contains("estMeasDedup"));
+        assert!(UI_HTML_TEMPLATE.contains("estMeasWebReused"));
+        assert!(UI_HTML_TEMPLATE.contains("estMeasTokPct"));
+        assert!(UI_HTML_TEMPLATE.contains("token_reduction_pct"));
+        assert!(UI_HTML_TEMPLATE.contains("trimmed_tokens"));
+        assert!(UI_HTML_TEMPLATE.contains("turn_tokens"));
+        assert!(UI_HTML_TEMPLATE.contains("hero.ctxTip"));
         assert!(UI_HTML_TEMPLATE.contains("overrideFlags"));
         assert!(UI_HTML_TEMPLATE.contains("href=\"/favicon.svg\""));
         assert!(UI_HTML_TEMPLATE.contains("preset_id"));
@@ -1968,6 +2034,11 @@ mod tests {
             ms: 1,
             slowest_ms: 1,
             slowest_op: None,
+            compact_saved_b: 0,
+            dedup_saved_b: 0,
+            tok_in_est: 0,
+            tok_out_est: 0,
+            web_reused_b: 0,
             ext: None,
         };
 

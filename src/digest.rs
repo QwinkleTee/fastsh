@@ -1303,6 +1303,150 @@ fn find_chunk_breadcrumb(chunks: &[Chunk], line_1based: usize) -> Option<&str> {
     }
 }
 
+/// One breadcrumb component (a heading label) is capped at 36 bytes.
+const BC_COMPONENT_MAX: usize = 36;
+
+fn cap_component(s: &str) -> String {
+    let t = s.trim();
+    if t.len() <= BC_COMPONENT_MAX {
+        return t.to_string();
+    }
+    let cut = output::floor_char_boundary(t, BC_COMPONENT_MAX.saturating_sub('…'.len_utf8()));
+    format!("{}…", &t[..cut])
+}
+
+fn cap_breadcrumb(path: &str) -> String {
+    path.split(" > ")
+        .map(cap_component)
+        .collect::<Vec<_>>()
+        .join(" > ")
+}
+
+/// Incremental breadcrumb: repeat only the components that changed since the
+/// previous emitted path (`… > ### Child`), capped per component. A path that
+/// shares at most its top-level ancestor is printed in full.
+fn render_breadcrumb_delta(prev: Option<&str>, cur: &str) -> String {
+    let cur_parts: Vec<&str> = cur.split(" > ").collect();
+    let prev_parts: Vec<&str> = prev.map(|p| p.split(" > ").collect()).unwrap_or_default();
+    let common = cur_parts
+        .iter()
+        .zip(prev_parts.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    if common >= 2 && common < cur_parts.len() {
+        let delta = cur_parts[common..]
+            .iter()
+            .map(|p| cap_component(p))
+            .collect::<Vec<_>>()
+            .join(" > ");
+        format!("… > {delta}")
+    } else {
+        cap_breadcrumb(cur)
+    }
+}
+
+fn cap_map_text(s: &str, max: usize) -> String {
+    let t = s.trim();
+    if t.len() <= max {
+        return t.to_string();
+    }
+    let cut = output::floor_char_boundary(t, max.saturating_sub('…'.len_utf8()));
+    format!("{}…", &t[..cut])
+}
+
+/// Paragraph-aware window centred on the best matching line of `raw` instead
+/// of head-cutting the sub-chunk. Always UTF-8 and code-fence safe.
+fn centered_snippet(raw: &str, terms: &[String], q_low: &str, max_bytes: usize) -> String {
+    if max_bytes == 0 {
+        return String::new();
+    }
+    if raw.len() <= max_bytes {
+        return raw.to_string();
+    }
+    let lines: Vec<&str> = raw.lines().collect();
+    if lines.is_empty() {
+        return truncate_utf8_fence_safe(raw, max_bytes);
+    }
+    let lowers: Vec<String> = lines.iter().map(|l| l.to_lowercase()).collect();
+    let mut base = vec![0i64; lines.len()];
+    for (i, low) in lowers.iter().enumerate() {
+        let mut score = 0i64;
+        for t in terms {
+            if low.contains(t.as_str()) {
+                score += 3;
+            }
+        }
+        if q_low.len() >= 3 && low.contains(q_low) {
+            score += 5;
+        }
+        base[i] = score;
+    }
+    // Pick the centre of the best-scoring paragraph window (±3 lines), not
+    // just the best single line, so clustered matches stay in the snippet.
+    let mut best = 0usize;
+    let mut best_score = i64::MIN;
+    for i in 0..lines.len() {
+        let lo = i.saturating_sub(3);
+        let hi = (i + 3).min(lines.len() - 1);
+        let score: i64 = base[lo..=hi].iter().sum();
+        if score > best_score {
+            best_score = score;
+            best = i;
+        }
+    }
+    let mut lo = best;
+    let mut hi = best;
+    while lo > 0 && !lines[lo - 1].trim().is_empty() {
+        lo -= 1;
+    }
+    while hi + 1 < lines.len() && !lines[hi + 1].trim().is_empty() {
+        hi += 1;
+    }
+    let mut size: usize = lines[lo..=hi].iter().map(|l| l.len() + 1).sum();
+    let mut expand_before = lo > 0;
+    while size < max_bytes {
+        if expand_before && lo > 0 {
+            lo -= 1;
+            size += lines[lo].len() + 1;
+        } else if hi + 1 < lines.len() {
+            hi += 1;
+            size += lines[hi].len() + 1;
+        } else if lo > 0 {
+            lo -= 1;
+            size += lines[lo].len() + 1;
+        } else {
+            break;
+        }
+        expand_before = !expand_before;
+    }
+    while size > max_bytes && (hi > best || lo < best) {
+        if hi.saturating_sub(best) >= best.saturating_sub(lo) && hi > best {
+            size = size.saturating_sub(lines[hi].len() + 1);
+            hi -= 1;
+        } else if lo < best {
+            size = size.saturating_sub(lines[lo].len() + 1);
+            lo += 1;
+        } else {
+            size = size.saturating_sub(lines[hi].len() + 1);
+            hi -= 1;
+        }
+    }
+    let mut ft = FenceTracker::default();
+    for l in &lines[..lo] {
+        ft.feed_line(l);
+    }
+    let mut window = String::new();
+    if let Some(reopen) = ft.closing_fence() {
+        window.push_str(&reopen);
+        window.push('\n');
+    }
+    for l in &lines[lo..=hi] {
+        window.push_str(l);
+        window.push('\n');
+    }
+    truncate_utf8_fence_safe(&window, max_bytes)
+}
+
 #[derive(Debug, Clone)]
 pub enum JumpHint {
     Web { url: String, compact_only: bool },
@@ -1524,11 +1668,14 @@ pub(crate) fn extract_query_chunks_with_structure(
             {
                 score += 2.0;
             }
-            if sub_chunks[idx].is_boilerplate {
-                score *= 0.65;
-            }
             scored.push((idx, score));
         }
+    }
+
+    // Boilerplate headings (cookies, consent, newsletter, related, ...) only
+    // surface when nothing else matched the query.
+    if scored.iter().any(|(idx, _)| !sub_chunks[*idx].is_boilerplate) {
+        scored.retain(|(idx, _)| !sub_chunks[*idx].is_boilerplate);
     }
 
     if scored.is_empty() {
@@ -1561,15 +1708,20 @@ pub(crate) fn extract_query_chunks_with_structure(
 
     let eff_budget = if budget_bytes == 0 { 12_000 } else { budget_bytes };
     let jump_str = format_jump_line(jump_hint, eff_budget, None, None, kind == DocKind::Json);
-    let reserved_footer = jump_str.len() + 260;
-    let body_budget = eff_budget.saturating_sub(reserved_footer).max(eff_budget / 2);
+    let body_budget = eff_budget.saturating_sub(jump_str.len()).max(eff_budget / 2);
 
     let mut chosen_indices = Vec::new();
     let mut used_bytes = 0usize;
+    let mut last_bc: Option<&str> = None;
     for &(idx, _) in &scored {
         let c = &sub_chunks[idx];
         let raw_slice = text[c.byte_start..c.byte_end].trim();
-        let hdr_len = c.breadcrumb.len() + 32;
+        // A breadcrumb is only paid for when the hit starts a new section run.
+        let hdr_len = if last_bc == Some(c.breadcrumb.as_str()) {
+            8
+        } else {
+            c.breadcrumb.len().min(120) + 16
+        };
         if chosen_indices.is_empty() {
             chosen_indices.push(idx);
             used_bytes += (raw_slice.len() + hdr_len).min(body_budget);
@@ -1577,46 +1729,67 @@ pub(crate) fn extract_query_chunks_with_structure(
             chosen_indices.push(idx);
             used_bytes += raw_slice.len() + hdr_len + 4;
         }
+        last_bc = Some(c.breadcrumb.as_str());
         if chosen_indices.len() >= 8 {
             break;
         }
     }
 
-    // Re-sort top-K hits into document reading order
+    // Re-sort top-K hits into document reading order, then collapse each
+    // contiguous same-section run under one shared breadcrumb.
     chosen_indices.sort_unstable_by_key(|&idx| sub_chunks[idx].start_line);
+    let mut groups: Vec<(&str, Vec<usize>)> = Vec::new();
+    for &idx in &chosen_indices {
+        let bc = sub_chunks[idx].breadcrumb.as_str();
+        if let Some(last) = groups.last_mut() {
+            if last.0 == bc {
+                last.1.push(idx);
+                continue;
+            }
+        }
+        groups.push((bc, vec![idx]));
+    }
 
     let mut excluded = HashSet::new();
     let mut out = String::new();
     let per_hit_fallback_cap = body_budget.max(180);
+    let mut prev_bc: Option<String> = None;
 
-    for (pos, &idx) in chosen_indices.iter().enumerate() {
-        if pos > 0 {
-            out.push_str("\n---\n");
+    for (gpos, (bc, idxs)) in groups.iter().enumerate() {
+        for &idx in idxs {
+            excluded.insert(sub_chunks[idx].start_line);
         }
-        let c = &sub_chunks[idx];
-        excluded.insert(c.start_line);
-        let s = c.start_line + line_offset;
-        let e = c.end_line + line_offset;
-        let tag = if c.breadcrumb.is_empty() {
+        let s = sub_chunks[idxs[0]].start_line + line_offset;
+        let e = sub_chunks[idxs[idxs.len() - 1]].end_line + line_offset;
+        let bc_disp = render_breadcrumb_delta(prev_bc.as_deref(), bc);
+        let tag = if bc.is_empty() {
             format!("[in: L{s}-{e}]\n")
         } else {
-            format!("[in: {} (L{s}-{e})]\n", c.breadcrumb)
+            format!("[in: {bc_disp} (L{s}-{e})]\n")
         };
-        let raw_slice = text[c.byte_start..c.byte_end].trim();
-        let avail = eff_budget
-            .saturating_sub(out.len() + tag.len() + jump_str.len() + 32)
-            .min(per_hit_fallback_cap);
-        if avail == 0 {
-            break;
+        if gpos > 0 {
+            out.push('\n');
+            if out.len() + tag.len() + jump_str.len() + 16 > eff_budget {
+                break;
+            }
         }
         out.push_str(&tag);
-        let snippet = if raw_slice.len() <= avail {
-            output::fit_utf8_fence_safe(raw_slice, avail, output::CutMode::Head)
-        } else {
-            truncate_utf8_fence_safe(raw_slice, avail)
-        };
-        out.push_str(&snippet);
-        out.push('\n');
+        for (k, &idx) in idxs.iter().enumerate() {
+            if k > 0 {
+                out.push('\n');
+            }
+            let c = &sub_chunks[idx];
+            let raw_slice = text[c.byte_start..c.byte_end].trim();
+            let avail = eff_budget
+                .saturating_sub(out.len() + jump_str.len() + 16)
+                .min(per_hit_fallback_cap);
+            if avail == 0 {
+                break;
+            }
+            out.push_str(&centered_snippet(raw_slice, &terms, &q_low, avail));
+            out.push('\n');
+        }
+        prev_bc = Some(bc.to_string());
     }
 
     let rem_space = eff_budget.saturating_sub(out.len() + jump_str.len() + 8);
@@ -1643,16 +1816,19 @@ pub(crate) fn extract_find_with_breadcrumbs(
     pattern: &str,
     line_offset: usize,
 ) -> Result<String, (i32, String)> {
-    extract_find_with_breadcrumbs_cached(text, pattern, line_offset, None)
+    extract_find_with_breadcrumbs_cached(text, pattern, line_offset, None, 6_000)
 }
 
 /// `--find` with breadcrumbs, reusing the cached no-hint find map when it was
 /// built for exactly `text`; otherwise builds it fresh as before caching.
+/// Overlapping ±2-line windows merge into one region with one breadcrumb, and
+/// the whole report is bounded by `budget_bytes`.
 pub(crate) fn extract_find_with_breadcrumbs_cached(
     text: &str,
     pattern: &str,
     line_offset: usize,
     structure: Option<&CachedStructure>,
+    budget_bytes: usize,
 ) -> Result<String, (i32, String)> {
     let matcher = RegexMatcherBuilder::new()
         .case_insensitive(true)
@@ -1675,7 +1851,8 @@ pub(crate) fn extract_find_with_breadcrumbs_cached(
         return Ok(format!("[no matches for '{pattern}']"));
     }
 
-    let mut windows: Vec<(usize, usize)> = Vec::new();
+    // (start, end, matching lines) per merged region.
+    let mut windows: Vec<(usize, usize, usize)> = Vec::new();
     for (idx, line) in lines.iter().enumerate() {
         if matcher.is_match(line.as_bytes()).unwrap_or(false) {
             let lo = idx.saturating_sub(2);
@@ -1683,10 +1860,11 @@ pub(crate) fn extract_find_with_breadcrumbs_cached(
             if let Some(last) = windows.last_mut() {
                 if lo <= last.1 + 1 {
                     last.1 = last.1.max(hi);
+                    last.2 += 1;
                     continue;
                 }
             }
-            windows.push((lo, hi));
+            windows.push((lo, hi, 1));
         }
     }
 
@@ -1694,24 +1872,60 @@ pub(crate) fn extract_find_with_breadcrumbs_cached(
         return Ok(format!("[no matches for '{pattern}']"));
     }
 
+    let budget = if budget_bytes == 0 { 6_000 } else { budget_bytes };
+    let total_matches: usize = windows.iter().map(|w| w.2).sum();
+    let mut shown_matches = 0usize;
     let mut out = String::new();
-    for (pos, (lo, hi)) in windows.into_iter().enumerate() {
-        if pos > 0 {
-            out.push_str("\n---\n");
-        }
+    let mut prev_bc: Option<String> = None;
+    for (pos, (lo, hi, matches)) in windows.iter().enumerate() {
         let s = lo + 1 + line_offset;
         let e = hi + 1 + line_offset;
-        if let Some(bc) = find_chunk_breadcrumb(chunks, lo + 1) {
-            out.push_str(&format!("[in: {bc} (L{s}-{e})]\n"));
-        } else {
-            out.push_str(&format!("[in: L{s}-{e}]\n"));
+        let bc = find_chunk_breadcrumb(chunks, lo + 1);
+        let bc_disp = bc.map(|b| render_breadcrumb_delta(prev_bc.as_deref(), b));
+        let mut block = String::new();
+        match (&bc_disp, bc) {
+            (Some(disp), Some(_)) => block.push_str(&format!("[in: {disp} (L{s}-{e})]\n")),
+            _ => block.push_str(&format!("[in: L{s}-{e}]\n")),
         }
-        for line in &lines[lo..=hi] {
-            out.push_str(line);
+        for line in &lines[*lo..=*hi] {
+            block.push_str(line);
+            block.push('\n');
+        }
+        let remaining_after = total_matches - shown_matches - matches;
+        let footer_len = if remaining_after > 0 {
+            format!("[+{remaining_after} more matches]\n").len()
+        } else {
+            0
+        };
+        let sep = usize::from(!out.is_empty());
+        if pos > 0 && out.len() + sep + block.len() + footer_len > budget {
+            break;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        if out.len() + block.len() + footer_len > budget {
+            let avail = budget.saturating_sub(out.len() + footer_len);
+            out.push_str(&truncate_utf8_fence_safe(&block, avail));
+            shown_matches += matches;
+            break;
+        }
+        out.push_str(&block);
+        shown_matches += matches;
+        prev_bc = bc.map(str::to_string);
+    }
+    let omitted = total_matches.saturating_sub(shown_matches);
+    if omitted > 0 {
+        let footer = format!("[+{omitted} more matches]");
+        if out.len() + footer.len() < budget {
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(&footer);
             out.push('\n');
         }
     }
-    Ok(out)
+    Ok(truncate_utf8_fence_safe(&out, budget))
 }
 
 // ============================================================================
@@ -1719,9 +1933,9 @@ pub(crate) fn extract_find_with_breadcrumbs_cached(
 // ============================================================================
 
 fn json_skeleton(val: &Value, depth: usize) -> Value {
-    const MAX_DEPTH: usize = 4;
-    const MAX_KEYS: usize = 12;
-    const MAX_STR_BYTES: usize = 80;
+    const MAX_DEPTH: usize = 3;
+    const MAX_KEYS: usize = 8;
+    const MAX_STR_BYTES: usize = 64;
 
     match val {
         Value::Null | Value::Bool(_) | Value::Number(_) => val.clone(),
@@ -1729,7 +1943,7 @@ fn json_skeleton(val: &Value, depth: usize) -> Value {
             if s.len() <= MAX_STR_BYTES {
                 Value::String(s.clone())
             } else {
-                let cut = output::floor_char_boundary(s, MAX_STR_BYTES - 1);
+                let cut = output::floor_char_boundary(s, MAX_STR_BYTES - '…'.len_utf8());
                 Value::String(format!("{}…", &s[..cut]))
             }
         }
@@ -1793,7 +2007,7 @@ fn digest_json(
             _ => "value".to_string(),
         };
         let skel = json_skeleton(val, 0);
-        let pretty = serde_json::to_string_pretty(&skel).unwrap_or_else(|_| skel.to_string());
+        let compact = serde_json::to_string(&skel).unwrap_or_else(|_| skel.to_string());
         let hdr = format!("[json {shape} · {total_bytes}B, {total_lines} lines]\n");
         let footer = if jump.is_empty() {
             String::new()
@@ -1802,7 +2016,7 @@ fn digest_json(
         };
         return output::BudgetFrame {
             header: &hdr,
-            body: &pretty,
+            body: &compact,
             footer: &footer,
         }
         .render(budget_bytes, output::CutMode::Head);
@@ -1813,7 +2027,7 @@ fn digest_json(
     if lines.len() >= 2 {
         if let Ok(first_v) = serde_json::from_str::<Value>(lines[0].trim()) {
             let skel = json_skeleton(&first_v, 0);
-            let p1 = serde_json::to_string_pretty(&skel).unwrap_or_default();
+            let p1 = serde_json::to_string(&skel).unwrap_or_default();
             let hdr = format!("[ndjson: {} records · {total_bytes}B]\nfirst record:\n", lines.len());
             let mut body = hdr + &p1;
             if let Ok(last_v) = serde_json::from_str::<Value>(lines.last().unwrap().trim()) {
@@ -2351,13 +2565,12 @@ fn digest_build_log_with_profile(
     }
 
     let lines = profile.trimmed_lines();
-    let (error_blocks, warning_blocks, folded_progress) =
+    let (error_blocks, warning_blocks, _folded_progress) =
         extract_diagnostic_blocks_with_signals(&lines, Some(&profile.line_signals));
 
     let mut out = format!(
-        "[build/test log: {} lines, {} folded progress, {} error block(s), {} warning(s)]\n",
+        "[log {}l · {} err · {} warn]\n",
         lines.len(),
-        folded_progress,
         error_blocks.len(),
         warning_blocks.len()
     );
@@ -2599,18 +2812,22 @@ fn render_map_pass(
         if item.folded_boilerplate > 0 {
             return format!(
                 "L{s}-{e} {} [{} subheadings folded]",
-                item.heading, item.folded_boilerplate
+                cap_map_text(item.heading, 80),
+                item.folded_boilerplate
             );
         }
-        let mut line = format!("L{s}-{e} {}", item.heading);
+        let mut line = format!("L{s}-{e} {}", cap_map_text(item.heading, 80));
         if item.hidden_sub > 0 {
             line.push_str(&format!(" [+{} subsections]", item.hidden_sub));
         }
+        // Deep headings rarely add information through their preview: keep
+        // previews for the top levels only, and always cap them tightly.
         if include_previews
+            && item.level <= 2
             && !item.preview.is_empty()
             && !item.preview.eq_ignore_ascii_case(item.heading)
         {
-            line.push_str(&format!(" — {}", item.preview));
+            line.push_str(&format!(" — {}", cap_map_text(item.preview, 48)));
         }
         line
     };
@@ -3266,11 +3483,11 @@ fn smart_digest_with_policy_and_structure(
             out.push_str(&lead);
             if !gist_map.is_empty() {
                 out.push_str("\n\n--- map (");
-                out.push_str(&format!("{total_lines} lines · {}B", text.len()));
+                out.push_str(&format!("[map {total_lines}l"));
                 if let Some(lvl) = depth_note {
-                    out.push_str(&format!(" · headings <= H{lvl}"));
+                    out.push_str(&format!(" · H≤{lvl}"));
                 }
-                out.push_str(") ---\n");
+                out.push_str("]) ---\n");
                 out.push_str(&gist_map);
             }
             if !z1_jump.is_empty() {
@@ -3332,7 +3549,7 @@ mod tests {
         assert_eq!(cached_miss, fresh_miss);
 
         let fresh_find = extract_find_with_breadcrumbs(&doc, "gizmos", 0).unwrap();
-        let cached_find = extract_find_with_breadcrumbs_cached(&doc, "gizmos", 0, Some(&structure)).unwrap();
+        let cached_find = extract_find_with_breadcrumbs_cached(&doc, "gizmos", 0, Some(&structure), 6_000).unwrap();
         assert_eq!(cached_find, fresh_find);
 
         for budget in [200usize, 700, 1500] {
@@ -3358,7 +3575,7 @@ mod tests {
         let doc = "# Title\n\nIntro alpha_marker prose.\nfn alpha() {\nfn beta() {\nfn gamma() {\nMore alpha_marker prose.\n";
         let structure = CachedStructure::build_for_cache(doc);
         let fresh = extract_find_with_breadcrumbs(doc, "alpha_marker", 0).unwrap();
-        let cached = extract_find_with_breadcrumbs_cached(doc, "alpha_marker", 0, Some(&structure)).unwrap();
+        let cached = extract_find_with_breadcrumbs_cached(doc, "alpha_marker", 0, Some(&structure), 6_000).unwrap();
         assert_eq!(cached, fresh);
     }
 
@@ -3659,11 +3876,11 @@ mod tests {
         assert!(out.contains("Trait Implementations"), "missing Trait Implementations:\n{out}");
         assert!(out.contains("Blanket Implementations"), "missing Blanket Implementations:\n{out}");
         assert!(!out.contains("more sections)"), "map cut off early instead of stepping depth:\n{out}");
-        assert!(out.contains("headings <= H"), "expected depth step-down header:\n{out}");
+        assert!(out.contains("H≤"), "expected depth step-down header:\n{out}");
 
         // Strip trailing [jump: ...] before asserting no doc.rust-lang.org URLs or anchors in map
         let map_part = out.split("[jump:").next().unwrap_or(&out);
-        let after_lead = map_part.split("--- map (").nth(1).unwrap_or(map_part);
+        let after_lead = map_part.split("[map ").nth(1).unwrap_or(map_part);
         assert!(!after_lead.contains("https://doc.rust-lang.org/"), "URL leaked into map:\n{after_lead}");
         assert!(!after_lead.contains('§'), "anchor glyph leaked into map:\n{after_lead}");
         assert!(!after_lead.contains("%5D%0A") && !after_lead.contains("fn+main"), "playground fragment leaked into previews:\n{after_lead}");
@@ -3932,5 +4149,123 @@ mod tests {
             out.contains("Target Section") && out.contains("needle_alpha_token"),
             "sparse BM25 missed target chunk: {out}"
         );
+    }
+
+    #[test]
+    fn map_compression_caps_headings_previews_and_header() {
+        let mut doc = String::from("# Title\n\nIntro paragraph.\n\n");
+        for i in 0..40 {
+            doc.push_str(&format!(
+                "## {} {i}\n\n{}\n\n",
+                "Very Long Heading Words ".repeat(6),
+                "Body preview sentence that keeps going with many words. ".repeat(3)
+            ));
+            for j in 0..3 {
+                doc.push_str(&format!(
+                    "### Deep {i}.{j} {}\n\nDeep body {j}.\n\n",
+                    "detail ".repeat(20)
+                ));
+            }
+        }
+        let out = smart_digest(&doc, 1_800, Some("md"), 0, &JumpHint::None);
+        assert!(out.len() <= 1_800);
+        assert!(out.contains("[map "), "missing compressed map header:\n{out}");
+        assert!(out.contains("H≤"), "missing depth note:\n{out}");
+        for line in out.lines().filter(|l| l.starts_with('L')) {
+            assert!(line.len() <= 160, "map line too long ({}B): {line}", line.len());
+            if let Some(prev) = line.split(" — ").nth(1) {
+                assert!(prev.len() <= 48, "preview too long ({}B): {prev}", prev.len());
+            }
+        }
+        assert!(
+            out.len() * 5 < doc.len(),
+            "expected >80% map reduction, got {}/{}",
+            out.len(),
+            doc.len()
+        );
+    }
+
+    #[test]
+    fn query_centers_on_match_shares_breadcrumb_and_excludes_boilerplate() {
+        let mut doc = String::from("# Doc\n\n");
+        for i in 0..80 {
+            doc.push_str(&format!(
+                "## Filler {i}\n\n{} plain filler text.\n\n",
+                "lorem ipsum ".repeat(20)
+            ));
+        }
+        doc.push_str("## Target\n\n");
+        for k in 0..20 {
+            doc.push_str(&format!("needle line {k} with context around it.\n"));
+        }
+        doc.push_str("\n## Cookies\n\nWe use cookies and consent tools. needle\n");
+        let out = extract_query_chunks(&doc, "needle", 900, Some("md"), 0, &JumpHint::None);
+        assert!(out.len() <= 900);
+        assert!(out.contains("needle line 0"), "{out}");
+        assert!(!out.contains("Cookies"), "boilerplate should be excluded:\n{out}");
+        assert_eq!(
+            out.matches("[in: ").count(),
+            1,
+            "same-section hits share one breadcrumb:\n{out}"
+        );
+        assert!(!out.contains("\n---\n"), "separator should be a blank line:\n{out}");
+    }
+
+    #[test]
+    fn find_merges_regions_and_respects_budget() {
+        let mut doc = String::from("# Log\n\n");
+        for i in 0..200 {
+            doc.push_str(&format!("line {i} alpha filler text\n"));
+            if i % 10 == 0 {
+                doc.push_str("MATCH here\n");
+            }
+        }
+        let out = extract_find_with_breadcrumbs_cached(&doc, "MATCH", 0, None, 700).unwrap();
+        assert!(out.len() <= 700, "{}B", out.len());
+        assert!(out.contains("[+") && out.contains("more matches"), "{out}");
+        assert!(out.matches("[in: ").count() < 20, "{out}");
+    }
+
+    #[test]
+    fn json_skeleton_is_compact_and_bounded() {
+        let mut obj = Map::new();
+        for i in 0..20 {
+            obj.insert(format!("key_{i}"), Value::String("x".repeat(200)));
+        }
+        obj.insert(
+            "nested".into(),
+            serde_json::json!({"a":{"b":{"c":{"d":1}}}}),
+        );
+        let val = Value::Object(obj);
+        let sk = json_skeleton(&val, 0);
+        let compact = serde_json::to_string(&sk).unwrap();
+        let pretty_full = serde_json::to_string_pretty(&val).unwrap();
+        assert!(
+            compact.len() * 4 < pretty_full.len(),
+            "expected >75% cut, got {} -> {}",
+            pretty_full.len(),
+            compact.len()
+        );
+        assert!(!compact.contains('\n'), "skeleton must be single-line");
+        assert!(compact.len() < 1_200);
+        assert!(!compact.contains(&"x".repeat(65)), "string preview not capped");
+        assert_eq!(compact.matches("key_").count(), 8);
+    }
+
+    #[test]
+    fn build_log_header_is_compact() {
+        let mut log = String::new();
+        for i in 0..50 {
+            log.push_str(&format!("   Compiling dep_{i} v0.1.0\n"));
+        }
+        for i in 0..200 {
+            log.push_str(&format!("info: worker step {i} kept verbatim\n"));
+        }
+        log.push_str("error[E0001]: boom\n --> src/x.rs:1:1\n");
+        log.push_str("warning: unused x\n");
+        let d = smart_digest(&log, 500, Some("log"), 0, &JumpHint::None);
+        assert!(d.contains("[log "), "{d}");
+        assert!(d.contains(" err · "), "{d}");
+        assert!(!d.contains("folded progress"), "{d}");
     }
 }
