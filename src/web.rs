@@ -2591,6 +2591,24 @@ struct DistilledHtml {
 
 struct SkipHiddenAndChromeHandler;
 
+/// Class/id words that reliably mark page chrome rather than content.
+const CHROME_ATTR_WORDS: &[&str] = &[
+    "cookie", "consent", "newsletter", "share", "social", "related", "sidebar", "breadcrumb",
+    "toc", "pagination", "advert", "promo", "banner",
+];
+
+/// True when a class/id value contains a chrome word as its own word or as a
+/// prefix (`cookie-banner`, `site-footer`, `advertisement`, `related-posts`).
+fn chrome_attr_match(value: &str) -> bool {
+    value
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .any(|w| {
+            let w = w.to_ascii_lowercase();
+            CHROME_ATTR_WORDS.iter().any(|k| w == *k || w.starts_with(k))
+        })
+}
+
 impl ElementHandler for SkipHiddenAndChromeHandler {
     fn handle(&self, handlers: &dyn Handlers, element: &Element) -> Option<HandlerResult> {
         let is_hidden = element.node.attr("hidden").is_some()
@@ -2608,6 +2626,22 @@ impl ElementHandler for SkipHiddenAndChromeHandler {
                 "navigation" | "banner" | "contentinfo" | "complementary" | "dialog" | "alertdialog"
             ) {
                 return None;
+            }
+        }
+        let tag = element.node.tag_name().unwrap_or("");
+        if matches!(tag, "nav" | "footer" | "aside") {
+            return None;
+        }
+        // Never drop the page's own content root on a class/id heuristic.
+        if !matches!(tag, "main" | "article" | "body") {
+            for attr in ["class", "id"] {
+                if element
+                    .node
+                    .attr(attr)
+                    .is_some_and(|v| chrome_attr_match(&v))
+                {
+                    return None;
+                }
             }
         }
         handlers.fallback(element)
@@ -3148,6 +3182,7 @@ fn distill_from_scan(
     }
 
     let mut compact = compact_markdown(&md);
+    compact = compact_md_images(&compact);
     if !scan.title.is_empty() && !compact.starts_with("# ") {
         if compact.is_empty() {
             compact = format!("# {}", scan.title);
@@ -3209,6 +3244,136 @@ fn compact_markdown(input: &str) -> String {
         }
     }
     out.trim().to_string()
+}
+
+/// Replaces Markdown images with their compact alt text and drops empty
+/// decorative images. Linear scan; never touches link syntax.
+fn compact_md_images(md: &str) -> String {
+    let mut out = String::with_capacity(md.len());
+    let bytes = md.as_bytes();
+    let mut i = 0usize;
+    while i < md.len() {
+        if bytes[i] == b'!' && md[i + 1..].starts_with('[') {
+            if let Some(close) = md[i + 2..].find(']') {
+                let alt_start = i + 2;
+                let alt_end = alt_start + close;
+                if md[alt_end + 1..].starts_with('(') {
+                    if let Some(pclose) = md[alt_end + 2..].find(')') {
+                        let alt = md[alt_start..alt_end].trim();
+                        if !alt.is_empty() && !alt.eq_ignore_ascii_case("image") {
+                            out.push('[');
+                            out.push_str(&cap_text_chars(alt, 80));
+                            out.push(']');
+                        }
+                        i = alt_end + 2 + pclose + 1;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = md[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn cap_text_chars(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        None => s.to_string(),
+        Some((cut, _)) => {
+            let cut = output::floor_char_boundary(s, cut);
+            format!("{}…", s[..cut].trim_end())
+        }
+    }
+}
+
+/// Lightweight nav/footer/boilerplate line cleanup for Markdown passthrough.
+/// Only short, clearly chrome-like lines are dropped; fenced code is untouched.
+fn cleanup_nav_footer_lines(md: &str) -> Cow<'_, str> {
+    fn is_chrome_line(line: &str) -> bool {
+        let t = line.trim();
+        if t.is_empty() || t.len() > 180 {
+            return false;
+        }
+        if t.starts_with('#')
+            || t.starts_with("```")
+            || t.starts_with("~~~")
+            || t.starts_with('|')
+            || t.starts_with("    ")
+        {
+            return false;
+        }
+        let low = t.to_ascii_lowercase();
+        if low.starts_with('©') || low.starts_with("copyright") || low.starts_with("(c)") {
+            return true;
+        }
+        const WORDS: &[&str] = &[
+            "cookie",
+            "consent",
+            "newsletter",
+            "subscribe",
+            "share",
+            "social",
+            "related",
+            "sidebar",
+            "breadcrumb",
+            "pagination",
+            "advert",
+            "promo",
+            "privacy",
+            "terms of service",
+            "terms of use",
+            "follow us",
+            "all rights reserved",
+            "skip to content",
+            "back to top",
+        ];
+        let link_count = t.matches("](").count();
+        let word_count = t.split_whitespace().count();
+        let label_like = word_count <= 8 && !t.ends_with(['.', '!', '?', ';', ':']);
+        if t.matches('|').count() >= 2 && label_like {
+            return true;
+        }
+        if !WORDS.iter().any(|w| low.contains(w)) {
+            return false;
+        }
+        let starts_chrome = WORDS.iter().any(|w| low.starts_with(w));
+        link_count >= 2
+            || (starts_chrome && label_like)
+            || low.starts_with("cookie")
+            || low.starts_with("privacy")
+            || low.starts_with("subscribe")
+    }
+
+    if !md.lines().any(is_chrome_line) {
+        return Cow::Borrowed(md);
+    }
+    let mut out = String::with_capacity(md.len());
+    let mut ft = digest::FenceTracker::default();
+    let mut blank_run = 0usize;
+    for line in md.lines() {
+        let in_fence = ft.feed_line(line);
+        if !in_fence && is_chrome_line(line) {
+            continue;
+        }
+        if line.trim().is_empty() {
+            blank_run += 1;
+            if blank_run > 1 {
+                continue;
+            }
+        } else {
+            blank_run = 0;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    if md.ends_with('\n') {
+        out.push('\n');
+    }
+    Cow::Owned(out)
 }
 
 pub fn looks_like_js_or_bot_wall(status: StatusCode, raw_html: &str, cleaned: &str) -> bool {
@@ -3465,6 +3630,14 @@ fn extract_section_md_cached(
     Some(md[byte_start..byte_end].trim_end().to_string())
 }
 
+/// Budget for a bounded `--section` body (default 6,000 B or `--max-chars`).
+fn section_budget(max_chars: Option<usize>) -> usize {
+    match max_chars {
+        Some(n) if n > 0 => n,
+        _ => 6_000,
+    }
+}
+
 fn format_fetched_body_checked(
     md: Cow<'_, str>,
     opts: &FetchOptions,
@@ -3517,6 +3690,18 @@ fn format_fetched_body_checked_extras<'a>(
         };
     }
     let mut section_line_offset = 0usize;
+    if strip_applied && !link_hub {
+        let cleaned = cleanup_nav_footer_lines(&md);
+        let owned = match cleaned {
+            Cow::Owned(s) => Some(s),
+            Cow::Borrowed(_) => None,
+        };
+        if let Some(s) = owned {
+            // The cached structure described the pre-cleanup display body.
+            structure = None;
+            md = Cow::Owned(s);
+        }
+    }
     if let Some(ref sec) = opts.section {
         if is_markdown {
             if let Some(extracted) = extract_section_md_cached(&md, sec, structure) {
@@ -3531,6 +3716,29 @@ fn format_fetched_body_checked_extras<'a>(
         } else {
             return Err((1, "fetch: --section requires Markdown/HTML content (got non-Markdown)".to_string()));
         }
+    }
+    // A single section can still be huge: bound it through the structure-aware
+    // digest (heading + lead + section map) unless the caller asked for raw
+    // output or a targeted query/find will bound it themselves.
+    if opts.section.is_some()
+        && !opts.raw
+        && opts.max_chars != Some(0)
+        && opts.query.is_none()
+        && opts.find.is_none()
+        && md.len() > section_budget(opts.max_chars)
+    {
+        let budget = section_budget(opts.max_chars);
+        let jump = JumpHint::Web {
+            url: opts.url.clone(),
+            compact_only: !allow_long_url,
+        };
+        md = Cow::Owned(digest::smart_digest(
+            &md,
+            budget,
+            Some("md"),
+            section_line_offset,
+            &jump,
+        ));
     }
     if let Some(ref q) = opts.query {
         let jump = JumpHint::Web {
@@ -3559,6 +3767,11 @@ fn format_fetched_body_checked_extras<'a>(
             pat,
             section_line_offset,
             structure,
+            match opts.max_chars {
+                Some(0) => usize::MAX,
+                Some(n) => n,
+                None => 6_000,
+            },
         )?);
     }
     if let Some((start_l, end_l)) = opts.lines {
@@ -3757,7 +3970,33 @@ pub async fn run_websearch(opts: SearchOptions) -> SearchOutcome {
 }
 
 pub(crate) fn websearch_per_page_budget(n_fetch: usize, override_max_chars: Option<usize>) -> usize {
-    override_max_chars.unwrap_or_else(|| (12_000 / n_fetch.max(1)).clamp(800, 4_000))
+    override_max_chars.unwrap_or_else(|| (6_000 / n_fetch.max(1)).clamp(500, 2_000))
+}
+
+/// Caps a one-line search snippet at `max_chars` characters, snapping back to
+/// a word boundary so the result never ends mid-word.
+fn cap_snippet(s: &str, max_chars: usize) -> String {
+    let cut = match s.char_indices().nth(max_chars) {
+        None => return s.to_string(),
+        Some((cut, _)) => cut,
+    };
+    let head = &s[..cut];
+    let snapped = head
+        .rfind(char::is_whitespace)
+        .map(|at| &head[..at])
+        .unwrap_or(head)
+        .trim_end();
+    let base = if snapped.is_empty() { head.trim_end() } else { snapped };
+    format!("{base}…")
+}
+
+/// Per-page `[re-run with ...]` hints are noise inside a multi-page bundle:
+/// the bundle header already carries the query context.
+fn strip_page_jump_hints(s: &str) -> String {
+    s.lines()
+        .filter(|l| !l.trim_start().starts_with("[re-run with"))
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 pub async fn run_websearch_with_env(
@@ -3825,7 +4064,7 @@ pub async fn run_websearch_with_env(
         let mut out = String::new();
         for (idx, hit) in hits.iter().enumerate() {
             let title = collapse_whitespace_single_line(&hit.title);
-            let snip = collapse_whitespace_single_line(&hit.snippet);
+            let snip = cap_snippet(&collapse_whitespace_single_line(&hit.snippet), 150);
             out.push_str(&format!("{}. {} | {} | {}\n", idx + 1, title, hit.url, snip));
         }
         return SearchOutcome {
@@ -3884,31 +4123,36 @@ fn assemble_websearch_outcome(
     let mut out = String::new();
     for (idx, (hit, res)) in hits.iter().zip(fetched).take(n_fetch).enumerate() {
         if idx > 0 {
-            out.push_str("\n---\n\n");
+            out.push_str("\n\n");
         }
         let title = collapse_whitespace_single_line(&hit.title);
-        out.push_str(&format!("## [{}] {}\n", idx + 1, title));
-        out.push_str(&format!("URL: {}\n", hit.url));
-        out.push_str(&format!("Source: [{}ms · {}]\n\n", res.elapsed_ms, res.web_tag));
+        out.push_str(&format!("## [{}] {} | {}\n", idx + 1, title, hit.url));
+        // Timing is deliberately not emitted: the compact header is the point.
+        let _ = res.elapsed_ms;
         total_original_bytes += res.original_bytes;
         if res.from_cache {
             cached_hits += 1;
         }
+        let page_body = if n_fetch > 1 {
+            Cow::Owned(strip_page_jump_hints(&res.stdout))
+        } else {
+            Cow::Borrowed(res.stdout.as_str())
+        };
         if res.exit_code == 0 {
             ok_count += 1;
-            out.push_str(res.stdout.trim_end());
+            out.push_str(page_body.trim_end());
             out.push('\n');
             continue;
         }
-        if !res.stdout.trim().is_empty() {
-            out.push_str(res.stdout.trim());
+        if !page_body.trim().is_empty() {
+            out.push_str(page_body.trim());
             out.push('\n');
         } else if !res.stderr.trim().is_empty() {
             out.push_str(&format!("[skipped: {}]\n", res.stderr.trim()));
         } else {
             out.push_str(&format!("[skipped: exit {}]\n", res.exit_code));
         }
-        let snippet = collapse_whitespace_single_line(&hit.snippet);
+        let snippet = cap_snippet(&collapse_whitespace_single_line(&hit.snippet), 150);
         if !snippet.is_empty() && !res.stdout.contains(&snippet) {
             out.push_str(&format!("Snippet: {snippet}\n"));
             snippet_fallback_count += 1;
@@ -4495,10 +4739,10 @@ mod tests {
 
     #[test]
     fn websearch_per_page_budget_scales_with_fetch_count() {
-        assert_eq!(websearch_per_page_budget(1, None), 4_000);
-        assert_eq!(websearch_per_page_budget(3, None), 4_000);
-        assert_eq!(websearch_per_page_budget(5, None), 2_400);
-        assert_eq!(websearch_per_page_budget(20, None), 800);
+        assert_eq!(websearch_per_page_budget(1, None), 2_000);
+        assert_eq!(websearch_per_page_budget(3, None), 2_000);
+        assert_eq!(websearch_per_page_budget(5, None), 1_200);
+        assert_eq!(websearch_per_page_budget(20, None), 500);
         assert_eq!(websearch_per_page_budget(5, Some(1500)), 1_500);
     }
 
@@ -5835,5 +6079,156 @@ mod tests {
         // Absent from the explicit map: process env is still consulted.
         let empty: HashMap<OsString, OsString> = HashMap::new();
         assert!(env_lookup_ci(Some(&empty), &["PATH"]).is_some());
+    }
+
+    fn plain_opts(url: &str) -> FetchOptions {
+        FetchOptions {
+            url: url.to_string(),
+            raw: false,
+            fresh: false,
+            keep_links: false,
+            max_chars: Some(0),
+            lines: None,
+            find: None,
+            section: None,
+            query: None,
+            timeout_ms: Some(3_000),
+            out_file: None,
+        }
+    }
+
+    #[test]
+    fn html_chrome_classes_and_decorative_images_are_distilled() {
+        let mut html = String::from(
+            r#"<html><head><title>Page</title></head><body>
+          <div class="cookie-banner">We use cookies and consent tools to measure things. <a href="/x">Accept all</a></div>
+          <aside class="sidebar related-links">"#,
+        );
+        for i in 0..60 {
+            html.push_str(&format!("<div class=\"related-item\">Related story {i} with a long teaser sentence.</div>"));
+        }
+        html.push_str("</aside><div class=\"newsletter-signup\">Subscribe now for weekly updates and promotions.</div><main><h1>Real Article</h1><p>This is the actual content with enough words to be substantial and survive distillation.</p><p>");
+        for i in 0..10 {
+            html.push_str(&format!("<img src=\"/img_{i}.png\" alt=\"Diagram {i}\"> "));
+        }
+        html.push_str("<img src=\"/spacer.gif\" alt=\"\"> <img src=\"/track.png\"></p><p>More real prose after the images that should definitely remain in the output.</p></main><footer class=\"site-footer\">");
+        for i in 0..20 {
+            html.push_str(&format!("<a href=\"/f{i}\">Footer link {i}</a> | "));
+        }
+        html.push_str("Privacy | Terms</footer></body></html>");
+        let before = {
+            let converter = html_to_markdown_converter();
+            let parsed = converter.html_to_tree(&html).unwrap();
+            let mut text_bytes = 0usize;
+            walk_dom_preorder(&parsed.root(), |n, _| {
+                if let Some(t) = n.text() {
+                    text_bytes += t.trim().len();
+                }
+                DomWalk::Continue
+            });
+            text_bytes
+        };
+        let after = distill_html(&html).unwrap();
+        assert!(after.contains("Real Article"), "{after}");
+        assert!(after.contains("Diagram 3"), "{after}");
+        assert!(!after.contains("img_3.png"), "{after}");
+        assert!(!after.contains("spacer.gif"), "{after}");
+        assert!(!after.contains("We use cookies"), "{after}");
+        assert!(!after.contains("Subscribe now"), "{after}");
+        assert!(!after.contains("Related story"), "{after}");
+        assert!(!after.contains("Footer link"), "{after}");
+        assert!(
+            after.len() * 2 < before,
+            "expected >50% cut, got {} -> {}",
+            before,
+            after.len()
+        );
+    }
+
+    #[test]
+    fn markdown_passthrough_cleans_nav_footer_but_keeps_links_and_hubs() {
+        let md = "# Doc\n\nReal content paragraph.\n\n[Home](https://x.test) | [About](https://x.test/a) | [Privacy](https://x.test/p)\n\n© 2026 Example Corp\n\nSubscribe to our newsletter\n\nMore real content here.\n";
+        let opts = plain_opts("https://x.test/doc");
+        let out = format_fetched_body(md.into(), &opts);
+        assert!(out.contains("Real content paragraph."), "{out}");
+        assert!(out.contains("More real content here."), "{out}");
+        assert!(!out.contains("Privacy"), "{out}");
+        assert!(!out.contains("© 2026"), "{out}");
+        assert!(!out.contains("newsletter"), "{out}");
+
+        let mut raw = opts.clone();
+        raw.raw = true;
+        assert_eq!(format_fetched_body(md.into(), &raw), md);
+
+        let mut links = opts;
+        links.keep_links = true;
+        let kept = format_fetched_body(md.into(), &links);
+        assert!(kept.contains("Privacy"), "{kept}");
+    }
+
+    #[test]
+    fn oversized_section_is_bounded_through_digest() {
+        let mut md = String::from("# Doc\n\n## Target\n\n");
+        for i in 0..40 {
+            md.push_str(&format!("### Sub {i}\n\n"));
+            for j in 0..10 {
+                md.push_str(&format!(
+                    "Paragraph {i}.{j} of the target section with enough words to be long and detailed.\n\n"
+                ));
+            }
+        }
+        md.push_str("## Other\n\nOther body.\n");
+        let opts = FetchOptions {
+            section: Some("Target".into()),
+            max_chars: None,
+            ..plain_opts("https://x.test/doc")
+        };
+        let section_only = extract_section_md(&md, "Target").unwrap();
+        assert!(section_only.len() > 6_000, "test fixture too small");
+        let out = format_fetched_body(md, &opts);
+        assert!(out.len() <= 6_000, "section not bounded: {}B", out.len());
+        assert!(out.contains("Target"), "{out}");
+        assert!(
+            out.contains("[map ") || out.contains("--- map ("),
+            "expected a section map:\n{}",
+            &out[..out.len().min(400)]
+        );
+    }
+
+    #[test]
+    fn websearch_output_is_compressed() {
+        let long = "word ".repeat(200);
+        let capped = cap_snippet(&long, 150);
+        assert!(capped.chars().count() <= 151, "{}", capped.chars().count());
+        assert!(capped.ends_with('…'));
+        assert!(capped.trim_end_matches('…').ends_with("word"));
+        assert!(
+            capped.len() * 5 < long.len(),
+            "expected >80% snippet cut, got {} -> {}",
+            long.len(),
+            capped.len()
+        );
+
+        let hit = SearchHit {
+            title: "T".into(),
+            url: "https://e.test/t".into(),
+            snippet: long,
+        };
+        let res = FetchResult {
+            stdout: "body\n[re-run with --query \"q\"]\n".into(),
+            stderr: String::new(),
+            exit_code: 0,
+            web_tag: "web · test".into(),
+            elapsed_ms: 3,
+            source_ref: None,
+            original_bytes: 0,
+            from_cache: false,
+        };
+        let out = assemble_websearch_outcome("test", &[hit.clone(), hit], &[res.clone(), res]);
+        assert!(!out.stdout.contains("[re-run with"), "{}", out.stdout);
+        assert!(out.stdout.contains("## [1] T | https://e.test/t"), "{}", out.stdout);
+        assert!(!out.stdout.contains("URL: "), "{}", out.stdout);
+        assert!(!out.stdout.contains("Source: "), "{}", out.stdout);
+        assert_eq!(out.stdout.matches("## [").count(), 2, "{}", out.stdout);
     }
 }
