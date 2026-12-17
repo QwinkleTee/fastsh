@@ -392,6 +392,37 @@ fn link_mcp_cancel(ctx: &rmcp::service::RequestContext<rmcp::RoleServer>) -> (sh
     (cancel, CancelBridgeGuard(Some(handle)))
 }
 
+/// How often a running `run`/`run_batch` call reports progress. Clients that abort tools after a
+/// silent period (Claude Code: 30 min with no response or progress) keep waiting while it ticks.
+const PROGRESS_HEARTBEAT: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_millis(200)
+} else {
+    std::time::Duration::from_secs(15)
+};
+
+/// Sends `notifications/progress` until the guard drops, only when the request carried a
+/// `progressToken` (the MCP spec allows progress only for requests that asked for it).
+fn start_progress_heartbeat(ctx: &rmcp::service::RequestContext<rmcp::RoleServer>) -> CancelBridgeGuard {
+    let Some(token) = ctx.meta.get_progress_token() else {
+        return CancelBridgeGuard(None);
+    };
+    let peer = ctx.peer.clone();
+    let handle = tokio::spawn(async move {
+        let t0 = Instant::now();
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + PROGRESS_HEARTBEAT, PROGRESS_HEARTBEAT);
+        loop {
+            tick.tick().await;
+            let secs = t0.elapsed().as_secs_f64();
+            let note = rmcp::model::ProgressNotificationParam::new(token.clone(), secs)
+                .with_message(format!("still running ({secs:.0}s)"));
+            if peer.notify_progress(note).await.is_err() {
+                break;
+            }
+        }
+    });
+    CancelBridgeGuard(Some(handle))
+}
+
 #[tool_router]
 impl FastshMcp {
     #[tool(description = "Run a single POSIX/bash command in-process (rg, grep, fd, find, ls, cat, head, tail, wc, sort, uniq, sed, diff, cut, tr, awk, jq, xargs, tee, nl, stat, du, outline, slice, fetch, websearch, mkdir, rm, cp, mv, fold, compact) or isolated Windows external .exe with zero orphan-pipe hangs.")]
@@ -407,6 +438,7 @@ impl FastshMcp {
             .max_output_bytes
             .unwrap_or_else(|| self.default_run_cap_for_client(&client));
         let (cancel, _guard) = link_mcp_cancel(&ctx);
+        let _progress = start_progress_heartbeat(&ctx);
         match shell::run_command_with_root_cancel(
             &args.cmd,
             args.cwd.as_deref(),
@@ -521,6 +553,7 @@ impl FastshMcp {
         let fail_fast = args.fail_fast.unwrap_or(false);
         let client = self.client_for(&ctx);
         let (cancel, _guard) = link_mcp_cancel(&ctx);
+        let _progress = start_progress_heartbeat(&ctx);
         let mut batch_out = shell::run_batch_with_opts_cancel(
             jobs.clone(),
             args.max_concurrency,
@@ -1682,6 +1715,65 @@ mod tests {
         let r6 = resps.iter().find(|v| v["id"] == 6).unwrap();
         assert_ne!(r6["result"]["isError"], true, "id=6: {r6}");
         assert!(r6["result"]["content"][0]["text"].as_str().unwrap().contains("alive"));
+
+        drop(w);
+        drop(reader);
+        server_task.await.unwrap();
+        writer.shutdown();
+        let _ = std::fs::remove_file(&metrics_file);
+        let _ = std::fs::remove_file(metrics_file.with_extension("jsonl.lock"));
+    }
+
+    #[tokio::test]
+    async fn mcp_long_call_sends_progress_only_when_asked() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let metrics_file = std::env::temp_dir().join(format!(
+            "fastsh_mcp_progress_{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&metrics_file);
+        let mcp = FastshMcp::with_metrics_path(None, metrics_file.clone());
+        let writer = mcp.metrics_writer();
+
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(async move {
+            let svc = mcp.serve(server_io).await.unwrap();
+            let _ = svc.waiting().await;
+        });
+        let (r, mut w) = tokio::io::split(client_io);
+        let mut reader = BufReader::new(r);
+
+        let msgs = [
+            serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"0"}}}),
+            serde_json::json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"run","arguments":{"cmd":"sleep 1"},"_meta":{"progressToken":"run-1"}}}),
+            serde_json::json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"run_batch","arguments":{"cmds":["sleep 1"]},"_meta":{"progressToken":7}}}),
+            serde_json::json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"run","arguments":{"cmd":"sleep 1"}}}),
+        ];
+        for m in msgs {
+            w.write_all(serde_json::to_string(&m).unwrap().as_bytes()).await.unwrap();
+            w.write_all(b"\n").await.unwrap();
+        }
+        w.flush().await.unwrap();
+
+        let mut tokens = Vec::new();
+        let mut answered = std::collections::HashSet::new();
+        while answered.len() < 4 {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).await.unwrap() > 0, "MCP server exited prematurely");
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if v["method"] == "notifications/progress" {
+                assert!(v["params"]["progress"].as_f64().unwrap() > 0.0, "{v}");
+                tokens.push(v["params"]["progressToken"].clone());
+            } else if let Some(id) = v["id"].as_i64() {
+                answered.insert(id);
+            }
+        }
+
+        assert!(tokens.contains(&serde_json::json!("run-1")), "run sent no progress: {tokens:?}");
+        assert!(tokens.contains(&serde_json::json!(7)), "run_batch sent no progress: {tokens:?}");
+        assert!(tokens.iter().all(|t| *t == "run-1" || *t == 7), "progress without a token: {tokens:?}");
 
         drop(w);
         drop(reader);
