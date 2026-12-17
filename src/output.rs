@@ -1987,6 +1987,29 @@ pub(crate) fn render_source_ref(src: &SourceRef, body: &str, budget: usize) -> S
     }
 }
 
+/// Combined stdout/stderr exactly as captured (ANSI-stripped, unfolded), with the
+/// same `[stderr]` separator and trailing-newline rules as [`StreamBody`].
+fn raw_combined_stripped(out: &RunOutput) -> String {
+    fn push(text: &mut String, raw: &str) {
+        if raw.is_empty() {
+            return;
+        }
+        text.push_str(&strip_ansi(raw));
+        if !raw.ends_with('\n') {
+            text.push('\n');
+        }
+    }
+    let mut text = String::new();
+    push(&mut text, &out.stdout);
+    if !out.stderr.is_empty() {
+        if !out.stdout.is_empty() {
+            text.push_str("[stderr]\n");
+        }
+        push(&mut text, &out.stderr);
+    }
+    text
+}
+
 /// True pre-ANSI, pre-fold, pre-reducer combined length (+ separators + timing footer).
 fn true_raw_run_bytes(out: &RunOutput, timing_footer: &str) -> usize {
     let mut len = 0usize;
@@ -2093,6 +2116,57 @@ fn git_subcommand(args: &[String]) -> Option<String> {
     None
 }
 
+/// A real unified diff: `diff --git` plus a hunk header, or the classic
+/// `---`/`+++` file pair plus `@@`. Used to catch `cat some.diff` and piped diffs
+/// that no command-name classifier can recognize.
+fn looks_like_unified_diff(body: &str) -> bool {
+    let mut has_git = false;
+    let mut has_hunk = false;
+    let mut has_old = false;
+    let mut has_new = false;
+    for line in body.lines() {
+        if line.starts_with("diff --git ") {
+            has_git = true;
+        } else if line.starts_with("@@") {
+            has_hunk = true;
+        } else if line.starts_with("--- ") {
+            has_old = true;
+        } else if line.starts_with("+++ ") {
+            has_new = true;
+        }
+    }
+    has_hunk && (has_git || (has_old && has_new))
+}
+
+/// Recognize build/test log shapes from their content so Windows wrapper scripts
+/// (`cargo-test-pass.cmd`, `npm.cmd`, ...) and `cat build.log` still get build-log
+/// treatment instead of generic folding.
+fn looks_like_build_log(body: &str) -> bool {
+    let mut score = 0u32;
+    for line in body.lines() {
+        let t = line.trim_start();
+        let strong = t.starts_with("Compiling ")
+            || t.starts_with("Finished ")
+            || t.starts_with("error[E")
+            || t.starts_with("test result:")
+            || t.starts_with("running ") && t.ends_with(" tests")
+            || t.starts_with("Test Suites:")
+            || t.starts_with("Tests:")
+            || t.starts_with("---- ") && t.ends_with(" stdout ----")
+            || t.starts_with("FAIL ")
+            || t.starts_with("PASS ")
+            || t.starts_with("=== FAILURES ===")
+            || t.contains(" failed, ") && t.contains(" passed");
+        if strong {
+            score += 1;
+            if score >= 2 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub(crate) fn semantic_kind_for(
     cmd: Option<&str>,
     codec: &OutputCodec,
@@ -2150,6 +2224,10 @@ pub(crate) fn semantic_kind_for(
             let t = body.trim_start();
             if (t.starts_with('{') || t.starts_with('[')) && body.len() > 600 {
                 Some(SemanticKind::JsonCompact)
+            } else if looks_like_unified_diff(body) {
+                Some(SemanticKind::GitDiff)
+            } else if looks_like_build_log(body) {
+                Some(SemanticKind::BuildLogReduce)
             } else {
                 None
             }
@@ -2232,9 +2310,19 @@ fn reduce_search_grouped(body: &str) -> Option<String> {
             groups.entry(file.clone()).or_default().push(key);
         }
     }
+    // Keep grouped search output bounded: past this many bytes the remaining
+    // files are summarized (the full body is spilled by the formatter).
+    const SEARCH_SOFT_MAX_BYTES: usize = 1_800;
     let mut out = String::new();
+    let mut omitted_files = 0usize;
+    let mut omitted_matches = 0usize;
     for file in &order {
         let entries = &groups[file];
+        if out.len() >= SEARCH_SOFT_MAX_BYTES {
+            omitted_files += 1;
+            omitted_matches += entries.len();
+            continue;
+        }
         out.push_str(&format!("{} ({})\n", file, entries.len()));
         let cap = if total_matches > 24 { 4 } else { usize::MAX };
         for (num, text) in entries.iter().take(cap) {
@@ -2252,6 +2340,11 @@ fn reduce_search_grouped(body: &str) -> Option<String> {
         if entries.len() > cap {
             out.push_str(&format!("... +{} more\n", entries.len() - cap));
         }
+    }
+    if omitted_files > 0 {
+        out.push_str(&format!(
+            "... +{omitted_files} more files ({omitted_matches} matches)\n"
+        ));
     }
     Some(out.trim_end_matches('\n').to_string())
 }
@@ -2617,11 +2710,77 @@ fn reduce_path_list(body: &str) -> Option<String> {
         }
         groups.entry(key).or_default().push(base);
     }
-    let mut out: Vec<String> = Vec::new();
+    let mut rows: Vec<(String, String)> = Vec::new();
     for key in &order {
         let bases = &groups[key];
         let header = if key.is_empty() { "./".to_string() } else { key.clone() };
-        out.push(format!("{header}: {}", bases.join(", ")));
+        rows.push((header, bases.join(", ")));
+    }
+
+    // Collapse runs of sibling directories that differ only by a trailing
+    // number (`vendor/dep-00/`, `dep-01/`, ... -> `vendor/dep-{00..29}/`).
+    fn trailing_number(s: &str) -> Option<(&str, u64, usize, &str)> {
+        let slash = s.trim_end_matches('/');
+        let suffix = &s[slash.len()..];
+        let pos = slash.rfind(|c: char| !c.is_ascii_digit())?;
+        let digits = &slash[pos + 1..];
+        if digits.is_empty() {
+            return None;
+        }
+        let num = digits.parse::<u64>().ok()?;
+        Some((&slash[..pos + 1], num, digits.len(), suffix))
+    }
+    let mut collapsed: Vec<(String, String)> = Vec::with_capacity(rows.len());
+    let mut i = 0usize;
+    while i < rows.len() {
+        let (header, bases) = &rows[i];
+        let Some((prefix, first, width, suffix)) = trailing_number(header) else {
+            collapsed.push((header.clone(), bases.clone()));
+            i += 1;
+            continue;
+        };
+        let mut end = i + 1;
+        while end < rows.len() {
+            let (h, b) = &rows[end];
+            match trailing_number(h) {
+                Some((p, n, w, sfx))
+                    if p == prefix
+                        && sfx == suffix
+                        && b == bases
+                        && w == width
+                        && n == first + (end - i) as u64 => {}
+                _ => break,
+            }
+            end += 1;
+        }
+        if end - i >= 3 {
+            let last = first + (end - i - 1) as u64;
+            collapsed.push((
+                format!("{prefix}{{{first:0width$}..{last:0width$}}}{suffix}"),
+                bases.clone(),
+            ));
+            i = end;
+        } else {
+            collapsed.push((header.clone(), bases.clone()));
+            i += 1;
+        }
+    }
+
+    const PATH_SOFT_MAX_BYTES: usize = 1_600;
+    let mut out: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    let mut omitted = 0usize;
+    for (header, bases) in &collapsed {
+        if used >= PATH_SOFT_MAX_BYTES {
+            omitted += 1;
+            continue;
+        }
+        let line = format!("{header}: {bases}");
+        used += line.len() + 1;
+        out.push(line);
+    }
+    if omitted > 0 {
+        out.push(format!("... +{omitted} more entries"));
     }
     let joined = out.join("\n");
     if joined.len() >= body.len() {
@@ -2658,12 +2817,31 @@ fn reduce_outline(body: &str) -> Option<String> {
     if total == 0 || matched * 100 < total * 60 {
         return None;
     }
+    // Bound the symbol list; the full body is spilled by the formatter.
+    const OUTLINE_SOFT_MAX_BYTES: usize = 1_600;
     let mut out: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    let mut omitted = 0usize;
     for file in &order {
-        out.push(format!("{file}:"));
-        for e in &groups[file] {
-            out.push(format!("  {e}"));
+        let header = format!("{file}:");
+        if used >= OUTLINE_SOFT_MAX_BYTES {
+            omitted += groups[file].len();
+            continue;
         }
+        used += header.len() + 1;
+        out.push(header);
+        for e in &groups[file] {
+            if used >= OUTLINE_SOFT_MAX_BYTES {
+                omitted += 1;
+                continue;
+            }
+            let line = format!("  {e}");
+            used += line.len() + 1;
+            out.push(line);
+        }
+    }
+    if omitted > 0 {
+        out.push(format!("... +{omitted} more symbols"));
     }
     let joined = out.join("\n");
     if joined.len() >= body.len() {
@@ -2846,10 +3024,20 @@ fn render_json_skeleton(v: &JsonVal) -> String {
             }
         }
         JsonVal::Arr(a) => {
-            if a.len() > 5 {
+            // Keep one representative item for long arrays, two for medium
+            // ones: the count marker carries the rest and the full body is
+            // spilled by the formatter.
+            let keep = if a.len() > 20 {
+                1
+            } else if a.len() > 5 {
+                2
+            } else {
+                a.len()
+            };
+            if keep < a.len() {
                 let mut parts: Vec<String> =
-                    a.iter().take(3).map(render_json_skeleton).collect();
-                parts.push(json_escape(&format!("+{} more", a.len() - 3)));
+                    a.iter().take(keep).map(render_json_skeleton).collect();
+                parts.push(json_escape(&format!("+{} more", a.len() - keep)));
                 format!("[{}]", parts.join(","))
             } else {
                 format!(
@@ -2859,13 +3047,14 @@ fn render_json_skeleton(v: &JsonVal) -> String {
             }
         }
         JsonVal::Obj(o) => {
+            let keep = if o.len() > 8 { 6 } else { o.len() };
             let mut parts: Vec<String> = o
                 .iter()
-                .take(8)
+                .take(keep)
                 .map(|(k, val)| format!("{}:{}", json_escape(k), render_json_skeleton(val)))
                 .collect();
-            if o.len() > 8 {
-                parts.push(format!("\"_more\":{}", o.len() - 8));
+            if o.len() > keep {
+                parts.push(format!("\"_more\":{}", o.len() - keep));
             }
             format!("{{{}}}", parts.join(","))
         }
@@ -3144,14 +3333,19 @@ pub fn format_capped_run_measured_for_cmd(
     if compact && max_bytes > 0 && out.source_ref.is_none() && !streams.is_empty() {
         let combined = streams.render_combined();
         if let Some(kind) = semantic_kind_for(cmd, &codec, &combined) {
-            if combined.len() > kind.soft_threshold() {
+            // JSON reducers must see the original document: generic line folding
+            // (repeat markers, elision) can make valid JSON unparsable, and the
+            // skeleton reducer then loses to a much worse fallback.
+            let semantic_body = if kind == SemanticKind::JsonCompact {
+                raw_combined_stripped(out)
+            } else {
+                combined
+            };
+            if semantic_body.len() > kind.soft_threshold() {
                 if let Some(reduced) =
-                    apply_semantic_reducer(kind, &combined, codec.preserve_warnings())
+                    apply_semantic_reducer(kind, &semantic_body, codec.preserve_warnings())
                 {
-                    let spill_path = save_overflow_file_with_writer(|w| {
-                        streams.write_combined_to(w)?;
-                        Ok(())
-                    });
+                    let spill_path = save_overflow_file(&semantic_body);
                     let notice = match &spill_path {
                         Ok(p) => format!("[full: {}]", p.display()),
                         Err(_) => "[full: unavailable]".to_string(),
@@ -3187,7 +3381,25 @@ pub fn format_capped_run_measured_for_cmd(
         }
     }
 
-    if max_bytes == 0 || folded_bytes <= max_bytes {
+    // A large fetched page is worth distilling even when it fits: compact mode
+    // targets ~40% of its size instead of returning the whole document. Small
+    // focused fetches (--find/--section) stay verbatim.
+    let force_web_budget = if compact
+        && out.source_ref.is_some()
+        && folded_bytes > 1_500
+        && folded_bytes <= max_bytes
+    {
+        let target = if folded_bytes > 3_000 {
+            folded_bytes * 2 / 5
+        } else {
+            folded_bytes / 2
+        };
+        Some(target.max(800))
+    } else {
+        None
+    };
+
+    if max_bytes == 0 || (folded_bytes <= max_bytes && force_web_budget.is_none()) {
         let mut text = streams.render_combined();
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
@@ -3210,8 +3422,9 @@ pub fn format_capped_run_measured_for_cmd(
     };
     let body_budget = max_bytes.saturating_sub(reserved_footer.len());
 
-    let digested_body = if body_budget >= 32 {
-        digest_for_run_with_codec(out, &streams, &codec, body_budget)
+    let digest_budget = force_web_budget.map_or(body_budget, |b| b.min(body_budget));
+    let digested_body = if digest_budget >= 32 {
+        digest_for_run_with_codec(out, &streams, &codec, digest_budget)
     } else {
         String::new()
     };
@@ -6789,7 +7002,7 @@ test result: FAILED. 11 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;
         let big_items: Vec<String> = (0..50).map(|i| format!("    {{\"id\": {i}, \"pad\": \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}}")).collect();
         let big = format!("{{\n  \"items\": [\n{}\n  ]\n}}", big_items.join(",\n"));
         let out = reduce_json(&big).expect("json skeleton");
-        assert!(out.contains("+47 more") || out.contains("_more"), "{out}");
+        assert!(out.contains("+49 more") || out.contains("_more"), "{out}");
         assert!(out.len() < big.len() / 3, "{} vs {}", out.len(), big.len());
 
         // Disk usage

@@ -574,16 +574,26 @@ impl FastshMcp {
                 metrics::attach_replaceable_hint(&mut out, &args.cmd);
                 let mut measured =
                     output::format_capped_run_measured_for_cmd(&out, Some(&args.cmd), cap, compact);
+                let sent_before_dedup = measured.sent_bytes as u64;
                 self.apply_repeat_dedup(&args, out.exit_code, compact, &mut measured);
-                let ev = metrics::build_run_event(
+                let sent_after_dedup = measured.sent_bytes as u64;
+                // Attribution only: both buckets are already inside raw - sent.
+                let breakdown = metrics::SavingsBreakdown {
+                    compact_saved_b: (measured.raw_bytes as u64)
+                        .saturating_sub(sent_before_dedup),
+                    dedup_saved_b: sent_before_dedup.saturating_sub(sent_after_dedup),
+                    web_reused_b: 0,
+                };
+                let _ = metrics::record_run_detailed(
+                    &self.metrics_writer,
                     &client,
                     "run",
                     &args.cmd,
                     args.cwd.as_deref(),
                     &out,
                     &measured,
+                    breakdown,
                 );
-                self.metrics_writer.record(ev);
                 if out.exit_code != 0 {
                     Ok(CallToolResult::error(vec![ContentBlock::text(measured.text)]))
                 } else {
@@ -686,8 +696,20 @@ impl FastshMcp {
         .await;
         metrics::attach_replaceable_hints(&mut batch_out, &jobs);
         let measured = output::format_budgeted_batch_measured(&batch_out, &jobs, budget, compact);
-        let ev = metrics::build_batch_event(&client, "batch", &jobs, &batch_out, &measured);
-        self.metrics_writer.record(ev);
+        let breakdown = metrics::SavingsBreakdown {
+            compact_saved_b: (measured.raw_bytes as u64).saturating_sub(measured.sent_bytes as u64),
+            dedup_saved_b: 0,
+            web_reused_b: 0,
+        };
+        let _ = metrics::record_batch_detailed(
+            &self.metrics_writer,
+            &client,
+            "batch",
+            &jobs,
+            &batch_out,
+            &measured,
+            breakdown,
+        );
         let all_failed = !batch_out.results.is_empty()
             && batch_out.results.iter().all(|r| match r {
                 Ok(o) => o.exit_code != 0,
@@ -739,7 +761,7 @@ impl FastshMcp {
         let session_cap = self.default_run_cap_for_client(&client);
         let res = tokio::task::spawn_blocking(move || {
             let cancel_ref = Some(cancel_for_blocking.as_ref());
-            match args.action.as_str() {
+            let action_result = match args.action.as_str() {
                 "start" => {
                     let cmd = args
                         .cmd
@@ -799,23 +821,31 @@ impl FastshMcp {
                 other => Err(format!(
                     "unknown session action '{other}' (expected start, read, write, kill, or list)"
                 )),
-            }
+            };
+            // Capping/folding happens deep in the session manager; this thread
+            // carries the measured pre-cap raw bytes back out for metrics.
+            let (raw_cap, _sent_cap) = session::take_last_cap_stats();
+            action_result.map(|text| {
+                let raw_b = raw_cap.max(text.len() as u64);
+                (text, raw_b)
+            })
         })
         .await;
         cancel_watcher.abort();
 
         let elapsed_ms = t0.elapsed().as_millis() as u64;
         match res {
-            Ok(Ok(text)) => {
-                let ev = metrics::build_session_event(
+            Ok(Ok((text, raw_b))) => {
+                let _ = metrics::record_session_capped(
+                    &self.metrics_writer,
                     &client,
                     &action_name,
                     action_cwd.as_deref(),
                     elapsed_ms,
+                    raw_b,
                     text.len() as u64,
                     false,
                 );
-                self.metrics_writer.record(ev);
                 Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
             }
             Ok(Err(err)) => {

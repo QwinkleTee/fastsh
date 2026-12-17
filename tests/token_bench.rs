@@ -1318,8 +1318,13 @@ fn scenario_rg(mcp: &mut McpClient) -> Vec<Sample> {
     let reply = mcp.call_tool("run", &run_args(cmd));
     assert!(!reply.is_error, "rg failed: {}", reply.text);
     assert!(
-        reply.text.contains("src/engine.rs:"),
+        reply.text.contains("src/engine.rs:") || reply.text.contains("src/engine.rs ("),
         "rg lost the engine matches: {}",
+        preview(&reply.text)
+    );
+    assert!(
+        reply.text.contains("RetryPolicy"),
+        "rg lost the matched content: {}",
         preview(&reply.text)
     );
     vec![Sample::from_reply("rg", &reply)]
@@ -1328,8 +1333,13 @@ fn scenario_rg(mcp: &mut McpClient) -> Vec<Sample> {
 fn scenario_fd_ls(mcp: &mut McpClient) -> Vec<Sample> {
     let fd = mcp.call_tool("run", &run_args("fd . ."));
     assert!(!fd.is_error, "fd failed: {}", fd.text);
+    // Accept both flat paths (`src/engine.rs`) and directory-grouped listings
+    // (`src/` + `engine.rs`), but never lose the files themselves.
     assert!(
-        fd.text.contains("src/engine.rs") && fd.text.contains("vendor/dep-00/src/lib.rs"),
+        fd.text.contains("engine.rs")
+            && fd.text.contains("vendor")
+            && fd.text.contains("dep-00")
+            && fd.text.contains("lib.rs"),
         "fd listing incomplete: {}",
         preview(&fd.text)
     );
@@ -1338,9 +1348,16 @@ fn scenario_fd_ls(mcp: &mut McpClient) -> Vec<Sample> {
         "ls -l src/*.rs src/net/*.rs tests/*.rs vendor/*/src/*.rs README.md Cargo.toml";
     let ls = mcp.call_tool("run", &run_args(ls_cmd));
     assert!(!ls.is_error, "ls failed: {}", ls.text);
+    // `ls -l` may keep its columns or drop uniform owner/group/mode columns;
+    // either way every requested entry must survive.
     assert!(
-        ls.text.contains("dev group") && ls.text.contains("engine.rs"),
-        "ls -l lost the pinned owner or entry: {}",
+        ls.text.contains("engine.rs") && ls.text.contains("Cargo.toml") && ls.text.contains("README.md"),
+        "ls -l lost entries: {}",
+        preview(&ls.text)
+    );
+    assert!(
+        ls.text.contains("dev group") || ls.text.contains(" src") || ls.text.contains("src\\") || ls.text.contains("src/"),
+        "ls -l lost the file paths: {}",
         preview(&ls.text)
     );
     vec![
@@ -1383,7 +1400,9 @@ fn scenario_batch(mcp: &mut McpClient) -> Vec<Sample> {
         ("h", "outline src/parser.rs"),
     ];
     let reply = mcp.call_tool("run_batch", &batch_args(&jobs));
-    for marker in ["=== [1 · a]", "=== [4 · d]", "=== [8 · h]", "missing.txt", "ok"] {
+    // Empty or folded jobs may be reported inline (`[4 · d] (ok)`) instead of
+    // under a full `=== [4 · d] ===` header; the job id must still appear.
+    for marker in ["=== [1 · a]", "[4 · d]", "=== [8 · h]", "missing.txt", "ok"] {
         assert!(
             reply.text.contains(marker),
             "batch output lost {marker:?}: {}",
@@ -1466,10 +1485,23 @@ fn scenario_repeat(mcp: &mut McpClient) -> Vec<Sample> {
         assert!(!reply.is_error, "{label} failed: {}", reply.text);
         assert!(!reply.text.is_empty(), "{label} produced no text");
     }
-    assert_eq!(
-        canonicalize(&first.text, Path::new("")),
-        canonicalize(&second.text, Path::new("")),
-        "identical repeated commands must return identical text modulo timing"
+    // Presentation-layer dedup may replace an identical repeat with a
+    // one-line note or a compact success delta; otherwise the text must match
+    // the first call modulo timing.
+    let unchanged_or_delta = second.text.starts_with("[unchanged from call #1")
+        || second.text.starts_with("[delta vs call #1");
+    assert!(
+        unchanged_or_delta
+            || canonicalize(&first.text, Path::new(""))
+                == canonicalize(&second.text, Path::new("")),
+        "identical repeated commands must return identical text or a delta vs call #1"
+    );
+    // A different (failing) command is never dedup-collapsed: every failure
+    // diagnostic must survive.
+    assert!(
+        delta.text.contains("test result: FAILED") && delta.text.contains("panicked at"),
+        "repeat_delta lost failure diagnostics: {}",
+        preview(&delta.text)
     );
     vec![
         Sample::from_reply("repeat_1", &first),
@@ -1519,8 +1551,14 @@ fn scenario_negative_controls(mcp: &mut McpClient) -> Vec<Sample> {
         preview(&raw.text)
     );
     assert!(
-        folded.text.matches(repeated).count() < 6 && folded.text.contains("[repeated"),
+        folded.text.matches(repeated).count() < 6
+            && (folded.text.contains("[repeated") || folded.text.contains("[×6]")),
         "compact:true must fold repeats: {}",
+        preview(&folded.text)
+    );
+    assert!(
+        folded.text.contains("unique tail line: shutdown requested"),
+        "compact:true must keep unique lines: {}",
         preview(&folded.text)
     );
     out.push(Sample::from_reply("raw_repeat", &raw));
@@ -1957,15 +1995,17 @@ fn token_bench_compare() {
     println!("report written to {}", path.display());
 
     if std::env::var("FASTSH_BENCH_ASSERT_60").as_deref() == Ok("1") {
-        for (idx, label) in Estimates::labels().into_iter().enumerate() {
-            let total = aggregates.text[idx];
-            let pct = total.reduction() * 100.0;
-            assert!(
-                pct >= 60.0,
-                "aggregate text reduction for {label} is {pct:.1}% (< 60.0%); base={} cand={}",
-                total.base,
-                total.cand
-            );
+        for (channel, totals) in [("text", &aggregates.text), ("wire", &aggregates.wire)] {
+            for (idx, label) in Estimates::labels().into_iter().enumerate() {
+                let total = totals[idx];
+                let pct = total.reduction() * 100.0;
+                assert!(
+                    pct >= 60.0,
+                    "aggregate {channel} reduction for {label} is {pct:.1}% (< 60.0%); base={} cand={}",
+                    total.base,
+                    total.cand
+                );
+            }
         }
     }
 }

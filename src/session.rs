@@ -1230,7 +1230,28 @@ fn fold_session_lines(text: &str) -> String {
     out.join("\n")
 }
 
+thread_local! {
+    /// `(pre-cap raw bytes, post-cap sent bytes)` of the latest
+    /// [`cap_session_body`] call on this thread. One session action runs one
+    /// cap inside one blocking task, and the MCP handler consumes this
+    /// immediately after that action, so it never crosses requests.
+    static LAST_SESSION_CAP: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Pre-cap raw bytes and post-cap sent bytes from the most recent
+/// [`cap_session_body`] call on this thread (zeroed when read).
+pub(crate) fn take_last_cap_stats() -> (u64, u64) {
+    LAST_SESSION_CAP.with(|c| c.replace((0, 0)))
+}
+
 fn cap_session_body(text: String, max_output_bytes: Option<usize>, overhead: usize) -> String {
+    let raw_len = text.len() as u64;
+    let capped = cap_session_body_inner(text, max_output_bytes, overhead);
+    LAST_SESSION_CAP.with(|c| c.set((raw_len, capped.len() as u64)));
+    capped
+}
+
+fn cap_session_body_inner(text: String, max_output_bytes: Option<usize>, overhead: usize) -> String {
     // ANSI stripping + CR/blank/duplicate folding are unconditional (even uncapped).
     let folded = fold_session_lines(&output::strip_ansi(&text));
     let max_bytes = max_output_bytes
