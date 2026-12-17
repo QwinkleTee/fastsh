@@ -80,7 +80,7 @@ Print `<FASTSH_EXE>` first (`$env:LOCALAPPDATA\fastsh\fastsh.exe` — clients do
 | **Qoder CLI** | `%QODER_CONFIG_DIR%\settings.json` *(default `%USERPROFILE%\.qoder\settings.json`; standard JSON shape below)* | `%QODER_CONFIG_DIR%\AGENTS.md` |
 | **Strata** | `%STRATA_HOME%\data\agent\home\profiles\web\cordis.patch.yml` *(default `%USERPROFILE%\.strata\...`; embedded DSH `web` profile, Cordis YAML below)* | `%STRATA_HOME%\data\agent\home\AGENTS.md` |
 | **AtomCode** | `%ATOMCODE_HOME%\mcp.json` *(default `%USERPROFILE%\.atomcode\mcp.json`; standard JSON shape below; map-based `PreToolUse` hook written to `hooks.json`)* | `%ATOMCODE_HOME%\ATOMCODE.md` |
-| **T3 Code** | `%T3CODE_HOME%\userdata\settings.json` *(default `%USERPROFILE%\.t3\userdata\settings.json`; nested `transport` stdio JSON shape below)* | Project / Custom Instructions |
+| **T3 Code** | `%T3CODE_HOME%\userdata\settings.json` *(default `%USERPROFILE%\.t3\userdata\settings.json`; nested `transport` stdio JSON shape below)* | Project `AGENTS.md` / Custom Instructions *(no host-level rules file)* |
 
 Standard JSON clients (`Antigravity`, `Claude Code`, `Claude Desktop`, `Cursor`, `Devin`, `Windsurf`, `Pi`, `MiniMax Code`, `Kimi Code`, `CodeBuddy`, `Qoder CLI`, `AtomCode`; add `"--root", "C:\\my\\repo"` to `args` to fence built-ins):
 
@@ -105,6 +105,8 @@ T3 Code (`%T3CODE_HOME%\userdata\settings.json`):
   }
 }
 ```
+
+**T3 Code instructions are per project.** T3 Code reads agent instructions from the workspace's `AGENTS.md` (plus Project / Custom Instructions), not from a host-level rules file, so `fastsh install --only t3-code --with-rules` configures the MCP server but writes no T3 Code rule. When you use T3 Code's provider integrations (for example Muse or Antigravity), install fastsh for those providers too, since each reads its own MCP config and instruction files: `fastsh install --only muse,antigravity --with-rules`.
 
 Oh-My-Pi (`%USERPROFILE%\.omp\agent\mcp.json`):
 
