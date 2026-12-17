@@ -1,0 +1,255 @@
+ PASS  tests/parser.test.ts
+ PASS  tests/cache.test.ts
+ PASS  tests/engine-00.test.ts
+ PASS  engine handles case 00 (3 ms)
+ PASS  engine keeps retry budget bounded (1 ms)
+ PASS  tests/scheduler-01.test.ts
+ PASS  scheduler handles case 01 (3 ms)
+ PASS  scheduler keeps retry budget bounded (1 ms)
+ PASS  tests/backpressure-02.test.ts
+ PASS  backpressure handles case 02 (3 ms)
+ PASS  backpressure keeps retry budget bounded (1 ms)
+ PASS  tests/net-client-03.test.ts
+ PASS  net-client handles case 03 (3 ms)
+ PASS  net-client keeps retry budget bounded (1 ms)
+ PASS  tests/net-server-04.test.ts
+ PASS  net-server handles case 04 (3 ms)
+ PASS  net-server keeps retry budget bounded (1 ms)
+ PASS  tests/metrics-05.test.ts
+ PASS  metrics handles case 05 (3 ms)
+ PASS  metrics keeps retry budget bounded (1 ms)
+ PASS  tests/parser-06.test.ts
+ PASS  parser handles case 06 (3 ms)
+ PASS  parser keeps retry budget bounded (1 ms)
+ PASS  tests/cache-07.test.ts
+ PASS  cache handles case 07 (3 ms)
+ PASS  cache keeps retry budget bounded (1 ms)
+ PASS  tests/engine-08.test.ts
+ PASS  engine handles case 08 (3 ms)
+ PASS  engine keeps retry budget bounded (1 ms)
+ PASS  tests/scheduler-09.test.ts
+ PASS  scheduler handles case 09 (3 ms)
+ PASS  scheduler keeps retry budget bounded (1 ms)
+ PASS  tests/backpressure-10.test.ts
+ PASS  backpressure handles case 10 (3 ms)
+ PASS  backpressure keeps retry budget bounded (1 ms)
+ PASS  tests/net-client-11.test.ts
+ PASS  net-client handles case 11 (3 ms)
+ PASS  net-client keeps retry budget bounded (1 ms)
+ PASS  tests/net-server-12.test.ts
+ PASS  net-server handles case 12 (3 ms)
+ PASS  net-server keeps retry budget bounded (1 ms)
+ PASS  tests/metrics-13.test.ts
+ PASS  metrics handles case 13 (3 ms)
+ PASS  metrics keeps retry budget bounded (1 ms)
+ PASS  tests/parser-14.test.ts
+ PASS  parser handles case 14 (3 ms)
+ PASS  parser keeps retry budget bounded (1 ms)
+ PASS  tests/cache-15.test.ts
+ PASS  cache handles case 15 (3 ms)
+ PASS  cache keeps retry budget bounded (1 ms)
+ PASS  tests/engine-16.test.ts
+ PASS  engine handles case 16 (3 ms)
+ PASS  engine keeps retry budget bounded (1 ms)
+ PASS  tests/scheduler-17.test.ts
+ PASS  scheduler handles case 17 (3 ms)
+ PASS  scheduler keeps retry budget bounded (1 ms)
+ PASS  tests/backpressure-18.test.ts
+ PASS  backpressure handles case 18 (3 ms)
+ PASS  backpressure keeps retry budget bounded (1 ms)
+ PASS  tests/net-client-19.test.ts
+ PASS  net-client handles case 19 (3 ms)
+ PASS  net-client keeps retry budget bounded (1 ms)
+ PASS  tests/net-server-20.test.ts
+ PASS  net-server handles case 20 (3 ms)
+ PASS  net-server keeps retry budget bounded (1 ms)
+ PASS  tests/metrics-21.test.ts
+ PASS  metrics handles case 21 (3 ms)
+ PASS  metrics keeps retry budget bounded (1 ms)
+ PASS  tests/parser-22.test.ts
+ PASS  parser handles case 22 (3 ms)
+ PASS  parser keeps retry budget bounded (1 ms)
+ PASS  tests/cache-23.test.ts
+ PASS  cache handles case 23 (3 ms)
+ PASS  cache keeps retry budget bounded (1 ms)
+ PASS  tests/engine-24.test.ts
+ PASS  engine handles case 24 (3 ms)
+ PASS  engine keeps retry budget bounded (1 ms)
+ PASS  tests/scheduler-25.test.ts
+ PASS  scheduler handles case 25 (3 ms)
+ PASS  scheduler keeps retry budget bounded (1 ms)
+ PASS  tests/backpressure-26.test.ts
+ PASS  backpressure handles case 26 (3 ms)
+ PASS  backpressure keeps retry budget bounded (1 ms)
+ PASS  tests/net-client-27.test.ts
+ PASS  net-client handles case 27 (3 ms)
+ PASS  net-client keeps retry budget bounded (1 ms)
+ PASS  tests/net-server-28.test.ts
+ PASS  net-server handles case 28 (3 ms)
+ PASS  net-server keeps retry budget bounded (1 ms)
+ PASS  tests/metrics-29.test.ts
+ PASS  metrics handles case 29 (3 ms)
+ PASS  metrics keeps retry budget bounded (1 ms)
+ PASS  tests/parser-30.test.ts
+ PASS  parser handles case 30 (3 ms)
+ PASS  parser keeps retry budget bounded (1 ms)
+ PASS  tests/cache-31.test.ts
+ PASS  cache handles case 31 (3 ms)
+ PASS  cache keeps retry budget bounded (1 ms)
+ PASS  tests/engine-32.test.ts
+ PASS  engine handles case 32 (3 ms)
+ PASS  engine keeps retry budget bounded (1 ms)
+ PASS  tests/scheduler-33.test.ts
+ PASS  scheduler handles case 33 (3 ms)
+ PASS  scheduler keeps retry budget bounded (1 ms)
+ PASS  tests/backpressure-34.test.ts
+ PASS  backpressure handles case 34 (3 ms)
+ PASS  backpressure keeps retry budget bounded (1 ms)
+ PASS  tests/net-client-35.test.ts
+ PASS  net-client handles case 35 (3 ms)
+ PASS  net-client keeps retry budget bounded (1 ms)
+ PASS  tests/net-server-36.test.ts
+ PASS  net-server handles case 36 (3 ms)
+ PASS  net-server keeps retry budget bounded (1 ms)
+ PASS  tests/metrics-37.test.ts
+ PASS  metrics handles case 37 (3 ms)
+ PASS  metrics keeps retry budget bounded (1 ms)
+ PASS  tests/parser-38.test.ts
+ PASS  parser handles case 38 (3 ms)
+ PASS  parser keeps retry budget bounded (1 ms)
+ PASS  tests/cache-39.test.ts
+ PASS  cache handles case 39 (3 ms)
+ PASS  cache keeps retry budget bounded (1 ms)
+ PASS  tests/engine-40.test.ts
+ PASS  engine handles case 40 (3 ms)
+ PASS  engine keeps retry budget bounded (1 ms)
+ PASS  tests/scheduler-41.test.ts
+ PASS  scheduler handles case 41 (3 ms)
+ PASS  scheduler keeps retry budget bounded (1 ms)
+ PASS  tests/backpressure-42.test.ts
+ PASS  backpressure handles case 42 (3 ms)
+ PASS  backpressure keeps retry budget bounded (1 ms)
+ PASS  tests/net-client-43.test.ts
+ PASS  net-client handles case 43 (3 ms)
+ PASS  net-client keeps retry budget bounded (1 ms)
+ PASS  tests/net-server-44.test.ts
+ PASS  net-server handles case 44 (3 ms)
+ PASS  net-server keeps retry budget bounded (1 ms)
+ PASS  tests/metrics-45.test.ts
+ PASS  metrics handles case 45 (3 ms)
+ PASS  metrics keeps retry budget bounded (1 ms)
+ PASS  tests/parser-46.test.ts
+ PASS  parser handles case 46 (3 ms)
+ PASS  parser keeps retry budget bounded (1 ms)
+ PASS  tests/cache-47.test.ts
+ PASS  cache handles case 47 (3 ms)
+ PASS  cache keeps retry budget bounded (1 ms)
+ PASS  tests/engine-48.test.ts
+ PASS  engine handles case 48 (3 ms)
+ PASS  engine keeps retry budget bounded (1 ms)
+ PASS  tests/scheduler-49.test.ts
+ PASS  scheduler handles case 49 (3 ms)
+ PASS  scheduler keeps retry budget bounded (1 ms)
+ PASS  tests/backpressure-50.test.ts
+ PASS  backpressure handles case 50 (3 ms)
+ PASS  backpressure keeps retry budget bounded (1 ms)
+ PASS  tests/net-client-51.test.ts
+ PASS  net-client handles case 51 (3 ms)
+ PASS  net-client keeps retry budget bounded (1 ms)
+ PASS  tests/net-server-52.test.ts
+ PASS  net-server handles case 52 (3 ms)
+ PASS  net-server keeps retry budget bounded (1 ms)
+ PASS  tests/metrics-53.test.ts
+ PASS  metrics handles case 53 (3 ms)
+ PASS  metrics keeps retry budget bounded (1 ms)
+ PASS  tests/parser-54.test.ts
+ PASS  parser handles case 54 (3 ms)
+ PASS  parser keeps retry budget bounded (1 ms)
+ PASS  tests/cache-55.test.ts
+ PASS  cache handles case 55 (3 ms)
+ PASS  cache keeps retry budget bounded (1 ms)
+ PASS  tests/engine-56.test.ts
+ PASS  engine handles case 56 (3 ms)
+ PASS  engine keeps retry budget bounded (1 ms)
+ PASS  tests/scheduler-57.test.ts
+ PASS  scheduler handles case 57 (3 ms)
+ PASS  scheduler keeps retry budget bounded (1 ms)
+ PASS  tests/backpressure-58.test.ts
+ PASS  backpressure handles case 58 (3 ms)
+ PASS  backpressure keeps retry budget bounded (1 ms)
+ PASS  tests/net-client-59.test.ts
+ PASS  net-client handles case 59 (3 ms)
+ PASS  net-client keeps retry budget bounded (1 ms)
+ PASS  tests/net-server-60.test.ts
+ PASS  net-server handles case 60 (3 ms)
+ PASS  net-server keeps retry budget bounded (1 ms)
+ PASS  tests/metrics-61.test.ts
+ PASS  metrics handles case 61 (3 ms)
+ PASS  metrics keeps retry budget bounded (1 ms)
+ PASS  tests/parser-62.test.ts
+ PASS  parser handles case 62 (3 ms)
+ PASS  parser keeps retry budget bounded (1 ms)
+ PASS  tests/cache-63.test.ts
+ PASS  cache handles case 63 (3 ms)
+ PASS  cache keeps retry budget bounded (1 ms)
+ PASS  tests/engine-64.test.ts
+ PASS  engine handles case 64 (3 ms)
+ PASS  engine keeps retry budget bounded (1 ms)
+ PASS  tests/scheduler-65.test.ts
+ PASS  scheduler handles case 65 (3 ms)
+ PASS  scheduler keeps retry budget bounded (1 ms)
+ PASS  tests/backpressure-66.test.ts
+ PASS  backpressure handles case 66 (3 ms)
+ PASS  backpressure keeps retry budget bounded (1 ms)
+ PASS  tests/net-client-67.test.ts
+ PASS  net-client handles case 67 (3 ms)
+ PASS  net-client keeps retry budget bounded (1 ms)
+ PASS  tests/net-server-68.test.ts
+ PASS  net-server handles case 68 (3 ms)
+ PASS  net-server keeps retry budget bounded (1 ms)
+ PASS  tests/metrics-69.test.ts
+ PASS  metrics handles case 69 (3 ms)
+ PASS  metrics keeps retry budget bounded (1 ms)
+ FAIL  tests/engine.test.ts
+  x Engine > parses nested stream
+
+    expect(received).toEqual(expected) // deep equality
+
+    - Expected  - 1
+    + Received  + 1
+
+      Array [
+        Object {
+    -     "kind": "word",
+    +     "kind": "punct",
+          "value": "retry",
+        },
+      ]
+
+      86 |     const tokens = parse("retry(3)");
+      87 |
+    > 88 |     expect(tokens).toEqual([{ kind: "word", value: "retry" }]);
+         |                   ^
+      89 |   });
+
+      at Object.<anonymous> (tests/engine.test.ts:88:15)
+
+  x Engine > applies exponential backoff
+
+    expect(received).toBeLessThanOrEqual(expected)
+
+    Expected: <= 1000
+    Received:    655360
+
+      142 |     const delay = policy.delayFor(6);
+    > 143 |     expect(delay).toBeLessThanOrEqual(1000);
+          |                   ^
+      144 |   });
+
+      at Object.<anonymous> (tests/engine.test.ts:143:23)
+
+Test Suites: 1 failed, 72 passed, 73 total
+Tests:       2 failed, 214 passed, 216 total
+Snapshots:   0 total
+Time:        6.814 s
+Ran all test suites.

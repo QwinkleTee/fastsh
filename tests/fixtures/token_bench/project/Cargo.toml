@@ -1,0 +1,17 @@
+[package]
+name = "stream-engine"
+version = "0.4.2"
+edition = "2021"
+description = "Deterministic event streaming engine for embedded pipelines"
+
+[dependencies]
+parking_lot = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[[bench]]
+name = "throughput"
+harness = false

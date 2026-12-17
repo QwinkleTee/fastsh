@@ -1,0 +1,7 @@
+worker heartbeat: queue=0 retries=0
+worker heartbeat: queue=0 retries=0
+worker heartbeat: queue=0 retries=0
+worker heartbeat: queue=0 retries=0
+worker heartbeat: queue=0 retries=0
+worker heartbeat: queue=0 retries=0
+unique tail line: shutdown requested

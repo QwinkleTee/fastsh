@@ -1,0 +1,105 @@
+============================= test session starts =============================
+platform win32 -- Python 3.12.6, pytest-8.3.3, pluggy-1.5.0
+rootdir: stream-engine-py
+plugins: cov-5.0.0, timeout-2.3.1
+collected 84 items
+
+tests/test_parser.py::test_behavior_case_00_with_retry_backoff_and_queue_pressure PASSED [   1%]
+tests/test_engine.py::test_behavior_case_01_with_retry_backoff_and_queue_pressure PASSED [   2%]
+tests/test_cache.py::test_behavior_case_02_with_retry_backoff_and_queue_pressure PASSED [   4%]
+tests/test_client.py::test_behavior_case_03_with_retry_backoff_and_queue_pressure PASSED [   5%]
+tests/test_server.py::test_behavior_case_04_with_retry_backoff_and_queue_pressure PASSED [   6%]
+tests/test_parser.py::test_behavior_case_05_with_retry_backoff_and_queue_pressure PASSED [   7%]
+tests/test_engine.py::test_behavior_case_06_with_retry_backoff_and_queue_pressure PASSED [   8%]
+tests/test_cache.py::test_behavior_case_07_with_retry_backoff_and_queue_pressure PASSED [  10%]
+tests/test_client.py::test_behavior_case_08_with_retry_backoff_and_queue_pressure PASSED [  11%]
+tests/test_server.py::test_behavior_case_09_with_retry_backoff_and_queue_pressure PASSED [  12%]
+tests/test_parser.py::test_behavior_case_10_with_retry_backoff_and_queue_pressure PASSED [  13%]
+tests/test_engine.py::test_behavior_case_11_with_retry_backoff_and_queue_pressure PASSED [  14%]
+tests/test_cache.py::test_behavior_case_12_with_retry_backoff_and_queue_pressure PASSED [  15%]
+tests/test_client.py::test_behavior_case_13_with_retry_backoff_and_queue_pressure PASSED [  17%]
+tests/test_server.py::test_behavior_case_14_with_retry_backoff_and_queue_pressure PASSED [  18%]
+tests/test_parser.py::test_behavior_case_15_with_retry_backoff_and_queue_pressure PASSED [  19%]
+tests/test_engine.py::test_behavior_case_16_with_retry_backoff_and_queue_pressure PASSED [  20%]
+tests/test_cache.py::test_behavior_case_17_with_retry_backoff_and_queue_pressure PASSED [  21%]
+tests/test_client.py::test_behavior_case_18_with_retry_backoff_and_queue_pressure PASSED [  23%]
+tests/test_server.py::test_behavior_case_19_with_retry_backoff_and_queue_pressure PASSED [  24%]
+tests/test_parser.py::test_behavior_case_20_with_retry_backoff_and_queue_pressure PASSED [  25%]
+tests/test_engine.py::test_behavior_case_21_with_retry_backoff_and_queue_pressure PASSED [  26%]
+tests/test_cache.py::test_behavior_case_22_with_retry_backoff_and_queue_pressure PASSED [  27%]
+tests/test_client.py::test_behavior_case_23_with_retry_backoff_and_queue_pressure PASSED [  29%]
+tests/test_server.py::test_behavior_case_24_with_retry_backoff_and_queue_pressure PASSED [  30%]
+tests/test_parser.py::test_behavior_case_25_with_retry_backoff_and_queue_pressure PASSED [  31%]
+tests/test_engine.py::test_behavior_case_26_with_retry_backoff_and_queue_pressure PASSED [  32%]
+tests/test_cache.py::test_behavior_case_27_with_retry_backoff_and_queue_pressure PASSED [  33%]
+tests/test_client.py::test_behavior_case_28_with_retry_backoff_and_queue_pressure PASSED [  35%]
+tests/test_server.py::test_behavior_case_29_with_retry_backoff_and_queue_pressure PASSED [  36%]
+tests/test_parser.py::test_behavior_case_30_with_retry_backoff_and_queue_pressure PASSED [  37%]
+tests/test_engine.py::test_behavior_case_31_with_retry_backoff_and_queue_pressure PASSED [  38%]
+tests/test_cache.py::test_behavior_case_32_with_retry_backoff_and_queue_pressure PASSED [  39%]
+tests/test_client.py::test_behavior_case_33_with_retry_backoff_and_queue_pressure PASSED [  40%]
+tests/test_server.py::test_behavior_case_34_with_retry_backoff_and_queue_pressure PASSED [  42%]
+tests/test_parser.py::test_behavior_case_35_with_retry_backoff_and_queue_pressure PASSED [  43%]
+tests/test_engine.py::test_behavior_case_36_with_retry_backoff_and_queue_pressure PASSED [  44%]
+tests/test_cache.py::test_behavior_case_37_with_retry_backoff_and_queue_pressure PASSED [  45%]
+tests/test_client.py::test_behavior_case_38_with_retry_backoff_and_queue_pressure PASSED [  46%]
+tests/test_server.py::test_behavior_case_39_with_retry_backoff_and_queue_pressure PASSED [  48%]
+tests/test_parser.py::test_behavior_case_40_with_retry_backoff_and_queue_pressure PASSED [  49%]
+tests/test_engine.py::test_behavior_case_41_with_retry_backoff_and_queue_pressure PASSED [  50%]
+tests/test_cache.py::test_behavior_case_42_with_retry_backoff_and_queue_pressure PASSED [  51%]
+tests/test_client.py::test_behavior_case_43_with_retry_backoff_and_queue_pressure PASSED [  52%]
+tests/test_server.py::test_behavior_case_44_with_retry_backoff_and_queue_pressure PASSED [  54%]
+tests/test_parser.py::test_behavior_case_45_with_retry_backoff_and_queue_pressure PASSED [  55%]
+tests/test_engine.py::test_behavior_case_46_with_retry_backoff_and_queue_pressure PASSED [  56%]
+tests/test_cache.py::test_behavior_case_47_with_retry_backoff_and_queue_pressure PASSED [  57%]
+tests/test_client.py::test_behavior_case_48_with_retry_backoff_and_queue_pressure PASSED [  58%]
+tests/test_server.py::test_behavior_case_49_with_retry_backoff_and_queue_pressure PASSED [  60%]
+tests/test_parser.py::test_behavior_case_50_with_retry_backoff_and_queue_pressure PASSED [  61%]
+tests/test_engine.py::test_behavior_case_51_with_retry_backoff_and_queue_pressure PASSED [  62%]
+tests/test_cache.py::test_behavior_case_52_with_retry_backoff_and_queue_pressure PASSED [  63%]
+tests/test_client.py::test_behavior_case_53_with_retry_backoff_and_queue_pressure PASSED [  64%]
+tests/test_server.py::test_behavior_case_54_with_retry_backoff_and_queue_pressure PASSED [  65%]
+tests/test_parser.py::test_behavior_case_55_with_retry_backoff_and_queue_pressure PASSED [  67%]
+tests/test_engine.py::test_behavior_case_56_with_retry_backoff_and_queue_pressure PASSED [  68%]
+tests/test_cache.py::test_behavior_case_57_with_retry_backoff_and_queue_pressure PASSED [  69%]
+tests/test_client.py::test_behavior_case_58_with_retry_backoff_and_queue_pressure PASSED [  70%]
+tests/test_server.py::test_behavior_case_59_with_retry_backoff_and_queue_pressure PASSED [  71%]
+tests/test_parser.py::test_behavior_case_60_with_retry_backoff_and_queue_pressure PASSED [  73%]
+tests/test_engine.py::test_behavior_case_61_with_retry_backoff_and_queue_pressure PASSED [  74%]
+tests/test_cache.py::test_behavior_case_62_with_retry_backoff_and_queue_pressure PASSED [  75%]
+tests/test_client.py::test_behavior_case_63_with_retry_backoff_and_queue_pressure PASSED [  76%]
+tests/test_server.py::test_behavior_case_64_with_retry_backoff_and_queue_pressure PASSED [  77%]
+tests/test_parser.py::test_behavior_case_65_with_retry_backoff_and_queue_pressure PASSED [  79%]
+tests/test_engine.py::test_behavior_case_66_with_retry_backoff_and_queue_pressure PASSED [  80%]
+tests/test_cache.py::test_behavior_case_67_with_retry_backoff_and_queue_pressure PASSED [  81%]
+tests/test_client.py::test_behavior_case_68_with_retry_backoff_and_queue_pressure PASSED [  82%]
+tests/test_server.py::test_behavior_case_69_with_retry_backoff_and_queue_pressure PASSED [  83%]
+tests/test_parser.py::test_behavior_case_70_with_retry_backoff_and_queue_pressure PASSED [  85%]
+tests/test_engine.py::test_behavior_case_71_with_retry_backoff_and_queue_pressure PASSED [  86%]
+tests/test_cache.py::test_behavior_case_72_with_retry_backoff_and_queue_pressure PASSED [  87%]
+tests/test_client.py::test_behavior_case_73_with_retry_backoff_and_queue_pressure PASSED [  88%]
+tests/test_server.py::test_behavior_case_74_with_retry_backoff_and_queue_pressure PASSED [  89%]
+tests/test_parser.py::test_behavior_case_75_with_retry_backoff_and_queue_pressure PASSED [  90%]
+tests/test_engine.py::test_behavior_case_76_with_retry_backoff_and_queue_pressure PASSED [  92%]
+tests/test_cache.py::test_behavior_case_77_with_retry_backoff_and_queue_pressure PASSED [  93%]
+tests/test_client.py::test_behavior_case_78_with_retry_backoff_and_queue_pressure PASSED [  94%]
+tests/test_server.py::test_behavior_case_79_with_retry_backoff_and_queue_pressure PASSED [  95%]
+tests/test_parser.py::test_behavior_case_80_with_retry_backoff_and_queue_pressure PASSED [  96%]
+tests/test_engine.py::test_behavior_case_81_with_retry_backoff_and_queue_pressure PASSED [  98%]
+tests/test_cache.py::test_behavior_case_82_with_retry_backoff_and_queue_pressure PASSED [  99%]
+tests/test_engine.py::test_retry_policy_cap FAILED                      [ 99%]
+
+=================================== FAILURES ===================================
+_______________________ test_retry_policy_cap ________________________
+
+    def test_retry_policy_cap():
+        policy = RetryPolicy.exponential(max_attempts=8, base_ms=10)
+        delay = policy.delay_for(7)
+>       assert delay == 1_024, f"unexpected delay: {delay}"
+E       AssertionError: unexpected delay: 655360
+E       assert 655360 == 1024
+
+tests/test_engine.py:142: AssertionError
+=========================== short test summary info ===========================
+FAILED tests/test_engine.py::test_retry_policy_cap - AssertionError: unexpe...
+========================= 1 failed, 83 passed in 4.27s =========================
