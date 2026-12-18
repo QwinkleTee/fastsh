@@ -1193,41 +1193,7 @@ impl SessionManager {
 }
 
 fn fold_session_lines(text: &str) -> String {
-    let mut out: Vec<String> = Vec::new();
-    let raw: Vec<String> = text
-        .lines()
-        .map(|raw_line| {
-            let visible = match raw_line.rfind('\r') {
-                Some(pos) => &raw_line[pos + 1..],
-                None => raw_line,
-            };
-            visible.trim_end_matches([' ', '\t', '\r']).to_string()
-        })
-        .collect();
-    let mut i = 0usize;
-    while i < raw.len() {
-        let line = &raw[i];
-        if line.trim().is_empty() {
-            while i < raw.len() && raw[i].trim().is_empty() {
-                i += 1;
-            }
-            if i < raw.len() {
-                out.push(String::new());
-            }
-            continue;
-        }
-        let mut rep = 1usize;
-        while i + rep < raw.len() && raw[i + rep] == *line {
-            rep += 1;
-        }
-        if rep >= 2 {
-            out.push(format!("{line} [×{rep}]"));
-        } else {
-            out.push(line.clone());
-        }
-        i += rep;
-    }
-    out.join("\n")
+    output::fold_cr_consecutive(text)
 }
 
 thread_local! {
@@ -1358,10 +1324,18 @@ fn format_session_status(
     exit_code: Option<i32>,
     wait_for_timed_out: bool,
 ) -> String {
-    let _ = (id, pid);
     match (exited, exit_code, wait_for_timed_out) {
         (true, code, _) => format!("exited {}", code.unwrap_or(1)),
-        (false, _, true) => "running · wait_for timed out (kill to stop)".to_string(),
+        (false, _, true) => {
+            let mut status = String::from("running");
+            if let Some(p) = pid {
+                status.push_str(&format!(" · pid {p}"));
+            }
+            status.push_str(&format!(
+                " · wait_for timed out — session still running; call session(action=\"kill\", id=\"{id}\") to stop"
+            ));
+            status
+        }
         (false, _, false) => "running".to_string(),
     }
 }
@@ -2534,14 +2508,20 @@ mod tests {
             .unwrap();
         let id = started.split_whitespace().nth(1).unwrap().to_string();
         assert!(started.contains("wait_for timed out"), "got: {started:?}");
-        assert!(started.contains("kill to stop"), "got: {started:?}");
+        assert!(
+            started.contains(&format!("session(action=\"kill\", id=\"{id}\")")),
+            "got: {started:?}"
+        );
         assert!(started.contains(&format!("[{id} · running")), "got: {started:?}");
 
         let read_out = mgr
             .read_opts(&id, None, Some("NEVER_MATCHES"), Some(80))
             .unwrap();
         assert!(read_out.contains("wait_for timed out"), "got: {read_out:?}");
-        assert!(read_out.contains("kill to stop"), "got: {read_out:?}");
+        assert!(
+            read_out.contains(&format!("session(action=\"kill\", id=\"{id}\")")),
+            "got: {read_out:?}"
+        );
         mgr.kill(&id).unwrap();
 
         let repl = mgr
@@ -2558,7 +2538,10 @@ mod tests {
             )
             .unwrap();
         assert!(write_out.contains("wait_for timed out"), "got: {write_out:?}");
-        assert!(write_out.contains("kill to stop"), "got: {write_out:?}");
+        assert!(
+            write_out.contains(&format!("session(action=\"kill\", id=\"{repl_id}\")")),
+            "got: {write_out:?}"
+        );
         mgr.kill(&repl_id).unwrap();
 
         // Exited process must report `exited <code>`, never `session still running`.
@@ -4355,9 +4338,13 @@ mod tests {
             format_session_status("s1", None, false, None, false),
             "running"
         );
+        let timed_out = format_session_status("s1", Some(42), false, None, true);
+        assert!(timed_out.starts_with("running"), "{timed_out}");
+        assert!(timed_out.contains("pid 42"), "{timed_out}");
+        assert!(timed_out.contains("wait_for timed out"), "{timed_out}");
         assert!(
-            format_session_status("s1", Some(42), false, None, true)
-                .contains("wait_for timed out")
+            timed_out.contains("session(action=\"kill\", id=\"s1\")"),
+            "{timed_out}"
         );
     }
 }

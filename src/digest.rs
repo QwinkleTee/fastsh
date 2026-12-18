@@ -1983,6 +1983,29 @@ fn json_skeleton(val: &Value, depth: usize) -> Value {
     }
 }
 
+/// Compact skeleton for one JSON value that still exceeds the MCP cap after
+/// minification. `None` when `text` is not a single JSON value. Whitespace-only
+/// minification stays in the caller; this drops keys and elements.
+pub(crate) fn compact_json_skeleton(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
+        return None;
+    }
+    let val: Value = serde_json::from_str(trimmed).ok()?;
+    let shape = match &val {
+        Value::Array(a) => format!("array({} items)", a.len()),
+        Value::Object(m) => format!("object({} keys)", m.len()),
+        _ => "value".to_string(),
+    };
+    let skel = json_skeleton(&val, 0);
+    let compact = serde_json::to_string(&skel).ok()?;
+    let total_bytes = text.len();
+    let total_lines = text.lines().count().max(1);
+    Some(format!(
+        "[json {shape} · {total_bytes}B, {total_lines} lines]\n{compact}"
+    ))
+}
+
 fn digest_json(
     text: &str,
     budget_bytes: usize,

@@ -208,6 +208,7 @@ impl BatchOutput {
         let mut bodies: Vec<String> = Vec::with_capacity(self.results.len());
         let mut footers: Vec<String> = Vec::with_capacity(self.results.len());
         let mut collapses: Vec<bool> = Vec::with_capacity(self.results.len());
+        let mut faileds: Vec<bool> = Vec::with_capacity(self.results.len());
         for res in self.results.iter() {
             match res {
                 Ok(run) => {
@@ -220,6 +221,7 @@ impl BatchOutput {
                         && run.hint.as_deref().is_none_or(|h| h.is_empty());
                     let fast_ok = !failed && run.elapsed_ms < 1000 && !run.timed_out;
                     collapses.push(collapse);
+                    faileds.push(failed);
                     bodies.push(body);
                     footers.push(if collapse || fast_ok {
                         String::new()
@@ -229,6 +231,7 @@ impl BatchOutput {
                 }
                 Err(err) => {
                     collapses.push(false);
+                    faileds.push(true);
                     bodies.push(format!("error: {err}\n"));
                     footers.push("[0ms · error]".to_string());
                 }
@@ -240,7 +243,8 @@ impl BatchOutput {
                 out.push('\n');
             }
             if collapses.get(i).copied().unwrap_or(false) {
-                out.push_str(&format!("[{}] (ok)", i + 1));
+                let short_cmd = crate::output::truncate_cmd_header(&job.cmd, 48);
+                out.push_str(&format!("[{}] {short_cmd} (ok)", i + 1));
                 continue;
             }
             let short_cmd = crate::output::truncate_cmd_header(&job.cmd, 48);
@@ -261,8 +265,12 @@ impl BatchOutput {
                 }
             }
             let body = &bodies[i];
+            // Identical successes can share a body. A failure is the information,
+            // so it is never replaced with `[same as #k]`.
             if let Some(k) = (0..i).find(|&j| {
-                !bodies[j].is_empty()
+                !faileds[i]
+                    && !faileds[j]
+                    && !bodies[j].is_empty()
                     && bodies[j] == *body
                     && !collapses.get(j).copied().unwrap_or(false)
             }) {
@@ -303,6 +311,73 @@ mod tests {
 
     use crate::encoding::EncodingMode;
     use crate::workspace_cache::{self, CachedFileEntry};
+
+    fn mk_batch_run(stdout: &str, exit_code: i32) -> RunOutput {
+        RunOutput {
+            stdout: stdout.to_string(),
+            raw_stdout_bytes: None,
+            stderr: String::new(),
+            exit_code,
+            elapsed_ms: 5,
+            elapsed_us: 5_000,
+            used_builtin: true,
+            used_external: false,
+            reaped_helpers: 0,
+            timed_out: false,
+            web_tag: None,
+            hint: None,
+            source_ref: None,
+            web_raw_bytes: 0,
+            web_hits: 0,
+            web_cached_hits: 0,
+        }
+    }
+
+    fn batch_job(cmd: &str) -> BatchJob {
+        BatchJob {
+            id: None,
+            cmd: cmd.to_string(),
+            cwd: None,
+            timeout_ms: None,
+            after: Vec::new(),
+            after_any: Vec::new(),
+            reserve_output_bytes: None,
+        }
+    }
+
+    #[test]
+    fn batch_format_names_empty_success_and_keeps_failures() {
+        let jobs = vec![
+            batch_job("echo same"),
+            batch_job("echo same"),
+            batch_job("true"),
+            batch_job("false"),
+            batch_job("false"),
+        ];
+        let batch = BatchOutput {
+            results: vec![
+                Ok(mk_batch_run("SAME\n", 0)),
+                Ok(mk_batch_run("SAME\n", 0)),
+                Ok(mk_batch_run("", 0)),
+                Ok(mk_batch_run("boom\n", 1)),
+                Ok(mk_batch_run("boom\n", 1)),
+            ],
+            total_elapsed_ms: 3,
+        };
+        let out = batch.format_output(&jobs);
+        assert!(out.contains("[same as #1]"), "{out}");
+        assert!(out.contains("[3] true (ok)"), "{out}");
+        assert!(!out.contains("[same as #4]"), "{out}");
+        assert_eq!(out.matches("boom").count(), 2, "{out}");
+
+        let mixed = BatchOutput {
+            results: vec![Ok(mk_batch_run("SAME\n", 0)), Ok(mk_batch_run("SAME\n", 1))],
+            total_elapsed_ms: 2,
+        };
+        let mixed_out = mixed.format_output(&[batch_job("echo ok"), batch_job("echo bad")]);
+        assert!(!mixed_out.contains("[same as #"), "{mixed_out}");
+        assert_eq!(mixed_out.matches("SAME").count(), 2, "{mixed_out}");
+    }
 
     #[test]
     fn preprocess_double_quoted_spaces_and_special_dirs() {

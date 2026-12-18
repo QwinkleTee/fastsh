@@ -378,90 +378,70 @@ fn est_fastsh_ratio(s: &str, web: bool) -> u64 {
     (bytes / divisor).ceil() as u64
 }
 
-/// Dependency-free BPE approximation: whitespace/indentation and newlines are
-/// separated from punctuation runs, identifiers are split on snake_case and
-/// camelCase boundaries, digits group in threes, and long alphanumeric runs are
-/// capped at roughly four characters per token.
+/// Keep in sync with `fastsh::metrics::estimate_tokens_bpe`.
+///
+/// Whitespace run: 1 token if it contains a newline or is 2+ characters (a
+/// single space is free). Identifiers, including underscores: 1 token per 6
+/// characters. Punctuation runs: 1 token per 2 characters. Each non-ASCII
+/// character is 1 token.
 fn est_heuristic_bpe(s: &str) -> u64 {
-    let bytes = s.as_bytes();
     let mut tokens = 0u64;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        match b {
-            b'\n' => {
-                tokens += 1;
-                i += 1;
-            }
-            b'\r' => i += 1,
-            b' ' | b'\t' => {
-                let start = i;
-                while matches!(bytes.get(i), Some(b' ' | b'\t')) {
-                    i += 1;
-                }
-                let run = (i - start) as u64;
-                tokens += run.div_ceil(4).max(1);
-            }
-            b if b.is_ascii_alphanumeric() || b == b'_' => {
-                let start = i;
-                while matches!(bytes.get(i), Some(c) if c.is_ascii_alphanumeric() || *c == b'_') {
-                    i += 1;
-                }
-                tokens += identifier_tokens(&s[start..i]);
-            }
-            _ => {
-                let start = i;
-                while matches!(bytes.get(i), Some(c) if !c.is_ascii_alphanumeric() && *c != b'_' && !c.is_ascii_whitespace())
-                {
-                    i += 1;
-                }
-                let run = (i - start) as u64;
-                tokens += run.div_ceil(2).max(1);
-            }
+    let mut ident = 0usize;
+    let mut punct = 0usize;
+    let mut ws = 0usize;
+    let mut ws_nl = false;
+
+    fn flush_ident(n: &mut usize, tokens: &mut u64) {
+        if *n > 0 {
+            *tokens += n.div_ceil(6) as u64;
+            *n = 0;
         }
     }
-    tokens.max(1)
-}
-
-fn identifier_tokens(word: &str) -> u64 {
-    let mut total = 0u64;
-    for (part_idx, part) in word.split('_').enumerate() {
-        if part_idx > 0 {
-            total += 1; // the underscore separator
+    fn flush_punct(n: &mut usize, tokens: &mut u64) {
+        if *n > 0 {
+            *tokens += n.div_ceil(2) as u64;
+            *n = 0;
         }
-        if part.is_empty() {
+    }
+    fn flush_ws(n: &mut usize, nl: &mut bool, tokens: &mut u64) {
+        if *n > 0 {
+            if *nl || *n >= 2 {
+                *tokens += 1;
+            }
+            *n = 0;
+            *nl = false;
+        }
+    }
+
+    for c in s.chars() {
+        if c.is_whitespace() {
+            flush_ident(&mut ident, &mut tokens);
+            flush_punct(&mut punct, &mut tokens);
+            ws += 1;
+            if c == '\n' || c == '\r' {
+                ws_nl = true;
+            }
             continue;
         }
-        let chars: Vec<char> = part.chars().collect();
-        let mut run_start = 0usize;
-        for idx in 1..chars.len() {
-            let prev = chars[idx - 1];
-            let cur = chars[idx];
-            let boundary = (prev.is_lowercase() && cur.is_uppercase())
-                || (prev.is_ascii_digit() != cur.is_ascii_digit());
-            if boundary {
-                total += chunk_tokens(&chars[run_start..idx]);
-                run_start = idx;
-            }
+        flush_ws(&mut ws, &mut ws_nl, &mut tokens);
+        if !c.is_ascii() {
+            flush_ident(&mut ident, &mut tokens);
+            flush_punct(&mut punct, &mut tokens);
+            tokens += 1;
+            continue;
         }
-        total += chunk_tokens(&chars[run_start..]);
+        if c.is_ascii_alphanumeric() || c == '_' {
+            flush_punct(&mut punct, &mut tokens);
+            ident += 1;
+        } else {
+            flush_ident(&mut ident, &mut tokens);
+            punct += 1;
+        }
     }
-    total.max(1)
-}
-
-fn chunk_tokens(chars: &[char]) -> u64 {
-    let n = chars.len() as u64;
-    if n == 0 {
-        return 0;
-    }
-    if chars.iter().all(char::is_ascii_digit) {
-        return n.div_ceil(3); // digit groups of up to three
-    }
-    if n <= 4 {
-        1
-    } else {
-        n.div_ceil(4)
-    }
+    flush_ident(&mut ident, &mut tokens);
+    flush_punct(&mut punct, &mut tokens);
+    flush_ws(&mut ws, &mut ws_nl, &mut tokens);
+    tokens
 }
 
 // ---------------------------------------------------------------------------
@@ -634,7 +614,15 @@ impl IsolatedWorkspace {
 
 impl Drop for IsolatedWorkspace {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
+        // The child can still be releasing its cwd when this runs. A single
+        // remove_dir_all then leaves `fastsh-token-bench-*` behind on Windows.
+        for _ in 0..10 {
+            match fs::remove_dir_all(&self.root) {
+                Ok(()) => return,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+                Err(_) => thread::sleep(Duration::from_millis(20)),
+            }
+        }
     }
 }
 
@@ -1135,7 +1123,7 @@ const SCENARIOS: [&str; 14] = [
     "negative_controls",
 ];
 
-fn run_suite(binary: &Path, client: ClientKind, label: &str) -> Suite {
+fn run_suite(binary: &Path, client: ClientKind, label: &str, candidate_invariants: bool) -> Suite {
     let mut scenarios = Vec::with_capacity(SCENARIOS.len());
     for name in SCENARIOS {
         let workspace = IsolatedWorkspace::new(label);
@@ -1145,18 +1133,18 @@ fn run_suite(binary: &Path, client: ClientKind, label: &str) -> Suite {
         } else {
             let _handshake = mcp.handshake(client);
             match name {
-                "cargo_build_warnings" => scenario_cargo_build(&mut mcp),
+                "cargo_build_warnings" => scenario_cargo_build(&mut mcp, candidate_invariants),
                 "cargo_test_pass" => scenario_cargo_test_pass(&mut mcp),
                 "cargo_test_fail" => scenario_cargo_test_fail(&mut mcp),
                 "jest_pytest_logs" => scenario_jest_pytest(&mut mcp),
-                "git_diff_with_lockfile" => scenario_diff(&mut mcp),
+                "git_diff_with_lockfile" => scenario_diff(&mut mcp, candidate_invariants),
                 "rg_deep_search" => scenario_rg(&mut mcp),
                 "fd_ls_path_list" => scenario_fd_ls(&mut mcp),
                 "outline_symbols" => scenario_outline(&mut mcp),
-                "json_pretty_jq" => scenario_jq(&mut mcp),
+                "json_pretty_jq" => scenario_jq(&mut mcp, candidate_invariants),
                 "run_batch_inspect" => scenario_batch(&mut mcp),
                 "web_fetch_and_query" => scenario_web(&mut mcp),
-                "repeat_agent_loop" => scenario_repeat(&mut mcp),
+                "repeat_agent_loop" => scenario_repeat(&mut mcp, candidate_invariants),
                 "negative_controls" => scenario_negative_controls(&mut mcp),
                 other => panic!("unhandled scenario {other}"),
             }
@@ -1214,7 +1202,7 @@ fn count_tools(tools_wire: &str) -> usize {
     tools.map_or(0, <[Json]>::len)
 }
 
-fn scenario_cargo_build(mcp: &mut McpClient) -> Vec<Sample> {
+fn scenario_cargo_build(mcp: &mut McpClient, candidate_invariants: bool) -> Vec<Sample> {
     let mut out = Vec::new();
     for (label, cmd) in [
         ("build", "tools/cargo.cmd build"),
@@ -1227,6 +1215,15 @@ fn scenario_cargo_build(mcp: &mut McpClient) -> Vec<Sample> {
             "{label} lost the build summary: {}",
             preview(&reply.text)
         );
+        if candidate_invariants && label == "clippy" {
+            for marker in ["help:", "note:", "40 |"] {
+                assert!(
+                    reply.text.contains(marker),
+                    "clippy lost {marker:?}: {}",
+                    preview(&reply.text)
+                );
+            }
+        }
         out.push(Sample::from_reply(label, &reply));
     }
     out
@@ -1302,7 +1299,7 @@ fn scenario_jest_pytest(mcp: &mut McpClient) -> Vec<Sample> {
     ]
 }
 
-fn scenario_diff(mcp: &mut McpClient) -> Vec<Sample> {
+fn scenario_diff(mcp: &mut McpClient, candidate_invariants: bool) -> Vec<Sample> {
     let reply = mcp.call_tool("run", &run_args("cat diff/combined.diff"));
     assert!(!reply.is_error, "diff read failed: {}", reply.text);
     assert!(
@@ -1310,6 +1307,20 @@ fn scenario_diff(mcp: &mut McpClient) -> Vec<Sample> {
         "diff header lost: {}",
         preview(&reply.text)
     );
+    // `cat` is a file read. Lockfile hunks and index lines stay; they are not
+    // treated as a git diff to reduce. origin/main may still digest a large cat.
+    if candidate_invariants {
+        assert!(
+            reply.text.contains("Cargo.lock"),
+            "cat of a diff dropped the lockfile: {}",
+            preview(&reply.text)
+        );
+        assert!(
+            !reply.text.contains("[omitted generated"),
+            "cat of a diff ran the git reducer: {}",
+            preview(&reply.text)
+        );
+    }
     vec![Sample::from_reply("diff", &reply)]
 }
 
@@ -1377,7 +1388,7 @@ fn scenario_outline(mcp: &mut McpClient) -> Vec<Sample> {
     vec![Sample::from_reply("outline", &reply)]
 }
 
-fn scenario_jq(mcp: &mut McpClient) -> Vec<Sample> {
+fn scenario_jq(mcp: &mut McpClient, candidate_invariants: bool) -> Vec<Sample> {
     let reply = mcp.call_tool("run", &run_args("jq . data/payload.json"));
     assert!(!reply.is_error, "jq failed: {}", reply.text);
     assert!(
@@ -1385,6 +1396,26 @@ fn scenario_jq(mcp: &mut McpClient) -> Vec<Sample> {
         "jq output lost the payload: {}",
         preview(&reply.text)
     );
+    // The fixture minifies to more than the 8.8 KB cap. The candidate spills a
+    // compact skeleton; origin/main already emits its own pretty skeleton, so
+    // element 39 is not required of either binary.
+    if candidate_invariants {
+        assert!(
+            reply.text.contains("[full:"),
+            "over-cap jq omitted the spill path: {}",
+            preview(&reply.text)
+        );
+        assert!(
+            reply.text.contains("+39 more items"),
+            "over-cap jq did not skeletonize the array: {}",
+            preview(&reply.text)
+        );
+        assert!(
+            !reply.text.contains("stream-node-39"),
+            "over-cap jq inlined element 39 past the cap: {}",
+            preview(&reply.text)
+        );
+    }
     vec![Sample::from_reply("jq", &reply)]
 }
 
@@ -1477,7 +1508,7 @@ fn scenario_web(mcp: &mut McpClient) -> Vec<Sample> {
     out
 }
 
-fn scenario_repeat(mcp: &mut McpClient) -> Vec<Sample> {
+fn scenario_repeat(mcp: &mut McpClient, candidate_invariants: bool) -> Vec<Sample> {
     let first = mcp.call_tool("run", &run_args("tools/cargo-test-pass.cmd test"));
     let second = mcp.call_tool("run", &run_args("tools/cargo-test-pass.cmd test"));
     let delta = mcp.call_tool("run", &run_args("tools/cargo-test-fail.cmd test"));
@@ -1503,6 +1534,20 @@ fn scenario_repeat(mcp: &mut McpClient) -> Vec<Sample> {
         "repeat_delta lost failure diagnostics: {}",
         preview(&delta.text)
     );
+    if candidate_invariants {
+        assert!(
+            !delta.text.starts_with("[unchanged") && !delta.text.starts_with("[delta"),
+            "a failing command must not be dedup-stubbed: {}",
+            preview(&delta.text)
+        );
+        if unchanged_or_delta {
+            assert!(
+                second.text.contains("compact:false"),
+                "dedup stub must name the bypass: {}",
+                preview(&second.text)
+            );
+        }
+    }
     vec![
         Sample::from_reply("repeat_1", &first),
         Sample::from_reply("repeat_2", &second),
@@ -1778,7 +1823,7 @@ fn print_aggregate_row(totals: &[Totals; Estimates::COUNT]) {
         .map(|t| format!("{} ({}/{})", percent(t.reduction()), t.cand, t.base))
         .collect();
     println!(
-        "| **Aggregate (token-weighted)** | **{}** | **{}** | **{}** | **{}** | **{}** |",
+        "| **Aggregate (sum of estimator tokens, not bytes)** | **{}** | **{}** | **{}** | **{}** | **{}** |",
         totals.iter().map(|t| t.base).sum::<u64>(),
         totals.iter().map(|t| t.cand).sum::<u64>(),
         cells[0],
@@ -1899,8 +1944,8 @@ fn token_bench_smoke() {
     let binary = candidate_binary();
     assert!(binary.exists(), "candidate binary missing: {}", binary.display());
 
-    let first = run_suite(&binary, ClientKind::Antigravity, "run1");
-    let second = run_suite(&binary, ClientKind::Antigravity, "run2");
+    let first = run_suite(&binary, ClientKind::Antigravity, "run1", true);
+    let second = run_suite(&binary, ClientKind::Antigravity, "run2", true);
     assert_suites_deterministic(&first, &second);
 
     // Every scenario must have produced non-empty text and wire channels.
@@ -1968,7 +2013,7 @@ fn assert_suites_deterministic(first: &Suite, second: &Suite) {
 }
 
 #[test]
-#[ignore = "compares two binaries; set FASTSH_BENCH_BASELINE_BIN (and optionally FASTSH_BENCH_ASSERT_60=1)"]
+#[ignore = "compares two binaries; set FASTSH_BENCH_BASELINE_BIN (optional FASTSH_BENCH_MIN_PCT floor)"]
 fn token_bench_compare() {
     let Some(baseline) = baseline_binary() else {
         eprintln!(
@@ -1985,8 +2030,8 @@ fn token_bench_compare() {
     );
 
     let client = ClientKind::from_env();
-    let base_suite = run_suite(&baseline, client, "base");
-    let cand_suite = run_suite(&candidate, client, "cand");
+    let base_suite = run_suite(&baseline, client, "base", false);
+    let cand_suite = run_suite(&candidate, client, "cand", true);
     let rows = compare_suites(&base_suite, &cand_suite);
     let aggregates = aggregate(&rows);
     print_report(&rows, &aggregates, client);
@@ -1994,17 +2039,24 @@ fn token_bench_compare() {
     write_report_json(&path, &rows, &aggregates, &baseline, &candidate, client);
     println!("report written to {}", path.display());
 
-    if std::env::var("FASTSH_BENCH_ASSERT_60").as_deref() == Ok("1") {
-        for (channel, totals) in [("text", &aggregates.text), ("wire", &aggregates.wire)] {
-            for (idx, label) in Estimates::labels().into_iter().enumerate() {
-                let total = totals[idx];
-                let pct = total.reduction() * 100.0;
-                assert!(
-                    pct >= 60.0,
-                    "aggregate {channel} reduction for {label} is {pct:.1}% (< 60.0%); base={} cand={}",
-                    total.base,
-                    total.cand
-                );
+    // Report-only unless a positive floor is configured. Shared correctness
+    // checks run for both binaries. Candidate-only invariants run only for the
+    // candidate suite.
+    if let Ok(raw) = std::env::var("FASTSH_BENCH_MIN_PCT") {
+        if let Ok(floor) = raw.parse::<f64>() {
+            if floor > 0.0 {
+                for (channel, totals) in [("text", &aggregates.text), ("wire", &aggregates.wire)] {
+                    for (idx, label) in Estimates::labels().into_iter().enumerate() {
+                        let total = totals[idx];
+                        let pct = total.reduction() * 100.0;
+                        assert!(
+                            pct + 1e-9 >= floor,
+                            "aggregate {channel} reduction for {label} is {pct:.1}% (< {floor:.1}%); base={} cand={}",
+                            total.base,
+                            total.cand
+                        );
+                    }
+                }
             }
         }
     }

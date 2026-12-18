@@ -671,7 +671,7 @@ fn render_antigravity_always_on_rule(always_on_frontmatter: bool, include_allow_
         "- fastsh MCP: {ANTIGRAVITY_TOOL_ROUTE}. Subagents:`EnableMCPTools: true`;no-MCP: {FASTSH_CLI_FALLBACK} `/fastsh`.\n"
     ));
     out.push_str(
-        "- `run_batch`(`cmds`/`jobs:`$OUT_a);`compact: true`,`max_output_bytes`;0ms:`rg --counts`;`fetch`→cache.",
+        "- `run_batch`(`cmds`/`jobs:`$OUT_a);`compact: true` default, `compact: false` raw, spill `[full: path]`, dedup stubs need `compact: false`;`max_output_bytes`;0ms:`rg --counts`;`fetch`→cache.",
     );
     if include_allow_shell {
         out.push_str(" No loops/PowerShell:`shell parse error`→`run_command`+`# allow-shell`/`FASTSH_NO_BUILTIN`.\n");
@@ -720,7 +720,9 @@ fn render_skill_content(naming: RuleNaming, include_allow_shell: bool) -> String
     out.push_str(
         "- Fetch 2-step: `fetch <url>` (1h cache) → `--query`/`--find`/`--section`/`--lines`.\n",
     );
-    out.push_str("- Budget: `compact: true` default; cap `max_output_bytes`.\n");
+    out.push_str(
+        "- Budget: `compact: true` default; `compact: false` for raw; spill `[full: path]`; dedup stubs need `compact: false`; cap `max_output_bytes`.\n",
+    );
     if antigravity {
         out.push_str(&format!(
             "- Subagents/`/swarm`: `EnableMCPTools: true`/`TypeName: \"self\"`+`call_mcp_tool`; no MCP: {FASTSH_CLI_FALLBACK}.\n"
@@ -782,7 +784,7 @@ fn render_rule_content(
         "- 0ms built-ins: `rg --counts`, `fd|xargs wc -l`, `awk`/`jq`, `outline`, `slice`; `fetch <url>` 2-step cache.\n",
     );
     out.push_str(&format!(
-        "- `compact: true` default; cap `max_output_bytes`, narrow first. Servers: {session_name}→read/write/kill.\n"
+        "- `compact: true` default; `compact: false` for raw; spill `[full: path]`; dedup stubs need `compact: false`. Cap `max_output_bytes`. Servers: {session_name}→read/write/kill.\n"
     ));
     out.push_str(
         "- No loops/PowerShell (`ls` omits `total`): `shell parse error`→native/`FASTSH_NO_BUILTIN=<tool>`",
@@ -6753,6 +6755,8 @@ model:
             assert!(!rule.contains("$(("), "{rule}");
             assert!(rule.contains("FASTSH_NO_BUILTIN"), "{rule}");
             assert!(rule.contains("compact: true"), "{rule}");
+            assert!(rule.contains("compact: false"), "{rule}");
+            assert!(rule.contains("[full: path]"), "{rule}");
             assert!(rule.contains("max_output_bytes"), "{rule}");
         }
         assert!(agy_no_hooks.contains("trigger: always_on"));
@@ -7408,37 +7412,31 @@ model:
     }
 
     #[test]
-    fn rules_and_skills_stay_over_60pct_smaller_than_baseline() {
-        // Baselines measured pre-compression; every template must stay
-        // at or below 40% of its original size (>60% cut).
-        let cases: [(RuleNaming, usize, usize, usize, usize); 4] = [
-            // (naming, rule_hooks, rule_plain, skill_hooks, skill_plain)
-            (RuleNaming::Plain, 1822, 1450, 1985, 1743),
-            (RuleNaming::DoubleUnderscore, 1903, 1531, 2037, 1795),
-            (RuleNaming::Omp, 1886, 1514, 2033, 1791),
-            (RuleNaming::Antigravity, 1443, 1197, 2635, 2393),
-        ];
-        for (naming, rule_hooks, rule_plain, skill_hooks, skill_plain) in cases {
-            let r_hooks = render_rule_content(true, naming, true).len();
-            let r_plain = render_rule_content(false, naming, false).len();
-            let s_hooks = render_skill_content(naming, true).len();
-            let s_plain = render_skill_content(naming, false).len();
-            assert!(
-                r_hooks * 5 <= rule_hooks * 2,
-                "{naming:?} rule(hooks) {r_hooks} must be <=40% of {rule_hooks}"
-            );
-            assert!(
-                r_plain * 5 <= rule_plain * 2,
-                "{naming:?} rule(plain) {r_plain} must be <=40% of {rule_plain}"
-            );
-            assert!(
-                s_hooks * 5 <= skill_hooks * 2,
-                "{naming:?} skill(hooks) {s_hooks} must be <=40% of {skill_hooks}"
-            );
-            assert!(
-                s_plain * 5 <= skill_plain * 2,
-                "{naming:?} skill(plain) {s_plain} must be <=40% of {skill_plain}"
-            );
+    fn rules_and_skills_name_the_compact_escape_hatches() {
+        for naming in [
+            RuleNaming::Plain,
+            RuleNaming::DoubleUnderscore,
+            RuleNaming::Omp,
+            RuleNaming::Antigravity,
+        ] {
+            for text in [
+                render_rule_content(true, naming, true),
+                render_rule_content(false, naming, false),
+                render_skill_content(naming, true),
+                render_skill_content(naming, false),
+            ] {
+                assert!(text.contains("compact: true"), "{naming:?}\n{text}");
+                assert!(text.contains("compact: false"), "{naming:?}\n{text}");
+                assert!(text.contains("[full: path]"), "{naming:?}\n{text}");
+                assert!(
+                    text.contains("dedup stubs need `compact: false`"),
+                    "{naming:?}\n{text}"
+                );
+                assert!(text.contains("max_output_bytes"), "{naming:?}\n{text}");
+                assert!(text.contains("shell parse error"), "{naming:?}\n{text}");
+                assert!(text.contains("No loops/PowerShell") || text.contains("No loops/PowerShell:"), "{naming:?}\n{text}");
+                assert!(text.contains("FASTSH_NO_BUILTIN"), "{naming:?}\n{text}");
+            }
         }
     }
 

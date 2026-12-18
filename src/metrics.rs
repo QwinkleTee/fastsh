@@ -134,75 +134,146 @@ impl ExternalSummary {
     }
 }
 
-/// Zero-dependency heuristic token estimator, modelled on BPE segmentation.
+/// Bytes per token when the ledger no longer holds the text. Sits inside the
+/// cl100k_base band measured on this repo's code, logs, JSON, and prose
+/// (~2.8–4.4 B/tok). Used for both sides of a byte-only event so raw and sent
+/// stay on the same scale.
+pub const BPE_BYTES_PER_TOKEN: f64 = 3.5;
+
+/// Zero-dependency estimator calibrated against `cl100k_base`.
 ///
-/// Fastsh records bytes, never tokens, so every token count is an estimate. This
-/// estimator is deterministic and deliberately conservative (it over-counts
-/// output tokens rather than under-counting them, which understates savings):
+/// * A whitespace run is one token when it contains a newline or is two or
+///   more characters. A single space is free.
+/// * Identifiers, including underscores, are one token per 6 characters.
+///   Camel-case and snake_case are not split into extra pieces.
+/// * Punctuation runs are one token per 2 characters.
+/// * Each non-ASCII character is one token.
 ///
-/// * whitespace separates runs;
-/// * punctuation/symbols form their own short runs;
-/// * each non-ASCII character counts as one token (CJK, emoji);
-/// * identifier boundaries split runs: `camelCase`, `snake_case`, `kebab-case`
-///   and letter↔digit transitions;
-/// * every remaining run is capped at ~4 characters per token, so long
-///   hex/base64/minified runs cost about a quarter of their length.
+/// `tests/token_bench.rs` keeps a copy (`est_heuristic_bpe`). Change both.
 pub fn estimate_tokens_bpe(s: &str) -> u64 {
     let mut tokens = 0u64;
-    let mut word_run = 0usize;
-    let mut punct_run = 0usize;
-    let mut prev_word: Option<char> = None;
+    let mut ident = 0usize;
+    let mut punct = 0usize;
+    let mut ws = 0usize;
+    let mut ws_nl = false;
 
-    fn flush_run(run: &mut usize, tokens: &mut u64) {
-        if *run > 0 {
-            *tokens += (*run).div_ceil(4) as u64;
-            *run = 0;
+    fn flush_ident(n: &mut usize, tokens: &mut u64) {
+        if *n > 0 {
+            *tokens += n.div_ceil(6) as u64;
+            *n = 0;
+        }
+    }
+    fn flush_punct(n: &mut usize, tokens: &mut u64) {
+        if *n > 0 {
+            *tokens += n.div_ceil(2) as u64;
+            *n = 0;
+        }
+    }
+    fn flush_ws(n: &mut usize, nl: &mut bool, tokens: &mut u64) {
+        if *n > 0 {
+            if *nl || *n >= 2 {
+                *tokens += 1;
+            }
+            *n = 0;
+            *nl = false;
         }
     }
 
     for c in s.chars() {
         if c.is_whitespace() {
-            flush_run(&mut word_run, &mut tokens);
-            flush_run(&mut punct_run, &mut tokens);
-            prev_word = None;
-            continue;
-        }
-        if !c.is_ascii() {
-            flush_run(&mut word_run, &mut tokens);
-            flush_run(&mut punct_run, &mut tokens);
-            tokens += 1;
-            prev_word = None;
-            continue;
-        }
-        if c.is_ascii_alphanumeric() {
-            flush_run(&mut punct_run, &mut tokens);
-            let boundary = prev_word.is_some_and(|p| {
-                (p.is_ascii_lowercase() && c.is_ascii_uppercase())
-                    || (p.is_ascii_alphabetic() && c.is_ascii_digit())
-                    || (p.is_ascii_digit() && c.is_ascii_alphabetic())
-            });
-            if boundary {
-                flush_run(&mut word_run, &mut tokens);
+            flush_ident(&mut ident, &mut tokens);
+            flush_punct(&mut punct, &mut tokens);
+            ws += 1;
+            if c == '\n' || c == '\r' {
+                ws_nl = true;
             }
-            word_run += 1;
-            prev_word = Some(c);
+            continue;
+        }
+        flush_ws(&mut ws, &mut ws_nl, &mut tokens);
+        if !c.is_ascii() {
+            flush_ident(&mut ident, &mut tokens);
+            flush_punct(&mut punct, &mut tokens);
+            tokens += 1;
+            continue;
+        }
+        if c.is_ascii_alphanumeric() || c == '_' {
+            flush_punct(&mut punct, &mut tokens);
+            ident += 1;
         } else {
-            // ASCII punctuation/symbol: closes the word run, extends the punct run.
-            flush_run(&mut word_run, &mut tokens);
-            punct_run += 1;
-            prev_word = None;
+            flush_ident(&mut ident, &mut tokens);
+            punct += 1;
         }
     }
-    flush_run(&mut word_run, &mut tokens);
-    flush_run(&mut punct_run, &mut tokens);
+    flush_ident(&mut ident, &mut tokens);
+    flush_punct(&mut punct, &mut tokens);
+    flush_ws(&mut ws, &mut ws_nl, &mut tokens);
     tokens
 }
 
-/// Estimated tokens in `raw_b` bytes of output, split by web vs. shell byte ratios.
+/// Byte-only twin of [`estimate_tokens_bpe`].
+pub fn estimate_tokens_from_bytes(bytes: u64) -> u64 {
+    if bytes == 0 {
+        return 0;
+    }
+    ((bytes as f64) / BPE_BYTES_PER_TOKEN).round().max(1.0) as u64
+}
+
+/// Tokens in `text`. When `byte_len` is larger than the retained string
+/// (stripped ANSI, a footer counted in bytes), scale by this text's own density.
+pub fn estimate_tokens_for_text(text: &str, byte_len: u64) -> u64 {
+    if text.is_empty() {
+        return estimate_tokens_from_bytes(byte_len);
+    }
+    let bpe = estimate_tokens_bpe(text);
+    let text_len = text.len() as u64;
+    if byte_len > text_len && text_len > 0 && bpe > 0 {
+        let scaled = ((bpe as f64) * (byte_len as f64) / (text_len as f64)).round() as u64;
+        scaled.max(bpe)
+    } else {
+        bpe
+    }
+}
+
+fn estimate_stream_tokens(stdout: &str, stderr: &str, byte_len: u64) -> u64 {
+    if stdout.is_empty() && stderr.is_empty() {
+        return estimate_tokens_from_bytes(byte_len);
+    }
+    let bpe = estimate_tokens_bpe(stdout).saturating_add(estimate_tokens_bpe(stderr));
+    let text_len = (stdout.len() + stderr.len()) as u64;
+    if byte_len > text_len && text_len > 0 && bpe > 0 {
+        let scaled = ((bpe as f64) * (byte_len as f64) / (text_len as f64)).round() as u64;
+        scaled.max(bpe)
+    } else {
+        bpe
+    }
+}
+
+/// Sum each job's stdout and stderr with [`estimate_tokens_bpe`], then scale when
+/// the ledger's raw byte count is larger than the retained text.
+fn batch_raw_tokens(batch: &BatchOutput, byte_len: u64) -> u64 {
+    let mut bpe = 0u64;
+    let mut text_len = 0u64;
+    for job in batch.results.iter().flatten() {
+        bpe = bpe.saturating_add(estimate_tokens_bpe(&job.stdout));
+        bpe = bpe.saturating_add(estimate_tokens_bpe(&job.stderr));
+        text_len += (job.stdout.len() + job.stderr.len()) as u64;
+    }
+    if text_len == 0 || bpe == 0 {
+        return estimate_tokens_from_bytes(byte_len);
+    }
+    if byte_len > text_len {
+        let scaled = ((bpe as f64) * (byte_len as f64) / (text_len as f64)).round() as u64;
+        scaled.max(bpe)
+    } else {
+        bpe
+    }
+}
+
+/// Planning ratio for [`crate::metrics`] trim-dollar estimates (`trim_tokens_saved`).
 ///
-/// Byte ratios stay the default for *raw* output because the pre-trim text is not
-/// retained in the ledger; `estimate_tokens_bpe` is used wherever the sent text is
-/// still available.
+/// Event `tok_in_est` and `tok_out_est` both use [`estimate_tokens_bpe`] (or
+/// [`estimate_tokens_from_bytes`] when the text was not retained). This 3.3/4.2
+/// split is only the editable savings model, not the measured reduction.
 pub fn estimate_raw_tokens(raw_b: u64, web_b: u64) -> u64 {
     let web_b = web_b.min(raw_b);
     let shell_b = raw_b.saturating_sub(web_b);
@@ -2917,8 +2988,8 @@ pub fn build_run_event_detailed(
         slowest_op,
         compact_saved_b: breakdown.compact_saved_b,
         dedup_saved_b: breakdown.dedup_saved_b,
-        tok_in_est: estimate_raw_tokens(effective_raw_b, web_raw_b),
-        tok_out_est: estimate_tokens_bpe(&formatted.text),
+        tok_in_est: estimate_stream_tokens(&out.stdout, &out.stderr, effective_raw_b),
+        tok_out_est: estimate_tokens_for_text(&formatted.text, sent_b),
         web_reused_b: breakdown.web_reused_b,
         ext: out.used_external.then(|| ExternalSummary::from_cmd(cmd)),
     }
@@ -3080,8 +3151,8 @@ pub fn build_batch_event_detailed(
         slowest_op,
         compact_saved_b: breakdown.compact_saved_b,
         dedup_saved_b: breakdown.dedup_saved_b,
-        tok_in_est: estimate_raw_tokens(effective_raw_b, web_raw_b),
-        tok_out_est: estimate_tokens_bpe(&formatted.text),
+        tok_in_est: batch_raw_tokens(batch, effective_raw_b),
+        tok_out_est: estimate_tokens_for_text(&formatted.text, sent_b),
         web_reused_b: breakdown.web_reused_b,
         ext,
     }
@@ -3169,8 +3240,8 @@ pub fn build_session_event_capped(
         slowest_op: Some(op),
         compact_saved_b: 0,
         dedup_saved_b: 0,
-        tok_in_est: estimate_raw_tokens(effective_raw_b, 0),
-        tok_out_est: estimate_raw_tokens(sent_b, 0),
+        tok_in_est: estimate_tokens_from_bytes(effective_raw_b),
+        tok_out_est: estimate_tokens_from_bytes(sent_b),
         web_reused_b: 0,
         ext: None,
     }
@@ -3263,8 +3334,8 @@ fn event_tokens(e: &MetricEvent) -> (u64, u64) {
         (e.tok_in_est.max(e.tok_out_est), e.tok_out_est)
     } else {
         (
-            estimate_raw_tokens(e.effective_raw_b, e.web_raw_b),
-            estimate_raw_tokens(e.sent_b, 0),
+            estimate_tokens_from_bytes(e.effective_raw_b),
+            estimate_tokens_from_bytes(e.sent_b),
         )
     }
 }
@@ -3442,10 +3513,8 @@ fn aggregate_inner(
     } else {
         totals.compression_ratio = 1.0;
     }
-    totals.trim_tokens_saved = ((totals.shell_trimmed_b as f64)
-        / DEFAULT_SAVINGS_CONFIG.shell_bytes_per_token.max(1.0)
-        + (totals.web_trimmed_b as f64) / DEFAULT_SAVINGS_CONFIG.web_bytes_per_token.max(1.0))
-    .round() as u64;
+    totals.trim_tokens_saved =
+        estimate_raw_tokens(totals.shell_trimmed_b + totals.web_trimmed_b, totals.web_trimmed_b);
     // Backward-compatible alias: measured trimmed tokens only, never turn replay.
     totals.est_tokens_saved = totals.trim_tokens_saved;
     // Modeled separately so it is never conflated with the measured trimmed number.
@@ -4396,7 +4465,10 @@ mod tests {
             raw_bytes: 2_420,
             sent_bytes: 2_420,
             spilled: false,
-        };
+        
+        pre_reduce_hash: 0,
+        lossy_reduced: false,
+};
         let ev = build_run_event("antigravity", "run", "fetch https://secret.example.com/private?token=abc", Some("C:\\my\\repos\\fastsh"), &out, &fmt);
         assert_eq!(ev.web_raw_b, 146_000);
         assert_eq!(ev.effective_raw_b, 146_000, "must not add web_raw_b + raw_bytes");
@@ -4433,7 +4505,10 @@ mod tests {
             raw_bytes: 3,
             sent_bytes: 3,
             spilled: false,
-        };
+        
+        pre_reduce_hash: 0,
+        lossy_reduced: false,
+};
         let ev = build_run_event(
             "Antigravity",
             "run",
@@ -4461,7 +4536,10 @@ mod tests {
             raw_bytes: 2,
             sent_bytes: 2,
             spilled: false,
-        };
+        
+        pre_reduce_hash: 0,
+        lossy_reduced: false,
+};
         let ev1 = build_run_event("cli", "cli", "echo ok", Some("F:\\repo\\demo"), &out, &fmt);
         let ev2 = build_run_event("claude-code", "run", "rg foo", Some("F:\\repo\\demo"), &out, &fmt);
 
@@ -4490,7 +4568,10 @@ mod tests {
             raw_bytes: 3,
             sent_bytes: 3,
             spilled: false,
-        };
+        
+        pre_reduce_hash: 0,
+        lossy_reduced: false,
+};
 
         // Fail twice inside different batches + once in `run` with the exact same failing sub-command!
         let batch_jobs_1 = vec![
@@ -4549,7 +4630,10 @@ mod tests {
             raw_bytes: 12_500,
             sent_bytes: 12_500,
             spilled: false,
-        };
+        
+        pre_reduce_hash: 0,
+        lossy_reduced: false,
+};
         let mut ev = build_run_event("antigravity", "run", "cat big.txt", Some("F:\\w\\projB"), &out, &fmt);
         ev.ts = now - 5_000;
         assert!(ev.host_spill_risk);
@@ -4572,7 +4656,10 @@ mod tests {
             raw_bytes: 1_000,
             sent_bytes: 200,
             spilled: false,
-        };
+        
+        pre_reduce_hash: 0,
+        lossy_reduced: false,
+};
 
         let mut old_ev = build_run_event("cli", "cli", "echo old", Some("F:\\r\\alpha"), &out, &fmt);
         old_ev.ts = now - (3 * 24 * 60 * 60 * 1_000); // 3 days ago (outside 24h, inside 7d)
@@ -4820,7 +4907,10 @@ mod tests {
             raw_bytes: 1_000,
             sent_bytes: 200,
             spilled: false,
-        };
+        
+        pre_reduce_hash: 0,
+        lossy_reduced: false,
+};
         let mut oldest = build_run_event("cli", "cli", "echo old", Some("F:\\r\\alpha"), &out, &fmt);
         oldest.ts = now - 86_400_000; // 86_400_000 % 14 == 8
         let mut newest = build_run_event("cli", "cli", "echo new", Some("F:\\r\\alpha"), &out, &fmt);
@@ -4845,7 +4935,10 @@ mod tests {
             raw_bytes: 20_000,
             sent_bytes: 11_000,
             spilled: false,
-        };
+        
+        pre_reduce_hash: 0,
+        lossy_reduced: false,
+};
         let mut mixed_ev = build_batch_event(
             "antigravity",
             "batch",
@@ -4863,7 +4956,7 @@ mod tests {
 
         // Failure loop reports max 5m streak (5x, not early-break 3x), and host_spill_risk reports max sent_b
         let fail_out = mk_run_out("", true, 1, 0, 0);
-        let fail_fmt = FormattedOutput { text: "err".into(), raw_bytes: 3, sent_bytes: 3, spilled: false };
+        let fail_fmt = FormattedOutput { text: "err".into(), raw_bytes: 3, sent_bytes: 3, spilled: false, pre_reduce_hash: 0, lossy_reduced: false };
         let mut loop_evs = Vec::new();
         for i in 0..5u64 {
             let mut ev = build_run_event("antigravity", "run", "cargo test", Some("F:\\r\\alpha"), &fail_out, &fail_fmt);
@@ -4877,7 +4970,7 @@ mod tests {
             "cat big.txt",
             Some("F:\\r\\alpha"),
             &big_out,
-            &FormattedOutput { text: "x".repeat(50_000), raw_bytes: 50_000, sent_bytes: 50_000, spilled: false },
+            &FormattedOutput { text: "x".repeat(50_000), raw_bytes: 50_000, sent_bytes: 50_000, spilled: false, pre_reduce_hash: 0, lossy_reduced: false },
         );
         big_ev.ts = now - 2_000;
         let small_out = mk_run_out(&"x".repeat(11_000), false, 0, 0, 0);
@@ -4887,7 +4980,7 @@ mod tests {
             "cat mid.txt",
             Some("F:\\r\\alpha"),
             &small_out,
-            &FormattedOutput { text: "x".repeat(11_000), raw_bytes: 11_000, sent_bytes: 11_000, spilled: false },
+            &FormattedOutput { text: "x".repeat(11_000), raw_bytes: 11_000, sent_bytes: 11_000, spilled: false, pre_reduce_hash: 0, lossy_reduced: false },
         );
         small_ev.ts = now - 1_000;
         loop_evs.push(big_ev);
@@ -4914,7 +5007,10 @@ mod tests {
             raw_bytes: 3_800,
             sent_bytes: 0,
             spilled: false,
-        };
+        
+        pre_reduce_hash: 0,
+        lossy_reduced: false,
+};
         let mut ev1 = build_run_event("claude-code", "run", "rg foo", Some("F:\\r\\alpha"), &out, &fmt);
         ev1.ts = now - 10_000;
         ev1.jobs = 3; // 2 turns avoided
@@ -5004,7 +5100,10 @@ mod tests {
             raw_bytes: 4_200,
             sent_bytes: 0,
             spilled: false,
-        };
+        
+        pre_reduce_hash: 0,
+        lossy_reduced: false,
+};
         let mut ev = build_run_event("claude-code", "run", "rg foo", Some("F:\\r\\alpha"), &out, &fmt);
         ev.ts = now - 10_000;
         ev.web_raw_b = 4_200;
@@ -5066,7 +5165,10 @@ mod tests {
             raw_bytes: 3,
             sent_bytes: 3,
             spilled: false,
-        };
+        
+        pre_reduce_hash: 0,
+        lossy_reduced: false,
+};
         let base_ev = build_run_event("antigravity", "run", "rg foo src/", Some(r"C:\r\demo"), &out, &fmt);
 
         let writer = MetricsWriter::new();
@@ -5116,7 +5218,10 @@ mod tests {
             raw_bytes: 3,
             sent_bytes: 3,
             spilled: false,
-        };
+        
+        pre_reduce_hash: 0,
+        lossy_reduced: false,
+};
         let base_ev = build_run_event("cli", "run", "echo ok", Some(r"C:\r\demo"), &out, &fmt);
 
         let writer = MetricsWriter::with_capacity(1);
@@ -5150,7 +5255,10 @@ mod tests {
             raw_bytes: 128,
             sent_bytes: 64,
             spilled: false,
-        };
+        
+        pre_reduce_hash: 0,
+        lossy_reduced: false,
+};
         let sample_ev = build_run_event(
             "antigravity",
             "run",
@@ -5289,7 +5397,10 @@ mod tests {
             raw_bytes: 2,
             sent_bytes: 2,
             spilled: false,
-        };
+        
+        pre_reduce_hash: 0,
+        lossy_reduced: false,
+};
         let ev = build_run_event("cli", "run", "echo ok", Some("F:\\w\\projA"), &ok_out, &fmt);
         record_event_to_path(&path, &ev);
         assert_eq!(read_events_from_path(&path).len(), 1);
@@ -5311,7 +5422,10 @@ mod tests {
             raw_bytes: 12_500,
             sent_bytes: 12_500,
             spilled: false,
-        };
+        
+        pre_reduce_hash: 0,
+        lossy_reduced: false,
+};
         let mut ok_cc = build_run_event("claude-code", "run", "cat mid.txt", Some("F:\\w\\projA"), &ok_cc_out, &ok_cc_fmt);
         ok_cc.ts = now - 5_000;
 
@@ -5321,7 +5435,10 @@ mod tests {
             raw_bytes: 16_384,
             sent_bytes: 16_384,
             spilled: false,
-        };
+        
+        pre_reduce_hash: 0,
+        lossy_reduced: false,
+};
         let mut ok_pi = build_run_event("pi", "run", "rg foo", Some("F:\\w\\projA"), &ok_pi_out, &ok_pi_fmt);
         ok_pi.ts = now - 4_000;
 
@@ -5344,7 +5461,10 @@ mod tests {
                 raw_bytes: 11_500,
                 sent_bytes: 11_500,
                 spilled: false,
-            },
+            
+            pre_reduce_hash: 0,
+            lossy_reduced: false,
+},
         );
         agy_ev.ts = now - 3_000;
 
@@ -5359,7 +5479,10 @@ mod tests {
                 raw_bytes: 24_000,
                 sent_bytes: 24_000,
                 spilled: false,
-            },
+            
+            pre_reduce_hash: 0,
+            lossy_reduced: false,
+},
         );
         big_cc.ts = now - 2_000;
 
@@ -5374,7 +5497,10 @@ mod tests {
                 raw_bytes: 19_000,
                 sent_bytes: 19_000,
                 spilled: false,
-            },
+            
+            pre_reduce_hash: 0,
+            lossy_reduced: false,
+},
         );
         big_pi.ts = now - 1_000;
 
@@ -5411,7 +5537,10 @@ mod tests {
             raw_bytes: 0,
             sent_bytes: 0,
             spilled: false,
-        };
+        
+        pre_reduce_hash: 0,
+        lossy_reduced: false,
+};
         let exit1_clean = mk_run_out("", false, 1, 0, 0);
         let mut exit1_stderr = mk_run_out("", false, 1, 0, 0);
         exit1_stderr.stderr = "[blocked by --root]".to_string();
@@ -5489,7 +5618,10 @@ mod tests {
             raw_bytes: 50_000,
             sent_bytes: 12_000,
             spilled: false,
-        };
+        
+        pre_reduce_hash: 0,
+        lossy_reduced: false,
+};
         let mut events = Vec::new();
         // 10 external failing/large replaceable events before clear -> triggers failure_loop, host_spill_risk, external_drag
         for i in 0..10u64 {
@@ -5576,7 +5708,10 @@ mod tests {
             raw_bytes: 2,
             sent_bytes: 2,
             spilled: false,
-        };
+        
+        pre_reduce_hash: 0,
+        lossy_reduced: false,
+};
 
         let ext_out = mk_run_out("ok", true, 0, 0, 0);
         let ev1 = build_run_event(
@@ -5688,7 +5823,10 @@ mod tests {
             raw_bytes: 20_000,
             sent_bytes: 12_000,
             spilled: false,
-        };
+        
+        pre_reduce_hash: 0,
+        lossy_reduced: false,
+};
 
         let mut events = Vec::new();
         for i in 0..9u64 {
@@ -5859,7 +5997,10 @@ mod tests {
             raw_bytes: 2,
             sent_bytes: 2,
             spilled: false,
-        };
+        
+        pre_reduce_hash: 0,
+        lossy_reduced: false,
+};
         let ext_out = mk_run_out("ok", true, 0, 0, 0);
         let ev = build_run_event(
             "antigravity",
@@ -5890,7 +6031,10 @@ mod tests {
             raw_bytes: 2,
             sent_bytes: 2,
             spilled: false,
-        };
+        
+        pre_reduce_hash: 0,
+        lossy_reduced: false,
+};
         let job = |cmd: &str| BatchJob {
             id: None,
             cmd: cmd.into(),
@@ -6101,7 +6245,10 @@ mod tests {
             raw_bytes: 2,
             sent_bytes: 2,
             spilled: false,
-        };
+        
+        pre_reduce_hash: 0,
+        lossy_reduced: false,
+};
         let out = mk_run_out("ok", true, 0, 0, 0);
         for (cmd, expected_ext) in [
             (
@@ -6130,7 +6277,10 @@ mod tests {
             raw_bytes: 2,
             sent_bytes: 2,
             spilled: false,
-        };
+        
+        pre_reduce_hash: 0,
+        lossy_reduced: false,
+};
         let builtin = build_run_event(
             "cli",
             "run",
@@ -6168,7 +6318,10 @@ mod tests {
             raw_bytes: 2,
             sent_bytes: 2,
             spilled: false,
-        };
+        
+        pre_reduce_hash: 0,
+        lossy_reduced: false,
+};
         let run = |cmd: &str, external: bool, ts: u64| {
             let mut ev = build_run_event(
                 "antigravity",
@@ -6643,24 +6796,45 @@ mod tests {
     #[test]
     fn estimate_tokens_bpe_splits_boundaries_and_caps_long_runs() {
         assert_eq!(estimate_tokens_bpe(""), 0);
-        assert_eq!(estimate_tokens_bpe("   \n\t "), 0);
-        assert_eq!(estimate_tokens_bpe("hello world"), 4); // ceil(5/4) + ceil(5/4)
-        assert_eq!(estimate_tokens_bpe("camelCaseIdentifier"), 6); // camel(2) + Case(1) + Identifier(3)
-        assert_eq!(estimate_tokens_bpe("snake_case_name"), 6); // 3 words + 2 separators
-        assert_eq!(estimate_tokens_bpe("a1b2"), 4); // letter<->digit boundaries
-        assert_eq!(estimate_tokens_bpe("let x = foo(bar, baz);"), 9); // `);` groups as one punct run
-        assert_eq!(estimate_tokens_bpe("日本語"), 3); // one token per non-ASCII char
+        // A whitespace run that contains a newline is one token. A single space is free.
+        assert_eq!(estimate_tokens_bpe("   \n\t "), 1);
+        assert_eq!(estimate_tokens_bpe("hello world"), 2);
+        assert_eq!(estimate_tokens_bpe("camelCaseIdentifier"), 4); // 20 chars, ceil(/6)
+        assert_eq!(estimate_tokens_bpe("snake_case_name"), 3); // underscores stay inside the ident
+        assert_eq!(estimate_tokens_bpe("a1b2"), 1);
+        // idents: let x foo bar baz (5) + punct runs `=`, `(`, `,`, `);` (4) = 9
+        assert_eq!(estimate_tokens_bpe("let x = foo(bar, baz);"), 9);
+        assert_eq!(estimate_tokens_bpe("日本語"), 3);
         assert_eq!(estimate_tokens_bpe("café"), 2);
 
-        // Long runs are capped at ~4 chars/token instead of one token per byte.
-        let hex = "a".repeat(400);
-        assert_eq!(estimate_tokens_bpe(&hex), 100);
-        assert!(estimate_tokens_bpe(&"x".repeat(10_000)) <= 2_600);
+        assert_eq!(estimate_tokens_bpe(&"a".repeat(400)), 67); // ceil(400/6)
+        assert_eq!(estimate_tokens_bpe(&"x".repeat(10_000)), 1_667); // ceil(10000/6)
 
-        // Deterministic and monotonic: more output never estimates fewer tokens.
         let small = estimate_tokens_bpe("fn main() { println!(\"hi\"); }");
         let large = estimate_tokens_bpe(&"fn main() { println!(\"hi\"); }\n".repeat(20));
         assert!(large > small && small > 0);
+    }
+
+    #[test]
+    fn estimate_tokens_bpe_tracks_fixture_density() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/token_bench/project");
+        for rel in [
+            "src/engine.rs",
+            "logs/cargo_test_pass.txt",
+            "logs/cargo_test_fail.txt",
+            "logs/cargo_build_warnings.txt",
+            "diff/combined.diff",
+            "data/payload.json",
+        ] {
+            let text = fs::read_to_string(root.join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"));
+            let tok = estimate_tokens_bpe(&text);
+            let bpt = text.len() as f64 / tok as f64;
+            assert!(
+                (2.6..=5.0).contains(&bpt),
+                "{rel}: {bpt:.2} B/tok ({tok} tok, {} B)",
+                text.len()
+            );
+        }
     }
 
     #[test]
@@ -6671,7 +6845,10 @@ mod tests {
             raw_bytes: 500,
             sent_bytes: 100,
             spilled: false,
-        };
+        
+        pre_reduce_hash: 0,
+        lossy_reduced: false,
+};
         let ev = build_run_event("cli", "run", "echo ok", Some("F:\\r\\alpha"), &out, &fmt);
         assert!(ev.tok_in_est > 0 && ev.tok_out_est > 0);
         // Zero attribution fields are omitted from new ledger lines to keep them lean.
@@ -6726,7 +6903,10 @@ mod tests {
             raw_bytes: 10_000,
             sent_bytes: 1_000,
             spilled: false,
-        };
+        
+        pre_reduce_hash: 0,
+        lossy_reduced: false,
+};
         let mut ev = build_run_event("claude-code", "run", "rg foo", Some("F:\\r\\alpha"), &out, &fmt);
         ev.ts = now - 10_000;
         ev.jobs = 3; // 2 turns avoided
@@ -6734,12 +6914,18 @@ mod tests {
         let snap = aggregate(&[ev], TimeWindow::H24, None, None, Vec::new(), now);
         let t = &snap.totals;
         assert_eq!(t.bytes_saved, 9_000);
-        assert_eq!(t.trim_tokens_saved, 2_727); // 9000 / 3.3
+        assert_eq!(t.trim_tokens_saved, 2_727); // 9000 / 3.3 planning ratio
         assert_eq!(t.est_tokens_saved, t.trim_tokens_saved, "legacy alias is trim-only");
         assert_eq!(t.turn_tokens_saved, 20_000); // 2 turns * 10K tok/turn
-        assert_eq!(t.tok_in_est, 3_030); // round(10000 / 3.3)
-        assert_eq!(t.tok_out_est, 250); // BPE of 1000-char run
-        let expected_pct = (1.0 - 250.0 / 3_030.0) * 100.0;
+        // Same estimator on both sides. "ok\n" is 2 tokens over 3 bytes; the
+        // 1000-char run is ceil(1000/6). Raw bytes scale by that density.
+        let tok_in = estimate_stream_tokens(&out.stdout, &out.stderr, 10_000);
+        let tok_out = estimate_tokens_for_text(&"x".repeat(1_000), 1_000);
+        assert_eq!(tok_in, 6_667);
+        assert_eq!(tok_out, 167);
+        assert_eq!(t.tok_in_est, tok_in);
+        assert_eq!(t.tok_out_est, tok_out);
+        let expected_pct = (1.0 - tok_out as f64 / tok_in as f64) * 100.0;
         assert!((t.token_reduction_pct - expected_pct).abs() < 1e-9);
 
         let est = &snap.savings_estimate;
@@ -6752,7 +6938,11 @@ mod tests {
 
         // CLI output shows both percentages and labels measured vs modeled tokens.
         let cli = format_stats_cli(&snap);
-        assert!(cli.contains("91.7% est. tokens"), "cli:\n{cli}");
+        assert!(
+            cli.contains(&format!("{:.1}% est. tokens", t.token_reduction_pct)),
+            "cli:\n{cli}"
+        );
+        assert!(cli.contains("97.5% est. tokens"), "cli:\n{cli}");
         assert!(cli.contains("Tokens Trimmed  [MEASURED]"), "cli:\n{cli}");
         assert!(cli.contains("Turns Avoided   [MODELED]"), "cli:\n{cli}");
         assert!(cli.contains("measured") && cli.contains("modeled"), "cli:\n{cli}");
@@ -6773,7 +6963,10 @@ mod tests {
             raw_bytes: 10_000,
             sent_bytes: 2_000,
             spilled: false,
-        };
+        
+        pre_reduce_hash: 0,
+        lossy_reduced: false,
+};
         let mut ev = build_run_event_detailed(
             "claude-code",
             "run",
@@ -6832,8 +7025,8 @@ mod tests {
         assert_eq!(capped.tool, "session");
         assert_eq!(capped.effective_raw_b, 50_000);
         assert_eq!(capped.sent_b, 2_000);
-        assert_eq!(capped.tok_in_est, estimate_raw_tokens(50_000, 0));
-        assert_eq!(capped.tok_out_est, estimate_raw_tokens(2_000, 0));
+        assert_eq!(capped.tok_in_est, estimate_tokens_from_bytes(50_000));
+        assert_eq!(capped.tok_out_est, estimate_tokens_from_bytes(2_000));
         assert!(capped.tok_in_est > capped.tok_out_est);
 
         let now = now_unix_ms();

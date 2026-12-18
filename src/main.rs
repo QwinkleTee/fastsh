@@ -257,7 +257,7 @@ struct SessionArgs {
 }
 
 /// `initialize` instructions, tightened to minimize per-turn static tax.
-const MCP_INSTRUCTIONS: &str = "Fast Windows shell MCP (subset POSIX, no loops/PowerShell; `ls` omits `total`). Prefer `run_batch` batching. Built-ins: rg/fd/awk/jq/outline/slice/diff, 2-step fetch, session.";
+const MCP_INSTRUCTIONS: &str = "Fast Windows shell MCP (subset POSIX, no loops/PowerShell; `ls` omits `total`). Prefer `run_batch`. Built-ins: rg/fd/awk/jq/outline/slice/diff, 2-step fetch, session. `compact` defaults true; `compact: false` is raw. Spill is `[full: path]`. Dedup stubs need `compact: false`.";
 
 fn compact_tool_description(tool: &str) -> &'static str {
     match tool {
@@ -324,7 +324,7 @@ fn compact_input_schema(tool: &str) -> rmcp::model::JsonObject {
                 "cmd": {"type": "string"},
                 "cwd": {"type": ["string", "null"]},
                 "timeout_ms": {"type": ["integer", "null"]},
-                "compact": {"description": "default true", "type": ["boolean", "null"]},
+                "compact": {"description": "default true; false=raw; [full: path] spill; dedup needs compact:false", "type": ["boolean", "null"]},
                 "max_output_bytes": {"type": ["integer", "null"]}
             }
         }),
@@ -337,7 +337,7 @@ fn compact_input_schema(tool: &str) -> rmcp::model::JsonObject {
                 "timeout_ms": {"type": ["integer", "null"]},
                 "max_concurrency": {"type": ["integer", "null"]},
                 "max_output_bytes": {"type": ["integer", "null"]},
-                "compact": {"description": "default true", "type": ["boolean", "null"]},
+                "compact": {"description": "default true; false=raw; [full: path] spill; dedup needs compact:false", "type": ["boolean", "null"]},
                 "fail_fast": {"type": ["boolean", "null"]}
             }
         }),
@@ -441,11 +441,10 @@ impl FastshMcp {
     }
 
     /// Presentation-layer repeat dedup for MCP `run`. The command has
-    /// already run fresh; this only swaps `measured.text` for an
-    /// unchanged-note / delta when the fresh body matches the last
-    /// body for the same `(cmd, cwd, root)`. `compact: false` forces
-    /// full output and refreshes the cache entry. The lock is held
-    /// only for the synchronous cache comparison, never across `.await`.
+    /// already run fresh. Identity is the pre-reduce hash, so a shortened
+    /// preview cannot report `[unchanged]` when a later hit changed.
+    /// `compact: false` forces full output and still refreshes the entry.
+    /// The mutex covers lookup and commit only. Myers runs on a cloned prior.
     fn apply_repeat_dedup(
         &self,
         args: &RunArgs,
@@ -453,6 +452,8 @@ impl FastshMcp {
         compact: bool,
         measured: &mut output::FormattedOutput,
     ) {
+        use crate::dedup::{DedupDecision, OutputDedupCache};
+
         let root_str = self
             .root
             .as_deref()
@@ -462,19 +463,63 @@ impl FastshMcp {
             args.cwd.as_deref(),
             root_str.as_deref(),
         );
-        let mut guard = self
-            .dedup
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if compact {
-            if !env_flag_truthy("FASTSH_NO_DEDUP") && measured.text.len() > 256 {
-                if let Some(present) = guard.present(key, exit_code, &measured.text) {
-                    measured.sent_bytes = present.len();
-                    measured.text = present;
-                }
-            }
+        let pre_hash = measured.pre_reduce_hash;
+        let eligible = compact
+            && !env_flag_truthy("FASTSH_NO_DEDUP")
+            && measured.text.len() > 256;
+
+        let lock = || {
+            self.dedup
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+        };
+
+        let (prior, seen_seq) = {
+            let guard = lock();
+            (guard.lookup(&key), guard.call_seq())
+        };
+        let now = Instant::now();
+        let mut decision = if eligible {
+            OutputDedupCache::plan(
+                prior.as_ref(),
+                seen_seq + 1,
+                now,
+                exit_code,
+                &measured.text,
+                pre_hash,
+                measured.lossy_reduced,
+            )
         } else {
-            guard.store(key, exit_code, &measured.text);
+            DedupDecision::Full
+        };
+
+        let mut guard = lock();
+        if guard.call_seq() != seen_seq && eligible {
+            // The prior moved while the diff ran. Re-plan against the current
+            // entry and refuse a Myers delta (exact hash stubs stay valid).
+            let prior = guard.lookup(&key);
+            let seq = guard.call_seq();
+            drop(guard);
+            decision = OutputDedupCache::plan(
+                prior.as_ref(),
+                seq + 1,
+                Instant::now(),
+                exit_code,
+                &measured.text,
+                pre_hash,
+                true,
+            );
+            guard = lock();
+            if guard.call_seq() != seq {
+                decision = DedupDecision::Full;
+            }
+        }
+        guard.commit(key, exit_code, &measured.text, pre_hash, now);
+        drop(guard);
+
+        if let DedupDecision::Replace(note) = decision {
+            measured.sent_bytes = note.len();
+            measured.text = note;
         }
     }
 
@@ -626,7 +671,10 @@ impl FastshMcp {
                     raw_bytes: err_out.stderr.len(),
                     sent_bytes: msg.len(),
                     spilled: false,
-                };
+                
+                pre_reduce_hash: 0,
+                lossy_reduced: false,
+};
                 let ev = metrics::build_run_event(
                     &client,
                     "run",
@@ -1150,7 +1198,10 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 raw_bytes,
                 sent_bytes,
                 spilled: false,
-            };
+            
+            pre_reduce_hash: 0,
+            lossy_reduced: false,
+};
             metrics::record_event(&metrics::build_run_event(
                 "cli",
                 "cli",
@@ -1234,7 +1285,10 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 raw_bytes: formatted_text.len(),
                 sent_bytes: formatted_text.len(),
                 spilled: false,
-            };
+            
+            pre_reduce_hash: 0,
+            lossy_reduced: false,
+};
             metrics::record_event(&metrics::build_batch_event(
                 "cli",
                 "batch",

@@ -725,45 +725,54 @@ fn normalize_fold_lines(input: &str) -> Vec<String> {
         .collect()
 }
 
-/// Deterministic CLI noise compressor: folds verbose build/test chatter and exact duplicates
-/// while preserving 100% of failure/error/panic diagnostics.
+/// CR-collapse, blank-run collapse, and consecutive duplicate lines (`[×N]`).
+/// Later copies of a line that is not adjacent stay in place.
+pub(crate) fn fold_cr_consecutive(input: &str) -> String {
+    let raw_lines = normalize_fold_lines(input);
+    if raw_lines.is_empty() {
+        return String::new();
+    }
+    let mut out: Vec<String> = Vec::with_capacity(raw_lines.len());
+    let mut i = 0usize;
+    while i < raw_lines.len() {
+        let line = &raw_lines[i];
+        if line.trim().is_empty() {
+            while i < raw_lines.len() && raw_lines[i].trim().is_empty() {
+                i += 1;
+            }
+            if i < raw_lines.len() {
+                out.push(String::new());
+            }
+            continue;
+        }
+        let mut rep = 1usize;
+        while i + rep < raw_lines.len() && raw_lines[i + rep] == *line {
+            rep += 1;
+        }
+        if rep >= 2 {
+            out.push(format!("{line} [×{rep}]"));
+        } else {
+            out.push(line.clone());
+        }
+        i += rep;
+    }
+    out.join("\n")
+}
+
+/// Deterministic CLI noise compressor: folds verbose build/test chatter and
+/// consecutive duplicate lines while preserving failure diagnostics and the
+/// order of non-adjacent repeats.
 pub fn fold_compact(input: &str) -> String {
     fold_compact_with_warnings(input, true)
 }
 
-pub(crate) fn fold_compact_with_warnings(input: &str, preserve_warnings: bool) -> String {
-    use std::collections::{HashMap, HashSet};
+pub(crate) fn fold_compact_with_warnings(input: &str, _preserve_warnings: bool) -> String {
+    // Non-adjacent lines are always kept, so this flag no longer deletes warnings.
     let had_trailing_nl = input.ends_with('\n');
     let raw_lines = normalize_fold_lines(input);
     if raw_lines.is_empty() {
         return String::new();
     }
-
-    // Pre-count eligible non-consecutive repeats (long boilerplate lines; errors always
-    // kept verbatim, warnings only when not preserved).
-    let mut totals: HashMap<String, usize> = HashMap::new();
-    {
-        let mut buf = String::with_capacity(128);
-        for line in &raw_lines {
-            let trimmed = line.trim();
-            if trimmed.len() < 16 || is_stack_frame_line(trimmed) {
-                continue;
-            }
-            if is_build_chatter_buf(trimmed, &mut buf) || is_passing_test_line_buf(trimmed, &mut buf)
-            {
-                continue;
-            }
-            let sig = analyze_signal_line_with_buf(trimmed, &mut buf);
-            if sig.level == SignalLevel::Error {
-                continue;
-            }
-            if preserve_warnings && sig.level == SignalLevel::Warning {
-                continue;
-            }
-            *totals.entry(line.clone()).or_insert(0) += 1;
-        }
-    }
-    let mut seen_repeat: HashSet<String> = HashSet::new();
 
     let mut out: Vec<String> = Vec::with_capacity(raw_lines.len());
     let mut lower_buf = String::with_capacity(128);
@@ -837,40 +846,17 @@ pub(crate) fn fold_compact_with_warnings(input: &str, preserve_warnings: bool) -
             continue;
         }
 
-        // Consecutive duplicates.
+        // Consecutive duplicates only. A later copy that is not adjacent stays.
         let mut rep = 1usize;
         while i + rep < raw_lines.len() && raw_lines[i + rep] == *line {
             rep += 1;
         }
         if rep >= 2 {
-            if let Some(&total) = totals.get(line) {
-                if total >= rep && seen_repeat.insert(line.clone()) {
-                    out.push(format!("{line} [×{total}]"));
-                    i += rep;
-                    continue;
-                }
-            }
             out.push(format!("{line} [×{rep}]"));
-            i += rep;
-            continue;
+        } else {
+            out.push(line.clone());
         }
-
-        // Non-consecutive eligible repeat: annotate first, suppress the rest.
-        if let Some(&total) = totals.get(line) {
-            if total >= 2 {
-                if seen_repeat.contains(line) {
-                    i += 1;
-                    continue;
-                }
-                seen_repeat.insert(line.clone());
-                out.push(format!("{line} [×{total}]"));
-                i += 1;
-                continue;
-            }
-        }
-
-        out.push(line.clone());
-        i += 1;
+        i += rep;
     }
 
     let mut joined = out.join("\n");
@@ -2116,61 +2102,10 @@ fn git_subcommand(args: &[String]) -> Option<String> {
     None
 }
 
-/// A real unified diff: `diff --git` plus a hunk header, or the classic
-/// `---`/`+++` file pair plus `@@`. Used to catch `cat some.diff` and piped diffs
-/// that no command-name classifier can recognize.
-fn looks_like_unified_diff(body: &str) -> bool {
-    let mut has_git = false;
-    let mut has_hunk = false;
-    let mut has_old = false;
-    let mut has_new = false;
-    for line in body.lines() {
-        if line.starts_with("diff --git ") {
-            has_git = true;
-        } else if line.starts_with("@@") {
-            has_hunk = true;
-        } else if line.starts_with("--- ") {
-            has_old = true;
-        } else if line.starts_with("+++ ") {
-            has_new = true;
-        }
-    }
-    has_hunk && (has_git || (has_old && has_new))
-}
-
-/// Recognize build/test log shapes from their content so Windows wrapper scripts
-/// (`cargo-test-pass.cmd`, `npm.cmd`, ...) and `cat build.log` still get build-log
-/// treatment instead of generic folding.
-fn looks_like_build_log(body: &str) -> bool {
-    let mut score = 0u32;
-    for line in body.lines() {
-        let t = line.trim_start();
-        let strong = t.starts_with("Compiling ")
-            || t.starts_with("Finished ")
-            || t.starts_with("error[E")
-            || t.starts_with("test result:")
-            || t.starts_with("running ") && t.ends_with(" tests")
-            || t.starts_with("Test Suites:")
-            || t.starts_with("Tests:")
-            || t.starts_with("---- ") && t.ends_with(" stdout ----")
-            || t.starts_with("FAIL ")
-            || t.starts_with("PASS ")
-            || t.starts_with("=== FAILURES ===")
-            || t.contains(" failed, ") && t.contains(" passed");
-        if strong {
-            score += 1;
-            if score >= 2 {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 pub(crate) fn semantic_kind_for(
     cmd: Option<&str>,
     codec: &OutputCodec,
-    body: &str,
+    _body: &str,
 ) -> Option<SemanticKind> {
     let (verb, args) = cmd.map(cmd_verb_args).unwrap_or_default();
     let has_flag = |f: &str| args.iter().any(|a| a == f);
@@ -2220,18 +2155,9 @@ pub(crate) fn semantic_kind_for(
             Some(SemanticKind::GitDiff)
         }
         OutputCodec::BuildLog { .. } => Some(SemanticKind::BuildLogReduce),
-        _ => {
-            let t = body.trim_start();
-            if (t.starts_with('{') || t.starts_with('[')) && body.len() > 600 {
-                Some(SemanticKind::JsonCompact)
-            } else if looks_like_unified_diff(body) {
-                Some(SemanticKind::GitDiff)
-            } else if looks_like_build_log(body) {
-                Some(SemanticKind::BuildLogReduce)
-            } else {
-                None
-            }
-        }
+        // File reads (`cat`, `head`, `tail`, `sed`, …) stay verbatim. Semantic
+        // reducers run only for a recognized command or codec above.
+        _ => None,
     }
 }
 
@@ -2292,7 +2218,6 @@ fn reduce_search_grouped(body: &str) -> Option<String> {
     if matched * 100 < lines.len() * 60 {
         return None;
     }
-    let total_matches = matched;
     let mut order: Vec<String> = Vec::new();
     let mut groups: std::collections::HashMap<String, Vec<(Option<usize>, String)>> =
         std::collections::HashMap::new();
@@ -2310,22 +2235,21 @@ fn reduce_search_grouped(body: &str) -> Option<String> {
             groups.entry(file.clone()).or_default().push(key);
         }
     }
-    // Keep grouped search output bounded: past this many bytes the remaining
-    // files are summarized (the full body is spilled by the formatter).
-    const SEARCH_SOFT_MAX_BYTES: usize = 1_800;
+    // A normal refactor fits. The cap is a last resort and names what it dropped.
+    const SEARCH_SOFT_MAX_BYTES: usize = 12_288;
+    const SEARCH_PER_FILE_CAP: usize = 48;
     let mut out = String::new();
-    let mut omitted_files = 0usize;
-    let mut omitted_matches = 0usize;
+    let mut omitted: Vec<(String, usize, Vec<usize>)> = Vec::new();
     for file in &order {
         let entries = &groups[file];
         if out.len() >= SEARCH_SOFT_MAX_BYTES {
-            omitted_files += 1;
-            omitted_matches += entries.len();
+            let lines = entries.iter().filter_map(|(n, _)| *n).take(8).collect();
+            omitted.push((file.clone(), entries.len(), lines));
             continue;
         }
         out.push_str(&format!("{} ({})\n", file, entries.len()));
-        let cap = if total_matches > 24 { 4 } else { usize::MAX };
-        for (num, text) in entries.iter().take(cap) {
+        let shown = entries.len().min(SEARCH_PER_FILE_CAP);
+        for (num, text) in entries.iter().take(shown) {
             match num {
                 Some(n) => {
                     if text.starts_with(' ') {
@@ -2337,13 +2261,32 @@ fn reduce_search_grouped(body: &str) -> Option<String> {
                 None => out.push_str(&format!("{text}\n")),
             }
         }
-        if entries.len() > cap {
-            out.push_str(&format!("... +{} more\n", entries.len() - cap));
+        if entries.len() > shown {
+            let hidden = &entries[shown..];
+            let lines = hidden.iter().filter_map(|(n, _)| *n).take(8).collect();
+            omitted.push((file.clone(), hidden.len(), lines));
         }
     }
-    if omitted_files > 0 {
+    if !omitted.is_empty() {
+        let mut parts = Vec::new();
+        for (file, count, lines) in omitted.iter().take(20) {
+            let locs = if lines.is_empty() {
+                String::new()
+            } else {
+                let rendered: Vec<String> = lines.iter().map(|n| format!("L{n}")).collect();
+                format!(" {}", rendered.join(","))
+            };
+            parts.push(format!("{file} ({count} matches){locs}"));
+        }
+        let extra = omitted.len().saturating_sub(20);
+        let more = if extra > 0 {
+            format!("; +{extra} more files")
+        } else {
+            String::new()
+        };
         out.push_str(&format!(
-            "... +{omitted_files} more files ({omitted_matches} matches)\n"
+            "truncated — pass compact:false or read {}\nomitted: {}{more}\n",
+            omitted[0].0, parts.join(", ")
         ));
     }
     Some(out.trim_end_matches('\n').to_string())
@@ -2364,7 +2307,6 @@ fn is_generated_path(path: &str) -> bool {
             | "go.sum"
     ) || base.ends_with(".min.js")
         || base.ends_with(".min.css")
-        || base.ends_with(".svg")
 }
 
 fn parse_diff_b_path(header: &str, body: &str) -> String {
@@ -2387,7 +2329,8 @@ fn reduce_git_diff(body: &str) -> Option<String> {
     if !body.contains("@@") && !body.contains("diff --git") && !body.starts_with("---") {
         return None;
     }
-    let trim_context = body.len() > 1_500;
+    // Keep the hunk body that the `@@` header describes. Dropping context
+    // without rewriting the counts produces a diff that will not apply.
     // Split into file sections on `diff --git` (or whole body when absent).
     let mut sections: Vec<Vec<&str>> = Vec::new();
     for line in body.lines() {
@@ -2427,20 +2370,6 @@ fn reduce_git_diff(body: &str) -> Option<String> {
             let line = sec[idx];
             if line.starts_with("index ") && line.contains("..") {
                 idx += 1;
-                continue;
-            }
-            if trim_context && line.starts_with(' ') {
-                // Context run: keep first 1 (plus last 1 at hunk end/next @@).
-                let start = idx;
-                while idx < sec.len() && sec[idx].starts_with(' ') && !sec[idx].starts_with("---") {
-                    idx += 1;
-                }
-                kept.push(sec[start].to_string());
-                let at_hunk_end =
-                    idx >= sec.len() || sec[idx].starts_with("@@") || sec[idx].starts_with("diff ");
-                if at_hunk_end && idx - start > 1 {
-                    kept.push(sec[idx - 1].to_string());
-                }
                 continue;
             }
             kept.push(line.to_string());
@@ -2817,22 +2746,21 @@ fn reduce_outline(body: &str) -> Option<String> {
     if total == 0 || matched * 100 < total * 60 {
         return None;
     }
-    // Bound the symbol list; the full body is spilled by the formatter.
-    const OUTLINE_SOFT_MAX_BYTES: usize = 1_600;
+    const OUTLINE_SOFT_MAX_BYTES: usize = 12_288;
     let mut out: Vec<String> = Vec::new();
     let mut used = 0usize;
-    let mut omitted = 0usize;
+    let mut omitted: Vec<String> = Vec::new();
     for file in &order {
         let header = format!("{file}:");
         if used >= OUTLINE_SOFT_MAX_BYTES {
-            omitted += groups[file].len();
+            omitted.push(format!("{file} ({} symbols)", groups[file].len()));
             continue;
         }
         used += header.len() + 1;
         out.push(header);
         for e in &groups[file] {
             if used >= OUTLINE_SOFT_MAX_BYTES {
-                omitted += 1;
+                omitted.push(format!("{file} {e}"));
                 continue;
             }
             let line = format!("  {e}");
@@ -2840,8 +2768,20 @@ fn reduce_outline(body: &str) -> Option<String> {
             out.push(line);
         }
     }
-    if omitted > 0 {
-        out.push(format!("... +{omitted} more symbols"));
+    if !omitted.is_empty() {
+        let shown: Vec<&String> = omitted.iter().take(20).collect();
+        let extra = omitted.len().saturating_sub(20);
+        let more = if extra > 0 {
+            format!("; +{extra} more")
+        } else {
+            String::new()
+        };
+        let path = order.first().map(String::as_str).unwrap_or(".");
+        let listed: Vec<String> = shown.iter().map(|s| (*s).clone()).collect();
+        out.push(format!(
+            "truncated — pass compact:false or read {path}\nomitted: {}{more}",
+            listed.join(", ")
+        ));
     }
     let joined = out.join("\n");
     if joined.len() >= body.len() {
@@ -2875,218 +2815,16 @@ fn minify_json_text(input: &str) -> String {
     out
 }
 
-#[derive(Debug)]
-enum JsonVal {
-    Null,
-    Bool(bool),
-    Num(String),
-    Str(String),
-    Arr(Vec<JsonVal>),
-    Obj(Vec<(String, JsonVal)>),
-}
-
-struct JsonParser<'a> {
-    chars: std::iter::Peekable<std::str::Chars<'a>>,
-}
-
-impl<'a> JsonParser<'a> {
-    fn ws(&mut self) {
-        while matches!(self.chars.peek(), Some(c) if c.is_whitespace()) {
-            self.chars.next();
-        }
-    }
-    fn parse_value(&mut self) -> Option<JsonVal> {
-        self.ws();
-        match self.chars.next()? {
-            '{' => {
-                let mut obj = Vec::new();
-                self.ws();
-                if self.chars.peek() == Some(&'}') {
-                    self.chars.next();
-                    return Some(JsonVal::Obj(obj));
-                }
-                loop {
-                    self.ws();
-                    let key = match self.parse_value()? {
-                        JsonVal::Str(s) => s,
-                        _ => return None,
-                    };
-                    self.ws();
-                    if self.chars.next()? != ':' {
-                        return None;
-                    }
-                    let val = self.parse_value()?;
-                    obj.push((key, val));
-                    self.ws();
-                    match self.chars.next()? {
-                        ',' => continue,
-                        '}' => break,
-                        _ => return None,
-                    }
-                }
-                Some(JsonVal::Obj(obj))
-            }
-            '[' => {
-                let mut arr = Vec::new();
-                self.ws();
-                if self.chars.peek() == Some(&']') {
-                    self.chars.next();
-                    return Some(JsonVal::Arr(arr));
-                }
-                loop {
-                    arr.push(self.parse_value()?);
-                    self.ws();
-                    match self.chars.next()? {
-                        ',' => continue,
-                        ']' => break,
-                        _ => return None,
-                    }
-                }
-                Some(JsonVal::Arr(arr))
-            }
-            '"' => {
-                let mut s = String::new();
-                loop {
-                    match self.chars.next()? {
-                        '"' => break,
-                        '\\' => {
-                            let e = self.chars.next()?;
-                            if e == 'u' {
-                                let hex: String = self.chars.by_ref().take(4).collect();
-                                let cp = u32::from_str_radix(&hex, 16).ok()?;
-                                s.push(char::from_u32(cp).unwrap_or('\u{fffd}'));
-                            } else {
-                                s.push(match e {
-                                    'n' => '\n',
-                                    't' => '\t',
-                                    'r' => '\r',
-                                    _ => e,
-                                });
-                            }
-                        }
-                        c => s.push(c),
-                    }
-                }
-                Some(JsonVal::Str(s))
-            }
-            't' => self.lit("rue", JsonVal::Bool(true)),
-            'f' => self.lit("alse", JsonVal::Bool(false)),
-            'n' => self.lit("ull", JsonVal::Null),
-            c if c == '-' || c.is_ascii_digit() => {
-                let mut s = c.to_string();
-                while matches!(self.chars.peek(), Some(c) if c.is_ascii_digit() || matches!(c, '.'|'e'|'E'|'+'|'-')) {
-                    s.push(self.chars.next().unwrap());
-                }
-                Some(JsonVal::Num(s))
-            }
-            _ => None,
-        }
-    }
-    fn lit(&mut self, rest: &str, v: JsonVal) -> Option<JsonVal> {
-        for expected in rest.chars() {
-            if self.chars.next()? != expected {
-                return None;
-            }
-        }
-        Some(v)
-    }
-}
-
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-fn render_json_skeleton(v: &JsonVal) -> String {
-    match v {
-        JsonVal::Null => "null".to_string(),
-        JsonVal::Bool(b) => b.to_string(),
-        JsonVal::Num(n) => n.clone(),
-        JsonVal::Str(s) => {
-            if s.chars().count() > 120 {
-                let cut: String = s.chars().take(117).collect();
-                json_escape(&format!("{cut}…(+{} chars)", s.chars().count() - 117))
-            } else {
-                json_escape(s)
-            }
-        }
-        JsonVal::Arr(a) => {
-            // Keep one representative item for long arrays, two for medium
-            // ones: the count marker carries the rest and the full body is
-            // spilled by the formatter.
-            let keep = if a.len() > 20 {
-                1
-            } else if a.len() > 5 {
-                2
-            } else {
-                a.len()
-            };
-            if keep < a.len() {
-                let mut parts: Vec<String> =
-                    a.iter().take(keep).map(render_json_skeleton).collect();
-                parts.push(json_escape(&format!("+{} more", a.len() - keep)));
-                format!("[{}]", parts.join(","))
-            } else {
-                format!(
-                    "[{}]",
-                    a.iter().map(render_json_skeleton).collect::<Vec<_>>().join(",")
-                )
-            }
-        }
-        JsonVal::Obj(o) => {
-            let keep = if o.len() > 8 { 6 } else { o.len() };
-            let mut parts: Vec<String> = o
-                .iter()
-                .take(keep)
-                .map(|(k, val)| format!("{}:{}", json_escape(k), render_json_skeleton(val)))
-                .collect();
-            if o.len() > keep {
-                parts.push(format!("\"_more\":{}", o.len() - keep));
-            }
-            format!("{{{}}}", parts.join(","))
-        }
-    }
-}
-
 fn reduce_json(body: &str) -> Option<String> {
     let t = body.trim();
     if !(t.starts_with('{') || t.starts_with('[')) {
         return None;
     }
+    // Minify only. Sampling keys or array elements hides values an agent
+    // needs; the hard MCP cap is the only place a document is spilled.
     let minified = minify_json_text(body);
-    if minified.len() <= 2_000 {
-        if minified.len() < body.len() {
-            return Some(minified);
-        }
-        return None;
-    }
-    let mut parser = JsonParser {
-        chars: body.chars().peekable(),
-    };
-    let val = parser.parse_value()?;
-    let mut out = render_json_skeleton(&val);
-    // Trailing concatenated JSON values (jq streams): append minified rest.
-    let rest: String = parser.chars.collect();
-    let rest = rest.trim();
-    if !rest.is_empty() {
-        out.push('\n');
-        out.push_str(&minify_json_text(rest));
-    }
-    if out.len() < body.len() {
-        Some(out)
+    if minified.len() < body.len() {
+        Some(minified)
     } else {
         None
     }
@@ -3165,63 +2903,98 @@ fn is_summary_line(trimmed: &str) -> bool {
         || (lower.starts_with("running ") && lower.contains("test"))
 }
 
+fn is_diag_header(trimmed: &str) -> bool {
+    let t = trimmed.trim_start();
+    let lower = t.to_ascii_lowercase();
+    lower.starts_with("warning:")
+        || lower.starts_with("warning[")
+        || lower.starts_with("error:")
+        || lower.starts_with("error[")
+}
+
 fn reduce_build_log(body: &str, preserve_warnings: bool) -> Option<String> {
     let lines: Vec<&str> = body.lines().collect();
     let mut keep: Vec<bool> = vec![false; lines.len()];
     let mut warn_folded = 0usize;
     let mut first_warn_fold: Option<usize> = None;
     let mut lower_buf = String::with_capacity(256);
-    let mut last_error_idx: Option<usize> = None;
-    for (i, line) in lines.iter().enumerate() {
-        let trimmed = line.trim();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
         if trimmed.is_empty() {
+            i += 1;
+            continue;
+        }
+        if is_diag_header(trimmed) {
+            let lower = trimmed.to_ascii_lowercase();
+            let is_warning = lower.starts_with("warning:") || lower.starts_with("warning[");
+            let keep_block = !is_warning || preserve_warnings;
+            let end = {
+                let mut j = i + 1;
+                while j < lines.len() {
+                    let t = lines[j].trim();
+                    if t.is_empty() || is_diag_header(t) {
+                        break;
+                    }
+                    j += 1;
+                }
+                j
+            };
+            if keep_block {
+                for slot in &mut keep[i..end] {
+                    *slot = true;
+                }
+            } else {
+                warn_folded += 1;
+                if first_warn_fold.is_none() {
+                    first_warn_fold = Some(i);
+                }
+            }
+            i = end;
             continue;
         }
         let sig = analyze_signal_line_with_buf(trimmed, &mut lower_buf);
         if sig.is_chatter_or_pass && !is_summary_line(trimmed) {
             if sig.level == SignalLevel::Warning {
                 warn_folded += 1;
+                if first_warn_fold.is_none() {
+                    first_warn_fold = Some(i);
+                }
             }
+            i += 1;
             continue;
         }
         match sig.level {
-            SignalLevel::Error => {
-                keep[i] = true;
-                last_error_idx = Some(i);
-            }
-            SignalLevel::Warning => {
-                if preserve_warnings {
-                    keep[i] = true;
-                    last_error_idx = Some(i);
-                } else {
+            SignalLevel::Error | SignalLevel::Warning => {
+                let keep_block = sig.level == SignalLevel::Error || preserve_warnings;
+                if !keep_block {
                     warn_folded += 1;
                     if first_warn_fold.is_none() {
-                        first_warn_fold = Some(out_placeholder_index(keep.len(), i));
+                        first_warn_fold = Some(i);
                     }
+                    i += 1;
+                    continue;
                 }
+                keep[i] = true;
+                let mut j = i + 1;
+                while j < lines.len() {
+                    let t = lines[j].trim();
+                    if t.is_empty() || is_diag_header(t) {
+                        break;
+                    }
+                    keep[j] = true;
+                    j += 1;
+                }
+                i = j;
             }
             SignalLevel::None => {
                 if is_summary_line(trimmed) {
                     keep[i] = true;
-                } else if let Some(eidx) = last_error_idx {
-                    // Continuation/context within 3 lines after an error block.
-                    if i - eidx <= 3
-                        && (line.starts_with(' ')
-                            || line.starts_with('\t')
-                            || trimmed.starts_with("-->")
-                            || trimmed.starts_with('|')
-                            || trimmed.starts_with("note:")
-                            || trimmed.starts_with("help:")
-                            || trimmed.starts_with("="))
-                    {
-                        keep[i] = true;
-                    }
                 }
+                i += 1;
             }
         }
     }
-    // If nothing signal-bearing was found, fall back to keeping lines verbatim
-    // minus chatter (fold_compact already handled most of that).
     let any_keep = keep.iter().any(|&k| k);
     if !any_keep {
         let stripped: Vec<&str> = lines
@@ -3240,12 +3013,12 @@ fn reduce_build_log(body: &str, preserve_warnings: bool) -> Option<String> {
     }
     let mut out: Vec<String> = Vec::new();
     let mut inserted_warn = false;
-    for (i, line) in lines.iter().enumerate() {
-        if !preserve_warnings && first_warn_fold == Some(i) && !inserted_warn {
+    for (idx, line) in lines.iter().enumerate() {
+        if !preserve_warnings && first_warn_fold == Some(idx) && !inserted_warn {
             out.push(format!("[{warn_folded} warning(s) folded]"));
             inserted_warn = true;
         }
-        if keep[i] {
+        if keep[idx] {
             out.push((*line).to_string());
         }
     }
@@ -3258,10 +3031,6 @@ fn reduce_build_log(body: &str, preserve_warnings: bool) -> Option<String> {
     } else {
         Some(joined)
     }
-}
-
-fn out_placeholder_index(_keep_len: usize, i: usize) -> usize {
-    i
 }
 
 pub(crate) fn apply_semantic_reducer(
@@ -3292,6 +3061,12 @@ pub struct FormattedOutput {
     pub raw_bytes: usize,
     pub sent_bytes: usize,
     pub spilled: bool,
+    /// FNV-1a of the pre-reduce stdout and stderr. Dedup compares this, not the
+    /// text a reducer already shortened.
+    pub pre_reduce_hash: u64,
+    /// True when folding, a semantic reducer, or the hard cap dropped body bytes.
+    /// JSON minification is lossless and stays false.
+    pub lossy_reduced: bool,
 }
 
 #[cfg(test)]
@@ -3328,53 +3103,108 @@ pub fn format_capped_run_measured_for_cmd(
     let timing_footer = out.timing_footer();
     let raw_bytes = true_raw_run_bytes(out, &timing_footer);
     let folded_bytes = streams.combined_len() + timing_footer.len();
+    let pre_reduce_hash = crate::dedup::hash_streams(&out.stdout, &out.stderr);
+    let rendered = streams.render_combined();
+    // Consecutive folding and chatter folding drop bytes. Dedup must not
+    // delta a body that no longer contains every original line.
+    let fold_lossy = compact && rendered != raw_combined_stripped(out);
 
     // MCP-only pre-cap semantic reducers at a soft budget (compact mode only).
     if compact && max_bytes > 0 && out.source_ref.is_none() && !streams.is_empty() {
-        let combined = streams.render_combined();
-        if let Some(kind) = semantic_kind_for(cmd, &codec, &combined) {
-            // JSON reducers must see the original document: generic line folding
-            // (repeat markers, elision) can make valid JSON unparsable, and the
-            // skeleton reducer then loses to a much worse fallback.
+        if let Some(kind) = semantic_kind_for(cmd, &codec, &rendered) {
+            // JSON minification reads the original document. Line folding can
+            // insert repeat markers that are not valid JSON.
             let semantic_body = if kind == SemanticKind::JsonCompact {
                 raw_combined_stripped(out)
             } else {
-                combined
+                rendered.clone()
             };
             if semantic_body.len() > kind.soft_threshold() {
                 if let Some(reduced) =
                     apply_semantic_reducer(kind, &semantic_body, codec.preserve_warnings())
                 {
-                    let spill_path = save_overflow_file(&semantic_body);
-                    let notice = match &spill_path {
-                        Ok(p) => format!("[full: {}]", p.display()),
-                        Err(_) => "[full: unavailable]".to_string(),
-                    };
-                    let mut text = reduced.trim_end_matches('\n').to_string();
-                    text.push('\n');
-                    text.push_str(&notice);
-                    text.push('\n');
-                    text.push_str(&timing_footer);
-                    if text.len() <= max_bytes
-                        && !(text.contains("```") || text.contains("~~~"))
-                    {
-                        let sent_bytes = text.len();
+                    if kind == SemanticKind::JsonCompact {
+                        // Minify is lossless. Return it whole whenever the minified
+                        // document and the timing footer fit the hard cap.
+                        let mut text = String::new();
+                        text.push_str(reduced.trim_end_matches('\n'));
+                        text.push('\n');
+                        text.push_str(&timing_footer);
+                        if text.len() <= max_bytes {
+                            let sent_bytes = text.len();
+                            return FormattedOutput {
+                                text,
+                                raw_bytes,
+                                sent_bytes,
+                                spilled: false,
+                                pre_reduce_hash,
+                                lossy_reduced: false,
+                            };
+                        }
+                        // Minified JSON still overflows. Spill the original document
+                        // and emit a compact skeleton. A head/tail slice of the
+                        // minified text is not valid JSON.
+                        let spill_path = save_overflow_file(&semantic_body);
+                        let notice = match &spill_path {
+                            Ok(p) => format!("[full: {}]", p.display()),
+                            Err(_) => "[full: unavailable]".to_string(),
+                        };
+                        let tail = format!("\n{notice}\n{timing_footer}");
+                        let mut capped = digest::compact_json_skeleton(&semantic_body)
+                            .unwrap_or_else(|| "[json: unparsed]".to_string());
+                        if capped.len() + tail.len() > max_bytes {
+                            let budget = max_bytes.saturating_sub(tail.len());
+                            capped = fit_utf8_fence_safe(&capped, budget, CutMode::Head);
+                        }
+                        capped.push_str(&tail);
+                        if capped.len() > max_bytes {
+                            capped = fit_utf8_fence_safe(&capped, max_bytes, CutMode::Head);
+                        }
+                        let sent_bytes = capped.len();
                         return FormattedOutput {
-                            text,
+                            text: capped,
                             raw_bytes,
                             sent_bytes,
                             spilled: true,
+                            pre_reduce_hash,
+                            lossy_reduced: true,
                         };
-                    }
-                    if text.len() <= max_bytes {
-                        let fitted = fit_utf8_fence_safe(&text, max_bytes, CutMode::Head);
-                        let sent_bytes = fitted.len();
-                        return FormattedOutput {
-                            text: fitted,
-                            raw_bytes,
-                            sent_bytes,
-                            spilled: true,
+                    } else {
+                        let spill_path = save_overflow_file(&semantic_body);
+                        let notice = match &spill_path {
+                            Ok(p) => format!("[full: {}]", p.display()),
+                            Err(_) => "[full: unavailable]".to_string(),
                         };
+                        let mut text = reduced.trim_end_matches('\n').to_string();
+                        text.push('\n');
+                        text.push_str(&notice);
+                        text.push('\n');
+                        text.push_str(&timing_footer);
+                        if text.len() <= max_bytes
+                            && !(text.contains("```") || text.contains("~~~"))
+                        {
+                            let sent_bytes = text.len();
+                            return FormattedOutput {
+                                text,
+                                raw_bytes,
+                                sent_bytes,
+                                spilled: true,
+                                pre_reduce_hash,
+                                lossy_reduced: true,
+                            };
+                        }
+                        if text.len() <= max_bytes {
+                            let fitted = fit_utf8_fence_safe(&text, max_bytes, CutMode::Head);
+                            let sent_bytes = fitted.len();
+                            return FormattedOutput {
+                                text: fitted,
+                                raw_bytes,
+                                sent_bytes,
+                                spilled: true,
+                                pre_reduce_hash,
+                                lossy_reduced: true,
+                            };
+                        }
                     }
                 }
             }
@@ -3400,7 +3230,7 @@ pub fn format_capped_run_measured_for_cmd(
     };
 
     if max_bytes == 0 || (folded_bytes <= max_bytes && force_web_budget.is_none()) {
-        let mut text = streams.render_combined();
+        let mut text = rendered;
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
         }
@@ -3411,6 +3241,8 @@ pub fn format_capped_run_measured_for_cmd(
             raw_bytes,
             sent_bytes,
             spilled: false,
+            pre_reduce_hash,
+            lossy_reduced: fold_lossy,
         };
     }
 
@@ -3470,6 +3302,8 @@ pub fn format_capped_run_measured_for_cmd(
         raw_bytes,
         sent_bytes,
         spilled: !is_web_source,
+        pre_reduce_hash,
+        lossy_reduced: true,
     }
 }
 
@@ -4695,9 +4529,10 @@ pub fn format_budgeted_batch_measured(
             .enumerate()
             .map(|(i, job)| {
                 if collapse.get(i).copied().unwrap_or(false) {
+                    let short_cmd = truncate_cmd_header(&job.cmd, limit);
                     return match &job.id {
-                        Some(id) => format!("[{} · {id}] (ok)", i + 1),
-                        None => format!("[{}] (ok)", i + 1),
+                        Some(id) => format!("[{} · {id}] {short_cmd} (ok)", i + 1),
+                        None => format!("[{}] {short_cmd} (ok)", i + 1),
                     };
                 }
                 let short_cmd = truncate_cmd_header(&job.cmd, limit);
@@ -4762,7 +4597,13 @@ pub fn format_budgeted_batch_measured(
         if streams_list[i].is_empty() || empty_collapse_flags.get(i).copied().unwrap_or(false) {
             continue;
         }
+        if exit_failed_flags.get(i).copied().unwrap_or(false) {
+            continue;
+        }
         for j in 0..i {
+            if exit_failed_flags.get(j).copied().unwrap_or(false) {
+                continue;
+            }
             if streams_list[j].combined_len() == streams_list[i].combined_len()
                 && streams_list[j].stdout == streams_list[i].stdout
                 && streams_list[j].stderr == streams_list[i].stderr
@@ -4910,6 +4751,8 @@ pub fn format_budgeted_batch_measured(
                     raw_bytes: true_raw_len + batch_footer.len(),
                     sent_bytes,
                     spilled: true,
+                    pre_reduce_hash: 0,
+                    lossy_reduced: true,
                 };
             }
             // Notice pushed us over: fall through to the capped path.
@@ -4934,6 +4777,8 @@ pub fn format_budgeted_batch_measured(
                 raw_bytes: true_raw_len + batch_footer.len(),
                 sent_bytes: len,
                 spilled: false,
+                pre_reduce_hash: 0,
+                lossy_reduced: false,
             };
         }
     }
@@ -5099,6 +4944,8 @@ pub fn format_budgeted_batch_measured(
             raw_bytes: raw_full_bytes,
             sent_bytes,
             spilled: true,
+            pre_reduce_hash: 0,
+            lossy_reduced: true,
         };
     }
 
@@ -5141,6 +4988,8 @@ pub fn format_budgeted_batch_measured(
                 raw_bytes: raw_full_bytes,
                 sent_bytes,
                 spilled: true,
+                pre_reduce_hash: 0,
+                lossy_reduced: true,
             };
         }
     }
@@ -5171,6 +5020,8 @@ pub fn format_budgeted_batch_measured(
             raw_bytes: raw_full_bytes,
             sent_bytes,
             spilled: true,
+            pre_reduce_hash: 0,
+            lossy_reduced: true,
         };
     }
     let text = truncate_head_tail_strict(&assembled, total_budget, &spill_note);
@@ -5180,6 +5031,8 @@ pub fn format_budgeted_batch_measured(
         raw_bytes: raw_full_bytes,
         sent_bytes,
         spilled: true,
+        pre_reduce_hash: 0,
+        lossy_reduced: true,
     }
 }
 
@@ -6917,11 +6770,12 @@ test result: FAILED. 11 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;
         let folded = fold_compact(input);
         assert!(folded.contains("folded 2 build/compile progress lines"), "{folded}");
         assert!(folded.contains("folded 2 passing test lines"), "{folded}");
-        assert!(
-            folded.matches("boilerplate warning style line repeated").count() == 1,
+        assert_eq!(
+            folded.matches("boilerplate warning style line repeated").count(),
+            2,
             "{folded}"
         );
-        assert!(folded.contains("[×2]"), "{folded}");
+        assert!(!folded.contains("[×2]"), "{folded}");
         // Warnings preserved verbatim when preserve_warnings is set.
         let warn = "warning: unused thing here ok\nunique middle line\nwarning: unused thing here ok\n";
         let kept = fold_compact_with_warnings(warn, true);
@@ -6940,8 +6794,9 @@ test result: FAILED. 11 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;
         let out = reduce_search_grouped(&body).expect("search reducer");
         assert!(out.contains("src/f0.rs (12)"), "{out}");
         assert!(out.contains("L1: match text 0 0 padding"), "{out}");
-        assert!(out.contains("+8 more"), "{out}");
-        assert!(out.len() < body.len() / 2, "{} vs {}", out.len(), body.len());
+        assert!(out.contains("L12: match text 2 11 padding"), "{out}");
+        assert!(!out.contains("+8 more"), "{out}");
+        assert!(!out.contains("truncated —"), "{out}");
     }
 
     #[test]
@@ -7001,9 +6856,10 @@ test result: FAILED. 11 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;
         assert_eq!(out, "{\"name\":\"x\",\"items\":[1,2,3]}");
         let big_items: Vec<String> = (0..50).map(|i| format!("    {{\"id\": {i}, \"pad\": \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\"}}")).collect();
         let big = format!("{{\n  \"items\": [\n{}\n  ]\n}}", big_items.join(",\n"));
-        let out = reduce_json(&big).expect("json skeleton");
-        assert!(out.contains("+49 more") || out.contains("_more"), "{out}");
-        assert!(out.len() < big.len() / 3, "{} vs {}", out.len(), big.len());
+        let out = reduce_json(&big).expect("json minify");
+        assert!(out.contains("\"id\":0") && out.contains("\"id\":49"), "{out}");
+        assert!(!out.contains("+49 more") && !out.contains("_more"), "{out}");
+        assert!(out.len() < big.len(), "{} vs {}", out.len(), big.len());
 
         // Disk usage
         let mut du = String::new();
@@ -7094,7 +6950,7 @@ test result: FAILED. 11 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;
         };
         let out = format_budgeted_batch(&batch, &jobs, 4096, false);
         assert!(out.contains("[same as #1]"), "{out}");
-        assert!(out.contains("[3] (ok)"), "{out}");
+        assert!(out.contains("[3] true (ok)"), "{out}");
         assert_eq!(out.matches("SAME_BODY").count(), 1, "{out}");
     }
 
@@ -7125,5 +6981,555 @@ test result: FAILED. 11 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;
         let out = format_budgeted_batch(&batch, &jobs, 16_384, true);
         assert!(out.contains("module_file_0.rs (15)"), "{out}");
         assert!(out.len() < body.len(), "{} vs {}", out.len(), body.len());
+    }
+
+    #[test]
+    fn fold_compact_keeps_nonconsecutive_duplicates_in_order() {
+        let input = "state=idle waiting for work\nheartbeat tick from worker\nstate=busy handling request\nheartbeat tick from worker\n";
+        let folded = fold_compact(input);
+        assert_eq!(
+            folded.matches("heartbeat tick from worker").count(),
+            2,
+            "{folded}"
+        );
+        assert!(
+            folded.find("state=idle").unwrap() < folded.find("state=busy").unwrap(),
+            "{folded}"
+        );
+        let idle = folded.find("state=idle").unwrap();
+        let first_beat = folded.find("heartbeat tick from worker").unwrap();
+        let busy = folded.find("state=busy").unwrap();
+        let second_beat = folded.rfind("heartbeat tick from worker").unwrap();
+        assert!(idle < first_beat && first_beat < busy && busy < second_beat, "{folded}");
+        assert!(!folded.contains("[×"), "{folded}");
+    }
+
+    #[test]
+    fn clippy_compact_preserves_help_notes_and_source_spans() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/token_bench/project/logs/cargo_build_warnings.txt");
+        let log = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let help_n = log.matches("help:").count();
+        let note_n = log.matches("note:").count();
+        assert!(help_n >= 1 && note_n >= 1 && log.contains("40 |"));
+
+        let kept = reduce_build_log(&log, true).expect("clippy log should shrink by dropping chatter");
+        assert_eq!(kept.matches("help:").count(), help_n, "{kept}");
+        assert_eq!(kept.matches("note:").count(), note_n, "{kept}");
+        assert!(kept.contains("40 |         let retry_budget"), "{kept}");
+        assert!(kept.contains("--> src/engine.rs:40:13"), "{kept}");
+
+        let run = mk_run(&log);
+        let formatted = format_capped_run_measured_for_cmd(
+            &run,
+            Some("cargo clippy -- -D warnings"),
+            64_000,
+            true,
+        );
+        assert!(formatted.text.contains("help:"), "{}", formatted.text);
+        assert!(formatted.text.contains("note:"), "{}", formatted.text);
+        assert!(formatted.text.contains("40 |"), "{}", formatted.text);
+        assert_eq!(formatted.text.matches("help:").count(), help_n, "{}", formatted.text);
+    }
+
+    #[test]
+    fn git_diff_keeps_three_context_lines_valid_hunks_and_svg() {
+        let diff = "\
+diff --git a/icons/mark.svg b/icons/mark.svg
+index abc1234..def5678 100644
+--- a/icons/mark.svg
++++ b/icons/mark.svg
+@@ -1,7 +1,7 @@
+ <svg>
+ ctx-a
+ ctx-b
+-old-path
++new-path
+ ctx-c
+ ctx-d
+ </svg>
+diff --git a/Cargo.lock b/Cargo.lock
+index 1111111..2222222 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
++lock-only-line
+";
+        let out = reduce_git_diff(diff).expect("reducer");
+        assert!(!out.contains("index abc1234"), "{out}");
+        assert!(out.contains("<svg>"), "{out}");
+        assert!(out.contains("ctx-a") && out.contains("ctx-b"), "{out}");
+        assert!(out.contains("-old-path") && out.contains("+new-path"), "{out}");
+        assert!(out.contains("ctx-c") && out.contains("ctx-d") && out.contains("</svg>"), "{out}");
+        assert!(out.contains("@@ -1,7 +1,7 @@"), "{out}");
+        assert!(out.contains("[omitted generated/lockfile:"), "{out}");
+        assert!(!out.contains("mark.svg") || !out.contains("omitted generated/lockfile: +1/-0 lines] icons/mark.svg"), "{out}");
+        assert!(out.contains("icons/mark.svg") || out.contains("a/icons/mark.svg"), "{out}");
+
+        let lines: Vec<&str> = out.lines().collect();
+        let mut i = 0usize;
+        let mut checked = 0usize;
+        while i < lines.len() {
+            if !lines[i].starts_with("@@") {
+                i += 1;
+                continue;
+            }
+            let header = lines[i];
+            let inner = header.trim().trim_matches('@').trim();
+            let mut expect_old = 0usize;
+            let mut expect_new = 0usize;
+            for part in inner.split_whitespace() {
+                if let Some(rest) = part.strip_prefix('-') {
+                    expect_old = rest.split(',').nth(1).unwrap_or("1").parse().unwrap_or(1);
+                } else if let Some(rest) = part.strip_prefix('+') {
+                    expect_new = rest.split(',').nth(1).unwrap_or("1").parse().unwrap_or(1);
+                }
+            }
+            i += 1;
+            let mut old_n = 0usize;
+            let mut new_n = 0usize;
+            while i < lines.len()
+                && !lines[i].starts_with("@@")
+                && !lines[i].starts_with("diff --git")
+                && !lines[i].starts_with("[omitted")
+            {
+                let l = lines[i];
+                if l.starts_with('+') && !l.starts_with("+++") {
+                    new_n += 1;
+                } else if l.starts_with('-') && !l.starts_with("---") {
+                    old_n += 1;
+                } else if !l.starts_with('\\') {
+                    old_n += 1;
+                    new_n += 1;
+                }
+                i += 1;
+            }
+            assert_eq!((old_n, new_n), (expect_old, expect_new), "hunk {header} in {out}");
+            checked += 1;
+        }
+        assert!(checked >= 1, "{out}");
+    }
+
+    #[test]
+    fn file_reads_are_not_rewritten_by_semantic_reducers() {
+        let patch = "\
+diff --git a/src/a.rs b/src/a.rs
+index abc1234..def5678 100644
+@@ -1,3 +1,3 @@
+ ctx
+-old
++new
+";
+        let cat = format_capped_run_measured_for_cmd(&mk_run(patch), Some("cat change.patch"), 64_000, true);
+        assert!(!cat.lossy_reduced, "{}", cat.text);
+        assert!(cat.text.contains("index abc1234"), "{}", cat.text);
+        assert!(!cat.text.contains("[omitted generated"), "{}", cat.text);
+
+        let pretty = "{\n  \"name\": \"payload\",\n  \"items\": [1, 2, 3]\n}\n";
+        let head = format_capped_run_measured_for_cmd(
+            &mk_run(pretty),
+            Some("head -n 40 payload.json"),
+            64_000,
+            true,
+        );
+        assert!(!head.lossy_reduced, "{}", head.text);
+        assert!(head.text.contains("  \"name\": \"payload\""), "{}", head.text);
+        assert!(!head.text.contains("[full:"), "{}", head.text);
+
+        let tail = format_capped_run_measured_for_cmd(&mk_run(pretty), Some("tail -n 20 data.json"), 64_000, true);
+        assert!(!tail.lossy_reduced, "{}", tail.text);
+        assert!(tail.text.contains("\"items\""), "{}", tail.text);
+
+        let log = "\
+warning: unused variable: `retry_budget`
+  --> src/engine.rs:40:13
+   |
+40 |         let retry_budget = self.advance(attempt, frame);
+   |             ^^^^^^^^^^^^^^^^ help: if this is intentional, prefix it with an underscore: `_retry_budget`
+   |
+   = note: `#[warn(unused_variables)]` on by default
+";
+        let sed = format_capped_run_measured_for_cmd(
+            &mk_run(log),
+            Some("sed -n '1,40p' build.log"),
+            64_000,
+            true,
+        );
+        assert!(!sed.lossy_reduced, "{}", sed.text);
+        assert!(sed.text.contains("help:"), "{}", sed.text);
+        assert!(sed.text.contains("40 |         let retry_budget"), "{}", sed.text);
+        assert!(sed.text.contains("note:"), "{}", sed.text);
+    }
+
+    /// Removes the spill file named by `[full: ...]`, including when the test fails.
+    struct SpillFile {
+        path: Option<std::path::PathBuf>,
+    }
+
+    impl SpillFile {
+        fn from_text(text: &str) -> Self {
+            let path = text.split("[full: ").nth(1).and_then(|rest| {
+                let end = rest.find(']')?;
+                let raw = rest[..end].trim();
+                if raw.is_empty() || raw == "unavailable" {
+                    None
+                } else {
+                    Some(std::path::PathBuf::from(raw))
+                }
+            });
+            Self { path }
+        }
+    }
+
+    impl Drop for SpillFile {
+        fn drop(&mut self) {
+            if let Some(path) = self.path.take() {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+
+    /// origin/main `digest::json_skeleton`: depth 4, 12 keys, 80-byte strings, pretty-printed.
+    /// Used to check the over-cap jq frame does not grow past that baseline.
+    fn origin_main_pretty_json_digest(text: &str) -> String {
+        fn skeleton(val: &serde_json::Value, depth: usize) -> serde_json::Value {
+            const MAX_DEPTH: usize = 4;
+            const MAX_KEYS: usize = 12;
+            const MAX_STR_BYTES: usize = 80;
+            match val {
+                serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {
+                    val.clone()
+                }
+                serde_json::Value::String(s) => {
+                    if s.len() <= MAX_STR_BYTES {
+                        serde_json::Value::String(s.clone())
+                    } else {
+                        let cut = floor_char_boundary(s, MAX_STR_BYTES - 1);
+                        serde_json::Value::String(format!("{}…", &s[..cut]))
+                    }
+                }
+                serde_json::Value::Array(arr) => {
+                    if arr.is_empty() {
+                        return serde_json::Value::Array(Vec::new());
+                    }
+                    if depth >= MAX_DEPTH {
+                        return serde_json::Value::String(format!("[array: {} items]", arr.len()));
+                    }
+                    let sample_count = if arr[0].is_object() || arr[0].is_array() {
+                        1
+                    } else {
+                        arr.len().min(3)
+                    };
+                    let mut out: Vec<serde_json::Value> = arr[..sample_count]
+                        .iter()
+                        .map(|item| skeleton(item, depth + 1))
+                        .collect();
+                    if arr.len() > sample_count {
+                        out.push(serde_json::Value::String(format!(
+                            "… (+{} more items)",
+                            arr.len() - sample_count
+                        )));
+                    }
+                    serde_json::Value::Array(out)
+                }
+                serde_json::Value::Object(map) => {
+                    if depth >= MAX_DEPTH {
+                        return serde_json::Value::String(format!("{{object: {} keys}}", map.len()));
+                    }
+                    let mut out = serde_json::Map::new();
+                    for (k, v) in map.iter().take(MAX_KEYS) {
+                        out.insert(k.clone(), skeleton(v, depth + 1));
+                    }
+                    if map.len() > MAX_KEYS {
+                        out.insert(
+                            "…".to_string(),
+                            serde_json::Value::String(format!("+{} more keys", map.len() - MAX_KEYS)),
+                        );
+                    }
+                    serde_json::Value::Object(out)
+                }
+            }
+        }
+
+        let trimmed = text.trim();
+        let val: serde_json::Value = serde_json::from_str(trimmed).expect("json");
+        let shape = match &val {
+            serde_json::Value::Array(a) => format!("array({} items)", a.len()),
+            serde_json::Value::Object(m) => format!("object({} keys)", m.len()),
+            _ => "value".to_string(),
+        };
+        let pretty = serde_json::to_string_pretty(&skeleton(&val, 0)).expect("pretty");
+        let total_bytes = text.len();
+        let total_lines = text.lines().count().max(1);
+        format!("[json {shape} · {total_bytes}B, {total_lines} lines]\n{pretty}")
+    }
+
+    #[test]
+    fn jq_minify_keeps_every_array_element_when_it_fits() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/token_bench/project/data/payload.json");
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let minified = minify_json_text(&raw);
+        assert!(minified.len() < 64_000, "{}", minified.len());
+        let run = mk_run(&raw);
+        let out = format_capped_run_measured_for_cmd(&run, Some("jq . data/payload.json"), 64_000, true);
+        assert!(!out.lossy_reduced, "{}", out.text);
+        assert!(!out.spilled, "{}", out.text);
+        assert!(!out.text.contains("[full:"), "{}", out.text);
+        assert!(!out.text.contains("+39 more") && !out.text.contains("\"_more\""), "{}", out.text);
+        let doc = out.text.lines().next().expect("minified document");
+        let emitted: serde_json::Value = serde_json::from_str(doc).expect("minified json");
+        let original: serde_json::Value = serde_json::from_str(&raw).expect("payload");
+        assert_eq!(emitted, original);
+
+        // Pretty JSON that minifies to more than 2 KB and still fits the 8.8 KB cap.
+        let mut items = Vec::new();
+        for i in 0..20 {
+            items.push(serde_json::json!({
+                "id": i,
+                "name": format!("node-{i:02}"),
+                "tags": ["alpha", "beta", "gamma", "delta"],
+                "note": format!("node-note-{i:02}-{}", "p".repeat(90)),
+            }));
+        }
+        let original = serde_json::Value::Array(items);
+        let pretty = serde_json::to_string_pretty(&original).unwrap();
+        let minified = minify_json_text(&pretty);
+        assert!(minified.len() > 2_048, "minified {}", minified.len());
+        assert!(minified.len() < 8_800, "minified {}", minified.len());
+        assert!(pretty.len() > minified.len());
+        let under = format_capped_run_measured_for_cmd(&mk_run(&pretty), Some("jq . small.json"), 8_800, true);
+        assert!(!under.lossy_reduced, "{}", under.text);
+        assert!(!under.spilled, "{}", under.text);
+        assert!(!under.text.contains("[full:"), "{}", under.text);
+        let doc = under.text.lines().next().expect("minified document");
+        let emitted: serde_json::Value = serde_json::from_str(doc).expect("under-cap json");
+        assert_eq!(emitted, original);
+    }
+
+    #[test]
+    fn jq_over_cap_uses_compact_skeleton_not_chopped_json() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/token_bench/project/data/payload.json");
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let minified = minify_json_text(&raw);
+        assert!(
+            minified.len() > 8_800,
+            "fixture must overflow the hard cap once minified: {}",
+            minified.len()
+        );
+        let run = mk_run(&raw);
+        let capped = format_capped_run_measured_for_cmd(&run, Some("jq . data/payload.json"), 8_800, true);
+        let _spill = SpillFile::from_text(&capped.text);
+        assert!(capped.lossy_reduced && capped.spilled, "{}", capped.text);
+        assert!(capped.text.contains("[full:"), "{}", capped.text);
+        assert!(capped.text.contains("+39 more items"), "{}", capped.text);
+        assert!(capped.text.contains("\"stream-node-00\""), "{}", capped.text);
+        assert!(capped.text.contains("\"retry_policy\"") || capped.text.contains("retry_policy"), "{}", capped.text);
+        assert!(!capped.text.contains("stream-node-39"), "{}", capped.text);
+        assert!(!capped.text.contains("\"id\":39"), "{}", capped.text);
+        let skeleton_line = capped
+            .text
+            .lines()
+            .find(|line| line.starts_with('[') && line.ends_with(']') && line.contains("\"id\""))
+            .expect("compact skeleton line");
+        serde_json::from_str::<serde_json::Value>(skeleton_line).expect("skeleton must be valid JSON");
+        assert!(capped.text.len() <= 8_800, "{}", capped.text.len());
+
+        // origin/main framed this payload as a pretty depth-4 skeleton plus the timing footer.
+        let main_body = origin_main_pretty_json_digest(&raw);
+        let main_framed = format!("{}\n{}", main_body.trim_end_matches('\n'), run.timing_footer());
+        assert!(
+            capped.text.len() <= main_framed.len(),
+            "over-cap jq is {} B, origin/main pretty skeleton is {} B\n{}",
+            capped.text.len(),
+            main_framed.len(),
+            capped.text
+        );
+    }
+
+    #[test]
+    fn rg_deep_search_command_groups_and_cat_does_not() {
+        let cmd = "rg -n \"retry|backoff|queue|cache|stream|attempt|fn |pub |self\" src tests vendor";
+        let codec = classify_command_codec(cmd);
+        assert_eq!(
+            semantic_kind_for(Some(cmd), &codec, "src/engine.rs:1: retry\n"),
+            Some(SemanticKind::SearchGrouped)
+        );
+        let grep_cmd = "grep -n \"retry|backoff\" src";
+        let grep_codec = classify_command_codec(grep_cmd);
+        assert_eq!(
+            semantic_kind_for(Some(grep_cmd), &grep_codec, "src/engine.rs:1: retry\n"),
+            Some(SemanticKind::SearchGrouped)
+        );
+        let files_cmd = "rg --files src";
+        let files_codec = classify_command_codec(files_cmd);
+        assert_eq!(
+            semantic_kind_for(Some(files_cmd), &files_codec, "src/engine.rs\n"),
+            Some(SemanticKind::PathList)
+        );
+
+        let body = "src/engine.rs:12: pub struct RetryPolicy\n";
+        let cat = format_capped_run_measured_for_cmd(&mk_run(body), Some("cat hits.txt"), 8_800, true);
+        assert!(!cat.lossy_reduced, "{}", cat.text);
+        assert!(cat.text.contains("src/engine.rs:12:"), "{}", cat.text);
+        assert!(!cat.text.contains("src/engine.rs ("), "{}", cat.text);
+    }
+
+    #[test]
+    fn rg_sub_cap_output_groups_by_file_without_dropping_matches() {
+        // ~3–7 KB of `file:line:text`. The deep-search fixture is ~39 KB; grouping's
+        // 12 KB soft budget still exceeds the 8.8 KB hard cap, so that scenario
+        // falls through to the generic cap. This size fits after grouping.
+        let mut body = String::new();
+        let mut counts = [0usize; 5];
+        let mut n = 0usize;
+        while body.len() < 4_500 {
+            n += 1;
+            let file = n % 5;
+            counts[file] += 1;
+            body.push_str(&format!(
+                "src/mod_{file}/engine.rs:{n}: needle hit {n} padding-text-xxxxxx\n"
+            ));
+        }
+        assert!(
+            (3_000..7_000).contains(&body.len()),
+            "synthetic rg body is {} B",
+            body.len()
+        );
+        assert!(counts.iter().all(|c| *c > 0 && *c <= 48), "{counts:?}");
+
+        let grouped = format_capped_run_measured_for_cmd(&mk_run(&body), Some("rg needle src"), 8_800, true);
+        let _spill = SpillFile::from_text(&grouped.text);
+        assert!(grouped.text.len() <= 8_800, "{}", grouped.text.len());
+        assert!(
+            grouped.text.len() < body.len(),
+            "grouped {} B did not shrink raw {} B\n{}",
+            grouped.text.len(),
+            body.len(),
+            grouped.text
+        );
+        assert!(!grouped.text.contains("truncated —"), "{}", grouped.text);
+        for (file, count) in counts.iter().enumerate() {
+            let header = format!("src/mod_{file}/engine.rs ({count})");
+            assert!(grouped.text.contains(&header), "missing {header}\n{}", grouped.text);
+            assert_eq!(
+                grouped.text.matches(&format!("src/mod_{file}/engine.rs")).count(),
+                1,
+                "path repeated instead of grouped\n{}",
+                grouped.text
+            );
+        }
+        for hit in 1..=n {
+            let needle = format!("needle hit {hit}");
+            assert!(
+                grouped.text.contains(&needle),
+                "dropped {needle}\n{}",
+                grouped.text
+            );
+        }
+
+        let cat = format_capped_run_measured_for_cmd(&mk_run(&body), Some("cat hits.txt"), 8_800, true);
+        assert!(!cat.lossy_reduced, "{}", cat.text);
+        assert!(cat.text.contains("src/mod_0/engine.rs:5:"), "{}", cat.text);
+        assert!(!cat.text.contains("src/mod_0/engine.rs ("), "{}", cat.text);
+    }
+
+    #[test]
+    fn rg_dedup_does_not_hide_a_change_past_the_kept_window() {
+        use crate::dedup::{hash_streams, CacheKey, OutputDedupCache};
+        use std::time::{Duration, Instant};
+
+        fn rg_body(changed: &str) -> String {
+            let mut body = String::new();
+            for i in 1..=60 {
+                let text = if i == 55 { changed } else { "stable-hit" };
+                body.push_str(&format!("src/engine.rs:{i}: {text}\n"));
+            }
+            body
+        }
+        let raw_a = rg_body("alpha-match-55");
+        let raw_b = rg_body("beta-match-55-changed");
+        let a = format_capped_run_measured_for_cmd(&mk_run(&raw_a), Some("rg stable-hit src"), 64_000, true);
+        let b = format_capped_run_measured_for_cmd(&mk_run(&raw_b), Some("rg stable-hit src"), 64_000, true);
+        assert!(a.lossy_reduced && b.lossy_reduced);
+        assert_ne!(a.pre_reduce_hash, b.pre_reduce_hash);
+        let preview_a = a.text.split("\n[full:").next().unwrap_or(a.text.as_str());
+        let preview_b = b.text.split("\n[full:").next().unwrap_or(b.text.as_str());
+        assert_eq!(preview_a, preview_b);
+        assert!(!preview_a.contains("beta-match-55-changed"), "{}", a.text);
+        assert!(raw_b.contains("beta-match-55-changed"));
+        assert!(
+            preview_a.contains("truncated — pass compact:false or read src/engine.rs"),
+            "{}",
+            a.text
+        );
+
+        let mut cache = OutputDedupCache::new();
+        let key = CacheKey::new("rg stable-hit src", None, None);
+        let now = Instant::now();
+        let shown = preview_a;
+        assert!(
+            cache
+                .present_with(key.clone(), 0, shown, a.pre_reduce_hash, true, now)
+                .is_none()
+        );
+        let stub = cache.present_with(key.clone(), 0, shown, b.pre_reduce_hash, true, now);
+        assert!(stub.is_none(), "changed match past the cap stubbed as {stub:?}");
+
+        let mut fails = OutputDedupCache::new();
+        let err = "FAILED\npanicked at src/lib.rs:3:1\n";
+        let err_hash = hash_streams(err, "");
+        assert!(fails.present_with(key.clone(), 1, err, err_hash, false, now).is_none());
+        assert!(
+            fails.present_with(key.clone(), 1, err, err_hash, false, now).is_none(),
+            "non-zero exit must not stub"
+        );
+
+        let mut aged = OutputDedupCache::new();
+        let same = "identical body line\n".repeat(40);
+        let same_hash = hash_streams(&same, "");
+        assert!(aged.present_with(key.clone(), 0, &same, same_hash, false, now).is_none());
+        let fresh = aged.present_with(key.clone(), 0, &same, same_hash, false, now).expect("in-window exact repeat");
+        assert!(fresh.contains("compact:false"), "{fresh}");
+        let expired = aged.present_with(
+            key.clone(),
+            0,
+            &same,
+            same_hash,
+            false,
+            now + Duration::from_secs(301),
+        );
+        assert!(expired.is_none(), "ttl expiry stubbed as {expired:?}");
+
+        let mut distant = OutputDedupCache::new();
+        assert!(distant.present_with(key.clone(), 0, &same, same_hash, false, now).is_none());
+        for n in 0..8 {
+            let other = CacheKey::new(&format!("other-cmd-{n}"), None, None);
+            let _ = distant.present_with(other, 0, "x\n", n as u64, false, now);
+        }
+        let too_far = distant.present_with(key, 0, &same, same_hash, false, now);
+        assert!(too_far.is_none(), "turn distance stubbed as {too_far:?}");
+    }
+
+    #[test]
+    fn batch_does_not_collapse_failing_jobs() {
+        let jobs = vec![
+            BatchJob { id: None, cmd: "echo boom".into(), cwd: None, timeout_ms: None, after: vec![], after_any: vec![], reserve_output_bytes: None },
+            BatchJob { id: None, cmd: "echo boom2".into(), cwd: None, timeout_ms: None, after: vec![], after_any: vec![], reserve_output_bytes: None },
+            BatchJob { id: None, cmd: "echo ok".into(), cwd: None, timeout_ms: None, after: vec![], after_any: vec![], reserve_output_bytes: None },
+        ];
+        let mut fail = mk_run("boom\n");
+        fail.exit_code = 1;
+        let mut fail2 = mk_run("boom\n");
+        fail2.exit_code = 2;
+        let mut ok = mk_run("boom\n");
+        ok.exit_code = 0;
+        let batch = BatchOutput {
+            results: vec![Ok(fail), Ok(fail2), Ok(ok)],
+            total_elapsed_ms: 4,
+        };
+        let out = format_budgeted_batch(&batch, &jobs, 8_000, false);
+        assert!(!out.contains("[same as #"), "{out}");
+        assert_eq!(out.lines().filter(|l| *l == "boom").count(), 3, "{out}");
     }
 }

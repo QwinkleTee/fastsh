@@ -2591,22 +2591,49 @@ struct DistilledHtml {
 
 struct SkipHiddenAndChromeHandler;
 
-/// Class/id words that reliably mark page chrome rather than content.
+/// Class/id tokens that mark page chrome. Matching is exact after splitting on
+/// non-alphanumeric characters, so `share`, `share-button`, and `site-share`
+/// match while `shared-example` does not.
 const CHROME_ATTR_WORDS: &[&str] = &[
     "cookie", "consent", "newsletter", "share", "social", "related", "sidebar", "breadcrumb",
     "toc", "pagination", "advert", "promo", "banner",
 ];
 
-/// True when a class/id value contains a chrome word as its own word or as a
-/// prefix (`cookie-banner`, `site-footer`, `advertisement`, `related-posts`).
 fn chrome_attr_match(value: &str) -> bool {
     value
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
         .any(|w| {
             let w = w.to_ascii_lowercase();
-            CHROME_ATTR_WORDS.iter().any(|k| w == *k || w.starts_with(k))
+            CHROME_ATTR_WORDS.iter().any(|k| w == *k)
         })
+}
+
+/// A class/id hit is not enough when the subtree holds code, a table, or a
+/// real paragraph. Hidden, aria-hidden, role, and nav/footer/aside still drop.
+fn subtree_has_code_or_prose(node: &Node<'_>) -> bool {
+    let mut keep = false;
+    let mut text_len = 0usize;
+    walk_dom_preorder(node, |cur, _| {
+        if keep {
+            return DomWalk::Stop;
+        }
+        if let Some(tag) = cur.tag_name() {
+            if matches!(tag, "pre" | "code" | "table") {
+                keep = true;
+                return DomWalk::Stop;
+            }
+        }
+        if let Some(t) = cur.text() {
+            text_len += t.trim().len();
+            if text_len >= 80 {
+                keep = true;
+                return DomWalk::Stop;
+            }
+        }
+        DomWalk::Continue
+    });
+    keep
 }
 
 impl ElementHandler for SkipHiddenAndChromeHandler {
@@ -2633,15 +2660,17 @@ impl ElementHandler for SkipHiddenAndChromeHandler {
             return None;
         }
         // Never drop the page's own content root on a class/id heuristic.
+        // A docs block named `shared-example` or a `banner` that holds a
+        // `<pre>` / paragraph stays. Hidden and landmark roles already returned.
         if !matches!(tag, "main" | "article" | "body") {
-            for attr in ["class", "id"] {
-                if element
+            let class_hit = ["class", "id"].into_iter().any(|attr| {
+                element
                     .node
                     .attr(attr)
                     .is_some_and(|v| chrome_attr_match(&v))
-                {
-                    return None;
-                }
+            });
+            if class_hit && !subtree_has_code_or_prose(element.node) {
+                return None;
             }
         }
         handlers.fallback(element)
@@ -6143,6 +6172,23 @@ mod tests {
             before,
             after.len()
         );
+    }
+
+    #[test]
+    fn chrome_class_does_not_strip_shared_example_or_code_blocks() {
+        let html = r#"<html><head><title>Docs</title></head><body><main>
+          <h1>Examples</h1>
+          <p>The sample below is the documented entry point and should remain.</p>
+          <div class="shared-example"><pre>fn main() {}</pre></div>
+          <div class="banner"><pre>fn kept() {}</pre></div>
+          <section class="related"><p>This related section is real documentation prose that is long enough to clear the eighty character prose threshold and must stay.</p></section>
+          <div class="cookie-banner">We use cookies. Accept all to continue browsing this site today.</div>
+        </main></body></html>"#;
+        let md = distill_html(html).unwrap();
+        assert!(md.contains("fn main() {}"), "{md}");
+        assert!(md.contains("fn kept() {}"), "{md}");
+        assert!(md.contains("real documentation prose"), "{md}");
+        assert!(!md.contains("Accept all"), "{md}");
     }
 
     #[test]

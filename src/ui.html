@@ -1330,9 +1330,9 @@
       "hero.timeSub": "{turns} · {builtin} built-in",
       "hero.timeTip": "Est. ({spawnMs}ms/spawn · {turnS}s/turn)",
       "hero.moneySaved": "Money saved",
-      "hero.moneyPrefix": "~{tok} tok · ",
-      "hero.moneyTipTurns": "Est. @ ${rate}/M · {trimmed} trimmed + {turnTok} turn tok ({turnKTok}K/turn)",
-      "hero.moneyTipTrim": "Est. @ ${rate}/M · {trimmed} trimmed tok",
+      "hero.moneyPrefix": "~{tok} tok measured · ",
+      "hero.moneyTipTurns": "Measured trim @ ${rate}/M · {trimmed} tok. Modeled turn-replay is separate ({turnTok} tok, {turnKTok}K/turn).",
+      "hero.moneyTipTrim": "Measured trim @ ${rate}/M · {trimmed} tok",
       "hero.contextSaved": "Context saved",
       "hero.compBreakdown": "Context compression breakdown",
       "hero.ctxSub": "{bytes} trimmed · ~{tokPct}% tok",
@@ -1433,9 +1433,9 @@
       "share.allHosts": "All active hosts",
       "share.timeSub1": "Est. · {turns} + {builtin} built-in",
       "share.timeSub2": "{spawnMs}ms/spawn · {turnS}s/turn",
-      "share.moneySub1": "Est. · ~{tok} input tok · {preset}",
+      "share.moneySub1": "Measured trim · ~{tok} tok · {preset}",
       "share.moneySub2": "${rate}/M input tokens",
-      "share.moneySub2Turns": "${rate}/M · {turnKTok}K tok/turn",
+      "share.moneySub2Turns": "${rate}/M measured · modeled {turnKTok}K tok/turn is separate",
       "share.turnsSub1": "{cmds} in {batches}",
       "share.footerHosts": "Hosts: {hosts}",
       "share.footerDefault": "Local Windows MCP shell + web telemetry",
@@ -1513,9 +1513,9 @@
       "hero.timeSub": "{turns} · ビルトイン {builtin} 件",
       "hero.timeTip": "推定 ({spawnMs}ms/起動 · {turnS}秒/ターン)",
       "hero.moneySaved": "節約コスト",
-      "hero.moneyPrefix": "約 {tok} tok · ",
-      "hero.moneyTipTurns": "推定 @ ${rate}/M · 圧縮 {trimmed} + ターン削減 {turnTok} tok ({turnKTok}K/ターン)",
-      "hero.moneyTipTrim": "推定 @ ${rate}/M · 圧縮 {trimmed} tok",
+      "hero.moneyPrefix": "約 {tok} tok 実測 · ",
+      "hero.moneyTipTurns": "実測の圧縮 @ ${rate}/M · {trimmed} tok。モデル化したターン再送は別計上 ({turnTok} tok, {turnKTok}K/ターン)",
+      "hero.moneyTipTrim": "実測の圧縮 @ ${rate}/M · {trimmed} tok",
       "hero.contextSaved": "コンテキスト削減",
       "hero.compBreakdown": "コンテキスト圧縮の内訳",
       "hero.ctxSub": "{bytes} 削減 · 約 {tokPct}% tok",
@@ -1616,9 +1616,9 @@
       "share.allHosts": "全アクティブホスト",
       "share.timeSub1": "推定 · {turns} + ビルトイン {builtin} 件",
       "share.timeSub2": "{spawnMs}ms/起動 · {turnS}秒/ターン",
-      "share.moneySub1": "推定 · 約 {tok} 入力 tok · {preset}",
+      "share.moneySub1": "実測の圧縮 · 約 {tok} tok · {preset}",
       "share.moneySub2": "${rate}/M 入力トークン",
-      "share.moneySub2Turns": "${rate}/M · {turnKTok}K tok/ターン",
+      "share.moneySub2Turns": "${rate}/M 実測 · モデル化 {turnKTok}K tok/ターンは別",
       "share.turnsSub1": "{cmds} / {batches}",
       "share.footerHosts": "ホスト: {hosts}",
       "share.footerDefault": "ローカル Windows MCP シェル + Web テレメトリ",
@@ -1690,9 +1690,9 @@
       "hero.timeSub": "{turns} · {builtin} 次内置",
       "hero.timeTip": "估算 ({spawnMs}ms/启动 · {turnS}s/轮)",
       "hero.moneySaved": "节省费用",
-      "hero.moneyPrefix": "约 {tok} tok · ",
-      "hero.moneyTipTurns": "估算 @ ${rate}/M · 压缩 {trimmed} + 省轮 {turnTok} tok ({turnKTok}K/轮)",
-      "hero.moneyTipTrim": "估算 @ ${rate}/M · 压缩 {trimmed} tok",
+      "hero.moneyPrefix": "约 {tok} tok 实测 · ",
+      "hero.moneyTipTurns": "实测压缩 @ ${rate}/M · {trimmed} tok。建模的轮次回放另计 ({turnTok} tok, {turnKTok}K/轮)",
+      "hero.moneyTipTrim": "实测压缩 @ ${rate}/M · {trimmed} tok",
       "hero.contextSaved": "上下文压缩",
       "hero.compBreakdown": "上下文压缩占比",
       "hero.ctxSub": "已压缩 {bytes} · 约 {tokPct}% tok",
@@ -1793,9 +1793,9 @@
       "share.allHosts": "所有活跃主机",
       "share.timeSub1": "估算 · {turns} + {builtin} 次内置",
       "share.timeSub2": "{spawnMs}ms/启动 · {turnS}秒/轮",
-      "share.moneySub1": "估算 · 约 {tok} 输入 tok · {preset}",
+      "share.moneySub1": "实测压缩 · 约 {tok} tok · {preset}",
       "share.moneySub2": "${rate}/M 输入 tokens",
-      "share.moneySub2Turns": "${rate}/M · {turnKTok}K tok/轮",
+      "share.moneySub2Turns": "${rate}/M 实测 · 建模 {turnKTok}K tok/轮另计",
       "share.turnsSub1": "{cmds} / {batches}",
       "share.footerHosts": "主机: {hosts}",
       "share.footerDefault": "本地 Windows MCP Shell + 网页统计",
@@ -2212,20 +2212,29 @@
       const timeSec = timeOv
         ? (Number(totals?.turns_avoided) || 0) * st.turnS + (Number(totals?.builtin_jobs) || 0) * (st.spawnMs / 1000)
         : (Number(serverEst.time_sec) || 0);
+      const trimmedTokens = Number(serverEst.trimmed_tokens) || 0;
+      const turnTokens = Number(serverEst.turn_tokens) || 0;
+      const rate = Number(serverEst.rate_per_m) || 0;
+      // Headline dollars are measured trim only. Turn-replay stays modeled.
+      const moneyUsd = (trimmedTokens / 1_000_000) * rate;
+      const modeledMoneyUsd = (turnTokens / 1_000_000) * rate;
+      const shareDenom = trimmedTokens + turnTokens;
+      const measuredShare = shareDenom > 0 ? trimmedTokens / shareDenom : 1;
       return {
         shellTokens: Number(serverEst.shell_tokens) || 0,
         webTokens: Number(serverEst.web_tokens) || 0,
-        trimmedTokens: Number(serverEst.trimmed_tokens) || 0,
-        turnTokens: Number(serverEst.turn_tokens) || 0,
-        tokens: Number(serverEst.total_tokens) || 0,
-        rate: Number(serverEst.rate_per_m) || 0,
-        moneyUsd: Number(serverEst.money_usd) || 0,
+        trimmedTokens,
+        turnTokens,
+        tokens: shareDenom,
+        rate,
+        moneyUsd,
+        modeledMoneyUsd,
         timeSec,
         label: localizeEstLabel(serverEst.preset_label),
         blended: !!serverEst.blended,
         mappedShare: Number(serverEst.mapped_share) || 0,
-        lowUsd: Number(serverEst.low_usd) || 0,
-        highUsd: Number(serverEst.high_usd) || 0,
+        lowUsd: (Number(serverEst.low_usd) || 0) * measuredShare,
+        highUsd: (Number(serverEst.high_usd) || 0) * measuredShare,
         rawTokens: Number(serverEst.raw_tokens) || Number(totals?.tok_in_est) || 0,
         sentTokens: Number(serverEst.sent_tokens) || Number(totals?.tok_out_est) || 0,
         tokenReductionPct: Number.isFinite(Number(serverEst.token_reduction_pct))
@@ -2287,8 +2296,11 @@
         label = defaultPresetLabel();
       }
     }
-    const moneyUsd = (totalF / 1_000_000) * rate;
+    const moneyUsd = (trimmedTokens / 1_000_000) * rate;
+    const modeledMoneyUsd = (turnTokens / 1_000_000) * rate;
+    const measuredShare = totalF > 0 ? (shellF + webF) / totalF : 1;
     if (lowUsd === undefined) { lowUsd = moneyUsd; highUsd = moneyUsd; }
+    else { lowUsd *= measuredShare; highUsd *= measuredShare; }
     const timeSec = turnsSaved * st.turnS + builtinJobs * (st.spawnMs / 1000);
     const rawTokens = Number(totals?.tok_in_est) || 0;
     const sentTokens = Number(totals?.tok_out_est) || 0;
@@ -2303,6 +2315,7 @@
       tokens,
       rate,
       moneyUsd,
+      modeledMoneyUsd,
       timeSec,
       label,
       blended,
@@ -2528,7 +2541,7 @@
 
     // 2. MONEY SAVED
     $("heroMoney").textContent = fmtMoney(est.moneyUsd);
-    $("heroMoneyPrefix").textContent = tr("hero.moneyPrefix", { tok: fmtTok(est.tokens) });
+    $("heroMoneyPrefix").textContent = tr("hero.moneyPrefix", { tok: fmtTok(est.trimmedTokens) });
     $("estTrigger").textContent = `${est.label || activePresetLabel()} ▾`;
     let moneyTip = est.turnTokens > 0
       ? tr("hero.moneyTipTurns", {
@@ -3274,7 +3287,7 @@
         label: tr("hero.moneySaved"),
         val: fmtMoney(est.moneyUsd),
         color: "#F2F2F0",
-        sub1: tr("share.moneySub1", { tok: fmtTok(est.tokens), preset: est.label || activePresetLabel() }),
+        sub1: tr("share.moneySub1", { tok: fmtTok(est.trimmedTokens), preset: est.label || activePresetLabel() }),
         sub2: st.turnKTok > 0
           ? tr("share.moneySub2Turns", { rate: est.rate.toFixed(2), turnKTok: st.turnKTok })
           : tr("share.moneySub2", { rate: est.rate.toFixed(2) })
