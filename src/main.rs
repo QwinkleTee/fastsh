@@ -1077,14 +1077,14 @@ fn resolve_mcp_compact(explicit: Option<bool>) -> bool {
 }
 
 /// CLI `fetch` digest threshold: `FASTSH_MAX_OUTPUT_BYTES` when set,
-/// otherwise 6,144 B (lowered from 16,384 B). `--raw` stays untouched
+/// otherwise 8,800 B (the default MCP cap). `--raw` stays untouched
 /// because raw sources never enter the digest path.
 fn cli_fetch_digest_cap() -> usize {
-    output::configured_max_output_bytes(6_144)
+    output::configured_max_output_bytes(8_800)
 }
 
 /// Applies `smart_digest` structural mapping to unpiped, unfiltered CLI `fetch` responses
-/// above the CLI digest cap (6,144 B unless `FASTSH_MAX_OUTPUT_BYTES` overrides) so CLI
+/// above the CLI digest cap (8,800 B unless `FASTSH_MAX_OUTPUT_BYTES` overrides) so CLI
 /// `fastsh run "fetch <url>"` matches MCP `run`.
 /// Pass `--raw` or `--max-chars 0` (or pipe/redirect `fetch`) for the full body.
 fn apply_cli_fetch_digest(out: &mut shell::RunOutput) -> usize {
@@ -1558,9 +1558,9 @@ mod tests {
     }
 
     #[test]
-    fn cli_fetch_digest_cap_defaults_to_6144_unless_env_overrides() {
+    fn cli_fetch_digest_cap_defaults_to_8800_unless_env_overrides() {
         match output::env_max_output_bytes() {
-            None => assert_eq!(cli_fetch_digest_cap(), 6_144),
+            None => assert_eq!(cli_fetch_digest_cap(), 8_800),
             Some(env_cap) => assert_eq!(cli_fetch_digest_cap(), env_cap),
         }
     }

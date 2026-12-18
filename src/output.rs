@@ -3211,25 +3211,10 @@ pub fn format_capped_run_measured_for_cmd(
         }
     }
 
-    // A large fetched page is worth distilling even when it fits: compact mode
-    // targets ~40% of its size instead of returning the whole document. Small
-    // focused fetches (--find/--section) stay verbatim.
-    let force_web_budget = if compact
-        && out.source_ref.is_some()
-        && folded_bytes > 1_500
-        && folded_bytes <= max_bytes
-    {
-        let target = if folded_bytes > 3_000 {
-            folded_bytes * 2 / 5
-        } else {
-            folded_bytes / 2
-        };
-        Some(target.max(800))
-    } else {
-        None
-    };
-
-    if max_bytes == 0 || (folded_bytes <= max_bytes && force_web_budget.is_none()) {
+    // A fetch that already fits the caller cap is returned whole: plain pages
+    // and focused --query / --section / --find extracts. Only a body past
+    // max_bytes takes the hard-cap digest below.
+    if max_bytes == 0 || folded_bytes <= max_bytes {
         let mut text = rendered;
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
@@ -3254,9 +3239,8 @@ pub fn format_capped_run_measured_for_cmd(
     };
     let body_budget = max_bytes.saturating_sub(reserved_footer.len());
 
-    let digest_budget = force_web_budget.map_or(body_budget, |b| b.min(body_budget));
-    let digested_body = if digest_budget >= 32 {
-        digest_for_run_with_codec(out, &streams, &codec, digest_budget)
+    let digested_body = if body_budget >= 32 {
+        digest_for_run_with_codec(out, &streams, &codec, body_budget)
     } else {
         String::new()
     };
@@ -5243,6 +5227,91 @@ mod tests {
         assert!(formatted.len() <= 2_200, "got {}B", formatted.len());
         assert!(formatted.contains("https://docs.example.test/guide"));
         assert!(!formatted.contains("full output saved to:"));
+    }
+
+    #[test]
+    fn under_cap_fetch_keeps_readme_example_and_query_signature() {
+        let mut readme = String::from(
+            "# Serde\n\nbadges\n\n## Serde in action\n\n```rust\nstruct Point { x: i32, y: i32 }\nfn main() { let _ = Point { x: 1, y: 2 }; }\n```\n\n",
+        );
+        for i in 0..70 {
+            readme.push_str(&format!("more prose line {i} about serialize and deserialize.\n"));
+        }
+        assert!(
+            readme.len() > 3_000 && readme.len() < 8_000,
+            "{}",
+            readme.len()
+        );
+        let mut run = mk_run(&readme);
+        run.source_ref = Some(SourceRef {
+            url: "https://raw.githubusercontent.com/serde-rs/serde/master/README.md".into(),
+            cache_path: None,
+            kind: "md".into(),
+            query: None,
+            keep_links: false,
+            filtered: false,
+        });
+        let kept = format_capped_run_measured(&run, 8_800, true);
+        assert!(kept.text.contains("struct Point"), "{}", kept.text);
+        assert!(kept.text.contains("fn main()"), "{}", kept.text);
+        assert!(!kept.text.contains("--- map"), "{}", kept.text);
+        assert!(!kept.lossy_reduced);
+
+        let mut query_body = String::from("# String\n\n");
+        for i in 0..90 {
+            query_body.push_str(&format!("context line {i} about utf-8 validity.\n"));
+        }
+        query_body.push_str(
+            "END_MARKER pub fn from_utf8(vec: Vec<u8>) -> Result<String, FromUtf8Error>\n",
+        );
+        assert!(
+            query_body.len() > 3_000 && query_body.len() < 8_000,
+            "{}",
+            query_body.len()
+        );
+        let mut query = mk_run(&query_body);
+        query.source_ref = Some(SourceRef {
+            url: "https://doc.rust-lang.org/std/string/struct.String.html".into(),
+            cache_path: None,
+            kind: "md".into(),
+            query: Some("from_utf8".into()),
+            keep_links: false,
+            filtered: false,
+        });
+        let q = format_capped_run_measured(&query, 8_800, true);
+        assert!(
+            q.text.contains("pub fn from_utf8(vec: Vec<u8>) -> Result<String, FromUtf8Error>"),
+            "{}",
+            q.text
+        );
+        assert!(
+            q.text.contains(query_body.trim()),
+            "under-cap query was re-cut"
+        );
+        assert!(!q.lossy_reduced);
+
+        let mut huge = String::from("# Big\n\n");
+        for i in 0..80 {
+            huge.push_str(&format!(
+                "## Topic {i}\nDetailed explanation of subsystem {i} with concrete examples and APIs.\n\n"
+            ));
+        }
+        assert!(huge.len() > 5_000, "{}", huge.len());
+        let mut over = mk_run(&huge);
+        over.source_ref = Some(SourceRef {
+            url: "https://docs.example.test/huge".into(),
+            cache_path: None,
+            kind: "md".into(),
+            query: None,
+            keep_links: false,
+            filtered: false,
+        });
+        let digested = format_capped_run(&over, 2_200, true);
+        assert!(digested.len() <= 2_200, "{}", digested.len());
+        assert!(
+            digested.contains("[map ") || digested.contains("--- map"),
+            "{digested}"
+        );
     }
 
     #[test]

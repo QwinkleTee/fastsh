@@ -1826,8 +1826,9 @@ async fn fetch_url_internal(
     if !opts.fresh && opts.out_file.is_none() {
         match read_cache_status(rt, &opts.url, opts.raw) {
             CacheLookup::Fresh(rec) => {
-                let is_md = !opts.raw && rec.kind == "md";
-                let src_ref = build_source_ref(&opts, rec.cache_path.clone(), &rec.kind);
+                let kind = display_kind(&rec.kind, opts.raw, rec.body.as_str(), &rec.final_url);
+                let is_md = !opts.raw && kind == "md";
+                let src_ref = build_source_ref(&opts, rec.cache_path.clone(), &kind);
                 let mut tag = "web · cached".to_string();
                 if let Some(ref tok) = rec.x_markdown_tokens {
                     tag.push_str(&format!(" · {tok} tok"));
@@ -1997,6 +1998,7 @@ async fn fetch_url_internal(
 
     if status == StatusCode::NOT_MODIFIED {
         if let Some(rec) = expired_cached {
+            let kind = display_kind(&rec.kind, opts.raw, rec.body.as_str(), &rec.final_url);
             let extras = rec.extras();
             let final_etag = resp_etag.or(rec.etag);
             let tokens = resp_md_tokens.or(rec.x_markdown_tokens);
@@ -2007,15 +2009,15 @@ async fn fetch_url_internal(
                 &rec.final_url,
                 opts.raw,
                 orig_b,
-                &rec.kind,
+                &kind,
                 final_etag,
                 tokens.clone(),
                 rec.is_link_hub,
                 Arc::clone(&rec.body),
                 extras.clone(),
             );
-            let is_md = !opts.raw && rec.kind == "md";
-            let src_ref = build_source_ref(&opts, cache_path, &rec.kind);
+            let is_md = !opts.raw && kind == "md";
+            let src_ref = build_source_ref(&opts, cache_path, &kind);
             let mut web_tag = "web · 304 cached".to_string();
             if let Some(ref tok) = tokens {
                 web_tag.push_str(&format!(" · {tok} tok"));
@@ -2399,7 +2401,7 @@ async fn fetch_url_internal(
             };
         }
 
-        let kind = passthrough_kind(&mime, opts.raw);
+        let kind = passthrough_kind(&mime, opts.raw, &raw_text, &final_url_str);
         let is_md = !opts.raw && kind == "md";
         let mut text = if is_md {
             canonicalize_md_links(&raw_text, &cur_url)
@@ -2566,18 +2568,91 @@ fn looks_like_html(text: &str) -> bool {
     lower.starts_with("<!doctype html") || lower.starts_with("<html")
 }
 
-fn passthrough_kind(mime: &str, raw: bool) -> &'static str {
+fn markdown_url(url: &str) -> bool {
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    name.len() > 3 && name.to_ascii_lowercase().ends_with(".md")
+}
+
+fn has_markdown_heading(body: &str) -> bool {
+    let mut in_fence = false;
+    for (n, line) in body.lines().enumerate() {
+        if n >= 400 {
+            break;
+        }
+        let t = line.trim_start();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let bytes = t.as_bytes();
+        let mut hashes = 0usize;
+        while hashes < bytes.len() && bytes[hashes] == b'#' {
+            hashes += 1;
+        }
+        if (1..=6).contains(&hashes) && hashes < bytes.len() && bytes[hashes] == b' ' {
+            let rest = t[hashes + 1..].trim();
+            if !rest.is_empty() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_markdown_structure(body: &str) -> bool {
+    if has_markdown_heading(body) {
+        return true;
+    }
+    let mut fences = 0usize;
+    for (n, line) in body.lines().enumerate() {
+        if n >= 200 {
+            break;
+        }
+        let t = line.trim_start();
+        if t.starts_with("```") || t.starts_with("~~~") {
+            fences += 1;
+        } else if t.starts_with("- ") || t.starts_with("* ") || t.starts_with("1. ") {
+            return true;
+        }
+    }
+    fences >= 2
+}
+
+fn passthrough_kind(mime: &str, raw: bool, body: &str, url: &str) -> &'static str {
     if raw {
         return "raw";
     }
     if mime == "text/markdown" || mime == "text/x-markdown" {
-        "md"
-    } else if mime == "application/json" || mime.ends_with("+json") {
-        "json"
-    } else if mime == "application/xml" || mime == "text/xml" || mime.ends_with("+xml") {
-        "xml"
+        return "md";
+    }
+    if mime == "application/json" || mime.ends_with("+json") {
+        return "json";
+    }
+    if mime == "application/xml" || mime == "text/xml" || mime.ends_with("+xml") {
+        return "xml";
+    }
+    // GitHub raw README.md is `text/plain`. A heading, or a `.md` URL with
+    // markdown structure, is enough to honor `--section` from the jump hint.
+    if mime == "text/plain" && has_markdown_heading(body) {
+        return "md";
+    }
+    if markdown_url(url) && has_markdown_structure(body) {
+        return "md";
+    }
+    "text"
+}
+
+/// Cached `text` bodies fetched before markdown detection still answer
+/// `--section` when the stored page is markdown.
+fn display_kind(stored: &str, raw: bool, body: &str, url: &str) -> String {
+    if !raw && stored == "text" && passthrough_kind("text/plain", false, body, url) == "md" {
+        "md".to_string()
     } else {
-        "text"
+        stored.to_string()
     }
 }
 
@@ -3999,7 +4074,17 @@ pub async fn run_websearch(opts: SearchOptions) -> SearchOutcome {
 }
 
 pub(crate) fn websearch_per_page_budget(n_fetch: usize, override_max_chars: Option<usize>) -> usize {
-    override_max_chars.unwrap_or_else(|| (6_000 / n_fetch.max(1)).clamp(500, 2_000))
+    if let Some(n) = override_max_chars {
+        return n;
+    }
+    let n = n_fetch.max(1);
+    // Pool stays under the 8,800 B MCP cap after search headers. Each page
+    // is clamped to 1,000..=4,500, then the 1,000 B floor yields when `n`
+    // would push `n * budget` over the pool (n >= 8).
+    const POOL: usize = 7_800;
+    let share = POOL / n;
+    let clamped = share.clamp(1_000, 4_500);
+    clamped.min(share.max(1))
 }
 
 /// Caps a one-line search snippet at `max_chars` characters, snapping back to
@@ -4768,11 +4853,76 @@ mod tests {
 
     #[test]
     fn websearch_per_page_budget_scales_with_fetch_count() {
-        assert_eq!(websearch_per_page_budget(1, None), 2_000);
-        assert_eq!(websearch_per_page_budget(3, None), 2_000);
-        assert_eq!(websearch_per_page_budget(5, None), 1_200);
-        assert_eq!(websearch_per_page_budget(20, None), 500);
+        assert_eq!(websearch_per_page_budget(1, None), 4_500);
+        assert_eq!(websearch_per_page_budget(3, None), 2_600);
+        assert_eq!(websearch_per_page_budget(5, None), 1_560);
+        assert_eq!(websearch_per_page_budget(20, None), 390);
         assert_eq!(websearch_per_page_budget(5, Some(1500)), 1_500);
+        for n in 1..=12 {
+            let budget = websearch_per_page_budget(n, None);
+            if n <= 3 {
+                assert!(budget >= 1_000, "n={n} budget {budget}");
+                assert!(budget <= 4_500, "n={n} budget {budget}");
+            }
+            assert!(
+                n * budget <= 7_800,
+                "n={n} bundle {} exceeds the 7,800 B pool",
+                n * budget
+            );
+        }
+    }
+
+    #[test]
+    fn text_plain_markdown_section_extracts_the_heading() {
+        let url = "https://raw.githubusercontent.com/tokio-rs/tokio/master/README.md";
+        let body = "# Tokio\n\nIntro badges.\n\n## Example\n\n```rust\nfn echo_server() {}\n```\n\n## License\n\nMIT\n";
+        assert_eq!(passthrough_kind("text/plain", false, body, url), "md");
+        assert_eq!(passthrough_kind("text/plain", true, body, url), "raw");
+        assert_eq!(passthrough_kind("application/json", false, body, url), "json");
+        assert_eq!(
+            passthrough_kind(
+                "text/plain",
+                false,
+                "plain notes without headings\n",
+                "https://example.com/notes.txt"
+            ),
+            "text"
+        );
+        assert_eq!(display_kind("text", false, body, url), "md");
+        assert_eq!(display_kind("json", false, body, url), "json");
+        let opts = FetchOptions {
+            url: url.into(),
+            raw: false,
+            fresh: false,
+            keep_links: false,
+            max_chars: None,
+            lines: None,
+            find: None,
+            section: Some("Example".into()),
+            query: None,
+            timeout_ms: None,
+            out_file: None,
+        };
+        let is_md = passthrough_kind("text/plain", false, body, url) == "md";
+        let out = format_fetched_body_checked(
+            std::borrow::Cow::Borrowed(body),
+            &opts,
+            is_md,
+            url,
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(out.contains("fn echo_server"), "{out}");
+        let err = format_fetched_body_checked(
+            std::borrow::Cow::Borrowed(body),
+            &opts,
+            false,
+            url,
+            false,
+            true,
+        );
+        assert!(err.is_err(), "non-markdown must still reject --section");
     }
 
     #[test]
