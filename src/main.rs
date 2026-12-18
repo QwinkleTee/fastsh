@@ -909,11 +909,12 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             } else {
                 cwd.clone()
             };
-            let mut out = shell::run_cli_command_with_root(
+            let mut out = shell::run_cli_command_with_root_stdin(
                 &cmd,
                 effective_cwd.as_deref(),
                 timeout_ms,
                 resolved_root.as_deref(),
+                shell::cli_stdin_reader(),
             )
             .await?;
             let raw_bytes = apply_cli_fetch_digest(&mut out);

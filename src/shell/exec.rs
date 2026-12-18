@@ -4470,12 +4470,37 @@ pub async fn run_command_with_root(
     run_command_with_root_cancel(cmd, cwd, timeout_ms, root, None).await
 }
 
+/// Returns a reader for this process's stdin when it is piped/redirected
+/// (not an interactive terminal), so CLI `fastsh run` can forward it like
+/// `bash -c`. Returns `None` for an interactive terminal (stdin stays NUL).
+pub fn cli_stdin_reader() -> Option<ShellPipeReader> {
+    use std::io::IsTerminal;
+    if std::io::stdin().is_terminal() {
+        None
+    } else {
+        Some(ShellPipeReader::stdin())
+    }
+}
+
 /// Runs a single CLI command string, skipping dead cache/watcher setup on direct one-shot built-ins.
+#[allow(dead_code)] // used by tests; the CLI entry point forwards stdin via run_cli_command_with_root_stdin
 pub async fn run_cli_command_with_root(
     cmd: &str,
     cwd: Option<&str>,
     timeout_ms: Option<u64>,
     root: Option<&Path>,
+) -> anyhow::Result<RunOutput> {
+    run_cli_command_with_root_stdin(cmd, cwd, timeout_ms, root, None).await
+}
+
+/// Like [`run_cli_command_with_root`], but forwards `stdin` to the command
+/// (built-in and external) instead of connecting it to NUL.
+pub async fn run_cli_command_with_root_stdin(
+    cmd: &str,
+    cwd: Option<&str>,
+    timeout_ms: Option<u64>,
+    root: Option<&Path>,
+    stdin: Option<ShellPipeReader>,
 ) -> anyhow::Result<RunOutput> {
     run_command_with_root_env_and_files_cancel_opts(
         cmd,
@@ -4486,6 +4511,7 @@ pub async fn run_cli_command_with_root(
         Vec::new(),
         None,
         true,
+        stdin,
     )
     .await
 }
@@ -5205,6 +5231,7 @@ pub(super) async fn run_command_with_root_env_and_files_cancel(
         allowed_read_files,
         cancel,
         false,
+        None,
     )
     .await
 }
@@ -5219,6 +5246,7 @@ pub(super) async fn run_command_with_root_env_and_files_cancel_opts(
     allowed_read_files: Vec<PathBuf>,
     cancel: Option<CancelHandle>,
     ephemeral_direct: bool,
+    stdin: Option<ShellPipeReader>,
 ) -> anyhow::Result<RunOutput> {
     let timeout_ms = timeout_ms.map(|ms| ms.min(MAX_TIMEOUT_MS));
     let start = Instant::now();
@@ -5292,7 +5320,10 @@ pub(super) async fn run_command_with_root_env_and_files_cancel_opts(
         return Ok(quick_error_output(start, &msg, 1));
     }
     let allowed_read_files = Arc::new(allowed_read_files);
-    if extra_env.is_none_or(|env| env.is_empty()) {
+    // When stdin is forwarded (CLI `fastsh run` with piped/redirected input),
+    // skip the zero-stdin direct paths so the general pipeline feeds `stdin`
+    // to built-ins and external commands alike.
+    if extra_env.is_none_or(|env| env.is_empty()) && stdin.is_none() {
         if let Some(out) = try_direct_builtin(
             &list,
             &resolved_cwd,
@@ -5426,13 +5457,16 @@ pub(super) async fn run_command_with_root_env_and_files_cancel_opts(
                     kill_signal.clone(),
                 );
 
-                let stdin = match File::open("NUL") {
-                    Ok(f) => ShellPipeReader::from_std(f),
-                    Err(_) => {
-                        let (r, w) = pipe();
-                        drop(w);
-                        r
-                    }
+                let stdin = match stdin {
+                    Some(reader) => reader,
+                    None => match File::open("NUL") {
+                        Ok(f) => ShellPipeReader::from_std(f),
+                        Err(_) => {
+                            let (r, w) = pipe();
+                            drop(w);
+                            r
+                        }
+                    },
                 };
                 let (stdout_r, stdout_w) = pipe();
                 let (stderr_r, stderr_w) = pipe();

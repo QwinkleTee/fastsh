@@ -16,7 +16,8 @@ pub use batch::run_batch_with_opts;
 pub(crate) use exec::{dispatch_subcommand, lookup_env_ci, write_pipes_async};
 #[allow(unused_imports)]
 pub use exec::run_command_with_root;
-pub use exec::{is_builtin_name, run_cli_command_with_root, run_command, run_command_with_root_cancel};
+#[allow(unused_imports)]
+pub use exec::{cli_stdin_reader, is_builtin_name, run_cli_command_with_root, run_cli_command_with_root_stdin, run_command, run_command_with_root_cancel};
 pub(crate) use fence::{
     check_path_within_clean_root, check_path_within_root_access, paths_equal_ci,
     raw_implies_dir_target, validate_safe_write_path_components, ExecCtx, PathAccess,
@@ -3359,6 +3360,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cli_run_forwards_piped_stdin_to_builtins_and_external_commands() {
+        let base = std::env::temp_dir().join(format!(
+            "fastsh_cli_stdin_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+
+        // 1. Built-in `wc -c` reads the forwarded stdin instead of NUL (issue #181).
+        let (r, mut w) = deno_task_shell::pipe();
+        w.write_all(b"hello\n").unwrap();
+        drop(w);
+        let out = run_cli_command_with_root_stdin("wc -c", Some(&cwd), None, None, Some(r))
+            .await
+            .unwrap();
+        assert_eq!(out.exit_code, 0, "stderr={}", out.stderr);
+        assert_eq!(out.stdout.trim(), "6");
+
+        // 2. A pipeline inside the command string still reads the forwarded stdin.
+        let (r, mut w) = deno_task_shell::pipe();
+        w.write_all(b"alpha\nbeta\nalpha\n").unwrap();
+        drop(w);
+        let out =
+            run_cli_command_with_root_stdin("cat | sort | uniq -c", Some(&cwd), None, None, Some(r))
+                .await
+                .unwrap();
+        assert_eq!(out.exit_code, 0, "stderr={}", out.stderr);
+        assert!(out.stdout.contains("2 alpha"), "out={:?}", out.stdout);
+
+        // 3. External commands receive the forwarded stdin too (findstr reads stdin with no file args).
+        let (r, mut w) = deno_task_shell::pipe();
+        w.write_all(b"hello\nworld\n").unwrap();
+        drop(w);
+        let out = run_cli_command_with_root_stdin("findstr hello", Some(&cwd), None, None, Some(r))
+            .await
+            .unwrap();
+        assert_eq!(out.exit_code, 0, "stderr={}", out.stderr);
+        assert_eq!(out.stdout.trim(), "hello");
+
+        // 4. No stdin (interactive terminal default) still connects NUL.
+        let out = run_cli_command_with_root("wc -c", Some(&cwd), None, None)
+            .await
+            .unwrap();
+        assert_eq!(out.exit_code, 0);
+        assert_eq!(out.stdout.trim(), "0");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
     async fn param_expansion_and_quoted_whitespace_match_bash_semantics() {
         let base = std::env::temp_dir().join(format!("fastsh_param_ws_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
@@ -5612,6 +5668,7 @@ mod tests {
             Vec::new(),
             None,
             false,
+            None,
         )
         .await
         .unwrap();
@@ -5636,6 +5693,7 @@ mod tests {
             Vec::new(),
             None,
             false,
+            None,
         )
         .await
         .unwrap();
