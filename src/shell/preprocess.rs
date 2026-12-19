@@ -4039,7 +4039,7 @@ pub(super) fn parse_param_spec(body: &str) -> Result<ParamSpec<'_>, String> {
         if !bytes[0].is_ascii_alphabetic() && bytes[0] != b'_' {
             if bytes[0].is_ascii_digit() {
                 return Err(format!(
-                    "shell parse error: unsupported parameter expansion `${{{body}}}` (positional parameters and shell functions are not supported; use named variables, `run_batch`, or fall back to the native shell)"
+                    "shell parse error: unsupported parameter expansion `${{{body}}}` (braced positional parameters are not supported; use named variables, `run_batch`, or fall back to the native shell)"
                 ));
             }
             return Err(format!(
@@ -4485,6 +4485,10 @@ fn param_glob_matches(toks: &[GlobTok], text: &str) -> bool {
         dp = next;
     }
     dp[m]
+}
+
+pub(super) fn case_matches(pattern: &str, value: &str) -> bool {
+    param_glob_matches(&compile_param_glob(pattern), value)
 }
 
 pub(super) fn param_glob_strip(

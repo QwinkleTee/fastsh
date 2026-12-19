@@ -4667,7 +4667,7 @@ fn format_shell_parse_error(err: impl std::fmt::Display) -> String {
     let raw = err.to_string();
     if raw.contains("Unsupported reserved word") {
         format!(
-            "shell parse error: {raw}\nHint: fastsh uses a subset POSIX parser (no `if`/`for`/`while`/`until`/`case` or shell functions); fan out multi-target checks with `run_batch` (`cmds`) or fall back to the native shell."
+            "shell parse error: {raw}\nHint: fastsh supports only statement-level control flow; fan out multi-target checks with `run_batch` (`cmds`) or fall back to the native shell."
         )
     } else {
         format!("shell parse error: {raw}")
@@ -5665,13 +5665,15 @@ async fn run_command_core(
     // Leave the literal/direct hot paths alone. Only retry compound syntax on
     // a parser rejection; unknown ordinary commands keep their original error.
     let (mut list, mut program) = match parser::parse(&arith_cmd) {
-        Ok(list) => (list, None),
-        Err(err) if err.to_string().contains("Unsupported reserved word") => {
+        Ok(list) if !flow::defines_function(&arith_cmd) => (list, None),
+        Err(err) if !err.to_string().contains("Unsupported reserved word") && !flow::defines_function(&arith_cmd) => {
+            return Err(anyhow::Error::msg(format_shell_parse_error(err)));
+        }
+        _ => {
             let program = flow::Program::parse(&arith_cmd)
                 .map_err(|e| anyhow::Error::msg(format_shell_parse_error(e)))?;
             (SequentialList { items: Vec::new() }, Some(program))
         }
-        Err(err) => return Err(anyhow::Error::msg(format_shell_parse_error(err))),
     };
 
     let mut ast_info = AstWalkInfo::default();
