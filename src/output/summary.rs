@@ -9,6 +9,9 @@ use std::fmt::Write;
 
 #[derive(Clone, Copy)]
 pub(super) enum Summary {
+    Status,
+    Diff,
+    Log,
     TypeScript,
     Go,
     Tests,
@@ -48,6 +51,21 @@ impl Summary {
             ],
         );
         let tool = match verb.as_str() {
+            "git" => {
+                let (idx, operation) = sub?;
+                if args[idx + 1..].iter().any(|a| {
+                    a.starts_with('-')
+                        && !matches!(a.as_str(), "--cached" | "--staged" | "--no-color" | "--")
+                }) {
+                    return None;
+                }
+                return match operation {
+                    "status" => Some(Self::Status),
+                    "diff" => Some(Self::Diff),
+                    "log" => Some(Self::Log),
+                    _ => None,
+                };
+            }
             "go" if sub?.1 == "test" => return Some(Self::Go),
             "cargo" if sub?.1 == "test" => return Some(Self::Tests),
             "python" | "py" | "python3" if args.first()?.as_str() == "-m" => args.get(1)?.as_str(),
@@ -73,6 +91,9 @@ impl Summary {
             return None;
         }
         let mut out = match self {
+            Self::Status => status(text),
+            Self::Log => log(text),
+            Self::Diff => diff(text),
             Self::TypeScript | Self::Lint => diagnostics(text, matches!(self, Self::Lint)),
             _ => progress(text, self),
         };
@@ -81,6 +102,90 @@ impl Summary {
         }
         (out.len() < text.len()).then_some(out)
     }
+}
+
+fn status(text: &str) -> String {
+    let mut out = String::new();
+    let mut lines = text.lines().peekable();
+    while let Some(line) = lines.next() {
+        let section = match line {
+            "Changes to be committed:" => "staged",
+            "Changes not staged for commit:" => "unstaged",
+            "Untracked files:" => "untracked",
+            "Unmerged paths:" => "conflicts",
+            _ => {
+                writeln!(out, "{line}").unwrap();
+                continue;
+            }
+        };
+        while lines
+            .peek()
+            .is_some_and(|s| s.starts_with("  (use ") && s.ends_with(')'))
+        {
+            lines.next();
+        }
+        let mut files = Vec::new();
+        while let Some(file) = lines.peek().and_then(|s| s.strip_prefix('\t')) {
+            files.push(file);
+            lines.next();
+        }
+        writeln!(out, "[{section}: {}]", files.len()).unwrap();
+        for file in files {
+            writeln!(out, "{file}").unwrap();
+        }
+    }
+    out
+}
+
+// Only collapse the redundant headers of a same-path text patch. Renames,
+// binary patches, mode changes and unusual quoted paths stay intact.
+fn diff(text: &str) -> String {
+    let mut out = String::new();
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        if let Some((a, b)) = line
+            .strip_prefix("diff --git a/")
+            .and_then(|v| v.split_once(" b/"))
+        {
+            let mut probe = lines.clone();
+            if a == b
+                && probe.next().is_some_and(|v| v.starts_with("index "))
+                && probe.next().and_then(|v| v.strip_prefix("--- a/")) == Some(a)
+                && probe.next().and_then(|v| v.strip_prefix("+++ b/")) == Some(b)
+                && probe.clone().next().is_some_and(|s| s.starts_with("@@ "))
+            {
+                writeln!(out, "[diff: {a}]").unwrap();
+                lines = probe;
+                continue;
+            }
+        }
+        writeln!(out, "{line}").unwrap();
+    }
+    out
+}
+
+fn log(text: &str) -> String {
+    let mut out = String::new();
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        let mut probe = lines.clone();
+        if let Some(hash) = line
+            .strip_prefix("commit ")
+            .filter(|h| matches!(h.len(), 40 | 64) && h.bytes().all(|c| c.is_ascii_hexdigit()))
+        {
+            if let (Some(author), Some(date), Some("")) = (
+                probe.next().and_then(|s| s.strip_prefix("Author: ")),
+                probe.next().and_then(|s| s.strip_prefix("Date: ")),
+                probe.next(),
+            ) {
+                writeln!(out, "{hash} | {author} | {}", date.trim()).unwrap();
+                lines = probe;
+                continue;
+            }
+        }
+        writeln!(out, "{line}").unwrap();
+    }
+    out
 }
 
 fn numeric_pair(value: &str, sep: char) -> bool {

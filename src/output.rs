@@ -4246,6 +4246,41 @@ mod tests {
     }
 
     #[test]
+    fn opt_in_command_summaries_keep_exit_status_and_source_locations() {
+        let msg = "error TS2322: Type 'number' is not assignable to type 'string'.";
+        let mut run = mk_run(&format!("a.ts(2,3): {msg}\n中文.ts(7,8): {msg}\n"));
+        run.exit_code = 2;
+        run.stderr = "additional details".into();
+        let plain = format_capped_run_for_cmd(&run, "tsc", 8800, false);
+        assert_eq!(plain.matches("TS2322").count(), 2);
+        let short = format_capped_run_for_cmd(&run, "tsc", 8800, true);
+        assert!(short.contains("a.ts(2,3), 中文.ts(7,8): error TS2322"));
+        assert!(short.contains("additional details") && short.contains("exit 2"));
+        let jobs = [BatchJob { id: None, cmd: "npx tsc".into(), cwd: None, timeout_ms: None,
+            after: vec![], after_any: vec![], reserve_output_bytes: None }];
+        let batch = BatchOutput { results: vec![Ok(run)], total_elapsed_ms: 10 };
+        let result = format_budgeted_batch(&batch, &jobs, 8800, true);
+        assert_eq!(result.matches("TS2322").count(), 1);
+        assert!(result.contains("1 failed"));
+    }
+
+    #[test]
+    fn compact_git_preserves_changes_and_ignores_machine_formats() {
+        let raw = "diff --git a/main.rs b/main.rs\nindex abc..def 100644\n--- a/main.rs\n+++ b/main.rs\n@@ -1 +1 @@\n-old\n+new\n";
+        let run = mk_run(raw);
+        let short = format_capped_run_for_cmd(&run, "git diff --staged", 8800, true);
+        assert!(short.starts_with("[diff: main.rs]\n@@ -1 +1 @@\n-old\n+new\n"), "{short}");
+        for cmd in ["git diff --raw", "git diff -z", "git diff | cat", "git status --porcelain=v2"] {
+            assert!(format_capped_run_for_cmd(&run, cmd, 8800, true).starts_with(raw));
+        }
+        let status = mk_run("On branch main\nChanges to be committed:\n  (use old advice)\n\tmodified:   one.rs\n\tdeleted:    two.rs\n");
+        let result = format_capped_run_for_cmd(&status, "git status", 8800, true);
+        assert!(result.contains("[staged: 2]\nmodified:   one.rs\ndeleted:    two.rs"));
+        let log = mk_run(&format!("commit {}\nAuthor: Example\nDate:   2026-01-01\n\n    subject\n", "a".repeat(40)));
+        assert!(format_capped_run_for_cmd(&log, "git log", 8800, true).contains(" | Example | 2026-01-01\n    subject"));
+    }
+
+    #[test]
     fn strip_ansi_removes_colors_and_osc() {
         let raw = "\x1b[31merror\x1b[0m: plain \x1b]0;title\x07text\n";
         assert_eq!(strip_ansi(raw), "error: plain text\n");
