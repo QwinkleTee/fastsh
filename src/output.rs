@@ -1799,6 +1799,8 @@ pub(crate) fn classify_command_codec(cmd: &str) -> OutputCodec {
     }
 }
 
+mod summary;
+
 /// Cleaned stdout/stderr of one run. Plain (ANSI-free, unfolded) streams borrow straight from
 /// the `RunOutput` so formatting never copies a multi-MB body just to inspect it.
 #[derive(Debug, Clone)]
@@ -1808,6 +1810,29 @@ pub(crate) struct StreamBody<'a> {
 }
 
 impl<'a> StreamBody<'a> {
+    fn for_command(
+        out: &'a RunOutput,
+        cmd: &str,
+        compact: bool,
+        codec: &OutputCodec,
+    ) -> Self {
+        if !compact || out.source_ref.is_some() {
+            return Self::from_run_for_codec(out, compact, codec);
+        }
+        let Some(summary) = summary::Summary::classify(cmd) else {
+            return Self::from_run_for_codec(out, compact, codec);
+        };
+        let mut streams = Self::from_run_for_codec(out, false, codec);
+        for stream in [&mut streams.stdout, &mut streams.stderr] {
+            if let Some(short) = summary.render(stream) {
+                *stream = Cow::Owned(short);
+            } else if !codec.is_exact() && !stream.is_empty() {
+                *stream = Cow::Owned(fold_compact(stream));
+            }
+        }
+        streams
+    }
+
     pub(crate) fn from_run_for_codec(
         out: &'a RunOutput,
         compact: bool,
@@ -2002,7 +2027,7 @@ pub fn format_capped_run_measured_for_cmd(
     compact: bool,
 ) -> FormattedOutput {
     let codec = cmd.map(classify_command_codec).unwrap_or(OutputCodec::Auto);
-    let streams = StreamBody::from_run_for_codec(out, compact, &codec);
+    let streams = StreamBody::for_command(out, cmd.unwrap_or_default(), compact, &codec);
     let timing_footer = out.timing_footer();
     let body_len = streams.combined_len();
     let sep_len = usize::from(body_len > 0 && !streams.ends_with_newline());
@@ -2023,6 +2048,12 @@ pub fn format_capped_run_measured_for_cmd(
         };
     }
 
+    // Oversized summaries must not replace the source of line-addressed spills.
+    let streams = if compact && cmd.and_then(summary::Summary::classify).is_some() {
+        StreamBody::from_run_for_codec(out, false, &codec)
+    } else {
+        streams
+    };
     let is_web_source = out.source_ref.is_some();
     let reserved_footer = if streams.is_empty() {
         timing_footer.clone()
@@ -3773,7 +3804,7 @@ pub fn format_budgeted_batch_measured(
                     error_count += 1;
                 }
                 exit_failed_flags.push(failed);
-                streams_list.push(StreamBody::from_run_for_codec(run, compact, codec));
+                streams_list.push(StreamBody::for_command(run, job_cmd, compact, codec));
                 footers.push(run.timing_footer());
                 src_refs.push(run.source_ref.as_ref());
             }
@@ -3810,6 +3841,21 @@ pub fn format_budgeted_batch_measured(
     }
     let batch_footer = format!("\n\n[{}]", footer_parts.join(" · "));
 
+    // Keep batch spill offsets and the saved file on the same original lines.
+    if compact && total_budget > 0 {
+        let overhead = headers.iter().map(String::len).sum::<usize>()
+            + footers.iter().map(String::len).sum::<usize>()
+            + jobs.len().saturating_sub(1) * 2 + batch_footer.len();
+        if overhead + streams_list.iter().map(StreamBody::combined_len).sum::<usize>() > total_budget {
+            for (i, job) in jobs.iter().enumerate() {
+                if let Some(Ok(run)) = batch.results.get(i) {
+                    if summary::Summary::classify(&job.cmd).is_some() {
+                        streams_list[i] = StreamBody::from_run_for_codec(run, false, &codecs[i]);
+                    }
+                }
+            }
+        }
+    }
     let body_lens: Vec<usize> = streams_list.iter().map(|s| s.combined_len()).collect();
     let raw_len: usize = headers.iter().map(|h| h.len()).sum::<usize>()
         + body_lens.iter().sum::<usize>()
