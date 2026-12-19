@@ -1522,7 +1522,7 @@ fn mr_skip_dq(s: &str, start: usize) -> usize {
     s.len()
 }
 
-fn mr_atom_end(s: &str, i: usize) -> Option<usize> {
+pub(super) fn mr_atom_end(s: &str, i: usize) -> Option<usize> {
     let bytes = s.as_bytes();
     match bytes[i] {
         b'\'' => Some(mr_skip_sq(s, i)),
@@ -1543,7 +1543,7 @@ fn mr_atom_end(s: &str, i: usize) -> Option<usize> {
     }
 }
 
-fn mr_matching_paren(s: &str, open: usize) -> Option<usize> {
+pub(super) fn mr_matching_paren(s: &str, open: usize) -> Option<usize> {
     let bytes = s.as_bytes();
     let mut i = open + 1;
     let mut depth = 1usize;
@@ -1576,7 +1576,7 @@ fn mr_matching_paren(s: &str, open: usize) -> Option<usize> {
     None
 }
 
-fn mr_word_end(s: &str, start: usize) -> usize {
+pub(super) fn mr_word_end(s: &str, start: usize) -> usize {
     let bytes = s.as_bytes();
     let mut i = start;
     while i < bytes.len() {
@@ -4005,7 +4005,7 @@ pub(super) struct ParamSpec<'a> {
     pub op: ParamOp<'a>,
 }
 
-fn is_valid_param_var_name(name: &str) -> bool {
+pub(super) fn is_valid_param_var_name(name: &str) -> bool {
     if name == "?" {
         return true;
     }
@@ -4940,7 +4940,7 @@ pub(super) fn collect_ast_commands(
     collect_ast_commands_inner(list, cwd, root, table, info, false)
 }
 
-fn collect_ast_commands_inner(
+pub(super) fn collect_ast_commands_inner(
     list: &SequentialList,
     cwd: &Path,
     root: Option<&Path>,

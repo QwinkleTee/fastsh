@@ -1,6 +1,7 @@
 mod batch;
 mod exec;
 pub(crate) mod fence;
+mod flow;
 mod fs_ops;
 mod preprocess;
 pub(crate) mod search;
@@ -5246,12 +5247,12 @@ mod tests {
         assert_eq!(r_zero.exit_code, 2);
 
         for bad in [
-            "for d in a b; do echo $d; done",
-            "while true; do echo x; done",
-            "if true; then echo x; fi",
+            "for d in a b; do echo $d",
+            "while true; echo x; done",
+            "if true; then echo x",
         ] {
             let err = run_command(bad, None, Some(5_000)).await.unwrap_err().to_string();
-            assert!(err.contains("shell parse error:") && err.contains("run_batch"), "{err}");
+            assert!(err.contains("shell parse error:"), "{err}");
         }
 
         let pos_err = run_command("echo ${2:-15}", None, Some(5_000))
