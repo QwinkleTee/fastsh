@@ -79,6 +79,16 @@ See [`BENCHMARKS.md`](BENCHMARKS.md) for reproducible commands, recorded video r
 
 ---
 
+### Conditional and sequential work
+
+```sh
+for file in Cargo.toml README.md; do
+  if test -f "$file"; then head -n 2 "$file"; fi
+done
+```
+
+`run` and individual batch jobs accept statement-level `if`/`elif`/`else`, `for name in words`, `while`, `until`, `break`, `continue` and `case` (literal/glob alternatives). Simple `name() { ...; }` definitions support standalone calls after definition, `$1` through `$9` and `return [0-255]`. Use `timeout_ms` for polling loops. This is a subset: use a native shell for compound pipelines, background blocks, dynamic case patterns or full Bash function semantics.
+
 ## 5-Second Install (Previewable & Reversible)
 
 Download `fastsh-windows-x86_64.exe` (Intel/AMD) or `fastsh-windows-arm64.exe` (Snapdragon / Windows on ARM) from [GitHub Releases](../../releases), verify `SHA256SUMS.txt`, and run:

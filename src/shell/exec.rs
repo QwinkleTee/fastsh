@@ -37,6 +37,7 @@ use crate::runner_win;
 use crate::web;
 use crate::workspace_cache;
 
+use super::flow;
 use super::fence::{
     blocked_root_err, canonicalize_clean, check_path_within_clean_root, is_null_device,
     is_reparse_or_symlink, resolve_arg_path, resolve_cwd, resolve_safe_write_target,
@@ -4666,7 +4667,7 @@ fn format_shell_parse_error(err: impl std::fmt::Display) -> String {
     let raw = err.to_string();
     if raw.contains("Unsupported reserved word") {
         format!(
-            "shell parse error: {raw}\nHint: fastsh uses a subset POSIX parser (no `if`/`for`/`while`/`until`/`case` or shell functions); fan out multi-target checks with `run_batch` (`cmds`) or fall back to the native shell."
+            "shell parse error: {raw}\nHint: fastsh supports only statement-level control flow; fan out multi-target checks with `run_batch` (`cmds`) or fall back to the native shell."
         )
     } else {
         format!("shell parse error: {raw}")
@@ -5661,8 +5662,19 @@ async fn run_command_core(
         .map_err(anyhow::Error::msg)?;
     let param_cmd = preprocess_param_expansions(&multi_cmd).map_err(anyhow::Error::msg)?;
     let arith_cmd = preprocess_arithmetic(&param_cmd).map_err(anyhow::Error::msg)?;
-    let mut list =
-        parser::parse(&arith_cmd).map_err(|e| anyhow::Error::msg(format_shell_parse_error(e)))?;
+    // Leave the literal/direct hot paths alone. Only retry compound syntax on
+    // a parser rejection; unknown ordinary commands keep their original error.
+    let (mut list, mut program) = match parser::parse(&arith_cmd) {
+        Ok(list) if !flow::defines_function(&arith_cmd) => (list, None),
+        Err(err) if !err.to_string().contains("Unsupported reserved word") && !flow::defines_function(&arith_cmd) => {
+            return Err(anyhow::Error::msg(format_shell_parse_error(err)));
+        }
+        _ => {
+            let program = flow::Program::parse(&arith_cmd)
+                .map_err(|e| anyhow::Error::msg(format_shell_parse_error(e)))?;
+            (SequentialList { items: Vec::new() }, Some(program))
+        }
+    };
 
     let mut ast_info = AstWalkInfo::default();
     if let Some(extra) = extra_env {
@@ -5680,9 +5692,24 @@ async fn run_command_core(
     ) {
         return Ok(quick_error_output(start, &msg, 1));
     }
+    if let Some(program) = &mut program {
+        for part in &mut program.lists {
+            // No static cwd can be assumed after a conditional cd or a loop.
+            ast_info.sim_cwd = None;
+            if let Err(msg) = super::preprocess::collect_ast_commands_inner(
+                part, &resolved_cwd, root_owned.as_deref(), &rewrite_table, &mut ast_info, true,
+            ) {
+                return Ok(quick_error_output(start, &msg, 1));
+            }
+            uppercase_var_names(part);
+            rewrite_shell_words_into(part, &rewrite_table, root_owned.is_some());
+            rewrite_dynamic_commands(part);
+            flow::checkpoint(part);
+        }
+    }
     let allowed_read_files = Arc::new(allowed_read_files);
     let mut stdin = stdin;
-    if extra_env.is_none_or(|env| env.is_empty()) {
+    if program.is_none() && extra_env.is_none_or(|env| env.is_empty()) {
         if let Some(out) = try_direct_builtin(
             &list,
             &resolved_cwd,
@@ -5813,6 +5840,7 @@ async fn run_command_core(
                 } else {
                     None
                 };
+                let flow = program.map(|p| (p, flow::register(&mut custom_commands)));
                 let kill_signal = KillSignal::default();
                 let state = ShellState::new(
                     env_vars,
@@ -5859,7 +5887,12 @@ async fn run_command_core(
                     })
                 });
 
-                let exec_fut = execute_with_pipes(list, state, stdin, stdout_w, stderr_w);
+                let exec_fut = async move {
+                    match flow {
+                        Some((program, slot)) => program.execute(slot, state, stdin, stdout_w, stderr_w).await,
+                        None => execute_with_pipes(list, state, stdin, stdout_w, stderr_w).await,
+                    }
+                };
                 let cancel_task = cancel.as_ref().map(|c| {
                     let c = c.clone();
                     let stats_c = stats_for_thread.clone();

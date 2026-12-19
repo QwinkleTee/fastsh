@@ -10,6 +10,8 @@
 - [SECURITY.md](SECURITY.md): Threat model, `--root` fence boundaries, SSRF guard, and binary verification
 - [AGENTS.md](AGENTS.md) / [CLAUDE.md](CLAUDE.md) / [CONTRIBUTING.md](CONTRIBUTING.md): Module map, invariants, and PR checks
 
+`run` supports statement-level if/elif/else, for-in, while/until, break/continue, case globs and simple shell functions. Use `run_batch` for independent commands.
+
 ## CLI Subcommands
 
 - `fastsh run <cmd> [--cwd <dir>] [--timeout-ms <ms>] [--stdin | --no-stdin]`: Run a single command in-process or externally (auto-forwards piped/file stdin; supports heredocs `<<`/`<<-` and herestrings `<<<`)

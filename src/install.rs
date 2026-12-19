@@ -792,7 +792,7 @@ fn render_skill_content(naming: RuleNaming, include_allow_shell: bool) -> String
     }
     let native = if antigravity { "`run_command`" } else { "the native shell" };
     out.push_str(&format!(
-        "- Subset POSIX parser (no `if`/`for`/`while`/`case` loops, shell functions, or PowerShell cmdlets like `Get-ChildItem`): use `{batch_tool}` (`cmds`) instead of loops. On `shell parse error` or `unsupported flag`, fall back to {native} or bypass a shadowed built-in with `FASTSH_NO_BUILTIN=<tool>`.\n"
+        "- Subset POSIX parser (supports `if`, `for ... in`, `while`, `until`, `case` and simple functions; no PowerShell cmdlets like `Get-ChildItem`): use `{batch_tool}` (`cmds`) for independent commands. On `shell parse error` or `unsupported flag`, fall back to {native} or bypass a shadowed built-in with `FASTSH_NO_BUILTIN=<tool>`.\n"
     ));
     if include_allow_shell {
         out.push_str(
@@ -861,7 +861,7 @@ fn render_rule_content(
         "- Background servers/REPLs: {session_name}, then `read`, `write`, `kill`.\n"
     ));
     out.push_str(&format!(
-        "- Subset POSIX parser (no `if`/`for`/`while`/`case` loops, shell functions, or PowerShell cmdlets like `Get-ChildItem`; built-in `ls` omits `total` header lines): use {batch_name} (`cmds`) instead of loops. If `fastsh` reports `shell parse error` or `unsupported flag`, fall back immediately to the native shell or bypass a shadowed built-in with `FASTSH_NO_BUILTIN=<tool>`.\n"
+        "- Subset POSIX parser (supports `if`, `for ... in`, `while`, `until`, `case` and simple functions; no PowerShell cmdlets like `Get-ChildItem`; built-in `ls` omits `total` header lines): use {batch_name} (`cmds`) for independent commands. If `fastsh` reports `shell parse error` or `unsupported flag`, fall back immediately to the native shell or bypass a shadowed built-in with `FASTSH_NO_BUILTIN=<tool>`.\n"
     ));
     if include_allow_shell {
         out.push_str(
