@@ -23,7 +23,7 @@
 
 Restart your client (or reload MCP servers), then run `fastsh doctor`.
 
-- **Enforced by `--with-rules`:** Writes task-based usage rules for Antigravity (`trigger: always_on`), Claude Code, Codex CLI, ZCode, DSH, Grok, Hermes (`SOUL.md`), OpenCode, Oh-My-Pi, Pi, OpenClaw (`workspace/AGENTS.md`), MiniMax Code, Kimi Code, Copilot CLI (`copilot-instructions.md`), CodeBuddy / WorkBuddy Code (`CODEBUDDY.md`), Qoder CLI, Strata (`data/agent/home/AGENTS.md`), and AtomCode (`ATOMCODE.md`), plus `PreToolUse` hooks/guards (`hooks.json`, `settings.json`, `.zcode/cli/config.json`, `fastsh-guard.mjs` + `cordis.patch.yml` for DSH/Strata, or `extensions/fastsh-guard.ts` for Oh-My-Pi/Pi) calling `fastsh hook <antigravity|claude-code|zcode|atomcode>` (or in-process guards for DSH/Strata/Oh-My-Pi/Pi) to prevent accidental PowerShell/Bash fallbacks. Rules and hooks are installed only when `fastsh` MCP is detected and configured for that host (`# allow-shell` guidance is emitted only when hooks are enabled), and hooks fail open (`ask` / `{}` / `{"action":"allow"}`) if `fastsh` MCP is unconfigured, on missing binary, daemons, `FASTSH_DISABLE_HOOK=1`, or commands containing `# allow-shell`.
+- **Enforced by `--with-rules`:** Writes task-based usage rules for Antigravity (`trigger: always_on`), Claude Code, Codex CLI, ZCode, DSH, Grok, Hermes (`SOUL.md`), OpenCode, Oh-My-Pi, Pi, OpenClaw (`workspace/AGENTS.md`), MiniMax Code, Kimi Code, Copilot CLI (`copilot-instructions.md`), CodeBuddy / WorkBuddy Code (`CODEBUDDY.md`), Qoder CLI, Strata (`data/agent/home/AGENTS.md`), AtomCode (`ATOMCODE.md`), and Codewhale (`AGENTS.md`), plus `PreToolUse` hooks/guards (`hooks.json`, `settings.json`, `.zcode/cli/config.json`, `fastsh-guard.mjs` + `cordis.patch.yml` for DSH/Strata, or `extensions/fastsh-guard.ts` for Oh-My-Pi/Pi) calling `fastsh hook <antigravity|claude-code|zcode|atomcode>` (or in-process guards for DSH/Strata/Oh-My-Pi/Pi) to prevent accidental PowerShell/Bash fallbacks. Rules and hooks are installed only when `fastsh` MCP is detected and configured for that host (`# allow-shell` guidance is emitted only when hooks are enabled), and hooks fail open (`ask` / `{}` / `{"action":"allow"}`) if `fastsh` MCP is unconfigured, on missing binary, daemons, `FASTSH_DISABLE_HOOK=1`, or commands containing `# allow-shell`.
 - **Explicit self-update:** Run `fastsh update --check` to check for a newer GitHub release or `fastsh update` to download, verify against `SHA256SUMS.txt`, and swap in place (never runs automatically; refuses dev/Scoop/winget-managed paths).
 - **Clean uninstall:** Removes `fastsh` MCP entries, installed rules, `fastsh` hook entries, and the Start Menu shortcut (`%APPDATA%\Microsoft\Windows\Start Menu\Programs\fastsh.lnk`):
   ```powershell
@@ -80,8 +80,9 @@ Print `<FASTSH_EXE>` first (`$env:LOCALAPPDATA\fastsh\fastsh.exe` — clients do
 | **Qoder CLI** | `%QODER_CONFIG_DIR%\settings.json` *(default `%USERPROFILE%\.qoder\settings.json`; standard JSON shape below)* | `%QODER_CONFIG_DIR%\AGENTS.md` |
 | **Strata** | `%STRATA_HOME%\data\agent\home\profiles\web\cordis.patch.yml` *(default `%USERPROFILE%\.strata\...`; embedded DSH `web` profile, Cordis YAML below)* | `%STRATA_HOME%\data\agent\home\AGENTS.md` |
 | **AtomCode** | `%ATOMCODE_HOME%\mcp.json` *(default `%USERPROFILE%\.atomcode\mcp.json`; standard JSON shape below; map-based `PreToolUse` hook written to `hooks.json`)* | `%ATOMCODE_HOME%\ATOMCODE.md` |
+| **Codewhale** | `%CODEWHALE_HOME%\mcp.json` *(default `%USERPROFILE%\.codewhale\mcp.json`; standard JSON shape below)* | `%USERPROFILE%\.codewhale\AGENTS.md` |
 
-Standard JSON clients (`Antigravity`, `Claude Code`, `Claude Desktop`, `Cursor`, `Devin`, `Windsurf`, `Pi`, `MiniMax Code`, `Kimi Code`, `CodeBuddy`, `Qoder CLI`, `AtomCode`; add `"--root", "C:\\my\\repo"` to `args` to fence built-ins):
+Standard JSON clients (`Antigravity`, `Claude Code`, `Claude Desktop`, `Cursor`, `Devin`, `Windsurf`, `Pi`, `MiniMax Code`, `Kimi Code`, `CodeBuddy`, `Qoder CLI`, `AtomCode`, `Codewhale`; add `"--root", "C:\\my\\repo"` to `args` to fence built-ins):
 
 ```json
 {
@@ -226,6 +227,7 @@ DSH (`~/.dsh/profiles/web/cordis.patch.yml`) & Strata (`%STRATA_HOME%\data\agent
 | `QODER_CONFIG_DIR` | Override Qoder CLI config directory (supports `~`; default `%USERPROFILE%\.qoder`) | `~/.qoder` |
 | `STRATA_HOME` | Override Strata data root for embedded DSH config & `AGENTS.md` (supports `~`; default `%USERPROFILE%\.strata`) | `~/.strata` |
 | `ATOMCODE_HOME` | Override AtomCode config, `ATOMCODE.md`, and `hooks.json` directory (supports `~`; default `%USERPROFILE%\.atomcode`) | `~/.atomcode` |
+| `CODEWHALE_HOME` | Override Codewhale config directory for `mcp.json` (supports `~`; default `%USERPROFILE%\.codewhale`) | `~/.codewhale` |
 | `BRAVE_API_KEY` / `TAVILY_API_KEY` / `EXA_API_KEY` / `SEARXNG_URL` / `KEENABLE_API_KEY` | Enable `websearch` (first configured wins, in that order; Keenable is last) | `your-api-key` |
 | `KEENABLE_KEYLESS` | Explicit opt-in (`1`/`true`) for Keenable's keyless `/v1/search/public` when no key above is set (never a fallback; default Keenable data policy logs queries/results: <https://docs.keenable.ai/data-privacy>) | `1` |
 

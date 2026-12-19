@@ -45,6 +45,8 @@ pub enum HomeBase {
     StrataHome,
     /// AtomCode home directory: `ATOMCODE_HOME` if set, else `%USERPROFILE%\.atomcode`.
     AtomCodeHome,
+    /// Codewhale home directory: `CODEWHALE_HOME` if set, else `%USERPROFILE%\.codewhale`.
+    CodeWhaleHome,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,6 +140,8 @@ pub enum RuleNaming {
     DoubleUnderscore,
     /// Oh-My-Pi's MCP bridge mints `mcp__<server>_<tool>` names (`mcp__fastsh_run`).
     Omp,
+    /// Codewhale surfaces MCP tools as `mcp_<server>_<tool>` (`mcp_fastsh_run`).
+    Codewhale,
     /// Unprefixed names (`run`, `run_batch`, `session`).
     Plain,
 }
@@ -208,7 +212,7 @@ const DEVIN_BASE: HomeBase = if cfg!(windows) {
     HomeBase::XdgConfig
 };
 
-/// Canonical registry of all 23 supported coding agents.
+/// Canonical registry of all 24 supported coding agents.
 /// Ordering matters: `claude-code` MUST precede `claude-desktop`, `devin` MUST precede `windsurf`,
 /// and `oh-my-pi` MUST precede `pi`.
 pub const AGENTS: &[AgentSpec] = &[
@@ -1043,6 +1047,38 @@ pub const AGENTS: &[AgentSpec] = &[
             rel_path: &["hooks.json"],
         }),
     },
+    // 24. Codewhale
+    AgentSpec {
+        id: "codewhale",
+        display_name: "Codewhale",
+        default_preset: None,
+        client_matchers: &[ClientMatcher::Contains("codewhale")],
+        runtime_env_rules: &[RuntimeEnvRule::RuntimePrefix("CODEWHALE_")],
+        config: AgentConfigSpec {
+            label: "Codewhale",
+            base: HomeBase::CodeWhaleHome,
+            rel_dir: &[],
+            detect_rel_dir: None,
+            file_name: "mcp.json",
+            preferred_alt_file_name: None,
+            legacy_file_name: None,
+            detect_mode: DetectMode::FileOrDir,
+            kind: ConfigKindSpec::JsonServers {
+                path: MCP_SERVERS_PATH,
+                shape: JsonServerShape::Standard,
+                ensure_schema_version: None,
+            },
+        },
+        rules: &[AgentRuleSpec {
+            base: HomeBase::UserProfile,
+            rel_path: &[".codewhale", "AGENTS.md"],
+            format: RuleFormat::MarkedBlock {
+                naming: RuleNaming::Codewhale,
+            },
+            requires_dir: None,
+        }],
+        hook: None,
+    },
 ];
 
 pub fn find_agent(id: &str) -> Option<&'static AgentSpec> {
@@ -1409,7 +1445,7 @@ mod tests {
 
     #[test]
     fn registry_has_23_unique_agents_in_canonical_order() {
-        assert_eq!(AGENTS.len(), 23);
+        assert_eq!(AGENTS.len(), 24);
         let ids: Vec<&str> = AGENTS.iter().map(|a| a.id).collect();
         assert_eq!(
             ids,
@@ -1437,14 +1473,15 @@ mod tests {
                 "qoder-cli",
                 "strata",
                 "atomcode",
+                "codewhale",
             ]
         );
 
         let unique_ids: HashSet<&str> = ids.iter().copied().collect();
-        assert_eq!(unique_ids.len(), 23);
+        assert_eq!(unique_ids.len(), 24);
 
         let unique_names: HashSet<&str> = AGENTS.iter().map(|a| a.display_name).collect();
-        assert_eq!(unique_names.len(), 23);
+        assert_eq!(unique_names.len(), 24);
     }
 
     #[test]
@@ -1524,6 +1561,7 @@ mod tests {
             ("STRATA_MEMORY_API", "strata"),
             ("STRATA_VISUAL_BROWSER_API", "strata"),
             ("ATOMCODE_SESSION_ID", "atomcode"),
+            ("CODEWHALE_AGENT_PROJECT", "codewhale"),
         ] {
             assert_eq!(
                 resolve_mcp_client_with_env("", vec![(key.to_string(), "s1".to_string())]),
@@ -1631,6 +1669,8 @@ mod tests {
         assert_eq!(normalize_client("atomcode"), "atomcode");
         assert_eq!(normalize_client("AtomCode"), "atomcode");
         assert_eq!(normalize_client("atomcode-cli"), "atomcode");
+        assert_eq!(normalize_client("codewhale-tui"), "codewhale");
+        assert_eq!(normalize_client("Codewhale"), "codewhale");
         assert_eq!(normalize_client("unknown-host"), "unknown-host");
         // Privacy guard: path/email-like clientInfo strings must collapse to "other".
         assert_eq!(normalize_client(r"C:\Users\Demo\agent"), "other");
@@ -1654,6 +1694,7 @@ mod tests {
         assert_eq!(display_name("qoder-cli"), "Qoder CLI");
         assert_eq!(display_name("strata"), "Strata");
         assert_eq!(display_name("atomcode"), "AtomCode");
+        assert_eq!(display_name("codewhale"), "Codewhale");
         assert_eq!(display_name("missing"), "Other");
 
         assert_eq!(default_preset("antigravity"), Some("gemini"));
