@@ -73,6 +73,8 @@ pub struct HomePaths {
     pub strata_home: PathBuf,
     /// AtomCode home directory: `ATOMCODE_HOME` (with `~` expansion), else `%USERPROFILE%\.atomcode`.
     pub atomcode_home: PathBuf,
+    /// Codewhale home directory: `CODEWHALE_HOME` (with `~` expansion), else `%USERPROFILE%\.codewhale`.
+    pub codewhale_home: PathBuf,
     /// T3 Code home directory: `T3CODE_HOME` (with `~` expansion), else `%USERPROFILE%\.t3`.
     pub t3code_home: PathBuf,
     /// Optional explicit DSH profile name (`DSH_PROFILE` or `--profile <name>`).
@@ -425,6 +427,11 @@ impl HomePaths {
             std::env::var("ATOMCODE_HOME").ok().as_deref(),
             ".atomcode",
         );
+        let codewhale_home = resolve_env_home(
+            &user_profile,
+            std::env::var("CODEWHALE_HOME").ok().as_deref(),
+            ".codewhale",
+        );
         let t3code_home = resolve_env_home(
             &user_profile,
             std::env::var("T3CODE_HOME").ok().as_deref(),
@@ -454,6 +461,7 @@ impl HomePaths {
             qoder_home,
             strata_home,
             atomcode_home,
+            codewhale_home,
             t3code_home,
             dsh_profile,
         })
@@ -479,6 +487,7 @@ impl HomePaths {
             HomeBase::QoderHome => &self.qoder_home,
             HomeBase::StrataHome => &self.strata_home,
             HomeBase::AtomCodeHome => &self.atomcode_home,
+            HomeBase::CodeWhaleHome => &self.codewhale_home,
         }
     }
 
@@ -740,6 +749,7 @@ fn rule_tool_names(naming: RuleNaming) -> (&'static str, &'static str, &'static 
             "mcp__fastsh__session",
         ),
         RuleNaming::Omp => ("mcp__fastsh_run", "mcp__fastsh_run_batch", "mcp__fastsh_session"),
+        RuleNaming::Codewhale => ("mcp_fastsh_run", "mcp_fastsh_run_batch", "mcp_fastsh_session"),
         RuleNaming::Plain => ("run", "run_batch", "session"),
     }
 }
@@ -828,6 +838,12 @@ fn render_rule_content(
             "`mcp__fastsh_run`, `mcp__fastsh_run_batch`, `mcp__fastsh_session`",
             "`mcp__fastsh_run_batch`",
             "`mcp__fastsh_session(action=\"start\", wait_for=\"READY\"|\"port:3000\")`",
+            "the built-in `bash` tool",
+        ),
+        RuleNaming::Codewhale => (
+            "`mcp_fastsh_run`, `mcp_fastsh_run_batch`, `mcp_fastsh_session`",
+            "`mcp_fastsh_run_batch`",
+            "`mcp_fastsh_session(action=\"start\", wait_for=\"READY\"|\"port:3000\")`",
             "the built-in `bash` tool",
         ),
         RuleNaming::Plain => (
@@ -5783,6 +5799,7 @@ mod tests {
                 qoder_home: up.join(".qoder"),
                 strata_home: up.join(".strata"),
                 atomcode_home: up.join(".atomcode"),
+                codewhale_home: up.join(".codewhale"),
                 t3code_home: up.join(".t3"),
                 dsh_profile: None,
             },
@@ -8532,6 +8549,102 @@ model:
     }
 
     #[test]
+    fn install_and_uninstall_codewhale_mcp_and_rules() {
+        let (base, homes) = temp_homes("codewhale_install");
+        let exe = std::env::current_exe().unwrap();
+        let mcp_cfg = homes.codewhale_home.join("mcp.json");
+        let rules_md = homes.user_profile.join(".codewhale").join("AGENTS.md");
+
+        // 1. Absent ~/.codewhale must not be detected or created.
+        let only_codewhale = ["codewhale".to_string()];
+        let out_absent = run_install_filtered(
+            &homes,
+            &exe,
+            false,
+            None,
+            true,
+            false,
+            Some(&only_codewhale),
+        )
+        .unwrap();
+        assert!(!mcp_cfg.exists(), "out: {out_absent}");
+        assert!(!rules_md.exists(), "out: {out_absent}");
+
+        // 2. Seed existing Codewhale directory, user MCP server, and global AGENTS.md.
+        fs::create_dir_all(&homes.codewhale_home).unwrap();
+        let orig_mcp = r#"{"mcpServers":{"other":{"command":"other.exe","args":[]}}}"#;
+        let orig_rules = "# User Codewhale notes\nKeep existing user preferences.\n";
+        fs::write(&mcp_cfg, orig_mcp).unwrap();
+        fs::write(&rules_md, orig_rules).unwrap();
+
+        // 3. Dry run reports Codewhale without mutating files.
+        let dry_out = run_install_filtered(
+            &homes,
+            &exe,
+            true,
+            None,
+            true,
+            false,
+            Some(&only_codewhale),
+        )
+        .unwrap();
+        assert!(dry_out.contains("Codewhale"), "dry_out: {dry_out}");
+        assert!(dry_out.contains("mcp.json"), "dry_out: {dry_out}");
+        assert_eq!(fs::read_to_string(&mcp_cfg).unwrap(), orig_mcp);
+        assert_eq!(fs::read_to_string(&rules_md).unwrap(), orig_rules);
+
+        // 4. Install: writes Standard MCP shape and the marked rule block naming `mcp_fastsh_*`.
+        let out = run_install_filtered(
+            &homes,
+            &exe,
+            false,
+            None,
+            true,
+            false,
+            Some(&only_codewhale),
+        )
+        .unwrap();
+        assert!(out.contains("Codewhale"), "out: {out}");
+        let mcp_val: Value = serde_json::from_str(&fs::read_to_string(&mcp_cfg).unwrap()).unwrap();
+        assert_eq!(mcp_val["mcpServers"]["other"]["command"], "other.exe");
+        assert!(mcp_val["mcpServers"]["fastsh"]["command"].is_string());
+        assert_eq!(mcp_val["mcpServers"]["fastsh"]["args"], json!(["mcp"]));
+        assert!(mcp_val["mcpServers"]["fastsh"].get("type").is_none());
+        assert!(homes.codewhale_home.join("mcp.json.fastsh.bak").is_file());
+
+        let rules = fs::read_to_string(&rules_md).unwrap();
+        assert!(rules.contains("# User Codewhale notes"));
+        assert!(has_marked_block(&rules_md, RULE_BLOCK_START));
+        assert!(rules.contains("mcp_fastsh_run"), "rules: {rules}");
+        assert!(rules.contains("mcp_fastsh_run_batch"));
+        assert!(rules.contains("mcp_fastsh_session"));
+
+        // 5. Second install is idempotent.
+        run_install_filtered(
+            &homes,
+            &exe,
+            false,
+            None,
+            true,
+            false,
+            Some(&only_codewhale),
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(&rules_md).unwrap(), rules);
+
+        // 6. Uninstall removes only the fastsh entry and the marked block.
+        run_uninstall_with_paths(&homes, false).unwrap();
+        let mcp_after: Value = serde_json::from_str(&fs::read_to_string(&mcp_cfg).unwrap()).unwrap();
+        assert!(mcp_after["mcpServers"].get("fastsh").is_none());
+        assert_eq!(mcp_after["mcpServers"]["other"]["command"], "other.exe");
+        let rules_after = fs::read_to_string(&rules_md).unwrap();
+        assert!(rules_after.contains("# User Codewhale notes"));
+        assert!(!rules_after.contains(RULE_BLOCK_START));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn atomcode_pre_tool_use_hook_blocks_bash_and_allows_bypasses_issue107() {
         assert_eq!(HookHost::parse("atomcode"), Ok(HookHost::AtomCode));
         assert_eq!(HookHost::parse("atom-code"), Ok(HookHost::AtomCode));
@@ -9577,6 +9690,7 @@ console.log("GUARD_TRUTH_TABLE_OK");
             RuleNaming::Antigravity,
             RuleNaming::DoubleUnderscore,
             RuleNaming::Omp,
+            RuleNaming::Codewhale,
             RuleNaming::Plain,
         ] {
             let rule = render_rule_content(true, naming, true);
