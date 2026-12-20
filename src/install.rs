@@ -1395,6 +1395,125 @@ fn is_literal_pipe_to_fastsh_cli(low: &str) -> bool {
     is_clean_fastsh_cli_rhs(rhs)
 }
 
+const WINDOWS_ONLY_PS_CMDLETS: &[&str] = &[
+    "get-ciminstance",
+    "get-wmiobject",
+    "invoke-cimmethod",
+    "invoke-wmimethod",
+    "get-scheduledtask",
+    "get-scheduledtaskinfo",
+    "register-scheduledtask",
+    "unregister-scheduledtask",
+    "start-scheduledtask",
+    "stop-scheduledtask",
+    "enable-scheduledtask",
+    "disable-scheduledtask",
+    "new-scheduledtaskaction",
+    "new-scheduledtasktrigger",
+    "new-scheduledtasksettingsset",
+    "get-process",
+    "stop-process",
+    "start-process",
+    "get-service",
+    "start-service",
+    "stop-service",
+    "restart-service",
+    "get-eventlog",
+    "get-winevent",
+    "get-netipaddress",
+    "get-nettcpconnection",
+    "get-netfirewallrule",
+    "get-acl",
+    "set-acl",
+    "get-volume",
+    "get-disk",
+    "get-partition",
+    "get-itemproperty",
+    "set-itemproperty",
+    "new-itemproperty",
+    "remove-itemproperty",
+    "get-command",
+    "get-module",
+    "import-module",
+    "get-executionpolicy",
+    "set-executionpolicy",
+    "get-hotfix",
+    "get-computerinfo",
+    "[environment]::getenvironmentvariable",
+    "[environment]::setenvironmentvariable",
+];
+
+fn extract_ps_statement_head(stmt: &str) -> &str {
+    let mut s = stmt.trim();
+    if let Some(after_dollar) = s.strip_prefix('$') {
+        let name_end = after_dollar
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ':'))
+            .unwrap_or(after_dollar.len());
+        let after_name = after_dollar[name_end..].trim_start();
+        if let Some(rhs) = after_name.strip_prefix('=') {
+            if !rhs.starts_with('=') {
+                s = rhs.trim_start();
+            }
+        }
+    }
+    let end = s
+        .find(|c: char| c.is_ascii_whitespace() || matches!(c, '|' | ';' | '(' | '{' | ')'))
+        .unwrap_or(s.len());
+    &s[..end]
+}
+
+fn is_windows_only_ps_command(low: &str) -> bool {
+    const BLOCKED_HEADS: &[&str] = &[
+        "git",
+        "rg",
+        "grep",
+        "fd",
+        "find",
+        "ls",
+        "dir",
+        "cat",
+        "type",
+        "head",
+        "tail",
+        "wc",
+        "sed",
+        "awk",
+        "jq",
+        "curl",
+        "echo",
+        "get-childitem",
+        "get-content",
+        "set-content",
+        "select-string",
+        "get-item",
+        "remove-item",
+        "copy-item",
+        "move-item",
+        "test-path",
+    ];
+    let mut saw_allowed = false;
+    for raw_line in low.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let head = extract_ps_statement_head(line);
+        if BLOCKED_HEADS.contains(&head) {
+            return false;
+        }
+        if WINDOWS_ONLY_PS_CMDLETS.contains(&head) {
+            saw_allowed = true;
+        }
+        for seg in line.split(';') {
+            let sh = extract_ps_statement_head(seg);
+            if BLOCKED_HEADS.contains(&sh) {
+                return false;
+            }
+        }
+    }
+    saw_allowed
+}
+
 fn should_allow_native_shell_for_host(host: HookHost, cmd: &str, is_daemon: bool) -> bool {
     let trimmed = cmd.trim();
     if trimmed.is_empty() || is_daemon {
@@ -1405,6 +1524,7 @@ fn should_allow_native_shell_for_host(host: HookHost, cmd: &str, is_daemon: bool
         || (host == HookHost::Antigravity
             && (is_literal_pipe_to_fastsh_cli(&low) || low.contains("antigravity_")))
         || NATIVE_SHELL_ALLOW_TOKENS.iter().any(|tok| low.contains(tok))
+        || is_windows_only_ps_command(&low)
 }
 
 fn evaluate_pre_tool_use_hook_with_homes(
@@ -7768,6 +7888,21 @@ model:
         assert!(!should_allow_native_shell_for_host(
             HookHost::Antigravity,
             "Get-ChildItem",
+            false
+        ));
+        assert!(should_allow_native_shell_for_host(
+            HookHost::Antigravity,
+            "Get-CimInstance Win32_Process | Select-Object ProcessId, Name",
+            false
+        ));
+        assert!(should_allow_native_shell_for_host(
+            HookHost::Antigravity,
+            "$t = 'Demo'\nRegister-ScheduledTask -TaskName $t",
+            false
+        ));
+        assert!(!should_allow_native_shell_for_host(
+            HookHost::Antigravity,
+            "git status; Get-Process",
             false
         ));
     }
