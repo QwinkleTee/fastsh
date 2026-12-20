@@ -179,85 +179,81 @@ enum StdinBatchItem {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct RunArgs {
-    /// POSIX/bash command string (supports &&, ||, |, redirects, globs, /dev/null, /f/... or F:\... paths)
+    /// POSIX/bash command (&&, ||, |, redirects, globs, /dev/null, /f/... or F:\...)
     cmd: String,
-    /// Optional working directory (accepts /f/..., F:/..., or F:\...)
+    /// Working directory (/f/..., F:/..., F:\...)
     cwd: Option<String>,
-    /// Optional timeout in milliseconds for the command itself (distinct from the MCP client's own tool deadline; long calls send progress notifications when requested, or use `session` for persistent/long-running tasks)
+    /// Command timeout in ms (distinct from client deadline; sends progress if requested; use `session` for persistent tasks)
     timeout_ms: Option<u64>,
-    /// Fold repetitive build/test chatter and duplicate lines (default false)
+    /// Fold repetitive build/test chatter & duplicate lines (default false)
     compact: Option<bool>,
-    /// Max response bytes before content-typed framing + %TEMP% spill (default 8800 on Antigravity/unknown, 16384 on Claude/Codex/Cursor; >9500 spills in Antigravity; 0 disables)
+    /// Response byte cap before %TEMP% spill (default 8800, 16384 on Claude/Codex/Cursor; >9500 spills in Antigravity; 0 disables)
     max_output_bytes: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct BatchJobArg {
-    /// Optional job ID for DAG dependencies (`$OUT_<id>` / `$FILE_<id>`)
+    /// Job ID for DAG deps (`$OUT_<id>` / `$FILE_<id>`)
     id: Option<String>,
-    /// POSIX/bash command string to execute
+    /// POSIX/bash command
     cmd: String,
-    /// Optional working directory for this job (defaults to top-level `cwd`)
+    /// Job working directory (default: batch `cwd`)
     cwd: Option<String>,
-    /// Optional timeout in milliseconds for this job (defaults to top-level `timeout_ms`)
+    /// Job timeout in ms (default: batch `timeout_ms`)
     timeout_ms: Option<u64>,
-    /// Wait for these job IDs to succeed (`exit 0`) before starting
+    /// Job IDs that must exit 0 before starting
     after: Option<Vec<String>>,
-    /// Wait for these job IDs to finish (any exit status) before starting
+    /// Job IDs that must finish (any exit) before starting
     after_any: Option<Vec<String>>,
-    /// Best-effort body bytes after batch overhead. Zero or omitted uses the shared preview
-    /// (up to 256 B per job). Previews can reduce reservations even when requests alone fit.
-    /// Smaller needs go first, equal needs share evenly, and unused bytes are redistributed.
-    /// A small positive request can show less than the default preview under pressure.
+    /// Best-effort body bytes after overhead (0/omitted: <=256 B preview; smallest first, unused redistributed, trimmed under pressure)
     reserve_output_bytes: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct RunBatchArgs {
-    /// Shorthand command strings sharing top-level `cwd` (use this or `jobs`)
+    /// Command strings sharing top-level `cwd` (or use `jobs`)
     cmds: Option<Vec<String>>,
-    /// Detailed job objects supporting per-job `cwd`, `reserve_output_bytes`, and DAG `id`/`after` dependencies
+    /// Job objects with per-job `cwd`, `reserve_output_bytes`, and DAG deps
     jobs: Option<Vec<BatchJobArg>>,
-    /// Default working directory for all jobs in this batch
+    /// Default working directory for jobs
     cwd: Option<String>,
-    /// Default per-job timeout in milliseconds
+    /// Default per-job timeout in ms
     timeout_ms: Option<u64>,
-    /// Maximum concurrent jobs (defaults to CPU count, up to 32)
+    /// Max concurrent jobs (default: CPU count, <=32)
     max_concurrency: Option<usize>,
-    /// Total batch response byte cap (default 8800; >9500 spills in Antigravity; 0 disables)
+    /// Total batch byte cap (default 8800; 0 disables)
     max_output_bytes: Option<usize>,
-    /// Fold repetitive build/test chatter and duplicate lines (default false)
+    /// Fold repetitive output (default false)
     compact: Option<bool>,
-    /// Skip unstarted non-`after_any` jobs on first failure; already-running jobs and `after_any` cleanup jobs continue (default false)
+    /// Skip unstarted non-`after_any` jobs on first failure; running and `after_any` jobs continue (default false)
     fail_fast: Option<bool>,
 }
 
 fn session_action_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
     schemars::json_schema!({
         "type": "string",
-        "enum": ["start", "read", "write", "kill", "list"],
-        "description": "Session action: start, read, write, kill, or list"
+        "enum": ["start", "read", "write", "kill", "list"]
     })
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct SessionArgs {
-    /// Session action: "start", "read", "write", "kill", or "list"
+    /// Session action
     #[schemars(schema_with = "session_action_schema")]
     action: String,
-    /// Session ID returned by "start" (required for read, write, kill)
+    /// Session ID from "start" (required for read, write, kill)
     id: Option<String>,
     /// Command to launch (required for "start")
     cmd: Option<String>,
-    /// Optional working directory for "start"
+    /// Working directory for "start"
     cwd: Option<String>,
-    /// Text to send to stdin (required for "write")
+    /// Stdin text (required for "write")
     input: Option<String>,
-    /// Optional wait time in milliseconds for "read" / "write" when buffer is empty (max 10000)
+    /// Wait ms for "read"/"write" if buffer empty (max 10000)
     wait_ms: Option<u64>,
-    /// Wait until output matches this regex OR `port:<N>` accepts TCP before returning (usable on start, read, write)
+    /// Regex or `port:<N>` TCP readiness check (start, read, write)
     wait_for: Option<String>,
-    /// Max milliseconds to wait for `wait_for` (default 10000, max 30000)
+    /// Max ms for `wait_for` (default 10000, max 30000)
     timeout_ms: Option<u64>,
 }
 
@@ -289,10 +285,14 @@ impl FastshMcp {
             serde_json::Value::Bool(true),
         );
         for route in tool_router.map.values_mut() {
-            route.attr = route
+            let mut schema = (*route.attr.input_schema).clone();
+            compact_input_schema(&mut schema);
+            let mut attr = route
                 .attr
                 .clone()
                 .with_meta(rmcp::model::MetaObject(always_load.clone()));
+            attr.input_schema = Arc::new(schema);
+            route.attr = attr;
         }
         Self {
             tool_router,
@@ -433,6 +433,95 @@ fn start_progress_heartbeat(
     CancelBridgeGuard(Some(handle))
 }
 
+fn simplify_nullable_type(prop: &mut rmcp::model::JsonObject) {
+    let simplified = match prop.get("type").and_then(|v| v.as_array()) {
+        Some(arr) if arr.len() == 2 => {
+            let mut non_null: Option<&str> = None;
+            let mut saw_null = false;
+            for item in arr {
+                match item.as_str() {
+                    Some("null") => saw_null = true,
+                    Some(t) if non_null.is_none() => non_null = Some(t),
+                    _ => {
+                        saw_null = false;
+                        break;
+                    }
+                }
+            }
+            if saw_null {
+                non_null.map(str::to_string)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    if let Some(t) = simplified {
+        prop.insert("type".to_string(), serde_json::Value::String(t));
+    }
+}
+
+fn compact_input_schema(schema: &mut rmcp::model::JsonObject) {
+    schema.remove("$schema");
+    schema.remove("format");
+    schema.remove("minimum");
+
+    let required: std::collections::HashSet<String> = schema
+        .get("required")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    if let Some(serde_json::Value::Object(props)) = schema.get_mut("properties") {
+        for (name, prop_val) in props.iter_mut() {
+            if let serde_json::Value::Object(prop_obj) = prop_val {
+                compact_input_schema(prop_obj);
+                if !required.contains(name) {
+                    simplify_nullable_type(prop_obj);
+                }
+            }
+        }
+    }
+
+    for defs_key in ["$defs", "definitions"] {
+        if let Some(serde_json::Value::Object(defs)) = schema.get_mut(defs_key) {
+            for def_val in defs.values_mut() {
+                if let serde_json::Value::Object(def_obj) = def_val {
+                    compact_input_schema(def_obj);
+                }
+            }
+        }
+    }
+
+    if let Some(items) = schema.get_mut("items") {
+        match items {
+            serde_json::Value::Object(item_obj) => compact_input_schema(item_obj),
+            serde_json::Value::Array(arr) => {
+                for item in arr {
+                    if let serde_json::Value::Object(item_obj) = item {
+                        compact_input_schema(item_obj);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(serde_json::Value::Object(addl)) = schema.get_mut("additionalProperties") {
+        compact_input_schema(addl);
+    }
+}
+
+fn tool_ok(text: String) -> CallToolResult {
+    let mut res = CallToolResult::success(vec![ContentBlock::text(text)]);
+    res.is_error = None;
+    res
+}
+
 fn cap_mcp_error(msg: String, raw_cap: usize) -> String {
     if raw_cap == 0 {
         return msg;
@@ -456,7 +545,7 @@ fn cap_mcp_error(msg: String, raw_cap: usize) -> String {
 
 #[tool_router]
 impl FastshMcp {
-    #[tool(description = "Run a single POSIX/bash command in-process (rg, grep, fd, find, ls, cat, head, tail, wc, sort, uniq, sed, diff, cut, tr, awk, jq, xargs, tee, nl, stat, du, outline, slice, fetch, websearch, mkdir, rm, cp, mv, fold, compact) or isolated Windows external .exe with zero orphan-pipe hangs.")]
+    #[tool(description = "Run a single POSIX/bash command via in-process built-ins or isolated Windows .exe with zero orphan-pipe hangs.")]
     async fn run(
         &self,
         ctx: rmcp::service::RequestContext<rmcp::RoleServer>,
@@ -512,7 +601,7 @@ impl FastshMcp {
                 if metrics::is_command_failure(&args.cmd, &out) {
                     Ok(CallToolResult::error(vec![ContentBlock::text(measured.text)]))
                 } else {
-                    Ok(CallToolResult::success(vec![ContentBlock::text(measured.text)]))
+                    Ok(tool_ok(measured.text))
                 }
             }
             Err(e) => {
@@ -559,7 +648,7 @@ impl FastshMcp {
         }
     }
 
-    #[tool(description = "Run N commands in parallel (or DAG `after` order) using shorthand `cmds` + top-level `cwd` or `jobs` objects, enforcing a compact total response budget.")]
+    #[tool(description = "Run commands in parallel or DAG `after` order via `cmds` or `jobs` within a total response byte budget.")]
     async fn run_batch(
         &self,
         ctx: rmcp::service::RequestContext<rmcp::RoleServer>,
@@ -639,11 +728,11 @@ impl FastshMcp {
         if all_failed {
             Ok(CallToolResult::error(vec![ContentBlock::text(measured.text)]))
         } else {
-            Ok(CallToolResult::success(vec![ContentBlock::text(measured.text)]))
+            Ok(tool_ok(measured.text))
         }
     }
 
-    #[tool(description = "Manage long-running background processes or REPL sessions (start, read, write, kill, list) with optional `wait_for` regex or `port:<N>` readiness check. Multi-line `wait_for` regexes (`\\r?\\n`, `(?s)`) must start within the last 16 KiB before new output.")]
+    #[tool(description = "Manage background processes/REPL sessions with optional `wait_for` regex or `port:<N>` check (multi-line `wait_for` must start within last 16 KiB).")]
     async fn session(
         &self,
         ctx: rmcp::service::RequestContext<rmcp::RoleServer>,
@@ -771,7 +860,7 @@ impl FastshMcp {
                     ev.mark_cancelled();
                 }
                 self.metrics_writer.record(ev);
-                Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
+                Ok(tool_ok(text))
             }
             Ok(Err(err)) => {
                 let msg = cap_mcp_error(format!("{err}\n[{elapsed_ms}ms · error]"), session_cap);
@@ -1327,6 +1416,145 @@ mod tests {
                 tool["name"]
             );
         }
+    }
+
+    #[test]
+    fn mcp_tools_list_schemas_strip_schemars_bloat_and_simplify_optional_types() {
+        let srv = FastshMcp::new(None);
+        let tools = srv.tool_router.list_all();
+        let raw = serde_json::to_string(&tools).unwrap();
+        assert!(!raw.contains("\"$schema\""), "inputSchema still contains $schema: {raw}");
+        assert!(!raw.contains("\"format\""), "inputSchema still contains format: {raw}");
+        assert!(!raw.contains("\"minimum\""), "inputSchema still contains minimum: {raw}");
+        assert!(!raw.contains(",\"null\"]"), "optional nullable type array remained: {raw}");
+        assert!(!raw.contains("[\"null\","), "optional nullable type array remained: {raw}");
+
+        let parsed: Vec<serde_json::Value> = serde_json::from_str(&raw).unwrap();
+        let run_schema = &parsed.iter().find(|t| t["name"] == "run").unwrap()["inputSchema"];
+        assert_eq!(run_schema["required"], serde_json::json!(["cmd"]));
+        assert_eq!(run_schema["properties"]["cwd"]["type"], "string");
+        assert_eq!(run_schema["properties"]["compact"]["type"], "boolean");
+        assert_eq!(run_schema["properties"]["timeout_ms"]["type"], "integer");
+        assert_eq!(run_schema["properties"]["max_output_bytes"]["type"], "integer");
+
+        let batch_schema = &parsed.iter().find(|t| t["name"] == "run_batch").unwrap()["inputSchema"];
+        assert_eq!(batch_schema["properties"]["cmds"]["type"], "array");
+        assert_eq!(batch_schema["properties"]["jobs"]["type"], "array");
+        assert_eq!(batch_schema["$defs"]["BatchJobArg"]["required"], serde_json::json!(["cmd"]));
+        assert_eq!(
+            batch_schema["$defs"]["BatchJobArg"]["properties"]["reserve_output_bytes"]["type"],
+            "integer"
+        );
+
+        let session_schema = &parsed.iter().find(|t| t["name"] == "session").unwrap()["inputSchema"];
+        assert_eq!(session_schema["required"], serde_json::json!(["action"]));
+        assert_eq!(
+            session_schema["properties"]["action"]["enum"],
+            serde_json::json!(["start", "read", "write", "kill", "list"])
+        );
+        assert_eq!(session_schema["properties"]["wait_ms"]["type"], "integer");
+
+        // Synthetic check: keep required nullable arrays intact and never drop a property named "format".
+        let mut synthetic: rmcp::model::JsonObject = serde_json::from_value(serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "required": ["req_null"],
+            "properties": {
+                "req_null": {"type": ["string", "null"], "format": "uuid"},
+                "opt_int": {"type": ["integer", "null"], "format": "uint64", "minimum": 0},
+                "format": {"type": ["string", "null"]}
+            }
+        }))
+        .unwrap();
+        compact_input_schema(&mut synthetic);
+        assert!(!synthetic.contains_key("$schema"));
+        let props = synthetic["properties"].as_object().unwrap();
+        assert_eq!(props["req_null"]["type"], serde_json::json!(["string", "null"]));
+        assert!(props["req_null"].get("format").is_none());
+        assert_eq!(props["opt_int"]["type"], "integer");
+        assert!(props["opt_int"].get("format").is_none());
+        assert!(props["opt_int"].get("minimum").is_none());
+        assert_eq!(props["format"]["type"], "string");
+    }
+
+    #[tokio::test]
+    async fn mcp_tools_call_omits_is_error_on_success_and_keeps_true_on_error() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let metrics_file = std::env::temp_dir().join(format!(
+            "fastsh_mcp_iserror_envelope_{}.jsonl",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&metrics_file);
+        let mcp = FastshMcp::with_metrics_path(None, metrics_file.clone());
+        let writer = mcp.metrics_writer();
+
+        let (server_io, client_io) = tokio::io::duplex(64 * 1024);
+        let server_task = tokio::spawn(async move {
+            let svc = mcp.serve(server_io).await.unwrap();
+            let _ = svc.waiting().await;
+        });
+
+        let (r, mut w) = tokio::io::split(client_io);
+        let mut reader = BufReader::new(r);
+
+        let msgs = [
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}"#,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"run","arguments":{"cmd":"echo ok"}}}"#,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"run_batch","arguments":{"cmds":["echo batch"]}}}"#,
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"session","arguments":{"action":"list"}}}"#,
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"run","arguments":{"cmd":"echo 'unterminated"}}}"#,
+            r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"run_batch","arguments":{"cmds":[]}}}"#,
+            r#"{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"session","arguments":{"action":"bogus"}}}"#,
+        ];
+        for m in msgs {
+            w.write_all(m.as_bytes()).await.unwrap();
+            w.write_all(b"\n").await.unwrap();
+        }
+        w.flush().await.unwrap();
+
+        let mut lines = Vec::new();
+        for _ in 0..8 {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).await.unwrap();
+            assert!(n > 0, "MCP server exited early");
+            let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+            lines.push((v, line));
+        }
+
+        let (_, list_raw) = lines.iter().find(|(v, _)| v["id"] == 2).unwrap();
+        assert!(!list_raw.contains("\"$schema\""));
+        assert!(!list_raw.contains("\"format\""));
+        assert!(!list_raw.contains("\"minimum\""));
+
+        for ok_id in [3, 4, 5] {
+            let (v, raw) = lines.iter().find(|(v, _)| v["id"] == ok_id).unwrap();
+            assert!(
+                !raw.contains("\"isError\""),
+                "successful tools/call id={ok_id} serialized isError: {raw}"
+            );
+            assert!(
+                v["result"].as_object().unwrap().get("isError").is_none(),
+                "successful tools/call id={ok_id} had isError field: {v}"
+            );
+        }
+
+        for err_id in [6, 7, 8] {
+            let (v, _) = lines.iter().find(|(v, _)| v["id"] == err_id).unwrap();
+            assert_eq!(
+                v["result"]["isError"], true,
+                "failed tools/call id={err_id} missing isError=true: {v}"
+            );
+        }
+
+        drop(w);
+        drop(reader);
+        server_task.await.unwrap();
+        writer.shutdown();
+        let _ = std::fs::remove_file(&metrics_file);
+        let _ = std::fs::remove_file(metrics_file.with_extension("jsonl.lock"));
     }
 
     #[test]
