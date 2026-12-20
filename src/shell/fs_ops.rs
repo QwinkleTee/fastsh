@@ -939,6 +939,8 @@ pub(super) enum SliceCount {
     Lines(usize),
     FromLine(usize),
     Bytes(usize),
+    /// GNU `head -n -N`: every line except the last `N` (streaming, `N` lines buffered).
+    AllButLastLines(usize),
 }
 
 pub(super) fn parse_slice_line_count(is_head: bool, v: &str) -> Result<SliceCount, String> {
@@ -949,6 +951,11 @@ pub(super) fn parse_slice_line_count(is_head: bool, v: &str) -> Result<SliceCoun
                 .map(|n| SliceCount::FromLine(n.max(1)))
                 .map_err(|_| format!("invalid line count '{v}'"));
         }
+    } else if let Some(rest) = v.strip_prefix('-') {
+        return rest
+            .parse::<usize>()
+            .map(SliceCount::AllButLastLines)
+            .map_err(|_| format!("invalid line count '{v}'"));
     }
     v.parse::<usize>()
         .map(SliceCount::Lines)
@@ -1075,7 +1082,7 @@ fn try_tail_seek_regular_file(
                 Err(code) => Some(code),
             }
         }
-        SliceCount::FromLine(_) => None,
+        SliceCount::FromLine(_) | SliceCount::AllButLastLines(_) => None,
     }
 }
 
@@ -1229,6 +1236,38 @@ pub(super) fn run_head_or_tail_sync(
                     }
                 }
             }
+            (SliceCount::AllButLastLines(n), true) => {
+                // GNU `head -n -N`: print every line except the last N. Keep only N+1 lines in
+                // flight so a huge stream uses O(N) memory.
+                let mut pending: VecDeque<Vec<u8>> = VecDeque::with_capacity((*n).min(1024) + 1);
+                let mut line = Vec::new();
+                loop {
+                    if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                        return 124;
+                    }
+                    line.clear();
+                    match reader.read_until(b'\n', &mut line) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            if *n == 0 {
+                                let _ = stdout.write_all(&line);
+                            } else {
+                                pending.push_back(line.clone());
+                                if pending.len() > *n {
+                                    if let Some(old) = pending.pop_front() {
+                                        let _ = stdout.write_all(&old);
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            let _ = stderr.write_line(&format!("{cmd_name}: {e}"));
+                            exit_code = 1;
+                            break;
+                        }
+                    }
+                }
+            }
             (SliceCount::Bytes(n), true) => {
                 let mut remaining = *n;
                 let mut buf = [0u8; 8192];
@@ -1339,7 +1378,7 @@ pub(super) fn run_head_or_tail_sync(
                 let _ = stdout.write_all(s1);
                 let _ = stdout.write_all(s2);
             }
-            (SliceCount::FromLine(_), true) => {}
+            (SliceCount::FromLine(_), true) | (SliceCount::AllButLastLines(_), false) => {}
         }
     }
 
@@ -2987,6 +3026,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r_root.exit_code, 0, "{}", r_root.stderr);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn head_negative_line_count_prints_all_but_last_n() {
+        let dir = temp_dir("head_neg");
+        fs::write(dir.join("lines.txt"), "1\n2\n3\n4\n").unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+        for (cmd, expected) in [
+            ("head -n -2 lines.txt", "1\n2"),
+            ("head -n -1 lines.txt", "1\n2\n3"),
+            ("head -n -0 lines.txt", "1\n2\n3\n4"),
+            ("head -n -10 lines.txt", ""),
+            ("printf 'a\\nb\\nc\\n' | head -n -2", "a"),
+            ("head -2 lines.txt", "1\n2"),
+        ] {
+            let r = crate::shell::run_command(cmd, Some(&cwd), None).await.unwrap();
+            assert_eq!(r.exit_code, 0, "{cmd}: {}", r.stderr);
+            assert_eq!(r.stdout.trim_end_matches('\n'), expected, "{cmd}");
+            assert!(r.stderr.is_empty(), "{cmd}: {}", r.stderr);
+        }
+        let r = crate::shell::run_command("head -n -x lines.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r.exit_code, 1);
+        assert!(r.stderr.contains("invalid line count '-x'"), "{}", r.stderr);
         let _ = fs::remove_dir_all(&dir);
     }
 }
