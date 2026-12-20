@@ -3507,6 +3507,9 @@ pub(super) fn run_find_raw_sync(
     };
     let mut err_out = String::new();
     let mut roots: Vec<PathBuf> = Vec::new();
+    // GNU find echoes each start point as it was written, so `.` and `./sub` print paths with a
+    // leading `./` (`.` itself stays `.`). Track per root whether the user wrote a dotted start.
+    let mut dotted_roots: Vec<bool> = Vec::new();
     for raw in &start_points {
         // A `--root` violation stays fatal; a start point that simply does not exist is not.
         let resolved = ctx.resolve_path(cwd, raw, PathAccess::Read)?;
@@ -3519,17 +3522,19 @@ pub(super) fn run_find_raw_sync(
         } else {
             resolved
         });
+        dotted_roots.push(
+            matches!(*raw, "." | "./" | ".\\")
+                || ((raw.starts_with("./") || raw.starts_with(".\\"))
+                    && !raw.starts_with("../")
+                    && !raw.starts_with("..\\")),
+        );
     }
-    let start_is_dot = start_points.len() == 1
-        && roots.len() == 1
-        && matches!(start_points[0], "." | "./" | ".\\");
 
     let mut max_depth: Option<usize> = None;
     let mut min_depth: usize = 0;
     let mut type_filter: Option<(bool, char)> = None;
     let mut name_filters: Vec<(bool, bool, glob::Pattern)> = Vec::new();
     let mut path_filters: Vec<(bool, glob::Pattern)> = Vec::new();
-    let mut dotted_path_pattern = false;
     let mut size_filters: Vec<(bool, SizeFilter)> = Vec::new();
     let mut newer_filters: Vec<(bool, SystemTime)> = Vec::new();
     let mut exec_cmd: Option<(String, Vec<String>, bool)> = None;
@@ -3586,7 +3591,6 @@ pub(super) fn run_find_raw_sync(
                 i += 1;
                 let v = args.get(i).ok_or("-path requires a pattern")?;
                 let pat = glob::Pattern::new(v).map_err(|e| format!("invalid -path '{v}': {e}"))?;
-                dotted_path_pattern |= v.starts_with("./");
                 path_filters.push((next_negated, pat));
                 next_negated = false;
                 i += 1;
@@ -3641,13 +3645,6 @@ pub(super) fn run_find_raw_sync(
         }
     }
 
-    // GNU find echoes a start point as written, so `find .` there prints `./src` and a
-    // pattern such as `-path './src*'` is written against that form. The built-in prints
-    // `src`; when the start point is `.` and a `-path` pattern leads with `./`, this run
-    // switches to the `./` form for both matching and output, so the pattern works and its
-    // leading `./` is preserved. A plain `-path 'src*'` keeps matching in either form.
-    let dot_form = start_is_dot && dotted_path_pattern;
-
     let out_paths = Arc::new(Mutex::new(Vec::<String>::new()));
     let walk_errors = Arc::new(Mutex::new(Vec::<String>::new()));
     let type_filter = Arc::new(type_filter);
@@ -3656,14 +3653,19 @@ pub(super) fn run_find_raw_sync(
     let size_filters = Arc::new(size_filters);
     let newer_filters = Arc::new(newer_filters);
     let cwd_owned = cwd.to_path_buf();
-    let single_root_prefix = if roots.len() == 1 {
-        Some(Arc::new((
-            roots[0].clone(),
-            DisplayPrefix::resolve(&cwd_owned, &roots[0]),
-        )))
-    } else {
-        None
-    };
+    let root_displays: Arc<Vec<(PathBuf, DisplayPrefix, bool)>> = Arc::new(
+        roots
+            .iter()
+            .enumerate()
+            .map(|(idx, r)| {
+                (
+                    r.clone(),
+                    DisplayPrefix::resolve(&cwd_owned, r),
+                    dotted_roots.get(idx).copied().unwrap_or(false),
+                )
+            })
+            .collect(),
+    );
 
     struct FlushFind {
         local: Vec<String>,
@@ -3708,7 +3710,7 @@ pub(super) fn run_find_raw_sync(
             let size_filters = size_filters.clone();
             let newer_filters = newer_filters.clone();
             let cwd_owned = cwd_owned.clone();
-            let single_root_prefix = single_root_prefix.clone();
+            let root_displays = root_displays.clone();
             let ctx_worker = ctx.clone();
             let mut flush = FlushFind {
                 local: Vec::new(),
@@ -3768,21 +3770,28 @@ pub(super) fn run_find_raw_sync(
                     }
                 }
 
-                let plain_rel = if let Some(ref sr) = single_root_prefix {
-                    sr.1.format_walk_entry(&sr.0, path, None).into_owned()
+                // Match the entry to its start point (one root is the common case) and format it
+                // the way GNU find does: a `.` / `./sub` start point keeps its `./` prefix.
+                let (plain_rel, dotted) = if root_displays.len() == 1 {
+                    let (root, disp, dotted) = &root_displays[0];
+                    (disp.format_walk_entry(root, path, None).into_owned(), *dotted)
                 } else {
-                    format_path_display(&cwd_owned, path)
+                    match root_displays.iter().find(|(root, _, _)| path.starts_with(root)) {
+                        Some((root, disp, dotted)) => {
+                            (disp.format_walk_entry(root, path, None).into_owned(), *dotted)
+                        }
+                        None => (format_path_display(&cwd_owned, path), false),
+                    }
                 };
-                let rel = if dot_form && plain_rel != "." {
+                let rel = if dotted && plain_rel != "." {
                     format!("./{plain_rel}")
                 } else {
                     plain_rel
                 };
                 for (neg, pat) in path_filters.iter() {
-                    // In `./` form the unprefixed spelling still counts, so `-path 'src*'`
-                    // behaves the same whether or not another pattern leads with `./`.
+                    // In `./` form both spellings count, so `-path 'src*'` matches next to `./src`.
                     let hit = pat.matches(&rel)
-                        || (dot_form
+                        || (dotted
                             && rel
                                 .strip_prefix("./")
                                 .is_some_and(|plain| pat.matches(plain)));
@@ -4610,7 +4619,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(mixed.exit_code, 1, "{}", mixed.stderr);
-        assert_eq!(mixed.stdout, "a.txt\n");
+        assert_eq!(mixed.stdout, "./a.txt\n");
         assert!(
             mixed.stderr.contains("nonexist1") && mixed.stderr.contains("nonexist2"),
             "{}",
@@ -4622,7 +4631,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             (control.exit_code, control.stdout.as_str()),
-            (0, "a.txt\n"),
+            (0, "./a.txt\n"),
             "{}",
             control.stderr
         );
@@ -4734,7 +4743,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(found.exit_code, 1, "{}", found.stderr);
-        assert_eq!(found.stdout, "a.txt\n");
+        assert_eq!(found.stdout, "./a.txt\n");
         assert!(
             found.stderr.starts_with("find: ") && found.stderr.contains("denied"),
             "{}",
@@ -4760,10 +4769,10 @@ mod tests {
             ("find . -maxdepth 1 -not -path './src*'", ".\n./other.txt\n"),
             // A plain pattern still matches next to a `./` one.
             ("find . -path './src/*' -path 'src/*.rs'", "./src/lib.rs\n"),
-            // Without a `./` pattern nothing changes.
-            ("find . -maxdepth 1 -path 'src*'", "src\n"),
+            // A plain pattern still matches a `.` start point, whose output keeps the `./` form.
+            ("find . -maxdepth 1 -path 'src*'", "./src\n"),
             ("find src -maxdepth 1 -path 'src*'", "src\nsrc/lib.rs\n"),
-            ("find . -name lib.rs", "src/lib.rs\n"),
+            ("find . -name lib.rs", "./src/lib.rs\n"),
             // GNU find would print `src/...` here, which a `./` pattern cannot match.
             ("find src -path './src*'", ""),
         ] {
@@ -4887,7 +4896,7 @@ mod tests {
             &ctx,
         )
         .unwrap();
-        assert_eq!((code, out.as_str()), (1, "a.bin\n"));
+        assert_eq!((code, out.as_str()), (1, "./a.bin\n"));
         assert!(err.contains("find: 'nonexist'"), "{err}");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -5378,6 +5387,39 @@ mod tests {
             "{:?}",
             globbed.hint
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn find_keeps_the_start_point_prefix_as_written() {
+        let dir = canonical_temp_dir("find_dotted_start");
+        write_file(&dir, "a.txt", "x");
+        write_file(&dir, "sub/b.txt", "x");
+        let cwd = dir.to_string_lossy().into_owned();
+        for (cmd, expected) in [
+            // No path argument defaults to `.`, and GNU prints `.` plus `./...` children.
+            ("find -type f", "./a.txt\n./sub/b.txt\n"),
+            ("find . -type f", "./a.txt\n./sub/b.txt\n"),
+            ("find ./ -type f", "./a.txt\n./sub/b.txt\n"),
+            // A `./sub` start point keeps its `./sub` spelling.
+            ("find ./sub -type f", "./sub/b.txt\n"),
+            ("find ./sub", "./sub\n./sub/b.txt\n"),
+            // A plain relative start point keeps working as before (no added `./`).
+            ("find sub -type f", "sub/b.txt\n"),
+            ("find . -maxdepth 1 | sort", ".\n./a.txt\n./sub\n"),
+        ] {
+            let r = run_command(cmd, Some(&cwd), None).await.unwrap();
+            assert_eq!(r.exit_code, 0, "{cmd}: {}", r.stderr);
+            let mut got: Vec<&str> = r.stdout.lines().collect();
+            if cmd.contains("| sort") {
+                got.sort_unstable();
+            }
+            let mut want: Vec<&str> = expected.lines().collect();
+            if cmd.contains("| sort") {
+                want.sort_unstable();
+            }
+            assert_eq!(got, want, "{cmd}");
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }
