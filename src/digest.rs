@@ -1526,15 +1526,121 @@ fn centered_snippet(
     centered_snippet_with_bounds(raw, terms, q_low, target_bytes, hard_cap_bytes).0
 }
 
-#[derive(Debug, Clone)]
-pub enum JumpHint {
+pub(crate) trait SpillSink {
+    fn materialize(&self) -> Option<&str>;
+    fn materialized_path(&self) -> Option<&str>;
+}
+
+type SpillWriterFn<'a> = Box<dyn FnOnce() -> Result<String, std::io::Error> + 'a>;
+
+/// Defers creating and writing a `%TEMP%\fastsh-out-*.txt` spill file until a digest path
+/// actually truncates or omits content and needs the spill path.
+pub(crate) struct LazySpill<'a> {
+    writer: std::cell::RefCell<Option<SpillWriterFn<'a>>>,
+    path: std::cell::OnceCell<Option<String>>,
+}
+
+impl std::fmt::Debug for LazySpill<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LazySpill")
+            .field("materialized", &self.path.get().is_some())
+            .finish()
+    }
+}
+
+impl<'a> LazySpill<'a> {
+    pub(crate) fn new(f: impl FnOnce() -> Result<String, std::io::Error> + 'a) -> Self {
+        Self {
+            writer: std::cell::RefCell::new(Some(Box::new(f))),
+            path: std::cell::OnceCell::new(),
+        }
+    }
+
+    pub(crate) fn materialized_path(&self) -> Option<&str> {
+        self.path.get().and_then(|opt| opt.as_deref())
+    }
+}
+
+impl SpillSink for LazySpill<'_> {
+    fn materialize(&self) -> Option<&str> {
+        self.path
+            .get_or_init(|| {
+                let f = self.writer.borrow_mut().take()?;
+                f().ok()
+            })
+            .as_deref()
+    }
+
+    fn materialized_path(&self) -> Option<&str> {
+        LazySpill::materialized_path(self)
+    }
+}
+
+pub enum JumpHint<'a> {
     Web { url: String, compact_only: bool },
     SpillFile { path: String, is_batch: bool },
+    LazySpillFile(&'a (dyn SpillSink + 'a)),
+    /// Suppresses inline jump text (like `None`), while recording whether a digest path
+    /// actually truncated/omitted content so the caller can materialize a shared spill footer.
+    TrackTruncation(&'a std::cell::Cell<bool>),
     None,
 }
 
+impl std::fmt::Debug for JumpHint<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            JumpHint::Web { url, compact_only } => f
+                .debug_struct("Web")
+                .field("url", url)
+                .field("compact_only", compact_only)
+                .finish(),
+            JumpHint::SpillFile { path, is_batch } => f
+                .debug_struct("SpillFile")
+                .field("path", path)
+                .field("is_batch", is_batch)
+                .finish(),
+            JumpHint::LazySpillFile(lazy) => f
+                .debug_struct("LazySpillFile")
+                .field("materialized", &lazy.materialized_path().is_some())
+                .finish(),
+            JumpHint::TrackTruncation(flag) => {
+                f.debug_tuple("TrackTruncation").field(&flag.get()).finish()
+            }
+            JumpHint::None => f.write_str("None"),
+        }
+    }
+}
+
+impl JumpHint<'_> {
+    pub(crate) fn resolve_single_spill_path(&self) -> Option<&str> {
+        match self {
+            JumpHint::SpillFile {
+                path,
+                is_batch: false,
+            } => Some(path.as_str()),
+            JumpHint::LazySpillFile(lazy) => lazy.materialize(),
+            JumpHint::TrackTruncation(flag) => {
+                flag.set(true);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn existing_single_spill_path(&self) -> Option<&str> {
+        match self {
+            JumpHint::SpillFile {
+                path,
+                is_batch: false,
+            } => Some(path.as_str()),
+            JumpHint::LazySpillFile(lazy) => lazy.materialized_path(),
+            _ => None,
+        }
+    }
+}
+
 fn format_jump_line(
-    hint: &JumpHint,
+    hint: &JumpHint<'_>,
     budget_bytes: usize,
     sample_range: Option<(usize, usize)>,
     sample_section: Option<&str>,
@@ -1543,6 +1649,10 @@ fn format_jump_line(
     let (s, e) = sample_range.unwrap_or((1, 80));
     match hint {
         JumpHint::None => String::new(),
+        JumpHint::TrackTruncation(flag) => {
+            flag.set(true);
+            String::new()
+        }
         JumpHint::Web { url, compact_only } => {
             if *compact_only || budget_bytes < 1_500 {
                 if is_json {
@@ -1568,6 +1678,16 @@ fn format_jump_line(
                     format!("[see full batch file below (L{s}-{e})]")
                 }
             } else if is_json {
+                format!("[full output saved to: {path} — inspect with `jq` / `rg`]")
+            } else {
+                format!("[full output saved to: {path} — inspect with `slice <path>:{s}-{e}` or `rg`]")
+            }
+        }
+        JumpHint::LazySpillFile(lazy) => {
+            let Some(path) = lazy.materialize() else {
+                return String::new();
+            };
+            if is_json {
                 format!("[full output saved to: {path} — inspect with `jq` / `rg`]")
             } else {
                 format!("[full output saved to: {path} — inspect with `slice <path>:{s}-{e}` or `rg`]")
@@ -1617,7 +1737,7 @@ pub(crate) fn extract_query_chunks(
     budget_bytes: usize,
     kind_hint: Option<&str>,
     line_offset: usize,
-    jump_hint: &JumpHint,
+    jump_hint: &JumpHint<'_>,
 ) -> String {
     extract_query_chunks_with_structure(
         text,
@@ -1638,7 +1758,7 @@ pub(crate) fn extract_query_chunks_with_structure(
     budget_bytes: usize,
     kind_hint: Option<&str>,
     line_offset: usize,
-    jump_hint: &JumpHint,
+    jump_hint: &JumpHint<'_>,
     structure: Option<&CachedStructure>,
 ) -> String {
     let structure = md_structure_for(structure, text, kind_hint);
@@ -2029,7 +2149,7 @@ fn json_skeleton(val: &Value, depth: usize) -> Value {
 fn digest_json(
     text: &str,
     budget_bytes: usize,
-    jump_hint: &JumpHint,
+    jump_hint: &JumpHint<'_>,
     pre_parsed: Option<&Value>,
     json_parse_attempted: bool,
 ) -> String {
@@ -2107,7 +2227,7 @@ fn digest_json(
     .render(budget_bytes, output::CutMode::Head)
 }
 
-fn digest_table(text: &str, budget_bytes: usize, line_offset: usize, jump_hint: &JumpHint) -> String {
+fn digest_table(text: &str, budget_bytes: usize, line_offset: usize, jump_hint: &JumpHint<'_>) -> String {
     let lines: Vec<&str> = text.lines().collect();
     let total = lines.len();
     let jump = format_jump_line(
@@ -2585,10 +2705,16 @@ fn digest_build_log_with_profile(
     text: &str,
     budget_bytes: usize,
     line_offset: usize,
-    jump_hint: &JumpHint,
+    jump_hint: &JumpHint<'_>,
     policy: BuildLogPolicy,
 ) -> String {
     let folded = output::fold_compact(text);
+    if !policy.force_fold_warnings
+        && !matches!(jump_hint, JumpHint::Web { .. })
+        && folded.len() <= budget_bytes
+    {
+        return folded;
+    }
     let total_lines = profile.total_lines.max(1);
     let jump = format_jump_line(
         jump_hint,
@@ -2739,7 +2865,7 @@ pub(crate) fn digest_build_log_strict(
     text: &str,
     budget_bytes: usize,
     line_offset: usize,
-    jump_hint: &JumpHint,
+    jump_hint: &JumpHint<'_>,
     policy: BuildLogPolicy,
 ) -> String {
     if budget_bytes == 0 || (!policy.force_fold_warnings && text.len() <= budget_bytes) {
@@ -2972,7 +3098,7 @@ fn digest_flat_thread_with_profile(
     text: &str,
     budget_bytes: usize,
     line_offset: usize,
-    jump_hint: &JumpHint,
+    jump_hint: &JumpHint<'_>,
 ) -> String {
     let chunks = &profile.chunks;
     let total_lines = profile.total_lines.max(1);
@@ -3281,7 +3407,7 @@ pub fn smart_digest(
     budget_bytes: usize,
     kind_hint: Option<&str>,
     line_offset: usize,
-    jump_hint: &JumpHint,
+    jump_hint: &JumpHint<'_>,
 ) -> String {
     smart_digest_with_policy(
         text,
@@ -3302,7 +3428,7 @@ pub(crate) fn smart_digest_with_policy(
     budget_bytes: usize,
     kind_hint: Option<&str>,
     line_offset: usize,
-    jump_hint: &JumpHint,
+    jump_hint: &JumpHint<'_>,
     log_policy: BuildLogPolicy,
 ) -> String {
     smart_digest_with_policy_and_structure(
@@ -3327,7 +3453,7 @@ pub(crate) fn smart_digest_with_structure(
     budget_bytes: usize,
     kind_hint: Option<&str>,
     line_offset: usize,
-    jump_hint: &JumpHint,
+    jump_hint: &JumpHint<'_>,
     structure: Option<&CachedStructure>,
 ) -> String {
     smart_digest_with_policy_and_structure(
@@ -3350,7 +3476,7 @@ fn smart_digest_with_policy_and_structure(
     budget_bytes: usize,
     kind_hint: Option<&str>,
     line_offset: usize,
-    jump_hint: &JumpHint,
+    jump_hint: &JumpHint<'_>,
     log_policy: BuildLogPolicy,
     structure: Option<&CachedStructure>,
 ) -> String {
@@ -3393,19 +3519,22 @@ fn smart_digest_with_policy_and_structure(
         first_line
     };
 
-    let approx_lead_end = ((budget_bytes * 36 / 100) / 80).clamp(1, total_lines);
-    let (sample_range, sample_sec) =
-        pick_jump_target(chunks, 0, approx_lead_end, total_lines, line_offset);
-    let jump = format_jump_line(
-        jump_hint,
-        budget_bytes,
-        sample_range,
-        sample_sec,
-        kind == DocKind::Json,
-    );
+    let make_default_jump = || {
+        let approx_lead_end = ((budget_bytes * 36 / 100) / 80).clamp(1, total_lines);
+        let (sample_range, sample_sec) =
+            pick_jump_target(chunks, 0, approx_lead_end, total_lines, line_offset);
+        format_jump_line(
+            jump_hint,
+            budget_bytes,
+            sample_range,
+            sample_sec,
+            kind == DocKind::Json,
+        )
+    };
 
     // Zoom 3: ultra-tight micro-budget (< 300 B)
     if budget_bytes < 300 {
+        let jump = make_default_jump();
         if !matches!(jump_hint, JumpHint::Web { .. }) && matches!(kind, DocKind::BuildLog | DocKind::Flat) {
             let mut err_cnt = 0usize;
             let mut first_err: Option<(usize, &str)> = None;
@@ -3461,6 +3590,7 @@ fn smart_digest_with_policy_and_structure(
                 log_policy,
             );
         }
+        let jump = make_default_jump();
         let landmarks = if kind == DocKind::Json {
             digest_json(
                 text,

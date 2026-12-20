@@ -1297,7 +1297,7 @@ fn cap_session_body(
     let max_bytes = max_output_bytes
         .unwrap_or_else(|| output::configured_max_output_bytes(output::DEFAULT_RUN_MAX_OUTPUT_BYTES));
     if max_bytes == 0 {
-        return text;
+        return output::cap_mcp_output(text, 0);
     }
     let overhead = header.len() + footer.len() + 2;
     let body_budget = max_bytes.saturating_sub(overhead);
@@ -4540,5 +4540,19 @@ mod tests {
         if let Some(id2) = s2.split_whitespace().nth(1) {
             let _ = mgr.kill(id2);
         }
+    }
+
+    #[test]
+    fn cap_session_body_strips_ansi_and_resolves_bare_cr_even_when_uncapped() {
+        let raw = "\x1b[36mDownloading 10%\x1b[0m\r\x1b[32mDownloading 100%\x1b[0m\r\nready\r\n"
+            .to_string();
+
+        // max_bytes == 0 edge case must still strip ANSI and resolve bare CR.
+        let uncapped = cap_session_body(raw.clone(), Some(0), "", "");
+        assert_eq!(uncapped, "Downloading 100%\r\nready\r\n");
+
+        // Normal capped path also strips ANSI and resolves bare CR while preserving CRLF.
+        let capped = cap_session_body(raw, Some(4_096), "", "");
+        assert_eq!(capped, "Downloading 100%\r\nready\r\n");
     }
 }

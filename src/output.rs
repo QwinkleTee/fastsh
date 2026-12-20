@@ -294,6 +294,44 @@ pub fn strip_ansi_cow(input: &str) -> Cow<'_, str> {
     Cow::Owned(strip_ansi_with_offset(input, 0).0)
 }
 
+fn has_bare_cr(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    memchr::memchr_iter(b'\r', bytes).any(|i| bytes.get(i + 1) != Some(&b'\n'))
+}
+
+/// Resolves terminal progress-bar / spinner bare carriage returns (`\r` not followed by `\n`)
+/// by keeping only the final overwritten frame on each line while preserving `\r\n` CRLF
+/// endings and UTF-8 boundaries. Borrows `input` unchanged when no bare `\r` is present.
+pub fn resolve_carriage_returns_cow(input: &str) -> Cow<'_, str> {
+    if !has_bare_cr(input) {
+        return Cow::Borrowed(input);
+    }
+    let mut out = String::with_capacity(input.len());
+    for seg in input.split_inclusive('\n') {
+        let (body, eol) = if let Some(b) = seg.strip_suffix("\r\n") {
+            (b, "\r\n")
+        } else if let Some(b) = seg.strip_suffix('\n') {
+            (b, "\n")
+        } else {
+            (seg, "")
+        };
+        if !body.as_bytes().contains(&b'\r') {
+            out.push_str(body);
+            out.push_str(eol);
+            continue;
+        }
+        let last = body
+            .rsplit('\r')
+            .find(|part| !part.is_empty())
+            .unwrap_or("");
+        if !last.bytes().all(|b| b == b' ') {
+            out.push_str(last);
+        }
+        out.push_str(eol);
+    }
+    Cow::Owned(out)
+}
+
 /// Strips ANSI escape sequences from `input` while mapping byte offset `split_byte` in `input`
 /// to the corresponding byte offset in the returned cleaned string.
 pub(crate) fn strip_ansi_with_offset(input: &str, split_byte: usize) -> (String, usize) {
@@ -1221,6 +1259,10 @@ pub fn cap_mcp_output(text: String, max_bytes: usize) -> String {
     } else {
         text
     };
+    let cleaned = match resolve_carriage_returns_cow(&cleaned) {
+        Cow::Borrowed(_) => cleaned,
+        Cow::Owned(resolved) => resolved,
+    };
     if max_bytes == 0 || cleaned.len() <= max_bytes {
         return cleaned;
     }
@@ -1813,12 +1855,25 @@ impl<'a> StreamBody<'a> {
         compact: bool,
         codec: &OutputCodec,
     ) -> Self {
-        let fold_stdout = compact && !codec.is_exact();
+        let is_exact = codec.is_exact();
+        let fold_stdout = compact && !is_exact;
+        let resolve_cr = !is_exact;
         let clean_stream = |raw: &'a str, do_fold: bool| -> Cow<'a, str> {
             if raw.is_empty() {
                 return Cow::Borrowed("");
             }
             let cleaned = strip_ansi_cow(raw);
+            let cleaned = if resolve_cr {
+                match cleaned {
+                    Cow::Borrowed(s) => resolve_carriage_returns_cow(s),
+                    Cow::Owned(s) => match resolve_carriage_returns_cow(&s) {
+                        Cow::Borrowed(_) => Cow::Owned(s),
+                        Cow::Owned(resolved) => Cow::Owned(resolved),
+                    },
+                }
+            } else {
+                cleaned
+            };
             if do_fold {
                 Cow::Owned(fold_compact(&cleaned))
             } else {
@@ -2031,10 +2086,10 @@ pub fn format_capped_run_measured_for_cmd(
     };
     let body_budget = max_bytes.saturating_sub(reserved_footer.len());
 
-    let digested_body = if body_budget >= 32 {
+    let (digested_body, spilled) = if body_budget >= 32 {
         digest_for_run_with_codec(out, &streams, &codec, body_budget)
     } else {
-        String::new()
+        (String::new(), false)
     };
 
     let cut_mode = if codec.is_exact() {
@@ -2077,17 +2132,14 @@ pub fn format_capped_run_measured_for_cmd(
         text,
         raw_bytes,
         sent_bytes,
-        spilled: !is_web_source,
+        spilled: !is_web_source && spilled,
     }
 }
 
-fn spill_footer_for_hint(hint: &JumpHint) -> String {
-    match hint {
-        JumpHint::SpillFile {
-            path,
-            is_batch: false,
-        } => format!("\n[full output saved to: {path}]"),
-        _ => String::new(),
+fn spill_footer_for_hint(hint: &JumpHint<'_>) -> String {
+    match hint.resolve_single_spill_path() {
+        Some(path) => format!("\n[full output saved to: {path}]"),
+        None => String::new(),
     }
 }
 
@@ -2353,7 +2405,7 @@ fn build_slice_cursor(
     (eff_kept, cursor)
 }
 
-fn format_slice_overflow(text: &str, budget: usize, hint: &JumpHint) -> String {
+fn format_slice_overflow(text: &str, budget: usize, hint: &JumpHint<'_>) -> String {
     if budget == 0 || text.len() <= budget {
         return text.to_string();
     }
@@ -2581,7 +2633,7 @@ fn format_search_remaining_summary(
     out
 }
 
-fn format_search_overflow(text: &str, budget: usize, hint: &JumpHint) -> String {
+fn format_search_overflow(text: &str, budget: usize, hint: &JumpHint<'_>) -> String {
     if budget == 0 || text.len() <= budget {
         return text.to_string();
     }
@@ -3013,7 +3065,7 @@ fn format_exact_read_overflow(
     kind: &ExactReadKind,
     single_file: Option<&str>,
     budget: usize,
-    hint: &JumpHint,
+    hint: &JumpHint<'_>,
 ) -> String {
     if budget == 0 || text.len() <= budget {
         return text.to_string();
@@ -3180,7 +3232,7 @@ fn render_exact_stdout_body(
     stdout_part: &str,
     codec: &OutputCodec,
     budget: usize,
-    hint: &JumpHint,
+    hint: &JumpHint<'_>,
 ) -> String {
     match codec {
         OutputCodec::Slice => format_slice_overflow(stdout_part, budget, hint),
@@ -3200,7 +3252,7 @@ fn digest_local_output_with_codec(
     exit_failed: bool,
     budget: usize,
     line_offset: usize,
-    hint: &JumpHint,
+    hint: &JumpHint<'_>,
 ) -> String {
     if budget == 0 {
         return String::new();
@@ -3264,6 +3316,7 @@ fn digest_local_output_with_codec(
         None
     };
 
+    let mut force_spill_footer = false;
     let mut rendered = if streams.has_both_streams() && budget >= MIN_SPLIT_STREAM_BYTES {
         let stdout_part: &str = &streams.stdout;
         let stderr_part: &str = &streams.stderr;
@@ -3285,6 +3338,7 @@ fn digest_local_output_with_codec(
             && (stdout_errs > 0 || (is_build_log_cmd && !exit_failed));
 
         if collapse_warning_only_stderr {
+            force_spill_footer = true;
             let stderr_rendered = format!(
                 "[{stderr_warns} warning(s) on stderr folded — re-run with clippy/--warnings or inspect spill file]"
             );
@@ -3335,10 +3389,12 @@ fn digest_local_output_with_codec(
             let min_stdout_budget = budget.saturating_sub(stderr_budget + marker.len() + 2);
             let stdout_will_omit_or_digest =
                 min_stdout_budget < 64 || stdout_part.len() > min_stdout_budget;
+            let stderr_truncated = std::cell::Cell::new(false);
+            let stderr_track_hint = JumpHint::TrackTruncation(&stderr_truncated);
             let stderr_hint = if stderr_part.len() > stderr_budget && !stdout_will_omit_or_digest {
                 hint
             } else {
-                &JumpHint::None
+                &stderr_track_hint
             };
             let fold_stderr_warns = is_build_log_cmd
                 && stderr_warns >= 5
@@ -3369,9 +3425,16 @@ fn digest_local_output_with_codec(
                     stderr_policy,
                 )
             };
+            if stderr_truncated.get() {
+                force_spill_footer = true;
+            }
             let stdout_budget = budget.saturating_sub(stderr_rendered.len() + marker.len() + 2);
             if stdout_budget >= 64 {
-                let stdout_hint = if matches!(stderr_hint, JumpHint::None) {
+                let stdout_hint = if matches!(
+                    stderr_hint,
+                    JumpHint::None | JumpHint::TrackTruncation(_)
+                ) || hint.existing_single_spill_path().is_none()
+                {
                     hint
                 } else {
                     &JumpHint::None
@@ -3403,6 +3466,7 @@ fn digest_local_output_with_codec(
                     stderr_rendered
                 )
             } else {
+                force_spill_footer = true;
                 let stderr_only = if stderr_part.len() > budget.saturating_sub(10) {
                     digest::smart_digest_with_policy(
                         stderr_part,
@@ -3448,12 +3512,16 @@ fn digest_local_output_with_codec(
         }
     };
 
-    if let JumpHint::SpillFile {
-        path,
-        is_batch: false,
-    } = hint
-    {
-        if !rendered.contains(path.as_str()) {
+    if rendered.len() > budget {
+        force_spill_footer = true;
+    }
+    let spill_path = if force_spill_footer {
+        hint.resolve_single_spill_path()
+    } else {
+        hint.existing_single_spill_path()
+    };
+    if let Some(path) = spill_path {
+        if !rendered.contains(path) {
             let spill_line = format!("\n[full output saved to: {path}]");
             if rendered.len() + spill_line.len() <= budget {
                 rendered.push_str(&spill_line);
@@ -3480,38 +3548,42 @@ fn digest_for_run_with_codec(
     streams: &StreamBody,
     codec: &OutputCodec,
     body_budget: usize,
-) -> String {
+) -> (String, bool) {
     if body_budget == 0 {
-        return String::new();
+        return (String::new(), false);
     }
+    let mut spilled = false;
     let rendered = if let Some(ref src) = out.source_ref {
         let body = streams.render_combined();
         render_source_ref(src, &body, body_budget)
     } else {
-        // Stream stdout/stderr straight into the spill file (no full-body render copy).
-        let hint = match save_overflow_file_with_writer(|w| {
-            streams.write_combined_to(w)?;
-            Ok(())
-        }) {
-            Ok(p) => JumpHint::SpillFile {
-                path: p.display().to_string(),
-                is_batch: false,
-            },
-            Err(_) => JumpHint::None,
-        };
+        // Lazily stream stdout/stderr straight into the spill file (no full-body render copy)
+        // only when the digest path actually drops/truncates content.
+        let lazy_spill = digest::LazySpill::new(|| {
+            save_overflow_file_with_writer(|w| {
+                streams.write_combined_to(w)?;
+                Ok(())
+            })
+            .map(|p| p.display().to_string())
+        });
+        let hint = JumpHint::LazySpillFile(&lazy_spill);
         let exit_failed = out.exit_code != 0 || out.timed_out;
-        digest_local_output_with_codec(streams, codec, exit_failed, body_budget, 0, &hint)
+        let out_str =
+            digest_local_output_with_codec(streams, codec, exit_failed, body_budget, 0, &hint);
+        spilled = lazy_spill.materialized_path().is_some();
+        out_str
     };
     let mode = if codec.is_exact() {
         CutMode::Head
     } else {
         CutMode::HeadTail
     };
-    if rendered.len() > body_budget {
+    let final_str = if rendered.len() > body_budget {
         fit_utf8_fence_safe(&rendered, body_budget, mode)
     } else {
         rendered
-    }
+    };
+    (final_str, spilled)
 }
 
 /// Bytes of body every unreserved `run_batch` job keeps before sibling reservations are
@@ -6344,5 +6416,203 @@ diff --git a/migrations/02.sql b/migrations/02.sql
         assert!(kept.text.contains("fn main()"), "{}", kept.text);
         assert!(!kept.text.contains("--- map"), "{}", kept.text);
         assert!(!kept.spilled);
+    }
+
+    #[test]
+    fn resolve_carriage_returns_cleans_progress_bars_preserves_crlf_and_skips_exact_read() {
+        // 1. Zero-copy fast path for plain LF and Windows CRLF text.
+        assert!(matches!(
+            resolve_carriage_returns_cow("plain line 1\nplain line 2\n"),
+            Cow::Borrowed(_)
+        ));
+        assert!(matches!(
+            resolve_carriage_returns_cow("win line 1\r\nwin line 2\r\n"),
+            Cow::Borrowed("win line 1\r\nwin line 2\r\n")
+        ));
+
+        // 2. Classic progress bar + trailing bare CR + UTF-8 + mixed CRLF preservation.
+        let progress = "Header\r\n\
+            Downloading 10% [==>   ]\rDownloading 50% [====> ]\rDownloading 100% [======] ✓ İndirildi\r\n\
+            Spinner |\rSpinner /\rSpinner —\rDone 🚀\n\
+            Final frame 99%\r";
+        let resolved = resolve_carriage_returns_cow(progress);
+        assert_eq!(
+            resolved.as_ref(),
+            "Header\r\nDownloading 100% [======] ✓ İndirildi\r\nDone 🚀\nFinal frame 99%"
+        );
+
+        // Space-only overwrite frame after bare CR clears the bar cleanly.
+        assert_eq!(
+            resolve_carriage_returns_cow("Building [==> ] 1/5\r                   \r\n").as_ref(),
+            "\r\n"
+        );
+
+        // 3. Non-exact commands (Auto & BuildLog) strip ANSI + resolve bare CR on stdout and stderr.
+        let mut curl_run = mk_run("");
+        curl_run.stderr = concat!(
+            "  % Total    % Received\n",
+            "\x1b[36m  10  1024k\x1b[0m\r\x1b[36m  50  5120k\x1b[0m\r\x1b[32m 100 10.0M\x1b[0m\n"
+        )
+        .to_string();
+        let curl_fmt = format_capped_run_measured_for_cmd(
+            &curl_run,
+            Some("curl -O https://example.test/a.bin"),
+            8_800,
+            false,
+        );
+        assert!(!curl_fmt.text.contains("1024k"), "intermediate frame leaked:\n{}", curl_fmt.text);
+        assert!(!curl_fmt.text.contains("5120k"), "intermediate frame leaked:\n{}", curl_fmt.text);
+        assert!(curl_fmt.text.contains(" 100 10.0M\n"), "final frame lost:\n{}", curl_fmt.text);
+        assert!(!curl_fmt.text.contains('\r'), "bare CR leaked:\n{:?}", curl_fmt.text);
+
+        // 4. Exact-read commands MUST preserve raw bare CR bytes untouched.
+        let raw_with_bare_cr = "frame1\rframe2\r\nplain\n";
+        let exact_run = mk_run(raw_with_bare_cr);
+        for exact_cmd in ["cat fixture.bin", "slice fixture.bin:1-5", "rg frame", "git diff"] {
+            let exact_fmt =
+                format_capped_run_measured_for_cmd(&exact_run, Some(exact_cmd), 8_800, false);
+            assert!(
+                exact_fmt.text.starts_with(raw_with_bare_cr),
+                "exact-read command `{exact_cmd}` mutated bare CR:\n{:?}",
+                exact_fmt.text
+            );
+        }
+
+        // 5. cap_mcp_output (used by session) cleans ANSI + bare CR even when max_bytes == 0.
+        let session_raw = "\x1b[33mstep 1\x1b[0m\r\x1b[32mstep 2 done\x1b[0m\r\n".to_string();
+        assert_eq!(cap_mcp_output(session_raw, 0), "step 2 done\r\n");
+    }
+
+    #[test]
+    fn lazy_spill_skips_disk_write_when_build_log_fits_after_fold_and_spills_on_real_overflow() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // 1. Direct LazySpill check: BuildLog that overflows raw budget but folds under budget
+        //    must NEVER invoke the spill writer closure or emit a spill line.
+        let mut verbose_build = String::new();
+        for i in 0..240 {
+            verbose_build.push_str(&format!(
+                "   Compiling crate_module_{i:03} v0.1.{i} (C:/workspace/crates/crate_module_{i:03})\n"
+            ));
+        }
+        for i in 0..240 {
+            verbose_build.push_str(&format!("test suite::case_{i:03} ... ok\n"));
+        }
+        verbose_build.push_str("test result: ok. 240 passed; 0 failed; 0 ignored\n");
+        assert!(verbose_build.len() > 20_000, "fixture too small: {}", verbose_build.len());
+
+        let writer_calls = AtomicUsize::new(0);
+        let lazy = digest::LazySpill::new(|| {
+            writer_calls.fetch_add(1, Ordering::SeqCst);
+            Ok("C:/temp/should-never-exist.txt".to_string())
+        });
+        let codec = classify_command_codec("cargo test");
+        let run_fit = mk_run(&verbose_build);
+        let streams_fit = StreamBody::from_run_for_codec(&run_fit, false, &codec);
+        let digested = digest_local_output_with_codec(
+            &streams_fit,
+            &codec,
+            false,
+            2_000,
+            0,
+            &JumpHint::LazySpillFile(&lazy),
+        );
+        assert_eq!(
+            writer_calls.load(Ordering::SeqCst),
+            0,
+            "lazy spill writer was unexpectedly invoked:\n{digested}"
+        );
+        assert!(lazy.materialized_path().is_none());
+        assert!(digested.contains("folded 240 build/compile progress lines"), "{digested}");
+        assert!(digested.contains("folded 240 passing test lines"), "{digested}");
+        assert!(digested.contains("test result: ok. 240 passed"), "{digested}");
+        assert!(!digested.contains("full output saved to:"), "{digested}");
+
+        // End-to-end single-stream + dual-stream BuildLog fitting after fold -> spilled == false.
+        let e2e_fit = format_capped_run_measured_for_cmd(&run_fit, Some("cargo test"), 2_000, false);
+        assert!(!e2e_fit.spilled, "expected spilled=false:\n{}", e2e_fit.text);
+        assert!(!e2e_fit.text.contains("full output saved to:"), "{}", e2e_fit.text);
+        assert!(e2e_fit.text.len() <= 2_000);
+
+        let mut dual_fit_run = mk_run("");
+        for i in 0..180 {
+            dual_fit_run
+                .stderr
+                .push_str(&format!("   Compiling dep_{i:03} v1.0.0\n"));
+            dual_fit_run
+                .stdout
+                .push_str(&format!("test unit::t_{i:03} ... ok\n"));
+        }
+        dual_fit_run
+            .stdout
+            .push_str("test result: ok. 180 passed; 0 failed\n");
+        let dual_fit =
+            format_capped_run_measured_for_cmd(&dual_fit_run, Some("cargo test"), 2_000, false);
+        assert!(!dual_fit.spilled, "dual-stream folded BuildLog spilled:\n{}", dual_fit.text);
+        assert!(!dual_fit.text.contains("full output saved to:"), "{}", dual_fit.text);
+
+        // 2. Real overflow: BuildLog that STILL exceeds budget after fold_compact MUST spill once,
+        //    report spilled == true, write full content to disk, and reference the path.
+        let mut huge_errors = String::new();
+        for i in 0..120 {
+            huge_errors.push_str(&format!(
+                "error[E0308]: mismatched types in module_{i:03} expected `u64`, found `String` at src/mod_{i:03}.rs:{i}:12\n"
+            ));
+        }
+        let mut fail_run = mk_run(&huge_errors);
+        fail_run.exit_code = 101;
+        let overflowed =
+            format_capped_run_measured_for_cmd(&fail_run, Some("cargo test"), 1_800, false);
+        assert!(overflowed.spilled, "real overflow did not spill:\n{}", overflowed.text);
+        assert!(overflowed.text.len() <= 1_800);
+        assert!(
+            overflowed.text.contains("full output saved to:"),
+            "missing spill path on real overflow:\n{}",
+            overflowed.text
+        );
+        let saved_path = overflowed
+            .text
+            .split("full output saved to: ")
+            .nth(1)
+            .and_then(|rest| rest.split([' ', '\n', ']', '—']).next())
+            .map(str::trim)
+            .expect("spill path parse");
+        let on_disk = std::fs::read_to_string(saved_path).expect("spill file must exist on disk");
+        assert_eq!(on_disk, huge_errors);
+        let _ = std::fs::remove_file(saved_path);
+
+        // 3. Dual-stream where stderr truncates while stdout folds cleanly -> MUST still spill!
+        let mut dual_trunc = mk_run("");
+        for i in 0..180 {
+            dual_trunc
+                .stdout
+                .push_str(&format!("test unit::pass_{i:03} ... ok\n"));
+        }
+        dual_trunc
+            .stdout
+            .push_str("test result: ok. 180 passed; 0 failed\n");
+        for i in 0..120 {
+            dual_trunc.stderr.push_str(&format!(
+                "error[E0425]: cannot find value `missing_{i:03}` in scope at src/err_{i:03}.rs:{i}:5\n"
+            ));
+        }
+        dual_trunc.exit_code = 101;
+        let dual_res =
+            format_capped_run_measured_for_cmd(&dual_trunc, Some("cargo test"), 1_800, false);
+        assert!(dual_res.spilled, "stderr-truncated dual stream missed spill:\n{}", dual_res.text);
+        assert!(
+            dual_res.text.contains("full output saved to:"),
+            "missing spill footer when stderr truncated and stdout folded:\n{}",
+            dual_res.text
+        );
+        if let Some(p) = dual_res
+            .text
+            .split("full output saved to: ")
+            .nth(1)
+            .and_then(|rest| rest.split([' ', '\n', ']', '—']).next())
+        {
+            assert!(std::path::Path::new(p.trim()).is_file());
+            let _ = std::fs::remove_file(p.trim());
+        }
     }
 }
