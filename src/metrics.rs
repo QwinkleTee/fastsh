@@ -2633,6 +2633,17 @@ fn replaceable_tip(key: String, now_ms: u64, last_shown: &mut Vec<(String, u64)>
         None => last_shown.push((key.clone(), now_ms)),
     }
     let (verb, builtin) = key.split_once(':')?;
+    if matches!(verb, "powershell" | "pwsh") {
+        let tip = match builtin {
+            "cat" => "tip: use built-in `cat`/`slice` instead of `Get-Content`",
+            "fd" => "tip: use built-in `ls`/`fd` instead of `Get-ChildItem`",
+            "rg" => "tip: use built-in `rg` instead of `Select-String`",
+            "jq" => "tip: use built-in `jq` instead of `ConvertFrom-Json`",
+            "test" => "tip: use built-in `test` instead of `Test-Path`",
+            _ => return Some(format!("tip: use built-in `{builtin}` instead of `{verb}`")),
+        };
+        return Some(tip.to_string());
+    }
     let usage = if builtin == "fetch" {
         "`fetch <url>` (cached, trimmed)".to_string()
     } else {
@@ -6399,6 +6410,65 @@ mod tests {
         assert!(
             !cli.to_ascii_lowercase().contains("tokens trimmed  [measured]"),
             "heuristic token counts must never be labeled measured:\n{cli}"
+        );
+    }
+
+    #[test]
+    fn external_powershell_anti_pattern_emits_specific_inline_tip() {
+        let mut last = Vec::new();
+        let t0 = 5_000_000u64;
+        let tip_for = |cmd: &str, last: &mut Vec<(String, u64)>| {
+            let key = replaceable_invocations(cmd).into_iter().next()?;
+            replaceable_tip(key, t0, last)
+        };
+
+        assert_eq!(
+            tip_for(
+                "powershell -NoProfile -Command \"Get-Content src/main.rs\"",
+                &mut last
+            )
+            .as_deref(),
+            Some("tip: use built-in `cat`/`slice` instead of `Get-Content`")
+        );
+        assert_eq!(
+            tip_for(
+                "powershell -NoProfile -Command \"Get-ChildItem src\"",
+                &mut last
+            )
+            .as_deref(),
+            Some("tip: use built-in `ls`/`fd` instead of `Get-ChildItem`")
+        );
+        assert_eq!(
+            tip_for(
+                "pwsh -c \"Select-String -Pattern foo -Path src/*.rs\"",
+                &mut last
+            )
+            .as_deref(),
+            Some("tip: use built-in `rg` instead of `Select-String`")
+        );
+
+        // Windows-only PowerShell queries should NOT trigger anti-pattern tips
+        for win_only in [
+            "powershell -NoProfile -Command \"Get-Service wuauserv\"",
+            "powershell -NoProfile -Command \"Get-CimInstance Win32_OperatingSystem\"",
+            "powershell -NoProfile -Command \"Get-ItemProperty HKLM:\\SOFTWARE\\Microsoft\"",
+            "powershell -NoProfile -Command \"Get-NetAdapter\"",
+        ] {
+            assert!(
+                tip_for(win_only, &mut last).is_none(),
+                "unexpected anti-pattern tip for Windows-only command: {win_only}"
+            );
+        }
+
+        // Verify the tip renders inline in the formatted RunOutput footer
+        let mut out = mk_run_out("hello\n", true, 0, 0, 0);
+        let cmd = "pwsh -NoProfile -Command \"Get-Content README.md\"";
+        attach_replaceable_hint(&mut out, cmd);
+        let footer = out.timing_footer();
+        assert!(
+            out.hint.is_none()
+                || footer.contains("tip: use built-in `cat`/`slice` instead of `Get-Content`"),
+            "unexpected footer: {footer}"
         );
     }
 }

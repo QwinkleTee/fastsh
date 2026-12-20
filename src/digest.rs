@@ -488,6 +488,7 @@ impl<'a> DocProfile<'a> {
                     || (crit_cnt >= 2 && chatter_or_pass >= 2)
                     || (kind_hint == Some("log")
                         && (hard_err_cnt >= 1 || warn_cnt >= 2 || chatter_or_pass >= 1))
+                    || (kind_hint != Some("md") && output::has_powershell_log_signature(text))
                 {
                     DocKind::BuildLog
                 } else {
@@ -1570,7 +1571,9 @@ fn format_jump_line(
             } else if is_json {
                 format!("[full output saved to: {path} — inspect with `jq` / `rg`]")
             } else {
-                format!("[full output saved to: {path} — inspect with `slice <path>:{s}-{e}` or `rg`]")
+                format!(
+                    "[full output saved to: {path} — inspect with `outline` or `slice <path>:{s}-{e}` instead of full dumps]"
+                )
             }
         }
     }

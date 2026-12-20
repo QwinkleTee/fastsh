@@ -792,10 +792,495 @@ fn is_passing_test_line_buf(trimmed: &str, lower_buf: &mut String) -> bool {
     is_passing_test_shape(trimmed, lower_buf.as_str())
 }
 
-/// Deterministic CLI noise compressor: folds verbose build/test chatter and exact duplicates
-/// while preserving 100% of failure/error/panic diagnostics.
-pub fn fold_compact(input: &str) -> String {
+fn decode_clixml_escapes(s: &str) -> String {
+    let mut out = s
+        .replace("_x000D__x000A_", "\n")
+        .replace("_x000A_", "\n")
+        .replace("_x000D_", "")
+        .replace("_x0009_", "\t");
+    if out.contains('&') {
+        out = out
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&quot;", "\"")
+            .replace("&apos;", "'")
+            .replace("&amp;", "&");
+    }
+    out
+}
+
+/// Extracts `<S S="Error">...</S>` and `<S S="warning">...</S>` text from a CLIXML `<Objs>` block
+/// while discarding `<Obj S="progress">...</Obj>` and other progress/verbose XML chatter.
+fn extract_clixml_signal_lines(xml: &str) -> Vec<String> {
+    let mut kept = Vec::new();
+    let mut rest = xml;
+    while let Some(pos) = rest.find("<S ") {
+        let after_open = &rest[pos + 3..];
+        let Some(gt) = after_open.find('>') else {
+            break;
+        };
+        let attrs = &after_open[..gt];
+        let body_start = &after_open[gt + 1..];
+        let Some(close) = body_start.find("</S>") else {
+            break;
+        };
+        let is_signal = attrs.contains("S=\"Error\"")
+            || attrs.contains("S=\"error\"")
+            || attrs.contains("S=\"Warning\"")
+            || attrs.contains("S=\"warning\"");
+        if is_signal {
+            let decoded = decode_clixml_escapes(&body_start[..close]);
+            for line in decoded.lines() {
+                if !line.trim().is_empty() {
+                    kept.push(line.trim_end().to_string());
+                }
+            }
+        }
+        rest = &body_start[close + 4..];
+    }
+    kept
+}
+
+fn is_clixml_start_line(trimmed: &str) -> bool {
+    trimmed.starts_with("#< CLIXML")
+        || (trimmed.starts_with("<Objs ") && trimmed.contains("schemas.microsoft.com/powershell"))
+}
+
+fn is_ps_table_separator(prev_line: &str, sep_line: &str, next_line: Option<&str>) -> bool {
+    let sep_tr = sep_line.trim();
+    if sep_tr.len() < 2 || !sep_tr.bytes().all(|b| b == b'-' || b == b' ' || b == b'\t') {
+        return false;
+    }
+    let dash_tokens: Vec<&str> = sep_tr.split_whitespace().collect();
+    if dash_tokens.is_empty()
+        || !dash_tokens
+            .iter()
+            .all(|t| !t.is_empty() && t.bytes().all(|b| b == b'-'))
+        || !dash_tokens.iter().any(|t| t.len() >= 2)
+    {
+        return false;
+    }
+    let prev_tr = prev_line.trim();
+    if prev_tr.is_empty()
+        || prev_tr.starts_with('|')
+        || prev_tr.starts_with('+')
+        || prev_tr.starts_with("---")
+        || prev_tr.bytes().all(|b| b == b'-' || b == b'=' || b == b' ')
+    {
+        return false;
+    }
+    if dash_tokens.len() >= 2 {
+        return true;
+    }
+    // Single-column Format-Table (e.g. `Name\n----\nfoo`): exact underline match + non-empty row.
+    !prev_tr.contains(char::is_whitespace)
+        && prev_tr.chars().count() == dash_tokens[0].len()
+        && prev_tr
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        && next_line.is_some_and(|n| !n.trim().is_empty())
+}
+
+fn collapse_table_row_whitespace(line: &str) -> String {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    let mut space_run = 0usize;
+    for ch in trimmed.chars() {
+        if ch == ' ' || ch == '\t' {
+            space_run += 1;
+        } else {
+            if space_run >= 2 {
+                out.push_str("  ");
+            } else if space_run == 1 {
+                out.push(' ');
+            }
+            space_run = 0;
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn is_ps_at_location_line(trimmed: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix("At ") else {
+        return false;
+    };
+    let Some((_, after_char)) = rest.split_once(" char:") else {
+        return false;
+    };
+    after_char
+        .bytes()
+        .next()
+        .is_some_and(|b| b.is_ascii_digit())
+}
+
+fn is_ps_category_info_line(trimmed: &str) -> bool {
+    let s = trimmed.strip_prefix("+ ").unwrap_or(trimmed).trim_start();
+    s.starts_with("CategoryInfo") && s.contains(':')
+}
+
+fn is_ps_fqid_line(trimmed: &str) -> bool {
+    let s = trimmed.strip_prefix("+ ").unwrap_or(trimmed).trim_start();
+    s.starts_with("FullyQualifiedErrorId") && s.contains(':')
+}
+
+fn is_ps_tilde_underline(trimmed: &str) -> bool {
+    let body = trimmed.strip_prefix('+').unwrap_or(trimmed).trim();
+    body.len() >= 2 && body.bytes().all(|b| b == b'~' || b == b' ') && body.contains('~')
+}
+
+fn extract_ps_error_id(fqid_line: &str) -> Option<String> {
+    let (_, rhs) = fqid_line.split_once(':')?;
+    let id = rhs.trim().split(',').next()?.trim();
+    if id.is_empty() {
+        None
+    } else {
+        Some(id.to_string())
+    }
+}
+
+fn extract_ps_category_exception(cat_line: &str) -> Option<String> {
+    let (_, rhs) = cat_line.split_once(':')?;
+    let exc = rhs.rsplit(',').next()?.trim();
+    if exc.is_empty() || exc.contains(' ') {
+        None
+    } else {
+        Some(exc.to_string())
+    }
+}
+
+/// Attempts to parse a verbose PowerShell 5.1/NormalView error diagnostic trailer starting at `idx`.
+/// Returns `Some((next_idx, compact_summary))` when a genuine PowerShell error block is matched.
+fn try_fold_ps_error_trailer(lines: &[String], idx: usize) -> Option<(usize, String)> {
+    let first_tr = lines[idx].trim();
+    let starts_at = is_ps_at_location_line(first_tr);
+    let starts_meta = is_ps_category_info_line(first_tr) || is_ps_fqid_line(first_tr);
+    if !starts_at && !starts_meta {
+        return None;
+    }
+
+    let mut location: Option<String> = None;
+    let mut error_id: Option<String> = None;
+    let mut category_exc: Option<String> = None;
+    let mut saw_ps_trailer_evidence = starts_meta;
+    let mut in_meta_continuation = false;
+    let mut stack_frames = 0usize;
+    let mut i = idx;
+
+    if starts_at {
+        location = Some(first_tr.to_string());
+        i += 1;
+    }
+
+    while i < lines.len() {
+        let raw = &lines[i];
+        let tr = raw.trim();
+        if tr.is_empty() {
+            break;
+        }
+        if is_ps_fqid_line(tr) {
+            saw_ps_trailer_evidence = true;
+            in_meta_continuation = true;
+            if error_id.is_none() {
+                error_id = extract_ps_error_id(tr);
+            }
+            i += 1;
+            continue;
+        }
+        if is_ps_category_info_line(tr) {
+            saw_ps_trailer_evidence = true;
+            in_meta_continuation = true;
+            if category_exc.is_none() {
+                category_exc = extract_ps_category_exception(tr);
+            }
+            i += 1;
+            continue;
+        }
+        if tr.starts_with("+ ") || tr == "+" {
+            saw_ps_trailer_evidence = true;
+            in_meta_continuation = !is_ps_tilde_underline(tr);
+            i += 1;
+            continue;
+        }
+        if tr == "ScriptStackTrace:" || tr.starts_with("ScriptStackTrace:") {
+            saw_ps_trailer_evidence = true;
+            in_meta_continuation = false;
+            i += 1;
+            while i < lines.len() {
+                let frame_tr = lines[i].trim();
+                if frame_tr.starts_with("at ") || frame_tr.starts_with("At ") {
+                    stack_frames += 1;
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+        // PowerShell wraps long `+ CategoryInfo` / `+ FullyQualifiedErrorId` / `+ <cmd>` lines
+        // at column 80 using leading spaces.
+        if in_meta_continuation
+            && (raw.starts_with("  ") || raw.starts_with('\t'))
+            && !is_ps_at_location_line(tr)
+        {
+            if error_id.is_none() && tr.contains(',') {
+                if let Some(tok) = tr.split(',').next().map(str::trim) {
+                    if !tok.is_empty() && !tok.contains(' ') {
+                        error_id = Some(tok.to_string());
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
+        break;
+    }
+
+    if !saw_ps_trailer_evidence || i <= idx {
+        return None;
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(id) = error_id.or(category_exc) {
+        parts.push(id);
+    }
+    if let Some(loc) = location {
+        parts.push(loc);
+    }
+    if stack_frames > 0 {
+        parts.push(format!("{stack_frames} stack frame(s) folded"));
+    }
+    let summary = if parts.is_empty() {
+        "[ps error details folded]".to_string()
+    } else {
+        format!("[ps error: {}]", parts.join(" · "))
+    };
+    Some((i, summary))
+}
+
+/// Compacts PowerShell 7 `ConciseView` `Line | ... | ~~~~ | <message>` blocks while keeping
+/// the meaningful error message lines.
+fn try_fold_ps7_concise_block(lines: &[String], idx: usize) -> Option<(usize, Vec<String>)> {
+    if lines[idx].trim() != "Line |" {
+        return None;
+    }
+    let mut i = idx + 1;
+    let mut saw_tilde = false;
+    let mut messages = Vec::new();
+    while i < lines.len() {
+        let tr = lines[i].trim();
+        let Some((lhs, rhs)) = tr.split_once('|') else {
+            break;
+        };
+        let lhs_tr = lhs.trim();
+        let rhs_tr = rhs.trim();
+        if !lhs_tr.is_empty() && lhs_tr.bytes().all(|b| b.is_ascii_digit()) {
+            // Source echo line (`42 | Get-Item ...`)
+            i += 1;
+            continue;
+        }
+        if lhs_tr.is_empty() {
+            if rhs_tr.len() >= 2
+                && rhs_tr.bytes().all(|b| b == b'~' || b == b' ')
+                && rhs_tr.contains('~')
+            {
+                saw_tilde = true;
+                i += 1;
+                continue;
+            }
+            if saw_tilde && !rhs_tr.is_empty() {
+                messages.push(rhs_tr.to_string());
+                i += 1;
+                continue;
+            }
+        }
+        break;
+    }
+    if !saw_tilde {
+        return None;
+    }
+    Some((i, messages))
+}
+
+/// Fast check used by `digest.rs` so overflowing PowerShell CLIXML / verbose error outputs
+/// route through `BuildLog` -> `fold_compact`.
+pub(crate) fn has_powershell_log_signature(text: &str) -> bool {
+    text.contains("#< CLIXML")
+        || text.contains("schemas.microsoft.com/powershell")
+        || (text.contains(" char:")
+            && (text.contains("CategoryInfo") || text.contains("FullyQualifiedErrorId")))
+}
+
+/// Compacts Windows PowerShell / pwsh noise while preserving meaningful output and error messages:
+/// - strips `#< CLIXML` progress XML (preserving embedded error/warning strings),
+/// - removes `Format-Table` dash separator lines and collapses excessive horizontal padding / blanks,
+/// - collapses verbose `At line:...` / `CategoryInfo` / `FullyQualifiedErrorId` / `ScriptStackTrace`
+///   blocks into a single concise summary line.
+pub(crate) fn compact_powershell_noise<'a>(input: &'a str) -> Cow<'a, str> {
+    if input.is_empty() {
+        return Cow::Borrowed(input);
+    }
+    let may_have_ps_noise = input.contains("#< CLIXML")
+        || input.contains("schemas.microsoft.com/powershell")
+        || input.contains("CategoryInfo")
+        || input.contains("FullyQualifiedErrorId")
+        || input.contains(" char:")
+        || input.contains("Line |")
+        || input.contains("--");
+    if !may_have_ps_noise {
+        return Cow::Borrowed(input);
+    }
+
+    // Pass 1: Strip `#< CLIXML` progress blocks, expanding any embedded Error/Warning strings.
     let raw_lines: Vec<&str> = input.lines().collect();
+    let mut stage1: Vec<String> = Vec::with_capacity(raw_lines.len());
+    let mut changed = false;
+    let mut i = 0usize;
+    while i < raw_lines.len() {
+        let tr = raw_lines[i].trim();
+        if is_clixml_start_line(tr) {
+            changed = true;
+            let mut xml = String::new();
+            if let Some(after) = tr.strip_prefix("#< CLIXML") {
+                let after_tr = after.trim();
+                if !after_tr.is_empty() {
+                    xml.push_str(after_tr);
+                }
+                i += 1;
+                if xml.is_empty()
+                    && i < raw_lines.len()
+                    && raw_lines[i].trim_start().starts_with("<Objs")
+                {
+                    xml.push_str(raw_lines[i]);
+                    i += 1;
+                }
+            } else {
+                xml.push_str(raw_lines[i]);
+                i += 1;
+            }
+            while !xml.is_empty()
+                && !xml.contains("</Objs>")
+                && !xml.contains("/>")
+                && i < raw_lines.len()
+            {
+                xml.push('\n');
+                xml.push_str(raw_lines[i]);
+                i += 1;
+            }
+            stage1.extend(extract_clixml_signal_lines(&xml));
+            continue;
+        }
+        stage1.push(raw_lines[i].to_string());
+        i += 1;
+    }
+
+    // Pass 2: Fold `Format-Table` separators/padding and verbose PowerShell error stack blocks.
+    let mut out: Vec<String> = Vec::with_capacity(stage1.len());
+    let mut in_ps_table = false;
+    let mut i = 0usize;
+    while i < stage1.len() {
+        let line = &stage1[i];
+        let tr = line.trim();
+
+        if !tr.is_empty() {
+            if let Some((next_i, summary)) = try_fold_ps_error_trailer(&stage1, i) {
+                in_ps_table = false;
+                changed = true;
+                out.push(summary);
+                i = next_i;
+                continue;
+            }
+            if let Some((next_i, msgs)) = try_fold_ps7_concise_block(&stage1, i) {
+                in_ps_table = false;
+                changed = true;
+                out.extend(msgs);
+                i = next_i;
+                continue;
+            }
+        }
+
+        if let Some(prev) = out.last() {
+            let next_line = stage1.get(i + 1).map(String::as_str);
+            if is_ps_table_separator(prev, line, next_line) {
+                let compact_hdr = collapse_table_row_whitespace(prev);
+                if let Some(last) = out.last_mut() {
+                    *last = compact_hdr;
+                }
+                in_ps_table = true;
+                changed = true;
+                i += 1;
+                continue;
+            }
+        }
+
+        if in_ps_table {
+            if tr.is_empty() {
+                in_ps_table = false;
+                out.push(String::new());
+                i += 1;
+                continue;
+            }
+            // If the next line starts a new Format-Table header+separator, emit this line as-is
+            // so the next iteration recognizes it as the new table header.
+            if stage1.get(i + 1).is_some_and(|nxt| {
+                is_ps_table_separator(line, nxt, stage1.get(i + 2).map(String::as_str))
+            }) {
+                in_ps_table = false;
+                out.push(line.clone());
+                i += 1;
+                continue;
+            }
+            let compact_row = collapse_table_row_whitespace(line);
+            if compact_row != *line {
+                changed = true;
+            }
+            out.push(compact_row);
+            i += 1;
+            continue;
+        }
+
+        out.push(line.clone());
+        i += 1;
+    }
+
+    if !changed {
+        return Cow::Borrowed(input);
+    }
+
+    // Normalize excess blank lines introduced/left behind by PowerShell tables or stripped CLIXML.
+    let mut normalized: Vec<String> = Vec::with_capacity(out.len());
+    let mut prev_blank = true; // trim leading blank lines
+    for line in out {
+        if line.trim().is_empty() {
+            if !prev_blank {
+                normalized.push(String::new());
+                prev_blank = true;
+            }
+        } else {
+            normalized.push(line);
+            prev_blank = false;
+        }
+    }
+    while normalized.last().is_some_and(|l| l.is_empty()) {
+        normalized.pop();
+    }
+
+    let mut joined = normalized.join("\n");
+    if input.ends_with('\n') && !joined.is_empty() {
+        joined.push('\n');
+    }
+    Cow::Owned(joined)
+}
+
+/// Deterministic CLI noise compressor: folds verbose build/test chatter, PowerShell noise
+/// (`Format-Table` padding/dividers, `CLIXML` progress, verbose error trailers), and exact
+/// duplicates while preserving 100% of failure/error/panic diagnostics.
+pub fn fold_compact(input: &str) -> String {
+    let ps_cleaned = compact_powershell_noise(input);
+    let raw_lines: Vec<&str> = ps_cleaned.lines().collect();
     if raw_lines.is_empty() {
         return String::new();
     }
@@ -805,6 +1290,16 @@ pub fn fold_compact(input: &str) -> String {
     let mut i = 0;
     while i < raw_lines.len() {
         let trimmed = raw_lines[i].trim();
+
+        if trimmed.is_empty() {
+            while i < raw_lines.len() && raw_lines[i].trim().is_empty() {
+                i += 1;
+            }
+            if !out.is_empty() && i < raw_lines.len() {
+                out.push(String::new());
+            }
+            continue;
+        }
 
         if is_build_chatter_buf(trimmed, &mut lower_buf) {
             let start = i;
@@ -1226,7 +1721,7 @@ pub fn cap_mcp_output(text: String, max_bytes: usize) -> String {
     }
     let saved_note = match save_overflow_file(&cleaned) {
         Ok(p) => format!(
-            "full output saved to: {} — inspect with rg/head/slice",
+            "full output saved to: {} — inspect with `outline`/`slice` or `rg` instead of full dumps",
             p.display()
         ),
         Err(e) => format!("failed to save full output: {e}"),
@@ -1554,18 +2049,14 @@ fn first_subcommand_skipping<'a>(
     None
 }
 
-pub(crate) fn classify_command_codec(cmd: &str) -> OutputCodec {
+fn final_stage_verb_and_args(cmd: &str) -> Option<(String, Vec<String>, bool)> {
     let cmds = split_shell_top_level(cmd, false);
-    let Some(&last_cmd) = cmds.last() else {
-        return OutputCodec::Auto;
-    };
+    let &last_cmd = cmds.last()?;
     let stages = split_shell_top_level(last_cmd, true);
-    let Some(&final_stage) = stages.last() else {
-        return OutputCodec::Auto;
-    };
+    let &final_stage = stages.last()?;
     let tokens = tokenize_stage_without_redirects(final_stage);
     if tokens.is_empty() {
-        return OutputCodec::Auto;
+        return None;
     }
 
     let mut idx = 0usize;
@@ -1579,7 +2070,7 @@ pub(crate) fn classify_command_codec(cmd: &str) -> OutputCodec {
             idx += 1;
         }
         if idx >= tokens.len() {
-            return OutputCodec::Auto;
+            return None;
         }
         let v = normalize_cmd_verb(&tokens[idx]);
         match v.as_str() {
@@ -1630,11 +2121,24 @@ pub(crate) fn classify_command_codec(cmd: &str) -> OutputCodec {
         }
     }
     if idx >= tokens.len() {
-        return OutputCodec::Auto;
+        return None;
     }
 
     let verb = normalize_cmd_verb(&tokens[idx]);
-    let args = &tokens[idx + 1..];
+    let args = tokens[idx + 1..].to_vec();
+    Some((verb, args, env_has_warnings))
+}
+
+pub(crate) fn is_powershell_cmd(cmd: &str) -> bool {
+    final_stage_verb_and_args(cmd)
+        .is_some_and(|(verb, _, _)| matches!(verb.as_str(), "powershell" | "pwsh"))
+}
+
+pub(crate) fn classify_command_codec(cmd: &str) -> OutputCodec {
+    let Some((verb, args_vec, env_has_warnings)) = final_stage_verb_and_args(cmd) else {
+        return OutputCodec::Auto;
+    };
+    let args = args_vec.as_slice();
 
     match verb.as_str() {
         "slice" => OutputCodec::Slice,
@@ -1808,26 +2312,41 @@ pub(crate) struct StreamBody<'a> {
 }
 
 impl<'a> StreamBody<'a> {
+    #[cfg(test)]
     pub(crate) fn from_run_for_codec(
         out: &'a RunOutput,
         compact: bool,
         codec: &OutputCodec,
     ) -> Self {
+        Self::from_run_for_codec_with_ps(out, compact, codec, false)
+    }
+
+    pub(crate) fn from_run_for_codec_with_ps(
+        out: &'a RunOutput,
+        compact: bool,
+        codec: &OutputCodec,
+        auto_compact_ps: bool,
+    ) -> Self {
         let fold_stdout = compact && !codec.is_exact();
-        let clean_stream = |raw: &'a str, do_fold: bool| -> Cow<'a, str> {
+        let clean_stream = |raw: &'a str, do_fold: bool, ps_auto: bool| -> Cow<'a, str> {
             if raw.is_empty() {
                 return Cow::Borrowed("");
             }
             let cleaned = strip_ansi_cow(raw);
             if do_fold {
                 Cow::Owned(fold_compact(&cleaned))
+            } else if ps_auto {
+                match compact_powershell_noise(&cleaned) {
+                    Cow::Borrowed(_) => cleaned,
+                    Cow::Owned(compacted) => Cow::Owned(compacted),
+                }
             } else {
                 cleaned
             }
         };
         Self {
-            stdout: clean_stream(&out.stdout, fold_stdout),
-            stderr: clean_stream(&out.stderr, compact),
+            stdout: clean_stream(&out.stdout, fold_stdout, auto_compact_ps && !codec.is_exact()),
+            stderr: clean_stream(&out.stderr, compact, auto_compact_ps),
         }
     }
 
@@ -2002,7 +2521,8 @@ pub fn format_capped_run_measured_for_cmd(
     compact: bool,
 ) -> FormattedOutput {
     let codec = cmd.map(classify_command_codec).unwrap_or(OutputCodec::Auto);
-    let streams = StreamBody::from_run_for_codec(out, compact, &codec);
+    let is_ps = cmd.is_some_and(is_powershell_cmd);
+    let streams = StreamBody::from_run_for_codec_with_ps(out, compact, &codec, is_ps);
     let timing_footer = out.timing_footer();
     let body_len = streams.combined_len();
     let sep_len = usize::from(body_len > 0 && !streams.ends_with_newline());
@@ -2081,12 +2601,22 @@ pub fn format_capped_run_measured_for_cmd(
     }
 }
 
-fn spill_footer_for_hint(hint: &JumpHint) -> String {
+const TRUNCATION_TIP_MIN_BUDGET: usize = 360;
+
+fn spill_footer_for_hint(hint: &JumpHint, budget: usize, suggest_outline_slice: bool) -> String {
     match hint {
         JumpHint::SpillFile {
             path,
             is_batch: false,
-        } => format!("\n[full output saved to: {path}]"),
+        } => {
+            if suggest_outline_slice && budget >= TRUNCATION_TIP_MIN_BUDGET {
+                format!(
+                    "\n[full output saved to: {path} — inspect with `outline` or `slice` instead of full dumps]"
+                )
+            } else {
+                format!("\n[full output saved to: {path}]")
+            }
+        }
         _ => String::new(),
     }
 }
@@ -2364,7 +2894,7 @@ fn format_slice_overflow(text: &str, budget: usize, hint: &JumpHint) -> String {
         return format_exact_read_overflow(text, &ExactReadKind::Lines, None, budget, hint);
     }
 
-    let spill_footer = spill_footer_for_hint(hint);
+    let spill_footer = spill_footer_for_hint(hint, budget, false);
     let cursor_cap = (budget / 4).clamp(96, 360);
     let mut reserve = spill_footer.len() + cursor_cap.min(180) + 8;
 
@@ -2589,7 +3119,7 @@ fn format_search_overflow(text: &str, budget: usize, hint: &JumpHint) -> String 
     let lines: Vec<&str> = lines_with_eol.iter().map(|&(b, _)| b).collect();
     let total_lines = lines.len();
     let file_prefixed = is_grep_file_prefixed(&lines);
-    let spill_footer = spill_footer_for_hint(hint);
+    let spill_footer = spill_footer_for_hint(hint, budget, true);
     let usable = budget.saturating_sub(spill_footer.len());
     if usable < 48 {
         return fit_head_utf8_fence_safe(text, budget);
@@ -3021,7 +3551,7 @@ fn format_exact_read_overflow(
     let lines_with_eol = split_lines_with_eol(text);
     let lines: Vec<&str> = lines_with_eol.iter().map(|&(b, _)| b).collect();
     let total_lines = lines.len();
-    let spill_footer = spill_footer_for_hint(hint);
+    let spill_footer = spill_footer_for_hint(hint, budget, true);
 
     // Reserve `continue: slice` + spill path FIRST. Optional summary slack (`min(budget/5, 420)`)
     // is reserved only when the budget has comfortable room for real body content + base footer;
@@ -3223,7 +3753,7 @@ fn digest_local_output_with_codec(
             } else {
                 fit_head_utf8_fence_safe(stderr_part, stderr_cap)
             };
-            let spill_footer = spill_footer_for_hint(hint);
+            let spill_footer = spill_footer_for_hint(hint, budget, !matches!(codec, OutputCodec::Slice));
             let stdout_budget = budget.saturating_sub(
                 stderr_rendered.len() + marker.len() + spill_footer.len() + 2,
             );
@@ -3454,7 +3984,7 @@ fn digest_local_output_with_codec(
     } = hint
     {
         if !rendered.contains(path.as_str()) {
-            let spill_line = format!("\n[full output saved to: {path}]");
+            let spill_line = spill_footer_for_hint(hint, budget, true);
             if rendered.len() + spill_line.len() <= budget {
                 rendered.push_str(&spill_line);
             } else if budget > spill_line.len() + 24 {
@@ -3464,6 +3994,18 @@ fn digest_local_output_with_codec(
                     footer: &spill_line,
                 }
                 .render(budget, CutMode::HeadTail);
+            } else {
+                let short_spill = format!("\n[full output saved to: {path}]");
+                if rendered.len() + short_spill.len() <= budget {
+                    rendered.push_str(&short_spill);
+                } else if budget > short_spill.len() + 24 {
+                    rendered = BudgetFrame {
+                        header: "",
+                        body: rendered.trim_end_matches('\n'),
+                        footer: &short_spill,
+                    }
+                    .render(budget, CutMode::HeadTail);
+                }
             }
         }
     }
@@ -3773,7 +4315,12 @@ pub fn format_budgeted_batch_measured(
                     error_count += 1;
                 }
                 exit_failed_flags.push(failed);
-                streams_list.push(StreamBody::from_run_for_codec(run, compact, codec));
+                streams_list.push(StreamBody::from_run_for_codec_with_ps(
+                    run,
+                    compact,
+                    codec,
+                    is_powershell_cmd(job_cmd),
+                ));
                 footers.push(run.timing_footer());
                 src_refs.push(run.source_ref.as_ref());
             }
@@ -3960,8 +4507,13 @@ pub fn format_budgeted_batch_measured(
         }
         Err(e) => (None, format!("failed to save batch: {e}")),
     };
-    let footer_hint =
-        format!("[batch output capped at {total_budget}B from {raw_len}B — {spill_note}]");
+    let footer_hint = if total_budget >= 400 {
+        format!(
+            "[batch output capped at {total_budget}B from {raw_len}B — tip: use `outline`/`slice` instead of full dumps — {spill_note}]"
+        )
+    } else {
+        format!("[batch output capped at {total_budget}B from {raw_len}B — {spill_note}]")
+    };
 
     let calc_fixed_overhead = |hdrs: &[String]| -> usize {
         hdrs.iter().map(|h| h.len()).sum::<usize>()
@@ -6344,5 +6896,199 @@ diff --git a/migrations/02.sql b/migrations/02.sql
         assert!(kept.text.contains("fn main()"), "{}", kept.text);
         assert!(!kept.text.contains("--- map"), "{}", kept.text);
         assert!(!kept.spilled);
+    }
+
+    #[test]
+    fn fold_compact_compacts_powershell_format_table_clixml_and_error_stacks() {
+        // 1. Format-Table padding, `----` separator, and excessive blank lines
+        let table = "\n\nName                           Status     DisplayName                                       \n\
+                     ----                           ------     -----------                                       \n\
+                     wuauserv                       Running    Windows Update                                    \n\
+                     BITS                           Stopped    Background Intelligent Transfer Service           \n\n\n";
+        let folded_table = fold_compact(table);
+        assert!(
+            !folded_table.contains("----"),
+            "separator not removed:\n{folded_table}"
+        );
+        assert!(
+            !folded_table.contains("   "),
+            "excess horizontal spaces left:\n{folded_table}"
+        );
+        assert!(
+            folded_table.contains("Name  Status  DisplayName"),
+            "{folded_table}"
+        );
+        assert!(
+            folded_table.contains("wuauserv  Running  Windows Update"),
+            "{folded_table}"
+        );
+        assert!(
+            folded_table.contains("BITS  Stopped  Background Intelligent Transfer Service"),
+            "{folded_table}"
+        );
+        assert!(
+            !folded_table.starts_with('\n'),
+            "leading blanks left:\n{folded_table:?}"
+        );
+
+        // 2. CLIXML progress noise stripped while preserving embedded Error strings
+        let clixml_progress = "#< CLIXML\n\
+            <Objs Version=\"1.1.0.1\" xmlns=\"http://schemas.microsoft.com/powershell/2004/04\">\
+            <Obj S=\"progress\" RefId=\"0\"><TN RefId=\"0\"><T>System.Management.Automation.PSCustomObject</T></TN>\
+            <MS><PR N=\"Record\"><AV>Preparing modules for first use.</AV><T>Completed</T></PR></MS></Obj></Objs>\n";
+        assert_eq!(fold_compact(clixml_progress), "");
+
+        let clixml_mixed = "#< CLIXML\n\
+            <Objs Version=\"1.1.0.1\" xmlns=\"http://schemas.microsoft.com/powershell/2004/04\">\
+            <Obj S=\"progress\" RefId=\"0\"><MS><PR N=\"Record\"><AV>Loading</AV></PR></MS></Obj>\
+            <S S=\"Error\">Get-Item : Cannot find path 'C:\\nope.txt'_x000D__x000A_</S>\
+            <S S=\"Error\">At line:1 char:1_x000D__x000A_</S>\
+            <S S=\"Error\">+ Get-Item C:\\nope.txt_x000D__x000A_</S>\
+            <S S=\"Error\">+ ~~~~~~~~~~~~~~~~~~~~_x000D__x000A_</S>\
+            <S S=\"Error\">    + CategoryInfo          : ObjectNotFound: (C:\\nope.txt:String) [Get-Item], ItemNotFoundException_x000D__x000A_</S>\
+            <S S=\"Error\">    + FullyQualifiedErrorId : PathNotFound,Microsoft.PowerShell.Commands.GetItemCommand_x000D__x000A_</S>\
+            </Objs>\n";
+        let folded_mixed = fold_compact(clixml_mixed);
+        assert!(!folded_mixed.contains("#< CLIXML"), "{folded_mixed}");
+        assert!(!folded_mixed.contains("S=\"progress\""), "{folded_mixed}");
+        assert!(
+            folded_mixed.contains("Cannot find path 'C:\\nope.txt'"),
+            "{folded_mixed}"
+        );
+        assert!(folded_mixed.contains("PathNotFound"), "{folded_mixed}");
+        assert!(!folded_mixed.contains("CategoryInfo"), "{folded_mixed}");
+        assert!(!folded_mixed.contains("~~~~"), "{folded_mixed}");
+
+        // 3. Verbose PowerShell error stack with ScriptStackTrace shortened while keeping summary
+        let ps_err = concat!(
+            "Invoke-RestMethod : The remote name could not be resolved: 'bad.example'\n",
+            "At C:\\scripts\\deploy.ps1:42 char:5\n",
+            "+     Invoke-RestMethod -Uri https://bad.example\n",
+            "+     ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~\n",
+            "    + CategoryInfo          : InvalidOperation: (System.Net.HttpWebRequest:HttpWebRequest) [Invoke-RestMethod], WebException\n",
+            "    + FullyQualifiedErrorId : WebCmdletWebResponseException,\n",
+            "    Microsoft.PowerShell.Commands.InvokeRestMethodCommand\n",
+            "ScriptStackTrace:\n",
+            "at Call-Api, C:\\scripts\\deploy.ps1: line 42\n",
+            "at Main, C:\\scripts\\deploy.ps1: line 10\n",
+        );
+        let folded_err = fold_compact(ps_err);
+        assert!(
+            folded_err.contains("Invoke-RestMethod : The remote name could not be resolved"),
+            "{folded_err}"
+        );
+        assert!(
+            folded_err.contains("WebCmdletWebResponseException"),
+            "{folded_err}"
+        );
+        assert!(
+            folded_err.contains("2 stack frame(s) folded"),
+            "{folded_err}"
+        );
+        assert!(!folded_err.contains("CategoryInfo"), "{folded_err}");
+        assert!(!folded_err.contains("~~~~"), "{folded_err}");
+        assert_eq!(
+            folded_err.lines().count(),
+            2,
+            "expected 2 concise lines:\n{folded_err}"
+        );
+    }
+
+    #[test]
+    fn powershell_command_auto_compacts_noise_even_with_compact_false() {
+        let mut run = mk_run(
+            "\nName                 Status\n----                 ------\nwuauserv             Running\n\n",
+        );
+        run.stderr = "#< CLIXML\n<Objs Version=\"1.1.0.1\" xmlns=\"http://schemas.microsoft.com/powershell/2004/04\"><Obj S=\"progress\" RefId=\"0\"><MS><PR N=\"Record\"><AV>Preparing</AV></PR></MS></Obj></Objs>\n".into();
+        run.used_builtin = false;
+        run.used_external = true;
+
+        let formatted = format_capped_run_for_cmd(
+            &run,
+            "powershell -NoProfile -Command 'Get-Service wuauserv'",
+            DEFAULT_CONSERVATIVE_MCP_MTU_BYTES,
+            false,
+        );
+        assert!(!formatted.contains("#< CLIXML"), "{formatted}");
+        assert!(
+            !formatted.contains("[stderr]"),
+            "empty CLIXML stderr should disappear:\n{formatted}"
+        );
+        assert!(!formatted.contains("----"), "{formatted}");
+        assert!(formatted.contains("Name  Status"), "{formatted}");
+        assert!(formatted.contains("wuauserv  Running"), "{formatted}");
+
+        // Clean JSON from PowerShell stays untouched
+        let json_run = mk_run("{\"Name\":\"wuauserv\",\"Status\":\"Running\"}\n");
+        let json_out = format_capped_run_for_cmd(
+            &json_run,
+            "pwsh -NoProfile -Command 'Get-Service wuauserv | ConvertTo-Json -Compress'",
+            DEFAULT_CONSERVATIVE_MCP_MTU_BYTES,
+            false,
+        );
+        assert!(
+            json_out.contains("{\"Name\":\"wuauserv\",\"Status\":\"Running\"}"),
+            "{json_out}"
+        );
+    }
+
+    #[test]
+    fn max_output_bytes_truncation_suggests_outline_or_slice() {
+        // 1. Single-file `cat` truncation footer recommends `outline` or `slice`
+        let big_code: String = (1..=400)
+            .map(|i| format!("pub fn worker_{i:03}(val: usize) -> usize {{ val + {i} }}\n"))
+            .collect();
+        let cat_run = mk_run(&big_code);
+        let cat_out = format_capped_run_for_cmd(&cat_run, "cat src/big.rs", 2_000, false);
+        cleanup_test_spill(&cat_out);
+        assert!(cat_out.len() <= 2_000, "exceeded cap: {}", cat_out.len());
+        assert!(
+            cat_out.contains("`outline`") && cat_out.contains("`slice`"),
+            "missing outline/slice suggestion in cat truncation:\n{cat_out}"
+        );
+
+        // 2. Generic overflow via `smart_digest` recommends `outline` or `slice`
+        let big_text: String = (1..=400)
+            .map(|i| format!("line {i:04}: verbose record payload for testing truncation hints\n"))
+            .collect();
+        let auto_run = mk_run(&big_text);
+        let auto_out = format_capped_run(&auto_run, 2_000, false);
+        cleanup_test_spill(&auto_out);
+        assert!(auto_out.len() <= 2_000, "exceeded cap: {}", auto_out.len());
+        assert!(
+            auto_out.contains("`outline`") && auto_out.contains("`slice"),
+            "missing outline/slice suggestion in smart_digest truncation:\n{auto_out}"
+        );
+
+        // 3. `cap_mcp_output` recommends `outline`/`slice`
+        let capped = cap_mcp_output(big_text.clone(), 1_200);
+        cleanup_test_spill(&capped);
+        assert!(capped.len() <= 1_200);
+        assert!(
+            capped.contains("`outline`/`slice`"),
+            "missing outline/slice suggestion in cap_mcp_output:\n{capped}"
+        );
+
+        // 4. `run_batch` overflow footer recommends `outline`/`slice`
+        let jobs = vec![BatchJob {
+            id: None,
+            cmd: "cat src/big.rs".into(),
+            cwd: None,
+            timeout_ms: None,
+            after: vec![],
+            after_any: vec![],
+            reserve_output_bytes: None,
+        }];
+        let batch = BatchOutput {
+            results: vec![Ok(mk_run(&big_code))],
+            total_elapsed_ms: 8,
+        };
+        let batch_out = format_budgeted_batch(&batch, &jobs, 2_000, false);
+        cleanup_test_spill(&batch_out);
+        assert!(batch_out.len() <= 2_000);
+        assert!(
+            batch_out.contains("`outline`/`slice`"),
+            "missing outline/slice suggestion in batch truncation:\n{batch_out}"
+        );
     }
 }

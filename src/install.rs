@@ -910,7 +910,7 @@ export function apply(ctx) {
     ) {
       return undefined;
     }
-    return 'Blocked by fastsh guard: use fastsh MCP (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, or `mcp__fastsh__session`) instead of built-in `bash`/`powershell`/`pwsh`. Include `# allow-shell` (or set `run_in_background: true`) for shell loops/PowerShell cmdlets, long-running (>30s) tasks, interactive TTYs, host-only shell env, or fallback after `shell parse error`.';
+    return 'Blocked by fastsh guard: use fastsh MCP (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, or `mcp__fastsh__session`) instead of built-in `bash`/`powershell`/`pwsh`. For file/search cmdlets (`Get-Content`, `Get-ChildItem`, `Select-String`), use built-in `cat`/`slice`, `ls`/`fd`, or `rg` directly instead of wrapping PowerShell. For short one-line Windows-only PowerShell queries (`Get-CimInstance`, `Get-Service`, `Get-ItemProperty`, `Get-NetAdapter`, registry/ACL/COM), wrap them inside fastsh (`powershell -NoProfile -Command \'...\'`). Reserve `# allow-shell` (or set `run_in_background: true`) for multi-line PowerShell scripts, shell loops, long-running (>30s) tasks, interactive TTYs, host-only shell env, or fallback after `shell parse error`.';
   });
 }
 "#;
@@ -977,7 +977,7 @@ export default function fastshGuard(pi: PiApi) {
     return {
       block: true,
       reason:
-        "Blocked by fastsh guard: use fastsh MCP (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, or `mcp__fastsh__session`) instead of built-in `bash`/`powershell`/`pwsh`. Include `# allow-shell` (or set `run_in_background: true`) for shell loops/PowerShell cmdlets, long-running (>30s) tasks, interactive TTYs, host-only shell env, or fallback after `shell parse error`.",
+        "Blocked by fastsh guard: use fastsh MCP (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, or `mcp__fastsh__session`) instead of built-in `bash`/`powershell`/`pwsh`. For file/search cmdlets (`Get-Content`, `Get-ChildItem`, `Select-String`), use built-in `cat`/`slice`, `ls`/`fd`, or `rg` directly instead of wrapping PowerShell. For short one-line Windows-only PowerShell queries (`Get-CimInstance`, `Get-Service`, `Get-ItemProperty`, `Get-NetAdapter`, registry/ACL/COM), wrap them inside fastsh (`powershell -NoProfile -Command '...'`). Reserve `# allow-shell` (or set `run_in_background: true`) for multi-line PowerShell scripts, shell loops, long-running (>30s) tasks, interactive TTYs, host-only shell env, or fallback after `shell parse error`.",
     };
   });
 }
@@ -1066,7 +1066,7 @@ export default function fastshGuard(omp: OmpApi) {
     return {
       block: true,
       reason:
-        "Blocked by fastsh guard: use fastsh MCP (`mcp__fastsh_run`, `mcp__fastsh_run_batch`, or `mcp__fastsh_session`) instead of the built-in `bash` tool. Include `# allow-shell` for shell loops/PowerShell cmdlets, interactive TTY sessions, long-running (>30s) tasks, fallback after `shell parse error`, or internal `scheme://` paths fastsh cannot handle.",
+        "Blocked by fastsh guard: use fastsh MCP (`mcp__fastsh_run`, `mcp__fastsh_run_batch`, or `mcp__fastsh_session`) instead of the built-in `bash` tool. For file/search cmdlets (`Get-Content`, `Get-ChildItem`, `Select-String`), use built-in `cat`/`slice`, `ls`/`fd`, or `rg` directly instead of wrapping PowerShell. For short one-line Windows-only PowerShell queries (`Get-CimInstance`, `Get-Service`, `Get-ItemProperty`, `Get-NetAdapter`, registry/ACL/COM), wrap them inside fastsh (`powershell -NoProfile -Command '...'`). Reserve `# allow-shell` for multi-line PowerShell scripts, shell loops, interactive TTY sessions, long-running (>30s) tasks, fallback after `shell parse error`, or internal `scheme://` paths fastsh cannot handle.",
     };
   });
 }
@@ -1111,12 +1111,14 @@ fn allow_json(host: HookHost) -> String {
     }
 }
 
+const HOOK_PS_GUIDANCE: &str = "For file/search cmdlets (`Get-Content`, `Get-ChildItem`, `Select-String`), use built-in `cat`/`slice`, `ls`/`fd`, or `rg` directly instead of wrapping PowerShell. For short one-line Windows-only PowerShell queries (`Get-CimInstance`, `Get-Service`, `Get-ItemProperty`, `Get-NetAdapter`, registry/ACL/COM), wrap them inside fastsh (`powershell -NoProfile -Command '...'`).";
+
 fn deny_json(host: HookHost) -> String {
     match host {
         HookHost::Antigravity => serde_json::to_string(&json!({
             "decision": "deny",
             "reason": format!(
-                "Blocked by fastsh hook: use fastsh MCP instead of built-in `run_command`: {ANTIGRAVITY_TOOL_ROUTE}. In subagents or /swarm workers without MCP tools, {FASTSH_CLI_FALLBACK}. Include `# allow-shell` for shell loops/PowerShell cmdlets, long-running (>30s) tasks, interactive TTYs, host-only shell env, or fallback after `shell parse error`."
+                "Blocked by fastsh hook: use fastsh MCP instead of built-in `run_command`: {ANTIGRAVITY_TOOL_ROUTE}. In subagents or /swarm workers without MCP tools, {FASTSH_CLI_FALLBACK}. {HOOK_PS_GUIDANCE} Reserve `# allow-shell` for multi-line PowerShell scripts, shell loops, long-running (>30s) tasks, interactive TTYs, host-only shell env, or fallback after `shell parse error`."
             )
         }))
         .unwrap_or_else(|_| r#"{"decision":"deny","reason":"Use fastsh MCP instead of run_command."}"#.to_string()),
@@ -1124,7 +1126,9 @@ fn deny_json(host: HookHost) -> String {
             "hookSpecificOutput": {
                 "hookEventName": "PreToolUse",
                 "permissionDecision": "deny",
-                "permissionDecisionReason": "Blocked by fastsh hook: use fastsh MCP (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, or `mcp__fastsh__session`) instead of built-in Bash/PowerShell. Include `# allow-shell` (or `run_in_background: true`) for shell loops/PowerShell cmdlets, long-running (>30s) tasks, interactive TTYs, or fallback after `shell parse error`."
+                "permissionDecisionReason": format!(
+                    "Blocked by fastsh hook: use fastsh MCP (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, or `mcp__fastsh__session`) instead of built-in Bash/PowerShell. {HOOK_PS_GUIDANCE} Reserve `# allow-shell` (or `run_in_background: true`) for multi-line PowerShell scripts, shell loops, long-running (>30s) tasks, interactive TTYs, or fallback after `shell parse error`."
+                )
             }
         }))
         .unwrap_or_else(|_| "{}".to_string()),
@@ -1132,13 +1136,17 @@ fn deny_json(host: HookHost) -> String {
             "hookSpecificOutput": {
                 "hookEventName": "PreToolUse",
                 "permissionDecision": "deny",
-                "permissionDecisionReason": "Blocked by fastsh hook: use fastsh MCP (run, run_batch, or session) instead of built-in Bash. Include `# allow-shell` (or `run_in_background: true`) for shell loops/PowerShell cmdlets, long-running (>30s) tasks, interactive TTYs, or fallback after `shell parse error`."
+                "permissionDecisionReason": format!(
+                    "Blocked by fastsh hook: use fastsh MCP (run, run_batch, or session) instead of built-in Bash. {HOOK_PS_GUIDANCE} Reserve `# allow-shell` (or `run_in_background: true`) for multi-line PowerShell scripts, shell loops, long-running (>30s) tasks, interactive TTYs, or fallback after `shell parse error`."
+                )
             }
         }))
         .unwrap_or_else(|_| "{}".to_string()),
         HookHost::AtomCode => serde_json::to_string(&json!({
             "action": "block",
-            "reason": "Blocked by fastsh hook: use fastsh MCP (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, or `mcp__fastsh__session`) instead of built-in bash. Include `# allow-shell` for shell loops/PowerShell cmdlets, long-running (>30s) tasks, interactive TTYs, or fallback after `shell parse error`."
+            "reason": format!(
+                "Blocked by fastsh hook: use fastsh MCP (`mcp__fastsh__run`, `mcp__fastsh__run_batch`, or `mcp__fastsh__session`) instead of built-in bash. {HOOK_PS_GUIDANCE} Reserve `# allow-shell` for multi-line PowerShell scripts, shell loops, long-running (>30s) tasks, interactive TTYs, or fallback after `shell parse error`."
+            )
         }))
         .unwrap_or_else(|_| r#"{"action":"block","reason":"Use fastsh MCP instead of bash."}"#.to_string()),
     }
@@ -9591,6 +9599,45 @@ console.log("GUARD_TRUTH_TABLE_OK");
             assert!(
                 rule.contains("POST, custom headers, auth, and binary downloads still use `curl`"),
                 "missing curl carve-out in {naming:?}:\n{rule}"
+            );
+        }
+    }
+
+    #[test]
+    fn pretool_hook_and_guard_messages_route_windows_ps_and_builtins_clearly() {
+        let host_denies = [
+            ("antigravity", deny_json(HookHost::Antigravity)),
+            ("claude-code", deny_json(HookHost::ClaudeCode)),
+            ("zcode", deny_json(HookHost::Zcode)),
+            ("atomcode", deny_json(HookHost::AtomCode)),
+            ("dsh-guard", DSH_GUARD_JS.to_string()),
+            ("pi-guard", PI_GUARD_TS.to_string()),
+            ("omp-guard", OMP_GUARD_TS.to_string()),
+        ];
+
+        for (label, msg) in host_denies {
+            for expected in [
+                "Get-CimInstance",
+                "Get-Service",
+                "Get-ItemProperty",
+                "Get-NetAdapter",
+                "powershell -NoProfile -Command",
+                "Get-Content",
+                "Get-ChildItem",
+                "Select-String",
+                "`cat`/`slice`",
+                "`ls`/`fd`",
+                "`rg`",
+                "multi-line PowerShell scripts",
+            ] {
+                assert!(
+                    msg.contains(expected),
+                    "{label} hook/guard message missing '{expected}':\n{msg}"
+                );
+            }
+            assert!(
+                !msg.contains("shell loops/PowerShell cmdlets"),
+                "{label} should no longer tell agents to bypass hooks for all PowerShell cmdlets:\n{msg}"
             );
         }
     }
