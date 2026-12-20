@@ -4069,19 +4069,9 @@ fn upsert_json_servers(
             if entry.get("disabled").and_then(|b| b.as_bool()) == Some(true) {
                 entry.remove("disabled");
             }
-            // Add `eager` defaults only for tools the user has not configured; keep every
-            // existing per-tool setting (including `"eager": false`) and unrelated tools.
-            let mut tools = entry
-                .get("tools")
-                .and_then(Value::as_object)
-                .cloned()
-                .unwrap_or_default();
-            for tool_name in ["run", "run_batch", "session"] {
-                tools
-                    .entry(tool_name.to_string())
-                    .or_insert_with(|| json!({ "eager": true }));
-            }
-            entry.insert("tools".to_string(), Value::Object(tools));
+            // Do not inject `tools.*.eager: true` by default: Antigravity App 2.42.0
+            // disables all fastsh tools when that block is present (issue #194).
+            // Any user-configured `tools` object already in `entry` is preserved as-is.
         }
     }
     let fastsh_val = Value::Object(entry);
@@ -6220,7 +6210,8 @@ mod tests {
         assert!(agy_cfg.is_file(), "Antigravity 2.0 must use ~/.gemini/config/mcp_config.json");
         for cfg in [&agy_cfg, &agy_ide_cfg] {
             let v: Value = serde_json::from_str(&fs::read_to_string(cfg).unwrap()).unwrap();
-            assert_eq!(v["mcpServers"]["fastsh"]["tools"]["run"]["eager"], true, "{v}");
+            assert!(v["mcpServers"]["fastsh"].get("tools").is_none(), "{v}");
+            assert_eq!(v["mcpServers"]["fastsh"]["args"], json!(["mcp"]), "{v}");
         }
 
         let codex_after_inst = fs::read_to_string(&codex_cfg).unwrap();
@@ -9233,8 +9224,8 @@ model:
         assert_eq!(f["command"], r"C:\fastsh\fastsh.exe");
         assert_eq!(f["tools"]["run"], json!({ "eager": false, "background": true }));
         assert_eq!(f["tools"]["custom_tool"]["eager"], true);
-        assert_eq!(f["tools"]["run_batch"]["eager"], true);
-        assert_eq!(f["tools"]["session"]["eager"], true);
+        assert!(f["tools"].get("run_batch").is_none());
+        assert!(f["tools"].get("session").is_none());
         assert_eq!(val["mcpServers"]["other"]["command"], "other.exe");
 
         let _ = fs::remove_dir_all(&base);
@@ -9283,7 +9274,7 @@ model:
             &fs::read_to_string(agy_cfg_dir.join("mcp_config.json")).unwrap(),
         )
         .unwrap();
-        assert_eq!(cfg["mcpServers"]["fastsh"]["tools"]["session"]["eager"], true);
+        assert!(cfg["mcpServers"]["fastsh"].get("tools").is_none(), "{cfg}");
 
         // Uninstall: a legacy copy that reappeared is removed; skills/fastsh/ goes only when empty.
         fs::write(&legacy_wf, legacy_body).unwrap();
