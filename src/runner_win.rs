@@ -820,36 +820,150 @@ fn resolve_on_path(
         }
     }
 
-    let resolved = found.ok_or_else(|| format_command_not_found(&raw))?;
-
-    {
-        let mut guard = cache.write();
-        if guard.len() >= 256 {
-            guard.clear();
+    if let Some(hit) = found {
+        let resolved = hit;
+        {
+            let mut guard = cache.write();
+            if guard.len() >= 256 {
+                guard.clear();
+            }
+            let is_global = resolved.parent() != Some(cwd) && !path_has_relative;
+            let store_cwd = if is_global { String::new() } else { cwd_key };
+            if is_global && !cwd_in_path && !prefix_dirs.is_empty() && prefix_dirs[0].0 == cwd {
+                prefix_dirs.remove(0);
+            }
+            guard.insert(
+                PathCacheKey {
+                    path_hash,
+                    pathext_key,
+                    cwd_key: store_cwd,
+                    cmd_key,
+                },
+                CachedPathEntry {
+                    resolved: resolved.clone(),
+                    prefix_dirs,
+                },
+            );
         }
-        let is_global = resolved.parent() != Some(cwd) && !path_has_relative;
-        let store_cwd = if is_global { String::new() } else { cwd_key };
-        // Drop caller's `cwd` (index 0) from global `prefix_dirs` so deleting caller1's
-        // directory does not spuriously invalidate global PATH hits for other cwds, unless
-        // `cwd` is itself a PATH entry: a later executable dropped there shadows the hit
-        // for every caller and must still invalidate the cached resolution.
-        if is_global && !cwd_in_path && !prefix_dirs.is_empty() && prefix_dirs[0].0 == cwd {
-            prefix_dirs.remove(0);
-        }
-        guard.insert(
-            PathCacheKey {
-                path_hash,
-                pathext_key,
-                cwd_key: store_cwd,
-                cmd_key,
-            },
-            CachedPathEntry {
-                resolved: resolved.clone(),
-                prefix_dirs,
-            },
-        );
+        return Ok(resolved);
     }
-    Ok(resolved)
+
+    if let Some(hit) = resolve_in_registry_path(cmd_name, path_var, &search_dirs, &exts, env) {
+        return Ok(hit);
+    }
+
+    Err(format_command_not_found(&raw))
+}
+
+fn expand_percent_vars(input: &str, env: &HashMap<OsString, OsString>) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('%') else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let key = &after[..end];
+        if key.is_empty() {
+            out.push('%');
+            rest = &after[end + 1..];
+            continue;
+        }
+        let val = env
+            .iter()
+            .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.to_string_lossy().into_owned())
+            .or_else(|| std::env::var(key).ok());
+        match val {
+            Some(v) => out.push_str(&v),
+            None => {
+                out.push('%');
+                out.push_str(key);
+                out.push('%');
+            }
+        }
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn read_registry_path_value(
+    hive: windows_sys::Win32::System::Registry::HKEY,
+    subkey: &str,
+    name: &str,
+) -> Option<OsString> {
+    use windows_sys::Win32::System::Registry::{
+        RegGetValueW, RRF_NOEXPAND, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+    };
+    let subkey_w = to_wide_null(OsStr::new(subkey));
+    let name_w = to_wide_null(OsStr::new(name));
+    let mut buf = vec![0u16; 32_768];
+    let mut bytes = (buf.len() * 2) as u32;
+    let status = unsafe {
+        RegGetValueW(
+            hive,
+            subkey_w.as_ptr(),
+            name_w.as_ptr(),
+            RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND,
+            null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    let units = buf.get(..bytes as usize / 2)?.strip_suffix(&[0])?;
+    (!units.is_empty() && !units.contains(&0)).then(|| OsString::from_wide(units))
+}
+
+fn resolve_in_registry_path(
+    cmd_name: &OsStr,
+    path_var: Option<&OsStr>,
+    already_searched: &[PathBuf],
+    exts: &[String],
+    env: &HashMap<OsString, OsString>,
+) -> Option<PathBuf> {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
+    let is_host_path = path_var.is_some_and(|pv| {
+        let lower = pv.to_string_lossy().to_ascii_lowercase();
+        lower.contains(r"\windows\system32") || lower.contains(r"\windows\")
+    });
+    if !is_host_path {
+        return None;
+    }
+    let sources = [
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        ),
+        (HKEY_CURRENT_USER, r"Environment"),
+    ];
+    for (hive, subkey) in sources {
+        let Some(raw_val) = read_registry_path_value(hive, subkey, "Path") else {
+            continue;
+        };
+        let expanded = expand_percent_vars(&raw_val.to_string_lossy(), env);
+        for seg in std::env::split_paths(OsStr::new(&expanded)) {
+            if seg.as_os_str().is_empty() || !seg.is_absolute() {
+                continue;
+            }
+            let seg_low = seg.to_string_lossy().to_ascii_lowercase();
+            if already_searched
+                .iter()
+                .any(|d| d.to_string_lossy().to_ascii_lowercase() == seg_low)
+            {
+                continue;
+            }
+            if let Some(hit) = resolve_candidate_in_dir(&seg.join(cmd_name), exts) {
+                return Some(hit);
+            }
+        }
+    }
+    None
 }
 
 /// Resolves ALL matching external executables across `cwd` and `PATH` (for `which -a`).
