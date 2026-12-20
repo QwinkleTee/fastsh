@@ -3778,15 +3778,113 @@ fn pick_search_provider(lookup: &dyn Fn(&str) -> Option<String>) -> Option<Searc
     }
 }
 
-/// Returns a trimmed, non-empty variable value from `env` first (shadowing process env), then `std::env`.
+/// Returns a trimmed, non-empty variable value from `env` first (shadowing process env),
+/// then `std::env`, and on Windows finally `HKCU\Environment` / `HKLM\...\Environment`
+/// so a long-running MCP server picks up newly added user/system keys without a restart.
 fn search_env_value(env: &HashMap<OsString, OsString>, var: &str) -> Option<String> {
-    let from_shell = env
+    search_env_value_with(
+        env,
+        var,
+        &|name| std::env::var(name).ok(),
+        &read_windows_env_var,
+    )
+}
+
+fn search_env_value_with(
+    env: &HashMap<OsString, OsString>,
+    var: &str,
+    process_lookup: &dyn Fn(&str) -> Option<String>,
+    registry_lookup: &dyn Fn(&str) -> Option<String>,
+) -> Option<String> {
+    if let Some((_, v)) = env
         .iter()
         .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(var))
-        .map(|(_, v)| v.to_string_lossy().into_owned());
-    let val = from_shell.or_else(|| std::env::var(var).ok())?;
+    {
+        let s = v.to_string_lossy();
+        let trimmed = s.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_string());
+    }
+    if let Some(val) = process_lookup(var) {
+        let trimmed = val.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    let val = registry_lookup(var)?;
     let trimmed = val.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+#[cfg(windows)]
+fn read_windows_env_var(name: &str) -> Option<String> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::System::Registry::{
+        RegGetValueW, HKEY, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_EXPAND_SZ,
+        RRF_RT_REG_SZ,
+    };
+
+    fn wide_z(s: &str) -> Vec<u16> {
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    fn read_key(hive: HKEY, subkey: &str, name: &str) -> Option<String> {
+        let subkey_w = wide_z(subkey);
+        let val_w = wide_z(name);
+        let flags = RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ;
+        let mut bytes_len: u32 = 0;
+        let st1 = unsafe {
+            RegGetValueW(
+                hive,
+                subkey_w.as_ptr(),
+                val_w.as_ptr(),
+                flags,
+                null_mut(),
+                null_mut(),
+                &mut bytes_len,
+            )
+        };
+        if st1 != 0 || !(2..=64 * 1024).contains(&bytes_len) {
+            return None;
+        }
+        let mut buf: Vec<u16> = vec![0u16; (bytes_len as usize).div_ceil(2)];
+        let st2 = unsafe {
+            RegGetValueW(
+                hive,
+                subkey_w.as_ptr(),
+                val_w.as_ptr(),
+                flags,
+                null_mut(),
+                buf.as_mut_ptr().cast::<c_void>(),
+                &mut bytes_len,
+            )
+        };
+        if st2 != 0 {
+            return None;
+        }
+        let units = (bytes_len as usize / 2).min(buf.len());
+        let slice = &buf[..units];
+        let end = slice.iter().position(|&u| u == 0).unwrap_or(slice.len());
+        let s = String::from_utf16_lossy(&slice[..end]).trim().to_string();
+        (!s.is_empty()).then_some(s)
+    }
+
+    read_key(HKEY_CURRENT_USER, r"Environment", name).or_else(|| {
+        read_key(
+            HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+            name,
+        )
+    })
+}
+
+#[cfg(not(windows))]
+fn read_windows_env_var(_name: &str) -> Option<String> {
+    None
 }
 
 pub fn detect_search_provider() -> Option<SearchProvider> {
@@ -4405,6 +4503,65 @@ mod tests {
         assert_eq!(
             detect_search_provider_with_env(&env),
             Some(SearchProvider::Exa("exa-k".into()))
+        );
+    }
+
+    #[test]
+    fn search_env_value_falls_back_to_registry_without_breaking_shadowing() {
+        let empty = HashMap::new();
+
+        // Missing or blank process env falls back to registry (trimmed).
+        assert_eq!(
+            search_env_value_with(&empty, "KEENABLE_API_KEY", &|_| None, &|_| Some(
+                "  reg-key  ".into()
+            )),
+            Some("reg-key".into())
+        );
+        assert_eq!(
+            search_env_value_with(&empty, "KEENABLE_API_KEY", &|_| Some("   ".into()), &|_| Some(
+                "reg-key".into()
+            )),
+            Some("reg-key".into())
+        );
+        assert_eq!(
+            search_env_value_with(&empty, "KEENABLE_API_KEY", &|_| None, &|_| Some(
+                "   ".into()
+            )),
+            None
+        );
+
+        // Process env shadows registry.
+        assert_eq!(
+            search_env_value_with(
+                &empty,
+                "KEENABLE_API_KEY",
+                &|_| Some("proc-key".into()),
+                &|_| Some("reg-key".into())
+            ),
+            Some("proc-key".into())
+        );
+
+        // Shell env shadows both process env and registry (including explicit empty override).
+        let mut shell = HashMap::new();
+        shell.insert(OsString::from("keenable_api_key"), OsString::from("shell-key"));
+        assert_eq!(
+            search_env_value_with(
+                &shell,
+                "KEENABLE_API_KEY",
+                &|_| Some("proc-key".into()),
+                &|_| Some("reg-key".into())
+            ),
+            Some("shell-key".into())
+        );
+        shell.insert(OsString::from("keenable_api_key"), OsString::from("  "));
+        assert_eq!(
+            search_env_value_with(
+                &shell,
+                "KEENABLE_API_KEY",
+                &|_| Some("proc-key".into()),
+                &|_| Some("reg-key".into())
+            ),
+            None
         );
     }
 
