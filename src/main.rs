@@ -463,7 +463,7 @@ impl FastshMcp {
         Parameters(args): Parameters<RunArgs>,
     ) -> Result<CallToolResult, McpError> {
         let t0 = Instant::now();
-        let compact = args.compact.unwrap_or(false);
+        let compact = args.compact;
         let client = self.client_for(&ctx);
         let cap = args
             .max_output_bytes
@@ -602,7 +602,7 @@ impl FastshMcp {
             );
             return Ok(CallToolResult::error(vec![ContentBlock::text(msg)]));
         }
-        let compact = args.compact.unwrap_or(false);
+        let compact = args.compact;
         let fail_fast = args.fail_fast.unwrap_or(false);
         let client = self.client_for(&ctx);
         let (cancel, _guard) = link_mcp_cancel(&ctx);
@@ -1300,9 +1300,9 @@ mod tests {
         assert!(capped.contains("LINE_0999_"));
         assert!(capped.contains("output capped:"));
 
-        let marker = "full output saved to: ";
+        let marker = "spill: ";
         let start = capped.find(marker).unwrap() + marker.len();
-        let end = capped[start..].find(" — inspect").unwrap() + start;
+        let end = capped[start..].find(" | ").unwrap() + start;
         let saved_path = PathBuf::from(&capped[start..end]);
         assert_eq!(std::fs::read_to_string(&saved_path).unwrap(), large);
         let _ = std::fs::remove_file(&saved_path);
@@ -2000,12 +2000,12 @@ mod tests {
         };
 
         let cleanup_spill = |text: &str| {
-            let marker = "full output saved to: ";
+            let marker = "spill: ";
             if let Some(pos) = text.find(marker) {
                 let rest = &text[pos + marker.len()..];
                 let end = rest.find([']', '\n']).unwrap_or(rest.len());
                 let raw = rest[..end].trim();
-                let path = raw.split(" — ").next().unwrap_or(raw).trim();
+                let path = raw.split(" | ").next().unwrap_or(raw).trim();
                 let _ = std::fs::remove_file(path);
             }
         };
@@ -2152,10 +2152,12 @@ mod tests {
         std::fs::write(dir.join("sample.txt"), &sample).unwrap();
 
         let cleanup_batch_spill = |text: &str| {
-            if let Some(idx) = text.find("full batch saved to: ") {
-                let rest = &text[idx + "full batch saved to: ".len()..];
-                let end = rest.find(']').unwrap_or(rest.len());
-                let _ = std::fs::remove_file(rest[..end].trim());
+            if let Some(idx) = text.find("spill: ") {
+                let rest = &text[idx + "spill: ".len()..];
+                let end = rest.find([']', '\n']).unwrap_or(rest.len());
+                let raw = rest[..end].trim();
+                let path = raw.split(" | ").next().unwrap_or(raw).trim();
+                let _ = std::fs::remove_file(path);
             }
         };
 
@@ -2328,8 +2330,8 @@ mod tests {
         assert_eq!(r4["result"]["isError"], true, "rg syntax error must be isError: {r4}");
         let r5 = resps.iter().find(|r| r["id"] == 5).unwrap();
         let text5 = r5["result"]["content"][0]["text"].as_str().unwrap();
-        if let Some(rest) = text5.split("full output saved to: ").nth(1) {
-            if let Some(p) = rest.split([']', ' ', '\n']).next() {
+        if let Some(rest) = text5.split("spill: ").nth(1) {
+            if let Some(p) = rest.split([']', ' ', '\n', '|']).next() {
                 let _ = std::fs::remove_file(p);
             }
         }

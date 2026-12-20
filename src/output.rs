@@ -806,6 +806,17 @@ pub fn fold_compact(input: &str) -> String {
     while i < raw_lines.len() {
         let trimmed = raw_lines[i].trim();
 
+        if !trimmed.is_empty() {
+            lower_buf.clear();
+            lower_buf.push_str(trimmed);
+            lower_buf.make_ascii_lowercase();
+            if classify_signal_line_lower(trimmed, lower_buf.as_str()) != SignalLevel::None {
+                out.push(raw_lines[i].to_string());
+                i += 1;
+                continue;
+            }
+        }
+
         if is_build_chatter_buf(trimmed, &mut lower_buf) {
             let start = i;
             while i < raw_lines.len() && is_build_chatter_buf(raw_lines[i].trim(), &mut lower_buf) {
@@ -1225,10 +1236,7 @@ pub fn cap_mcp_output(text: String, max_bytes: usize) -> String {
         return cleaned;
     }
     let saved_note = match save_overflow_file(&cleaned) {
-        Ok(p) => format!(
-            "full output saved to: {} — inspect with rg/head/slice",
-            p.display()
-        ),
+        Ok(p) => format!("spill: {} | slice <path>:S-E or rg", p.display()),
         Err(e) => format!("failed to save full output: {e}"),
     };
     truncate_head_tail_strict(&cleaned, max_bytes, &saved_note)
@@ -1810,10 +1818,14 @@ pub(crate) struct StreamBody<'a> {
 impl<'a> StreamBody<'a> {
     pub(crate) fn from_run_for_codec(
         out: &'a RunOutput,
-        compact: bool,
+        compact: impl Into<Option<bool>>,
         codec: &OutputCodec,
     ) -> Self {
-        let fold_stdout = compact && !codec.is_exact();
+        let effective_compact = match compact.into() {
+            Some(explicit) => explicit,
+            None => matches!(codec, OutputCodec::BuildLog { .. }),
+        };
+        let fold_stdout = effective_compact && !codec.is_exact();
         let clean_stream = |raw: &'a str, do_fold: bool| -> Cow<'a, str> {
             if raw.is_empty() {
                 return Cow::Borrowed("");
@@ -1827,7 +1839,7 @@ impl<'a> StreamBody<'a> {
         };
         Self {
             stdout: clean_stream(&out.stdout, fold_stdout),
-            stderr: clean_stream(&out.stderr, compact),
+            stderr: clean_stream(&out.stderr, effective_compact),
         }
     }
 
@@ -1973,7 +1985,11 @@ pub struct FormattedOutput {
 }
 
 #[cfg(test)]
-pub fn format_capped_run(out: &RunOutput, max_bytes: usize, compact: bool) -> String {
+pub fn format_capped_run(
+    out: &RunOutput,
+    max_bytes: usize,
+    compact: impl Into<Option<bool>>,
+) -> String {
     format_capped_run_measured_for_cmd(out, None, max_bytes, compact).text
 }
 
@@ -1982,7 +1998,7 @@ pub fn format_capped_run_for_cmd(
     out: &RunOutput,
     cmd: &str,
     max_bytes: usize,
-    compact: bool,
+    compact: impl Into<Option<bool>>,
 ) -> String {
     format_capped_run_measured_for_cmd(out, Some(cmd), max_bytes, compact).text
 }
@@ -1990,7 +2006,7 @@ pub fn format_capped_run_for_cmd(
 pub fn format_capped_run_measured(
     out: &RunOutput,
     max_bytes: usize,
-    compact: bool,
+    compact: impl Into<Option<bool>>,
 ) -> FormattedOutput {
     format_capped_run_measured_for_cmd(out, None, max_bytes, compact)
 }
@@ -1999,10 +2015,10 @@ pub fn format_capped_run_measured_for_cmd(
     out: &RunOutput,
     cmd: Option<&str>,
     max_bytes: usize,
-    compact: bool,
+    compact: impl Into<Option<bool>>,
 ) -> FormattedOutput {
     let codec = cmd.map(classify_command_codec).unwrap_or(OutputCodec::Auto);
-    let streams = StreamBody::from_run_for_codec(out, compact, &codec);
+    let streams = StreamBody::from_run_for_codec(out, compact.into(), &codec);
     let timing_footer = out.timing_footer();
     let body_len = streams.combined_len();
     let sep_len = usize::from(body_len > 0 && !streams.ends_with_newline());
@@ -2086,7 +2102,7 @@ fn spill_footer_for_hint(hint: &JumpHint) -> String {
         JumpHint::SpillFile {
             path,
             is_batch: false,
-        } => format!("\n[full output saved to: {path}]"),
+        } => format!("\n[spill: {path}]"),
         _ => String::new(),
     }
 }
@@ -3454,7 +3470,7 @@ fn digest_local_output_with_codec(
     } = hint
     {
         if !rendered.contains(path.as_str()) {
-            let spill_line = format!("\n[full output saved to: {path}]");
+            let spill_line = format!("\n[spill: {path}]");
             if rendered.len() + spill_line.len() <= budget {
                 rendered.push_str(&spill_line);
             } else if budget > spill_line.len() + 24 {
@@ -3718,7 +3734,7 @@ pub fn format_budgeted_batch(
     batch: &BatchOutput,
     jobs: &[BatchJob],
     total_budget: usize,
-    compact: bool,
+    compact: impl Into<Option<bool>>,
 ) -> String {
     format_budgeted_batch_measured(batch, jobs, total_budget, compact).text
 }
@@ -3727,8 +3743,10 @@ pub fn format_budgeted_batch_measured(
     batch: &BatchOutput,
     jobs: &[BatchJob],
     total_budget: usize,
-    compact: bool,
+    compact: impl Into<Option<bool>>,
 ) -> FormattedOutput {
+    let compact = compact.into();
+    let explicit_compact = compact == Some(true);
     let codecs: Vec<OutputCodec> = jobs
         .iter()
         .map(|j| classify_command_codec(&j.cmd))
@@ -3821,7 +3839,7 @@ pub fn format_budgeted_batch_measured(
     // non-skipped validation errors: applied ONLY when `compact == true` or under batch overflow,
     // never altering fitting default (`compact == false`) output.
     let mut dup_of: Vec<Option<usize>> = vec![None; streams_list.len()];
-    let use_batch_dedup = compact || (total_budget > 0 && raw_len > total_budget);
+    let use_batch_dedup = explicit_compact || (total_budget > 0 && raw_len > total_budget);
     if use_batch_dedup {
         for i in 0..streams_list.len() {
             if streams_list[i].combined_len() <= "[same as #1]\n".len() {
@@ -3902,7 +3920,7 @@ pub fn format_budgeted_batch_measured(
                 text.push_str("\n\n");
             }
             text.push_str(&headers[i]);
-            if compact {
+            if explicit_compact {
                 if let Some(k) = dup_of.get(i).copied().flatten() {
                     text.push_str(&format!("[same as #{}]\n", k + 1));
                 } else {
@@ -3956,12 +3974,11 @@ pub fn format_budgeted_batch_measured(
     let (spill_path_str, spill_note) = match &spill_path {
         Ok(p) => {
             let s = p.display().to_string();
-            (Some(s.clone()), format!("full batch saved to: {s}"))
+            (Some(s.clone()), format!("spill: {s}"))
         }
         Err(e) => (None, format!("failed to save batch: {e}")),
     };
-    let footer_hint =
-        format!("[batch output capped at {total_budget}B from {raw_len}B — {spill_note}]");
+    let footer_hint = format!("[batch capped {total_budget}B/{raw_len}B | {spill_note}]");
 
     let calc_fixed_overhead = |hdrs: &[String]| -> usize {
         hdrs.iter().map(|h| h.len()).sum::<usize>()
@@ -4327,11 +4344,11 @@ mod tests {
         assert!(out.len() <= 4096, "got {}", out.len());
         assert!(out.contains("EXACT_SHORT_1"));
         assert!(out.contains("EXACT_SHORT_2"));
-        assert!(out.contains("full batch saved to:"));
+        assert!(out.contains("spill:"));
 
         // Clean up spill file
-        if let Some(start) = out.find("full batch saved to: ") {
-            let rest = &out[start + "full batch saved to: ".len()..];
+        if let Some(start) = out.find("spill: ") {
+            let rest = &out[start + "spill: ".len()..];
             let end = rest.find(']').unwrap_or(rest.len());
             let _ = std::fs::remove_file(rest[..end].trim());
         }
@@ -4342,11 +4359,11 @@ mod tests {
         let big = "αβγδεζηθικλμνξοπρστυφχψω\n".repeat(400);
         let run = mk_run(&big);
         let cleanup_spill = |s: &str| {
-            if let Some(start) = s.find("full output saved to: ") {
-                let rest = &s[start + "full output saved to: ".len()..];
-                if let Some(end) = rest.find(" — ") {
-                    let _ = std::fs::remove_file(rest[..end].trim());
-                }
+            if let Some(start) = s.find("spill: ") {
+                let rest = &s[start + "spill: ".len()..];
+                let end = rest.find([']', '\n']).unwrap_or(rest.len());
+                let path = rest[..end].split(" | ").next().unwrap_or(&rest[..end]).trim();
+                let _ = std::fs::remove_file(path);
             }
         };
         for cap in [200usize, 512, 1024, 4096] {
@@ -4380,7 +4397,7 @@ mod tests {
         let formatted = format_capped_run(&run, 2_200, false);
         assert!(formatted.len() <= 2_200, "got {}B", formatted.len());
         assert!(formatted.contains("https://docs.example.test/guide"));
-        assert!(!formatted.contains("full output saved to:"));
+        assert!(!formatted.contains("spill:"));
     }
 
     #[test]
@@ -4539,7 +4556,7 @@ mod tests {
         assert!(rendered.contains("ReadDirectoryChangesW"));
 
         // Verify spill file L<s-e> offsets match exact lines in saved batch spill file
-        let marker = "full batch saved to: ";
+        let marker = "spill: ";
         let s_pos = rendered.find(marker).expect("missing batch spill marker") + marker.len();
         let e_pos = rendered[s_pos..].find(']').unwrap() + s_pos;
         let spill_path = PathBuf::from(rendered[s_pos..e_pos].trim());
@@ -4600,8 +4617,8 @@ mod tests {
         // Very tight budget where remaining share can hit 0: must never emit full untruncated bodies.
         let rendered = format_budgeted_batch(&batch, &jobs, 160, false);
         assert!(rendered.len() <= 160, "rendered len {}", rendered.len());
-        if let Some(start) = rendered.find("full batch saved to: ") {
-            let rest = &rendered[start + "full batch saved to: ".len()..];
+        if let Some(start) = rendered.find("spill: ") {
+            let rest = &rendered[start + "spill: ".len()..];
             let end = rest.find(']').unwrap_or(rest.len());
             let _ = std::fs::remove_file(rest[..end].trim());
         }
@@ -4624,11 +4641,11 @@ mod tests {
             formatted.contains("FatalError: disk full at writer.rs:99"),
             "stderr error was dropped:\n{formatted}"
         );
-        if let Some(start) = formatted.find("full output saved to: ") {
-            let rest = &formatted[start + "full output saved to: ".len()..];
-            if let Some(end) = rest.find(" — ") {
-                let _ = std::fs::remove_file(rest[..end].trim());
-            }
+        if let Some(start) = formatted.find("spill: ") {
+            let rest = &formatted[start + "spill: ".len()..];
+            let end = rest.find([']', '\n']).unwrap_or(rest.len());
+            let path = rest[..end].split(" | ").next().unwrap_or(&rest[..end]).trim();
+            let _ = std::fs::remove_file(path);
         }
 
         // 2. Compiling thiserror & passing tests with `_errors` in name fold cleanly
@@ -4704,8 +4721,8 @@ mod tests {
             rendered.len()
         );
         assert!(rendered.contains("error[E0599]"), "batch dropped error[E0599]:\n{rendered}");
-        if let Some(start) = rendered.find("full batch saved to: ") {
-            let rest = &rendered[start + "full batch saved to: ".len()..];
+        if let Some(start) = rendered.find("spill: ") {
+            let rest = &rendered[start + "spill: ".len()..];
             let end = rest.find(']').unwrap_or(rest.len());
             let _ = std::fs::remove_file(rest[..end].trim());
         }
@@ -4755,7 +4772,7 @@ mod tests {
         let formatted = format_capped_run(&run, 1800, false);
         assert!(formatted.len() <= 1800, "exceeded 1800B: {}", formatted.len());
         assert!(
-            formatted.contains("full output saved to:"),
+            formatted.contains("spill:"),
             "spill path dropped on short stdout + huge stderr:\n{formatted}"
         );
         assert!(
@@ -4763,10 +4780,11 @@ mod tests {
             "stderr error dropped:\n{formatted}"
         );
 
-        if let Some(start) = formatted.find("full output saved to: ") {
-            let rest = &formatted[start + "full output saved to: ".len()..];
-            let end = rest.find([' ', ']', '\n']).unwrap_or(rest.len());
-            let _ = std::fs::remove_file(rest[..end].trim());
+        if let Some(start) = formatted.find("spill: ") {
+            let rest = &formatted[start + "spill: ".len()..];
+            let end = rest.find([']', '\n']).unwrap_or(rest.len());
+            let path = rest[..end].split(" | ").next().unwrap_or(&rest[..end]).trim();
+            let _ = std::fs::remove_file(path);
         }
     }
 
@@ -4846,13 +4864,13 @@ mod tests {
         let frame = BudgetFrame {
             header: "=== HDR ===\n",
             body: &body,
-            footer: "\n[full output saved to: spill.txt]\n[5ms · built-in]",
+            footer: "\n[spill: spill.txt]\n[5ms · built-in]",
         };
         let rendered = frame.render(140, CutMode::Head);
         assert!(rendered.len() <= 140, "frame exceeded 140B: {}", rendered.len());
         assert!(rendered.starts_with("=== HDR ==="), "header dropped:\n{rendered}");
         assert!(
-            rendered.contains("[full output saved to: spill.txt]\n[5ms · built-in]"),
+            rendered.contains("[spill: spill.txt]\n[5ms · built-in]"),
             "footer dropped:\n{rendered}"
         );
         let fence_cnt = rendered
@@ -4884,11 +4902,11 @@ mod tests {
             formatted.contains("FatalError: real stderr failure at io.rs:77"),
             "real stderr lost due to embedded marker:\n{formatted}"
         );
-        if let Some(start) = formatted.find("full output saved to: ") {
-            let rest = &formatted[start + "full output saved to: ".len()..];
-            if let Some(end) = rest.find([' ', '\n', '—']) {
-                let _ = std::fs::remove_file(rest[..end].trim());
-            }
+        if let Some(start) = formatted.find("spill: ") {
+            let rest = &formatted[start + "spill: ".len()..];
+            let end = rest.find([']', '\n']).unwrap_or(rest.len());
+            let path = rest[..end].split(" | ").next().unwrap_or(&rest[..end]).trim();
+            let _ = std::fs::remove_file(path);
         }
     }
 
@@ -5050,16 +5068,15 @@ mod tests {
     }
 
     fn cleanup_test_spill(text: &str) {
-        for marker in ["full output saved to: ", "full batch saved to: "] {
-            let mut search = text;
-            while let Some(pos) = search.find(marker) {
-                let rest = &search[pos + marker.len()..];
-                let end = rest.find([']', '\n']).unwrap_or(rest.len());
-                let raw = rest[..end].trim();
-                let path_part = raw.split(" — ").next().unwrap_or(raw).trim();
-                let _ = std::fs::remove_file(path_part);
-                search = &rest[end..];
-            }
+        let marker = "spill: ";
+        let mut search = text;
+        while let Some(pos) = search.find(marker) {
+            let rest = &search[pos + marker.len()..];
+            let end = rest.find([']', '\n']).unwrap_or(rest.len());
+            let raw = rest[..end].trim();
+            let path_part = raw.split(" | ").next().unwrap_or(raw).trim();
+            let _ = std::fs::remove_file(path_part);
+            search = &rest[end..];
         }
     }
 
@@ -5196,7 +5213,7 @@ mod tests {
             assert!(!out.contains("[build/test log"), "misclassified slice:\n{out}");
             assert!(out.contains("==> src/matcher.rs:1-400 (of 500) <=="));
             assert!(out.contains("1:     let line_001 ="));
-            assert!(out.contains("full output saved to:"), "missing spill path:\n{out}");
+            assert!(out.contains("spill:"), "missing spill path:\n{out}");
 
             // Verify contiguous lines 1..=last with zero gaps and exact cursor `next = last + 1`
             let mut last_seen = 0usize;
@@ -5797,7 +5814,7 @@ test result: FAILED. 11 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;
         );
         // Strip spill filename before comparing structural equality with Some(0).
         let strip_spill_path = |s: &str| {
-            s.split("full batch saved to:").next().unwrap_or(s).to_string()
+            s.split("spill:").next().unwrap_or(s).to_string()
         };
         assert_eq!(strip_spill_path(&default_out), strip_spill_path(&zero_out));
 
@@ -5836,7 +5853,7 @@ test result: FAILED. 11 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;
             "job 2 lost its preview:\n{job2_section}"
         );
         assert!(
-            reserved_out.contains("full batch saved to:"),
+            reserved_out.contains("spill:"),
             "missing batch spill footer:\n{reserved_out}"
         );
     }
@@ -6119,7 +6136,7 @@ test result: FAILED. 11 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;
         assert!(with_outline.contains("[omitted outline (2 symbols):"), "{with_outline}");
         assert!(with_outline.contains("pub fn alpha_handler"), "{with_outline}");
         assert!(with_outline.contains("pub struct BetaConfig"), "{with_outline}");
-        assert!(with_outline.contains("full output saved to:"), "{with_outline}");
+        assert!(with_outline.contains("spill:"), "{with_outline}");
 
         // (b) Tight budget -> summary drops FIRST while `continue: slice` survives!
         let tight = format_exact_read_overflow(
@@ -6303,7 +6320,7 @@ diff --git a/migrations/02.sql b/migrations/02.sql
         let overflow_out = format_budgeted_batch(&overflow_batch, &overflow_jobs, 2_200, false);
         // Clean up spill file created by overflow test.
         if let Some(path_str) = overflow_out
-            .split("full batch saved to: ")
+            .split("spill: ")
             .nth(1)
             .and_then(|after| after.split(']').next())
         {
@@ -6344,5 +6361,142 @@ diff --git a/migrations/02.sql b/migrations/02.sql
         assert!(kept.text.contains("fn main()"), "{}", kept.text);
         assert!(!kept.text.contains("--- map"), "{}", kept.text);
         assert!(!kept.spilled);
+    }
+
+    #[test]
+    fn build_log_auto_folds_when_compact_is_none_and_preserves_raw_when_false() {
+        let mut stdout = String::new();
+        for i in 1..=12 {
+            stdout.push_str(&format!("   Compiling crate_{i:02} v0.1.0\n"));
+        }
+        stdout.push_str("warning: unused variable: `tmp`\n");
+        for _ in 0..3 {
+            stdout.push_str("error[E0308]: mismatched types\n");
+        }
+        stdout.push_str("thread 'main' panicked at src/lib.rs:42:5:\n");
+        for i in 1..=10 {
+            stdout.push_str(&format!("test suite::case_{i:02} ... ok\n"));
+        }
+        stdout.push_str("test result: FAILED. 10 passed; 1 failed\n");
+        assert!(stdout.len() < 4_000, "fixture should fit well under 8800B budget");
+
+        let mut run = mk_run(&stdout);
+        run.stderr = (1..=8)
+            .map(|i| format!("   Compiling dep_{i:02} v1.0.0\n"))
+            .chain(std::iter::once("warning: dead_code in helper\n".to_string()))
+            .collect();
+
+        // 1. `run` with `compact: None` on BuildLog auto-folds even under budget while keeping
+        //    every error, warning, and panic line intact (including repeated error lines).
+        let auto = format_capped_run_measured_for_cmd(&run, Some("cargo test"), 8_800, None);
+        assert!(!auto.spilled);
+        assert!(auto.text.contains("[folded 12 build/compile progress lines]"), "{}", auto.text);
+        assert!(auto.text.contains("[folded 10 passing test lines]"), "{}", auto.text);
+        assert!(auto.text.contains("[folded 8 build/compile progress lines]"), "{}", auto.text);
+        assert!(auto.text.contains("warning: unused variable: `tmp`"), "{}", auto.text);
+        assert!(auto.text.contains("warning: dead_code in helper"), "{}", auto.text);
+        assert_eq!(
+            auto.text.matches("error[E0308]: mismatched types").count(),
+            3,
+            "error signal lines must never be folded or deduplicated:\n{}",
+            auto.text
+        );
+        assert!(auto.text.contains("thread 'main' panicked at src/lib.rs:42:5:"), "{}", auto.text);
+
+        // 2. `run` with `compact: Some(false)` preserves the raw output verbatim.
+        let raw = format_capped_run_measured_for_cmd(&run, Some("cargo test"), 8_800, Some(false));
+        assert!(!raw.text.contains("[folded "), "{}", raw.text);
+        assert!(raw.text.contains("Compiling crate_01 v0.1.0"), "{}", raw.text);
+        assert!(raw.text.contains("test suite::case_10 ... ok"), "{}", raw.text);
+        assert!(auto.text.len() < raw.text.len(), "auto-folded should be smaller than raw");
+
+        // 3. Non-BuildLog commands with `compact: None` are NOT auto-folded.
+        let exact = format_capped_run_measured_for_cmd(&run, Some("cat build.log"), 8_800, None);
+        assert!(!exact.text.contains("[folded "), "{}", exact.text);
+        assert!(exact.text.contains("Compiling crate_01 v0.1.0"), "{}", exact.text);
+
+        // 4. `run_batch` follows the exact same `None` vs `Some(false)` contract per BuildLog job.
+        let jobs = vec![BatchJob {
+            id: Some("test".into()),
+            cmd: "cargo test --locked".into(),
+            cwd: None,
+            timeout_ms: None,
+            after: vec![],
+            after_any: vec![],
+            reserve_output_bytes: None,
+        }];
+        let batch = BatchOutput {
+            results: vec![Ok(run)],
+            total_elapsed_ms: 12,
+        };
+        let batch_auto = format_budgeted_batch_measured(&batch, &jobs, 8_800, None);
+        assert!(batch_auto.text.contains("[folded 12 build/compile progress lines]"), "{}", batch_auto.text);
+        assert!(batch_auto.text.contains("[folded 10 passing test lines]"), "{}", batch_auto.text);
+        assert!(batch_auto.text.contains("warning: unused variable: `tmp`"), "{}", batch_auto.text);
+        assert_eq!(batch_auto.text.matches("error[E0308]: mismatched types").count(), 3);
+
+        let batch_raw = format_budgeted_batch_measured(&batch, &jobs, 8_800, Some(false));
+        assert!(!batch_raw.text.contains("[folded "), "{}", batch_raw.text);
+        assert!(batch_raw.text.contains("Compiling crate_12 v0.1.0"), "{}", batch_raw.text);
+        assert!(batch_auto.text.len() < batch_raw.text.len());
+    }
+
+    #[test]
+    fn compact_spill_hint_format_for_run_json_cap_and_batch() {
+        // 1. `cap_mcp_output` uses compact `spill: <path> | slice <path>:S-E or rg`
+        let big_text: String = (1..=300)
+            .map(|i| format!("row_{i:04} payload abcdefghijklmnopqrstuvwxyz0123456789\n"))
+            .collect();
+        let capped = cap_mcp_output(big_text.clone(), 1_200);
+        cleanup_test_spill(&capped);
+        assert!(capped.contains("spill: "), "{capped}");
+        assert!(capped.contains(" | slice <path>:S-E or rg"), "{capped}");
+        assert!(!capped.contains("full output saved to:"), "{capped}");
+
+        // 2. Single-run prose/text overflow emits compact `[spill: <path> | slice <path>:... or rg]`
+        let big_md: String = (1..=120)
+            .map(|i| format!("## Section {i}\nDetailed prose paragraph for section {i} with sample values.\n\n"))
+            .collect();
+        let run_md = mk_run(&big_md);
+        let md_out = format_capped_run_measured(&run_md, 1_500, None);
+        cleanup_test_spill(&md_out.text);
+        assert!(md_out.text.contains("[spill: "), "{}", md_out.text);
+        assert!(md_out.text.contains(" | slice <path>:"), "{}", md_out.text);
+        assert!(md_out.text.contains(" or rg]"), "{}", md_out.text);
+        assert!(!md_out.text.contains("full output saved to:"), "{}", md_out.text);
+
+        // 3. Single-run JSON overflow emits compact `[spill: <path> | jq or rg]`
+        let items: Vec<String> = (1..=250)
+            .map(|i| format!(r#"{{"id":{i},"name":"item_{i}","desc":"sample json entry {i}"}}"#))
+            .collect();
+        let big_json = format!("[{}]\n", items.join(",\n"));
+        let run_json = mk_run(&big_json);
+        let json_out = format_capped_run_measured(&run_json, 1_500, None);
+        cleanup_test_spill(&json_out.text);
+        assert!(json_out.text.contains("[spill: "), "{}", json_out.text);
+        assert!(json_out.text.contains(" | jq or rg]"), "{}", json_out.text);
+        assert!(!json_out.text.contains("full output saved to:"), "{}", json_out.text);
+
+        // 4. Batch overflow emits `[batch capped <budget>B/<raw>B | spill: <path>]`
+        let jobs = vec![
+            BatchJob {
+                id: None,
+                cmd: "echo big".into(),
+                cwd: None,
+                timeout_ms: None,
+                after: vec![],
+                after_any: vec![],
+                reserve_output_bytes: None,
+            },
+        ];
+        let batch = BatchOutput {
+            results: vec![Ok(mk_run(&big_text))],
+            total_elapsed_ms: 5,
+        };
+        let batch_out = format_budgeted_batch_measured(&batch, &jobs, 1_200, None);
+        cleanup_test_spill(&batch_out.text);
+        assert!(batch_out.text.contains("[batch capped 1200B/"), "{}", batch_out.text);
+        assert!(batch_out.text.contains(" | spill: "), "{}", batch_out.text);
+        assert!(!batch_out.text.contains("full batch saved to:"), "{}", batch_out.text);
     }
 }

@@ -1562,15 +1562,11 @@ fn format_jump_line(
         }
         JumpHint::SpillFile { path, is_batch } => {
             if *is_batch {
-                if budget_bytes < 1_500 {
-                    format!("[see batch spill L{s}-{e}]")
-                } else {
-                    format!("[see full batch file below (L{s}-{e})]")
-                }
+                format!("[see batch spill L{s}-{e}]")
             } else if is_json {
-                format!("[full output saved to: {path} — inspect with `jq` / `rg`]")
+                format!("[spill: {path} | jq or rg]")
             } else {
-                format!("[full output saved to: {path} — inspect with `slice <path>:{s}-{e}` or `rg`]")
+                format!("[spill: {path} | slice <path>:{s}-{e} or rg]")
             }
         }
     }
@@ -4275,5 +4271,45 @@ mod tests {
         let q_out = extract_query_chunks(&full_doc, "tcplistener", 500, Some("md"), 0, &JumpHint::None);
         assert!(q_out.len() <= 500, "{}", q_out.len());
         assert!(fence_is_closed(&q_out), "unclosed fence in query output:\n{q_out}");
+    }
+
+    #[test]
+    fn spill_jump_hint_uses_compact_format() {
+        let path = r"C:\Temp\fastsh-out-1.txt".to_string();
+        let text_hint = format_jump_line(
+            &JumpHint::SpillFile {
+                path: path.clone(),
+                is_batch: false,
+            },
+            8_800,
+            Some((12, 95)),
+            None,
+            false,
+        );
+        assert_eq!(text_hint, r"[spill: C:\Temp\fastsh-out-1.txt | slice <path>:12-95 or rg]");
+
+        let json_hint = format_jump_line(
+            &JumpHint::SpillFile {
+                path: path.clone(),
+                is_batch: false,
+            },
+            8_800,
+            Some((1, 80)),
+            None,
+            true,
+        );
+        assert_eq!(json_hint, r"[spill: C:\Temp\fastsh-out-1.txt | jq or rg]");
+
+        let batch_hint = format_jump_line(
+            &JumpHint::SpillFile {
+                path,
+                is_batch: true,
+            },
+            8_800,
+            Some((40, 120)),
+            None,
+            false,
+        );
+        assert_eq!(batch_hint, "[see batch spill L40-120]");
     }
 }
