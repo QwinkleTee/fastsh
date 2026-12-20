@@ -25,8 +25,8 @@ use crate::builtins_code::{
 use crate::builtins_text::{
     run_awk_sync, run_compact_sync, run_cut_sync, run_date_sync, run_du_sync, run_env_sync,
     run_fold_sync, run_hostname_sync, run_nl_sync, run_path_util_sync, run_printenv_sync,
-    run_printf_sync, run_stat_sync, run_tee_sync, run_time_sync, run_touch_sync, run_tr_sync,
-    run_which_sync, run_whoami_sync, run_xargs_sync, AwkCommand, CompactCommand, CutCommand,
+    run_printf_sync, run_ps_sync, run_stat_sync, run_tee_sync, run_time_sync, run_touch_sync,
+    run_tr_sync, run_which_sync, run_whoami_sync, run_xargs_sync, AwkCommand, CompactCommand, CutCommand,
     DuCommand, EnvCommand, FoldCommand, NlCommand, PathUtilCommand, PathUtilKind, PrintenvCommand,
     PrintfCommand, StatCommand, SysUtilCommand, SysUtilKind, TeeCommand, TimeCommand,
     TouchCommand, TrCommand, WhichCommand, XargsCommand,
@@ -855,6 +855,7 @@ fn d_sys_util(
     match name {
         "date" => run_date_sync(args),
         "hostname" => run_hostname_sync(args, env),
+        "ps" => run_ps_sync(args),
         _ => run_whoami_sync(args, env),
     }
 }
@@ -985,6 +986,7 @@ static BUILTIN_REGISTRY: &[BuiltinSpec] = &[
     BuiltinSpec::full("date", Some(|c, _, _| Some(Rc::new(SysUtilCommand { ctx: c.clone(), kind: SysUtilKind::Date }))), d_sys_util, DirectTier::Instant, false, false),
     BuiltinSpec::full("hostname", Some(|c, _, _| Some(Rc::new(SysUtilCommand { ctx: c.clone(), kind: SysUtilKind::Hostname }))), d_sys_util, DirectTier::Instant, false, false).with_env(),
     BuiltinSpec::full("whoami", Some(|c, _, _| Some(Rc::new(SysUtilCommand { ctx: c.clone(), kind: SysUtilKind::Whoami }))), d_sys_util, DirectTier::Instant, false, false).with_env(),
+    BuiltinSpec::full("ps", Some(|c, _, _| Some(Rc::new(SysUtilCommand { ctx: c.clone(), kind: SysUtilKind::Ps }))), d_sys_util, DirectTier::Fast, false, false),
     BuiltinSpec::full("printenv", Some(|c, _, _| Some(Rc::new(PrintenvCommand { ctx: c.clone() }))), d_printenv, DirectTier::Instant, false, false).with_env(),
     BuiltinSpec::full("time", Some(|c, _, _| Some(Rc::new(TimeCommand { ctx: c.clone() }))), d_time, DirectTier::Fast, false, false).with_env(),
     BuiltinSpec::full("fold", Some(|c, _, _| Some(Rc::new(FoldCommand { ctx: c.clone() }))), d_fold, DirectTier::Fast, false, false),

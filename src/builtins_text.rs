@@ -2657,6 +2657,7 @@ pub enum SysUtilKind {
     Date,
     Hostname,
     Whoami,
+    Ps,
 }
 
 pub struct SysUtilCommand {
@@ -2674,6 +2675,7 @@ impl ShellCommand for SysUtilCommand {
             SysUtilKind::Date => run_date_sync(&args),
             SysUtilKind::Hostname => run_hostname_sync(&args, &env_map),
             SysUtilKind::Whoami => run_whoami_sync(&args, &env_map),
+            SysUtilKind::Ps => run_ps_sync(&args),
         })
     }
 }
@@ -3007,6 +3009,155 @@ pub(crate) fn run_whoami_sync(
         format!("{domain}\\{user}\n")
     };
     (0, out, String::new())
+}
+
+pub(crate) fn run_ps_sync(args: &[String]) -> (i32, String, String) {
+    let mut pid_filter: Option<Vec<u32>> = None;
+    let mut name_filter: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "-h" | "--help" => {
+                return (
+                    0,
+                    "usage: ps [-e|-A|-ef|aux] [-p pid[,pid...]] [-C name]\n".to_string(),
+                    String::new(),
+                );
+            }
+            "-e" | "-A" | "-ef" | "-f" | "-l" | "aux" | "ax" | "a" | "u" | "x" => {}
+            "-p" => {
+                let Some(val) = args.get(i + 1) else {
+                    return (1, String::new(), "ps: option '-p' requires a PID\n".to_string());
+                };
+                let mut pids = Vec::new();
+                for part in val.split(',') {
+                    match part.trim().parse::<u32>() {
+                        Ok(pid) => pids.push(pid),
+                        Err(_) => {
+                            return (
+                                1,
+                                String::new(),
+                                format!("ps: invalid PID '{part}'\n"),
+                            );
+                        }
+                    }
+                }
+                pid_filter = Some(pids);
+                i += 1;
+            }
+            "-C" => {
+                let Some(val) = args.get(i + 1) else {
+                    return (1, String::new(), "ps: option '-C' requires a name\n".to_string());
+                };
+                name_filter = Some(val.to_ascii_lowercase());
+                i += 1;
+            }
+            s if s.starts_with("-p") && s.len() > 2 => {
+                let mut pids = Vec::new();
+                for part in s[2..].split(',') {
+                    match part.trim().parse::<u32>() {
+                        Ok(pid) => pids.push(pid),
+                        Err(_) => {
+                            return (
+                                1,
+                                String::new(),
+                                format!("ps: invalid PID '{part}'\n"),
+                            );
+                        }
+                    }
+                }
+                pid_filter = Some(pids);
+            }
+            s if s.starts_with('-') => {
+                return (1, String::new(), format!("ps: unsupported flag '{s}'\n"));
+            }
+            other => {
+                return (1, String::new(), format!("ps: unsupported operand '{other}'\n"));
+            }
+        }
+        i += 1;
+    }
+
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+            TH32CS_SNAPPROCESS,
+        };
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+            return (1, String::new(), "ps: CreateToolhelp32Snapshot failed\n".to_string());
+        }
+
+        let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+
+        let mut out = String::from("PID\tPPID\tNAME\tPATH\n");
+        let mut ok = unsafe { Process32FirstW(snap, &mut entry) } != 0;
+        let mut matched = 0usize;
+        let mut path_buf = vec![0u16; 1024];
+
+        while ok {
+            let pid = entry.th32ProcessID;
+            let ppid = entry.th32ParentProcessID;
+            let name_len = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let name = String::from_utf16_lossy(&entry.szExeFile[..name_len]);
+
+            let pid_ok = pid_filter.as_ref().is_none_or(|list| list.contains(&pid));
+            if pid_ok {
+                let mut full_path = String::new();
+                if pid != 0 {
+                    let proc_handle =
+                        unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+                    if !proc_handle.is_null() {
+                        let mut len = path_buf.len() as u32;
+                        if unsafe {
+                            QueryFullProcessImageNameW(
+                                proc_handle,
+                                0,
+                                path_buf.as_mut_ptr(),
+                                &mut len,
+                            )
+                        } != 0
+                        {
+                            full_path = String::from_utf16_lossy(&path_buf[..len as usize]);
+                        }
+                        unsafe { CloseHandle(proc_handle) };
+                    }
+                }
+                let name_ok = name_filter.as_ref().is_none_or(|needle| {
+                    name.to_ascii_lowercase().contains(needle)
+                        || full_path.to_ascii_lowercase().contains(needle)
+                });
+                if name_ok {
+                    out.push_str(&format!("{pid}\t{ppid}\t{name}\t{full_path}\n"));
+                    matched += 1;
+                }
+            }
+            ok = unsafe { Process32NextW(snap, &mut entry) } != 0;
+        }
+        unsafe { CloseHandle(snap) };
+        let code = if (pid_filter.is_some() || name_filter.is_some()) && matched == 0 {
+            1
+        } else {
+            0
+        };
+        (code, out, String::new())
+    }
+    #[cfg(not(windows))]
+    {
+        (1, String::new(), "ps: built-in supported on Windows only\n".to_string())
+    }
 }
 
 pub struct PrintenvCommand {
