@@ -2190,6 +2190,44 @@ fn push_printf_escape(
     false
 }
 
+/// Decodes the body of a bash ANSI-C string (`$'...'`): the same escapes as `printf '%b'`
+/// (`\a \b \e \E \f \n \r \t \v \\ \' \" \? \xHH \nnn \uHHHH \UHHHHHHHH`) plus `\cX` control
+/// characters. Unknown escapes keep the backslash and the character, as bash does.
+pub(crate) fn decode_ansi_c_string(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    let mut chars = body.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.peek().copied() {
+            Some('?') => {
+                chars.next();
+                out.push('?');
+            }
+            Some('c') => {
+                chars.next();
+                if let Some(ctrl) = chars.next() {
+                    // bash `\cX`: control character; `\c` at end or `\c\` is literal.
+                    if ctrl == '\\' {
+                        out.push_str("\\c\\");
+                    } else {
+                        out.push((ctrl as u32 & 0x1f) as u8 as char);
+                    }
+                } else {
+                    out.push_str("\\c");
+                }
+            }
+            Some(_) => {
+                push_printf_escape(&mut out, &mut chars, false);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
 fn unescape_printf_b_arg(arg: &str) -> (String, bool) {
     let mut out = String::with_capacity(arg.len());
     let mut chars = arg.chars().peekable();

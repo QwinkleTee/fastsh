@@ -52,7 +52,8 @@ use super::preprocess::{
     collect_ast_commands, decode_param_payload, eval_arith_expr, extract_heredocs,
     find_arith_close, find_cmd_subst_close, find_param_close, is_arith_subst_list,
     is_param_subst_list, literal_simple_command, literal_word_text, param_glob_strip,
-    parse_param_spec, preprocess_arithmetic, preprocess_command_cow, preprocess_multiple_redirects,
+    parse_param_spec, preprocess_ansi_c_quoting, preprocess_arithmetic, preprocess_command_cow,
+    preprocess_multiple_redirects,
     preprocess_param_expansions, rewrite_dynamic_commands, rewrite_shell_words_into,
     split_heredoc_body, unescape_backtick_body, uppercase_var_names, validate_shell_complexity,
     AstWalkInfo, FetchPipeSpec, HeredocPiece, MultiRedirOp, MultiRedirSpec, ParamOp, RewriteEntry,
@@ -1757,7 +1758,8 @@ fn eval_word_snippet<'a>(
             ));
         }
         validate_shell_complexity(&snippet)?;
-        let p1 = preprocess_command_cow(&snippet);
+        let ansi = preprocess_ansi_c_quoting(&snippet)?;
+        let p1 = preprocess_command_cow(&ansi);
         let p_mr = preprocess_multiple_redirects(&p1, table)?;
         let p2 = preprocess_param_expansions(&p_mr)?;
         let p3 = preprocess_arithmetic(&p2)?;
@@ -5656,7 +5658,8 @@ async fn run_command_core(
     // #172: deno_task_shell has no heredoc grammar, so `<<EOF` bodies and `<<<word`
     // herestrings are lifted into the rewrite table before any other pass sees them.
     let heredoc_cmd = extract_heredocs(cmd, &rewrite_table).map_err(anyhow::Error::msg)?;
-    let normalized_cmd = preprocess_command_cow(&heredoc_cmd);
+    let ansi_cmd = preprocess_ansi_c_quoting(&heredoc_cmd).map_err(anyhow::Error::msg)?;
+    let normalized_cmd = preprocess_command_cow(&ansi_cmd);
     let multi_cmd = preprocess_multiple_redirects(&normalized_cmd, &rewrite_table)
         .map_err(anyhow::Error::msg)?;
     let param_cmd = preprocess_param_expansions(&multi_cmd).map_err(anyhow::Error::msg)?;

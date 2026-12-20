@@ -4223,6 +4223,103 @@ pub(super) fn decode_param_payload(raw: &str) -> Result<(bool, String), String> 
     }
 }
 
+/// Rewrites bash ANSI-C quoting (`$'...'`) outside double quotes into a plain single-quoted shell
+/// word with the escapes decoded (`\n`, `\t`, `\xHH`, `\uHHHH`, `\nnn`, `\'`, `\cX`, ...). Without
+/// this, `$` stayed in the output and the body was literal. A `$'` inside double quotes is
+/// literal in bash too and is left alone. Returns `Err` for an unterminated `$'...'`.
+pub(super) fn preprocess_ansi_c_quoting(cmd: &str) -> Result<Cow<'_, str>, String> {
+    if !cmd.contains("$'") {
+        return Ok(Cow::Borrowed(cmd));
+    }
+    let bytes = cmd.as_bytes();
+    let mut out = String::with_capacity(cmd.len() + 16);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' {
+            // Plain single-quoted run: copy verbatim through the closing quote.
+            out.push('\'');
+            i += 1;
+            while i < bytes.len() {
+                let ch = cmd[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+                if ch == '\'' {
+                    break;
+                }
+            }
+            continue;
+        }
+        if b == b'"' {
+            // Double-quoted run: `$'...'` is not ANSI-C quoting here; copy through the close.
+            out.push('"');
+            i += 1;
+            while i < bytes.len() {
+                let ch = cmd[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+                if ch == '\\' && i < bytes.len() {
+                    let next = cmd[i..].chars().next().unwrap();
+                    out.push(next);
+                    i += next.len_utf8();
+                    continue;
+                }
+                if ch == '"' {
+                    break;
+                }
+            }
+            continue;
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
+            out.push('\\');
+            let next = cmd[i + 1..].chars().next().unwrap();
+            out.push(next);
+            i += 1 + next.len_utf8();
+            continue;
+        }
+        if b == b'#' && (i == 0 || is_shell_op_byte(bytes[i - 1])) {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                let ch = cmd[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+        if bytes[i..].starts_with(b"$'") {
+            // Find the closing quote, honoring backslash escapes inside the body.
+            let body_start = i + 2;
+            let mut j = body_start;
+            let mut closed = false;
+            while j < bytes.len() {
+                if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                    let next = cmd[j + 1..].chars().next().unwrap();
+                    j += 1 + next.len_utf8();
+                    continue;
+                }
+                if bytes[j] == b'\'' {
+                    closed = true;
+                    break;
+                }
+                let ch = cmd[j..].chars().next().unwrap();
+                j += ch.len_utf8();
+            }
+            if !closed {
+                return Err("shell parse error: unclosed ANSI-C quote `$'...'`".to_string());
+            }
+            let decoded = crate::builtins_text::decode_ansi_c_string(&cmd[body_start..j]);
+            out.push('\'');
+            out.push_str(&decoded.replace('\'', "'\\''"));
+            out.push('\'');
+            i = j + 1;
+            continue;
+        }
+        let ch = cmd[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    Ok(Cow::Owned(out))
+}
+
 /// Validates and rewrites POSIX `${...}` parameter expansions before `$(( ))` and `parser::parse`.
 pub(super) fn preprocess_param_expansions(cmd: &str) -> Result<Cow<'_, str>, String> {
     if !cmd.contains("${") {
@@ -6121,5 +6218,42 @@ mod tests {
         let mut quoted = parser::parse("echo \"lit\" plain").unwrap();
         rewrite_shell_words_into(&mut quoted, &table, true);
         assert_eq!(first(&quoted).as_deref(), Some("echo"));
+    }
+
+    #[test]
+    fn ansi_c_quoting_decodes_escapes_and_leaves_other_quotes_alone() {
+        // Outside double quotes `$'...'` is decoded into one plain single-quoted word.
+        assert_eq!(
+            preprocess_ansi_c_quoting(r"echo $'a\tb'").unwrap(),
+            "echo 'a\tb'"
+        );
+        assert_eq!(
+            preprocess_ansi_c_quoting(r"echo $'it\'s'").unwrap(),
+            r"echo 'it'\''s'"
+        );
+        assert_eq!(
+            preprocess_ansi_c_quoting(r"echo $'\x41\x42\n'").unwrap(),
+            "echo 'AB\n'"
+        );
+        // A `$'` inside double quotes or single quotes is literal, not ANSI-C quoting.
+        for unchanged in [r#"echo "$'a\tb'""#, r"echo '$'", "echo plain"] {
+            assert_eq!(preprocess_ansi_c_quoting(unchanged).unwrap(), unchanged);
+        }
+        assert!(matches!(
+            preprocess_ansi_c_quoting("echo plain").unwrap(),
+            Cow::Borrowed(_)
+        ));
+        // An unterminated `$'...'` is a parse error, not silent literal output.
+        let err = preprocess_ansi_c_quoting("echo $'unterminated").unwrap_err();
+        assert!(err.contains("unclosed ANSI-C quote"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn ansi_c_quoting_runs_through_the_shell_without_variable_expansion() {
+        let r = crate::shell::run_command(r"x=5; printf '%s' $'v=$x\t-\x41'", None, None)
+            .await
+            .unwrap();
+        assert_eq!(r.exit_code, 0, "{}", r.stderr);
+        assert_eq!(r.stdout, "v=$x\t-A");
     }
 }
