@@ -16,6 +16,7 @@ mod shell;
 mod ui;
 mod update;
 mod web;
+mod tool_schema;
 mod workspace_cache;
 
 use std::io::{IsTerminal, Read, Write};
@@ -854,7 +855,7 @@ impl ServerHandler for FastshMcp {
             .is_some_and(|version| version >= rmcp::model::ProtocolVersion::V_2026_07_28);
         Ok(rmcp::model::ListToolsResult {
             result_type: Some(rmcp::model::ResultType::COMPLETE),
-            tools: self.tool_router.list_all(),
+            tools: tool_schema::sanitize_tools(self.tool_router.list_all()),
             meta: None,
             next_cursor: None,
             ttl_ms: supports_cache_hints.then_some(0),
@@ -1395,6 +1396,9 @@ mod tests {
         let raw_tools = serde_json::to_string(tools).unwrap();
         assert!(!raw_tools.contains("\"anyOf\""));
         assert!(!raw_tools.contains("\"oneOf\""));
+        for k in ["$defs", "$ref", "$schema", "\"uint"] {
+            assert!(!raw_tools.contains(k), "tools/list leaks {k}");
+        }
         for tool in tools {
             assert_eq!(tool["_meta"]["anthropic/alwaysLoad"], true);
         }
