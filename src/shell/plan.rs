@@ -7217,6 +7217,98 @@ fn variable_text(bytes: &[u8], frame: &PlanFrame) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+/// Matches Bash's `$(<file)` / `` `<file` `` shorthand: a single simple command with no
+/// words or assignments and exactly one `<` file redirection.
+fn single_input_redir(stmts: &[Stmt]) -> Option<&str> {
+    match stmts {
+        [Stmt::Simple(cmd)] if cmd.items.is_empty() => match cmd.redirects.as_slice() {
+            [PlanRedir::InFile(target)] => Some(target.as_str()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Evaluates `$(<file)` by reading the file through the same redirect expansion and
+/// `--root` check as `PlanRedir::InFile`, writing the bytes to `sink.stdout`.
+fn read_cmd_subst_file(target: &str, frame: &mut PlanFrame, sink: &mut OutputBuf) {
+    let word = prepare_word(target, true, frame).into_owned();
+    let fields = match expand_word_to_fields(&word, frame, true, sink) {
+        Ok(fs) => fs,
+        Err(msg) => {
+            let clean = msg
+                .strip_prefix(RUNTIME_ARITH_ERR_PREFIX)
+                .or_else(|| msg.strip_prefix(FATAL_EXPANSION_PREFIX))
+                .or_else(|| msg.strip_prefix("shell parse error: "))
+                .unwrap_or(&msg);
+            sink.push_stderr(format!("{clean}\n").as_bytes());
+            frame.last_status = 1;
+            return;
+        }
+    };
+    if frame.is_aborted() {
+        frame.last_status = 130;
+        return;
+    }
+    if fields.len() != 1 {
+        sink.push_stderr(
+            format!("redirect path must be 1 argument, got {}\n", fields.len()).as_bytes(),
+        );
+        frame.last_status = 1;
+        return;
+    }
+    let expanded = &fields[0];
+    if is_null_device(expanded) {
+        frame.last_status = 0;
+        return;
+    }
+    let ctx = frame.exec_ctx();
+    let path = match ctx.resolve_path(&frame.cwd, expanded, PathAccess::Read) {
+        Ok(p) => p,
+        Err(msg) => {
+            sink.push_stderr(format!("{msg}\n").as_bytes());
+            frame.last_status = 1;
+            return;
+        }
+    };
+    let mut fh = match std::fs::File::open(&path) {
+        Ok(f) => f,
+        Err(e) => {
+            sink.push_stderr(format!("redirect '{expanded}': {e}\n").as_bytes());
+            frame.last_status = 1;
+            return;
+        }
+    };
+    let mut buf = [0u8; 8192];
+    loop {
+        if frame.is_aborted() {
+            frame.last_status = 130;
+            return;
+        }
+        match fh.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                sink.push_stdout(&buf[..n]);
+                if sink.stdout.len() >= sink.max_bytes {
+                    // One extra read records truncation without draining arbitrarily large files.
+                    if let Ok(m) = fh.read(&mut buf) {
+                        if m > 0 {
+                            sink.push_stdout(&buf[..m]);
+                        }
+                    }
+                    break;
+                }
+            }
+            Err(e) => {
+                sink.push_stderr(format!("redirect '{expanded}': {e}\n").as_bytes());
+                frame.last_status = 1;
+                return;
+            }
+        }
+    }
+    frame.last_status = 0;
+}
+
 fn eval_cmd_subst(
     inner: &str,
     frame: &mut PlanFrame,
@@ -7228,7 +7320,7 @@ fn eval_cmd_subst(
         ));
     }
     let stmts = parse_script(inner)?;
-    let (stdout, status) = capture_with_status(&stmts, frame, parent_sink)?;
+    let (stdout, status) = capture_with_status(&stmts, frame, parent_sink, true)?;
     frame.cmd_subst_count = frame.cmd_subst_count.saturating_add(1);
     frame.last_status = status;
     let mut s = variable_text(&stdout, frame);
@@ -7245,13 +7337,14 @@ fn capture_stmts(
     frame: &mut PlanFrame,
     parent_sink: &mut OutputBuf,
 ) -> Result<Vec<u8>, String> {
-    capture_with_status(stmts, frame, parent_sink).map(|(out, _)| out)
+    capture_with_status(stmts, frame, parent_sink, false).map(|(out, _)| out)
 }
 
 fn capture_with_status(
     stmts: &[Stmt],
     frame: &mut PlanFrame,
     parent_sink: &mut OutputBuf,
+    allow_input_redir_read: bool,
 ) -> Result<(Vec<u8>, i32), String> {
     let mut sub = frame.clone();
     // Capture stdout inside `$(...)`, while forwarding stderr LIVE to `parent_sink.live_stderr`
@@ -7284,7 +7377,17 @@ fn capture_with_status(
     sub_sink.stderr_append_file_id = sub_err.append_file_id;
     sub_sink.stderr_write_err = sub_err.write_err;
     let mut lent = parent_sink.subst_stdin.take();
-    let res = eval_stmt_list(stmts, &mut sub, lent.as_mut(), &mut sub_sink);
+    let res = if allow_input_redir_read {
+        match single_input_redir(stmts) {
+            Some(target) => {
+                read_cmd_subst_file(target, &mut sub, &mut sub_sink);
+                Ok(Flow::Next)
+            }
+            None => eval_stmt_list(stmts, &mut sub, lent.as_mut(), &mut sub_sink),
+        }
+    } else {
+        eval_stmt_list(stmts, &mut sub, lent.as_mut(), &mut sub_sink)
+    };
     let res = res.and_then(|flow| {
         sub.finish_with(&flow);
         run_exit_trap(&mut sub, &mut sub_sink)
@@ -16003,6 +16106,126 @@ mod tests {
             assert_eq!(r.exit_code, 0, "cmd={cmd:?} stderr={}", r.stderr);
             assert_eq!(std::fs::read(&orig).unwrap(), b"z\n", "cmd={cmd:?}");
         }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn test_cmd_subst_input_redir() {
+        let base = std::env::temp_dir().join(format!("fastsh_cmd_subst_redir_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root_dir = base.join("root");
+        std::fs::create_dir_all(&root_dir).unwrap();
+        let cwd = root_dir.to_string_lossy().into_owned();
+
+        let outside = base.join("outside.txt");
+        std::fs::write(&outside, "secret\n").unwrap();
+        std::fs::write(root_dir.join("v.txt"), "1.2.3\n").unwrap();
+        std::fs::write(root_dir.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        std::fs::write(root_dir.join("base.txt"), "C:/work/app\n").unwrap();
+
+        let r_ver = run_command(r#"v=$(<v.txt); echo "version=[$v]""#, Some(&cwd), Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(r_ver.exit_code, 0, "stderr={}", r_ver.stderr);
+        assert_eq!(r_ver.stdout.trim(), "version=[1.2.3]");
+
+        for cmd in [
+            r#"x=$(<a.txt); echo "[$x]""#,
+            r#"x=$(< a.txt); echo "[$x]""#,
+            r#"x=`<a.txt`; echo "[$x]""#,
+            r#"x=$(<a.txt cat); echo "[$x]""#,
+        ] {
+            let r = run_command(cmd, Some(&cwd), Some(5_000)).await.unwrap();
+            assert_eq!(r.exit_code, 0, "cmd={cmd} stderr={}", r.stderr);
+            assert_eq!(r.stdout.trim_end(), "[one\ntwo\nthree]", "cmd={cmd}");
+        }
+
+        let r_for = run_command(
+            r#"for i in $(<a.txt); do echo "$i"; done"#,
+            Some(&cwd),
+            Some(5_000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_for.exit_code, 0, "stderr={}", r_for.stderr);
+        assert_eq!(r_for.stdout.replace("\r\n", "\n"), "one\ntwo\nthree\n");
+
+        let r_arr = run_command(
+            r#"arr=($(<a.txt)); echo ${#arr[@]}"#,
+            Some(&cwd),
+            Some(5_000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_arr.exit_code, 0, "stderr={}", r_arr.stderr);
+        assert_eq!(r_arr.stdout.trim(), "3");
+
+        let r_cmp = run_command(
+            r#"if [ "$(<a.txt)" = "$(cat a.txt)" ]; then echo same; else echo differ; fi"#,
+            Some(&cwd),
+            Some(5_000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_cmp.exit_code, 0, "stderr={}", r_cmp.stderr);
+        assert_eq!(r_cmp.stdout.trim(), "same");
+
+        let r_path = run_command(
+            r#"echo rm -rf "$(<base.txt)/build""#,
+            Some(&cwd),
+            Some(5_000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_path.exit_code, 0, "stderr={}", r_path.stderr);
+        assert_eq!(r_path.stdout.trim(), "rm -rf C:/work/app/build");
+
+        let r_null = run_command(r#"x=$(</dev/null); echo "[$x]""#, Some(&cwd), Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(r_null.exit_code, 0, "stderr={}", r_null.stderr);
+        assert_eq!(r_null.stdout.trim(), "[]");
+
+        let r_miss = run_command(
+            r#"v=$(<missing.txt); echo "$?:[$v]""#,
+            Some(&cwd),
+            Some(5_000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_miss.stdout.trim(), "1:[]");
+        assert!(
+            r_miss.stderr.contains("missing.txt"),
+            "stderr={}",
+            r_miss.stderr
+        );
+
+        let r_root_ok = crate::shell::run_command_with_root(
+            r#"echo "$(<v.txt)""#,
+            Some(&cwd),
+            Some(5_000),
+            Some(root_dir.as_path()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_root_ok.exit_code, 0, "stderr={}", r_root_ok.stderr);
+        assert_eq!(r_root_ok.stdout.trim(), "1.2.3");
+
+        let r_root_esc = crate::shell::run_command_with_root(
+            r#"echo "$(<../outside.txt)""#,
+            Some(&cwd),
+            Some(5_000),
+            Some(root_dir.as_path()),
+        )
+        .await
+        .unwrap();
+        assert_ne!(r_root_esc.exit_code, 0, "$(<../outside.txt) must be blocked by --root");
+        assert!(
+            r_root_esc.stderr.contains("blocked by --root"),
+            "stderr={}",
+            r_root_esc.stderr
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }
