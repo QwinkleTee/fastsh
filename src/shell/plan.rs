@@ -10121,27 +10121,50 @@ fn eval_simple_expanded(
     Ok(Flow::Next)
 }
 
-/// Adds what a concurrently running part of a script recorded in its own stats (it needs its
-/// own abort flag) to the script's stats, so footers and metrics match a sequential run.
+/// Programs whose exit code 1 means that a build, a test or a script failed. For most others,
+/// such as `git grep`, `which` or `comm`, it can be a normal answer.
+const FAILS_WITH_1: &[&str] = &[
+    "ansible-playbook", "biome", "black", "bun", "bunx", "bundle", "cargo", "clang", "clang++", "cmake",
+    "composer", "ctest", "deno", "docker", "dotnet", "eslint", "flake8", "g++", "gcc", "go", "gradle",
+    "gradlew", "java", "javac", "jest", "make", "msbuild", "mvn", "mvnw", "mypy", "ninja", "node", "npm",
+    "npx", "php", "pip", "playwright", "pnpm", "poetry", "prettier", "py", "pylint", "pyright", "pytest",
+    "python", "python3", "rake", "rspec", "ruby", "ruff", "rustc", "swift", "terraform", "tox", "tsc",
+    "tsx", "uv", "uvx", "vite", "vitest", "webpack", "yarn", "zig",
+];
+
 /// The footer note for a pipeline step that failed although the pipeline succeeded. Status 141 is
-/// a reader that stopped early (`| head`), and 1 is how search and compare tools say "no match".
+/// a reader that stopped early (`| head`). A step whose errors go to `/dev/null` is meant to be
+/// quiet, and `robocopy` reports a successful copy as 1 to 7.
 fn hidden_failure(stage: &Stmt, status: i32) -> Option<String> {
     let name = stage_program(stage);
-    let only_no_match = status == 1
-        && name.as_deref().is_none_or(|n| {
-            matches!(
-                n,
-                "rg" | "grep" | "egrep" | "fgrep" | "findstr" | "diff" | "cmp" | "test" | "["
-            )
-        });
-    if matches!(status, 0 | 141) || only_no_match {
+    let expected = match (name.as_deref(), status) {
+        (_, 0 | 141) => true,
+        (Some(n), 1) => !FAILS_WITH_1.contains(&n),
+        (None, 1) | (Some("robocopy"), 2..8) => true,
+        _ => false,
+    };
+    if expected || errors_discarded(stage) {
         return None;
     }
     let who = name.map_or_else(|| "a step".to_string(), |n| format!("`{n}`"));
     Some(format!("{who} before the pipe failed: exit {status}"))
 }
 
-/// The program a pipeline step runs, when its text names it.
+/// Whether a pipeline step sends its error output to the null device.
+fn errors_discarded(stage: &Stmt) -> bool {
+    let Stmt::Simple(cmd) = stage else {
+        return false;
+    };
+    cmd.redirects.iter().any(|redirect| match redirect {
+        PlanRedir::ErrFile { target, .. } | PlanRedir::BothFile { target, .. } => {
+            is_null_device(target)
+        }
+        _ => false,
+    })
+}
+
+/// The program a pipeline step runs, in lower case and without its extension, when its text
+/// names it.
 fn stage_program(stage: &Stmt) -> Option<String> {
     match stage {
         Stmt::Redirected { stmt, .. } => stage_program(stmt),
@@ -10150,15 +10173,20 @@ fn stage_program(stage: &Stmt) -> Option<String> {
                 SimpleItem::Word(w) if !w.contains('=') => Some(w.trim_matches(['"', '\''])),
                 _ => None, // `NAME=value` before the program
             })?;
-            let base = word.rsplit(['/', '\\']).next()?;
+            let base = word.rsplit(['/', '\\']).next()?.to_ascii_lowercase();
+            let name = [".exe", ".cmd", ".bat"]
+                .iter()
+                .find_map(|ext| base.strip_suffix(ext))
+                .unwrap_or(&base);
             let plain = |c: char| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '[' | '+');
-            let name = base.strip_suffix(".exe").unwrap_or(base);
             (!name.is_empty() && name.chars().all(plain)).then(|| name.to_string())
         }
         _ => None,
     }
 }
 
+/// Adds what a concurrently running part of a script recorded in its own stats (it needs its
+/// own abort flag) to the script's stats, so footers and metrics match a sequential run.
 fn absorb_child_stats(parent: &ExecStats, child: &ExecStats) {
     for (total, part) in [
         (&parent.used_builtin, &child.used_builtin),
@@ -13634,12 +13662,31 @@ mod tests {
             ("(cd . && cmd /c exit 4) | cat", Some("a step before the pipe failed: exit 4")),
             ("cat a.txt | wc -l", None),
             ("rg nothing a.txt | head -n 1", None),
+            // 1 is a normal answer of most programs, but not of a build or test tool.
+            ("cmd /c exit 1 | cat", None),
+            ("which nothing-here | cat", None),
+            ("echo a.txt | xargs rg nothing | cat", None),
+            ("ls nope 2>/dev/null | wc -l", None),
+            ("cmd /c exit 3 >/dev/null 2>&1 | cat", Some("`cmd` before the pipe failed: exit 3")),
             ("seq 1 200000 | head -n 1", None),
             ("! ls nope | false", None),
         ] {
             let r = run_command(cmd, Some(&cwd), Some(10_000)).await.unwrap();
             assert_eq!(r.exit_code, 0, "{cmd}: {}", r.stderr);
             assert_eq!(r.hint.as_deref(), note, "{cmd}");
+        }
+        let step = |script: &str| super::parse_script(script).unwrap().remove(0);
+        for (script, status, noted) in [
+            ("cargo test", 1, true),
+            (r"C:\\tools\\NPM.cmd test", 1, true),
+            ("git grep x", 1, false),
+            ("git grep x", 128, true),
+            ("robocopy a b", 3, false),
+            ("robocopy a b", 8, true),
+            ("pytest 2>/dev/null", 1, false),
+        ] {
+            let note = super::hidden_failure(&step(script), status);
+            assert_eq!(note.is_some(), noted, "{script}: {status}");
         }
         // The exit code already tells these two.
         for cmd in ["set -o pipefail; ls nope | cat", "ls nope | cat; false"] {
