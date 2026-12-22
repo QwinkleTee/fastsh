@@ -2174,7 +2174,7 @@ impl Sink for SearchSink<'_> {
 
     fn matched(
         &mut self,
-        _searcher: &grep_searcher::Searcher,
+        searcher: &grep_searcher::Searcher,
         mat: &SinkMatch<'_>,
     ) -> Result<bool, Self::Error> {
         if self.abort_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
@@ -2209,8 +2209,13 @@ impl Sink for SearchSink<'_> {
                 trim_crlf_bytes(mat.bytes())
             }
         };
+        // One block can hold several matches here, and a match can end in the final newline.
+        let spans_lines = !self.invert_match && searcher.multi_line_with_matcher(self.matcher);
         if self.count_only {
-            if self.line_output.count_matches && !self.invert_match {
+            if spans_lines {
+                // Like ripgrep, `-c` counts matches when a match can span lines.
+                self.count += self.hits(mat.bytes()).saturating_sub(1);
+            } else if self.line_output.count_matches && !self.invert_match {
                 self.count += self.hits(match_line()).saturating_sub(1);
             } else if is_multiline_match {
                 let matched_lines = mat.lines().count() as u64;
@@ -2221,7 +2226,7 @@ impl Sink for SearchSink<'_> {
         let lnum = mat.line_number().unwrap_or(0);
         let max_columns = self.line_output.max_columns;
         if self.only_matching && !self.invert_match {
-            let line_bytes = match_line();
+            let line_bytes = if spans_lines { mat.bytes() } else { match_line() };
             let mut pieces: Vec<(u64, std::borrow::Cow<'_, [u8]>)> = Vec::new();
             if let Some(text) = self.line_output.replace {
                 let mut caps = self.matcher.new_captures().map_err(io::Error::other)?;
@@ -2249,6 +2254,10 @@ impl Sink for SearchSink<'_> {
             for (piece_lnum, piece) in pieces {
                 if piece.contains(&b'\n') {
                     for (idx, sub) in piece.split(|&b| b == b'\n').enumerate() {
+                        // Like ripgrep, a matched newline alone prints nothing.
+                        if sub.is_empty() {
+                            continue;
+                        }
                         let sub = sub.strip_suffix(b"\r").unwrap_or(sub);
                         let sub_lnum = piece_lnum + idx as u64;
                         let snip = if max_columns.is_some_and(|max| sub.len() > max) {
@@ -2299,15 +2308,23 @@ impl Sink for SearchSink<'_> {
                 Some(text) if !self.invert_match => {
                     let mut caps = self.matcher.new_captures().map_err(io::Error::other)?;
                     let index = |name: &str| self.matcher.capture_index(name);
+                    // The match can include the final newline, so replace before trimming it.
+                    let subject = if spans_lines { mat.bytes() } else { source };
                     let _ = self.matcher.replace_with_captures(
-                        source,
+                        subject,
                         &mut caps,
                         &mut replaced,
                         |caps, out| {
-                            caps.interpolate(index, source, text.as_bytes(), out);
+                            caps.interpolate(index, subject, text.as_bytes(), out);
                             true
                         },
                     );
+                    if spans_lines && replaced.ends_with(b"\n") {
+                        replaced.pop();
+                        if replaced.ends_with(b"\r") {
+                            replaced.pop();
+                        }
+                    }
                     replaced.as_slice()
                 }
                 _ => source,
@@ -7879,7 +7896,7 @@ mod tests {
         .unwrap();
         assert_eq!(r_off.exit_code, 2);
 
-        // -c counts matched lines, -o prints each matched sub-line with its line number.
+        // -c counts matches when they can span lines, -o prints each matched sub-line with its line number.
         let r_count = run_command(
             r#"rg -U -c '<Button[^>]*>[\s\S]{0,120}<Icon\b' app.tsx"#,
             Some(&cwd),
@@ -7888,7 +7905,26 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(r_count.exit_code, 0, "stderr: {}", r_count.stderr);
-        assert_eq!(r_count.stdout, "2\n");
+        assert_eq!(r_count.stdout, "1\n");
+
+        // Matches on neighbouring lines share one block and still count one by one.
+        std::fs::write(dir.join("pairs.txt"), "a\nb\na\nb\n").unwrap();
+        let r_pairs = run_command(r"rg -U -c 'a\nb' pairs.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_pairs.stdout, "2\n", "stderr: {}", r_pairs.stderr);
+
+        // A match that ends in the line's newline is still printed by -o.
+        let r_eol = run_command(r"rg -U -n -o 'b\n' pairs.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_eol.stdout, "2:b\n4:b\n", "stderr: {}", r_eol.stderr);
+
+        // --replace also works when the match includes that newline.
+        let r_replace = run_command(r"rg -U -n --replace=X 'a\nb\n' pairs.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_replace.stdout, "1:XX\n", "stderr: {}", r_replace.stderr);
 
         let r_only = run_command(
             r#"rg -U -n -o 'Button[^>]*>\n    <Icon' app.tsx"#,
