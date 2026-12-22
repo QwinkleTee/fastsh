@@ -2159,6 +2159,34 @@ fn split_sunk_line(raw: &[u8], keep_eol: bool) -> (&[u8], &'static str) {
 }
 
 impl SearchSink<'_> {
+    /// Prints a `-U` match, which can span lines, one line at a time.
+    fn print_block(&mut self, mat: &SinkMatch<'_>) {
+        let block = mat.bytes();
+        let mut lines: Vec<(usize, &[u8])> = Vec::new();
+        if self.only_matching {
+            let _ = self.matcher.find_iter(block, |m| {
+                let before = block[..m.start()].iter().filter(|b| **b == b'\n').count();
+                let parts = block[m].split(|b| *b == b'\n').enumerate();
+                // Like ripgrep, a matched newline alone prints nothing.
+                lines.extend(parts.filter(|(_, part)| !part.is_empty()).map(|(i, part)| (before + i, part)));
+                true
+            });
+        } else {
+            lines.extend(mat.lines().enumerate());
+        }
+        let first = mat.line_number().unwrap_or(0);
+        for (i, line) in lines {
+            let text = String::from_utf8_lossy(trim_crlf_bytes(line));
+            let number = first + i as u64;
+            let _ = match (self.prefix_name, self.line_nums) {
+                (Some(p), true) => writeln!(self.out, "{p}:{number}:{text}"),
+                (Some(p), false) => writeln!(self.out, "{p}:{text}"),
+                (None, true) => writeln!(self.out, "{number}:{text}"),
+                (None, false) => writeln!(self.out, "{text}"),
+            };
+        }
+    }
+
     fn hits(&self, line: &[u8]) -> u64 {
         let mut hits = 0;
         let _ = self.matcher.find_iter(line, |_| {
@@ -2187,114 +2215,59 @@ impl Sink for SearchSink<'_> {
         if self.quiet || self.files_with_matches {
             return Ok(false);
         }
-        let is_multiline_match = {
-            let stripped = mat
-                .bytes()
-                .strip_suffix(b"\r\n")
-                .or_else(|| mat.bytes().strip_suffix(b"\n"))
-                .unwrap_or(mat.bytes());
-            stripped.contains(&b'\n')
-        };
+        if searcher.multi_line_with_matcher(self.matcher) {
+            self.print_block(mat);
+            return Ok(true);
+        }
         let match_line = || {
-            if is_multiline_match {
-                mat.bytes()
-                    .strip_suffix(b"\r\n")
-                    .or_else(|| mat.bytes().strip_suffix(b"\n"))
-                    .unwrap_or(mat.bytes())
-            } else if self.matcher.line_terminator()
-                == Some(grep_matcher::LineTerminator::byte(b'\n'))
-            {
+            if self.matcher.line_terminator() == Some(grep_matcher::LineTerminator::byte(b'\n')) {
                 mat.bytes().strip_suffix(b"\n").unwrap_or(mat.bytes())
             } else {
                 trim_crlf_bytes(mat.bytes())
             }
         };
-        // One block can hold several matches here, and a match can end in the final newline.
-        let spans_lines = !self.invert_match && searcher.multi_line_with_matcher(self.matcher);
         if self.count_only {
-            if spans_lines {
-                // Like ripgrep, `-c` counts matches when a match can span lines.
-                self.count += self.hits(mat.bytes()).saturating_sub(1);
-            } else if self.line_output.count_matches && !self.invert_match {
+            if self.line_output.count_matches && !self.invert_match {
                 self.count += self.hits(match_line()).saturating_sub(1);
-            } else if is_multiline_match {
-                let matched_lines = mat.lines().count() as u64;
-                self.count += matched_lines.saturating_sub(1);
             }
             return Ok(true);
         }
         let lnum = mat.line_number().unwrap_or(0);
         let max_columns = self.line_output.max_columns;
         if self.only_matching && !self.invert_match {
-            let line_bytes = if spans_lines { mat.bytes() } else { match_line() };
-            let mut pieces: Vec<(u64, std::borrow::Cow<'_, [u8]>)> = Vec::new();
+            let line_bytes = match_line();
+            let mut pieces: Vec<std::borrow::Cow<'_, [u8]>> = Vec::new();
             if let Some(text) = self.line_output.replace {
                 let mut caps = self.matcher.new_captures().map_err(io::Error::other)?;
                 let _ = self.matcher.captures_iter(line_bytes, &mut caps, |caps| {
-                    let start = caps.get(0).map_or(0, |m| m.start());
-                    let piece_lnum =
-                        lnum + line_bytes[..start].iter().filter(|&&b| b == b'\n').count() as u64;
                     let mut piece = Vec::new();
                     let index = |name: &str| self.matcher.capture_index(name);
                     caps.interpolate(index, line_bytes, text.as_bytes(), &mut piece);
-                    pieces.push((piece_lnum, piece.into()));
+                    pieces.push(piece.into());
                     true
                 });
             } else {
                 let _ = self.matcher.find_iter(line_bytes, |m| {
-                    let piece_lnum = lnum
-                        + line_bytes[..m.start()]
-                            .iter()
-                            .filter(|&&b| b == b'\n')
-                            .count() as u64;
-                    pieces.push((piece_lnum, line_bytes[m.start()..m.end()].into()));
+                    pieces.push(line_bytes[m.start()..m.end()].into());
                     true
                 });
             }
-            for (piece_lnum, piece) in pieces {
-                if piece.contains(&b'\n') {
-                    for (idx, sub) in piece.split(|&b| b == b'\n').enumerate() {
-                        // Like ripgrep, a matched newline alone prints nothing.
-                        if sub.is_empty() {
-                            continue;
-                        }
-                        let sub = sub.strip_suffix(b"\r").unwrap_or(sub);
-                        let sub_lnum = piece_lnum + idx as u64;
-                        let snip = if max_columns.is_some_and(|max| sub.len() > max) {
-                            std::borrow::Cow::Borrowed(OMITTED_MATCHING_LINE)
-                        } else {
-                            String::from_utf8_lossy(sub)
-                        };
-                        let _ = match (self.prefix_name, self.line_nums) {
-                            (Some(p), true) => writeln!(self.out, "{p}:{sub_lnum}:{snip}"),
-                            (Some(p), false) => writeln!(self.out, "{p}:{snip}"),
-                            (None, true) => writeln!(self.out, "{sub_lnum}:{snip}"),
-                            (None, false) => writeln!(self.out, "{snip}"),
-                        };
-                    }
+            for piece in pieces {
+                // Under `-o` the limit applies to each printed match, not to the whole line.
+                let snip = if max_columns.is_some_and(|max| piece.len() > max) {
+                    std::borrow::Cow::Borrowed(OMITTED_MATCHING_LINE)
                 } else {
-                    // Under `-o` the limit applies to each printed match, not to the whole line.
-                    let snip = if max_columns.is_some_and(|max| piece.len() > max) {
-                        std::borrow::Cow::Borrowed(OMITTED_MATCHING_LINE)
-                    } else {
-                        String::from_utf8_lossy(&piece)
-                    };
-                    let _ = match (self.prefix_name, self.line_nums) {
-                        (Some(p), true) => writeln!(self.out, "{p}:{piece_lnum}:{snip}"),
-                        (Some(p), false) => writeln!(self.out, "{p}:{snip}"),
-                        (None, true) => writeln!(self.out, "{piece_lnum}:{snip}"),
-                        (None, false) => writeln!(self.out, "{snip}"),
-                    };
-                }
+                    String::from_utf8_lossy(&piece)
+                };
+                let _ = match (self.prefix_name, self.line_nums) {
+                    (Some(p), true) => writeln!(self.out, "{p}:{lnum}:{snip}"),
+                    (Some(p), false) => writeln!(self.out, "{p}:{snip}"),
+                    (None, true) => writeln!(self.out, "{lnum}:{snip}"),
+                    (None, false) => writeln!(self.out, "{snip}"),
+                };
             }
         } else {
-            let (source, mut eol) = if is_multiline_match {
-                if let Some(body) = mat.bytes().strip_suffix(b"\r\n") {
-                    (body, if self.line_output.keep_eol { "\r\n" } else { "\n" })
-                } else {
-                    (mat.bytes().strip_suffix(b"\n").unwrap_or(mat.bytes()), "\n")
-                }
-            } else if self.line_output.replace.is_some()
+            let (source, mut eol) = if self.line_output.replace.is_some()
                 && !self.invert_match
                 && self.matcher.line_terminator() == Some(grep_matcher::LineTerminator::byte(b'\n'))
             {
@@ -2308,79 +2281,37 @@ impl Sink for SearchSink<'_> {
                 Some(text) if !self.invert_match => {
                     let mut caps = self.matcher.new_captures().map_err(io::Error::other)?;
                     let index = |name: &str| self.matcher.capture_index(name);
-                    // The match can include the final newline, so replace before trimming it.
-                    let subject = if spans_lines { mat.bytes() } else { source };
                     let _ = self.matcher.replace_with_captures(
-                        subject,
+                        source,
                         &mut caps,
                         &mut replaced,
                         |caps, out| {
-                            caps.interpolate(index, subject, text.as_bytes(), out);
+                            caps.interpolate(index, source, text.as_bytes(), out);
                             true
                         },
                     );
-                    if spans_lines && replaced.ends_with(b"\n") {
-                        replaced.pop();
-                        if replaced.ends_with(b"\r") {
-                            replaced.pop();
-                        }
-                    }
                     replaced.as_slice()
                 }
                 _ => source,
             };
-            if is_multiline_match || line_bytes.contains(&b'\n') {
-                let parts: Vec<&[u8]> = line_bytes.split(|&b| b == b'\n').collect();
-                let last_idx = parts.len().saturating_sub(1);
-                for (idx, part) in parts.into_iter().enumerate() {
-                    let (body, mut line_eol, line_ending) = if idx < last_idx {
-                        if let Some(stripped) = part.strip_suffix(b"\r") {
-                            let e = if self.line_output.keep_eol { "\r\n" } else { "\n" };
-                            (stripped, e, 2)
-                        } else {
-                            (part, "\n", 1)
-                        }
-                    } else if self.line_output.keep_eol {
-                        (part, eol, ending)
-                    } else {
-                        (part.strip_suffix(b"\r").unwrap_or(part), "\n", ending)
-                    };
-                    let cur_lnum = lnum + idx as u64;
-                    let text = if max_columns.is_some_and(|max| body.len() + line_ending > max) {
-                        line_eol = "\n";
-                        std::borrow::Cow::Borrowed(OMITTED_MATCHING_LINE)
-                    } else {
-                        String::from_utf8_lossy(body)
-                    };
-                    let _ = match (self.prefix_name, self.line_nums) {
-                        (Some(p), true) => write!(self.out, "{p}:{cur_lnum}:{text}{line_eol}"),
-                        (Some(p), false) => write!(self.out, "{p}:{text}{line_eol}"),
-                        (None, true) => write!(self.out, "{cur_lnum}:{text}{line_eol}"),
-                        (None, false) => write!(self.out, "{text}{line_eol}"),
-                    };
+            let text = if max_columns.is_some_and(|max| line_bytes.len() + ending > max) {
+                eol = "\n";
+                // Same wording as ripgrep, which only counts the matches when it replaces them.
+                if self.invert_match || self.line_output.replace.is_none() {
+                    std::borrow::Cow::Borrowed(OMITTED_MATCHING_LINE)
+                } else {
+                    let hits = self.hits(source);
+                    std::borrow::Cow::Owned(format!("[Omitted long line with {hits} matches]"))
                 }
             } else {
-                let text = if max_columns.is_some_and(|max| line_bytes.len() + ending > max) {
-                    eol = "\n";
-                    // Same wording as ripgrep, which only counts the matches when it replaces them.
-                    if self.invert_match || self.line_output.replace.is_none() {
-                        std::borrow::Cow::Borrowed(OMITTED_MATCHING_LINE)
-                    } else {
-                        let hits = self.hits(source);
-                        std::borrow::Cow::Owned(format!(
-                            "[Omitted long line with {hits} matches]"
-                        ))
-                    }
-                } else {
-                    String::from_utf8_lossy(line_bytes)
-                };
-                let _ = match (self.prefix_name, self.line_nums) {
-                    (Some(p), true) => write!(self.out, "{p}:{lnum}:{text}{eol}"),
-                    (Some(p), false) => write!(self.out, "{p}:{text}{eol}"),
-                    (None, true) => write!(self.out, "{lnum}:{text}{eol}"),
-                    (None, false) => write!(self.out, "{text}{eol}"),
-                };
-            }
+                String::from_utf8_lossy(line_bytes)
+            };
+            let _ = match (self.prefix_name, self.line_nums) {
+                (Some(p), true) => write!(self.out, "{p}:{lnum}:{text}{eol}"),
+                (Some(p), false) => write!(self.out, "{p}:{text}{eol}"),
+                (None, true) => write!(self.out, "{lnum}:{text}{eol}"),
+                (None, false) => write!(self.out, "{text}{eol}"),
+            };
         }
         Ok(true)
     }
@@ -2838,6 +2769,29 @@ fn search_one_file(
     Ok(None)
 }
 
+/// Whether `rg` runs with `-U`, and an error for options that ripgrep applies to whole matches
+/// instead of lines then. The real `rg` runs those.
+pub(super) fn rg_multiline(parsed: &crate::args::ParsedArgs) -> Result<bool, String> {
+    if parsed.last_of(&["multiline", "no_multiline"]) != Some("multiline") {
+        return Ok(false);
+    }
+    for (id, flag) in [
+        ("after_context", "-A"),
+        ("before_context", "-B"),
+        ("context", "-C"),
+        ("count", "-c"),
+        ("invert_match", "-v"),
+        ("max_columns", "-M"),
+        ("max_count", "-m"),
+        ("replace", "--replace"),
+    ] {
+        if parsed.has(id) {
+            return Err(format!("rg: unsupported flag combination -U and {flag}"));
+        }
+    }
+    Ok(true)
+}
+
 pub(super) fn run_search_sync(
     is_rg: bool,
     args: &[String],
@@ -2863,11 +2817,7 @@ pub(super) fn run_search_sync(
     // and `rg` keep extended / literal syntax untouched.
     let basic_regexp = !is_rg && !fixed_strings && !parsed.has("extended_regexp");
     let word_regexp = parsed.has("word_regexp");
-    let multiline = is_rg
-        && matches!(
-            parsed.last_of(&["multiline", "no_multiline"]),
-            Some("multiline")
-        );
+    let multiline = is_rg && rg_multiline(&parsed).map_err(|e| (2, e))?;
     let multiline_dotall = multiline
         && matches!(
             parsed.last_of(&["multiline_dotall", "no_multiline_dotall"]),
@@ -3151,15 +3101,11 @@ pub(super) fn run_search_sync(
                     .map(|start| (file.try_clone(), start));
             }
             // `-m`, `-q` and `-l` need no more input once they have their matches.
-            // In multiline mode, read full stdin so cross-line matches are never cut off.
-            let one_is_enough = quiet || files_with_matches;
-            let wanted = if multiline {
-                None
-            } else {
-                match max_count {
-                    Some(max) if !one_is_enough || max == 0 => Some(max),
-                    _ => one_is_enough.then_some(1),
-                }
+            // A `-U` match can need lines that have not arrived yet, so that reads everything.
+            let one_is_enough = !multiline && (quiet || files_with_matches);
+            let wanted = match max_count {
+                Some(max) if !one_is_enough || max == 0 => Some(max),
+                _ => one_is_enough.then_some(1),
             };
             let settled = |data: &[u8], end_of_lines: usize| {
                 let lines = &data[..end_of_lines];
@@ -7198,35 +7144,22 @@ mod tests {
         .unwrap();
         assert_eq!(r_off.exit_code, 2);
 
-        // -c counts matches when they can span lines, -o prints each matched sub-line with its line number.
-        let r_count = run_command(
-            r#"rg -U -c '<Button[^>]*>[\s\S]{0,120}<Icon\b' app.tsx"#,
-            Some(&cwd),
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(r_count.exit_code, 0, "stderr: {}", r_count.stderr);
-        assert_eq!(r_count.stdout, "1\n");
-
-        // Matches on neighbouring lines share one block and still count one by one.
         std::fs::write(dir.join("pairs.txt"), "a\nb\na\nb\n").unwrap();
-        let r_pairs = run_command(r"rg -U -c 'a\nb' pairs.txt", Some(&cwd), None)
-            .await
-            .unwrap();
-        assert_eq!(r_pairs.stdout, "2\n", "stderr: {}", r_pairs.stderr);
-
         // A match that ends in the line's newline is still printed by -o.
         let r_eol = run_command(r"rg -U -n -o 'b\n' pairs.txt", Some(&cwd), None)
             .await
             .unwrap();
         assert_eq!(r_eol.stdout, "2:b\n4:b\n", "stderr: {}", r_eol.stderr);
 
-        // --replace also works when the match includes that newline.
-        let r_replace = run_command(r"rg -U -n --replace=X 'a\nb\n' pairs.txt", Some(&cwd), None)
-            .await
-            .unwrap();
-        assert_eq!(r_replace.stdout, "1:XX\n", "stderr: {}", r_replace.stderr);
+        // ripgrep applies these to whole matches, so the real one runs them.
+        for flag in ["-A1", "-B1", "-C1", "-c", "-v", "-M9", "-m1", "--replace=X"] {
+            let args = argv(&["-U", flag, "a", "pairs.txt"]);
+            let why = super::super::exec::check_unsupported_flag_for_fallback("rg", &args);
+            assert!(why.is_some_and(|why| why.contains("-U and")), "{flag}");
+            assert!(run_search_sync(true, &args, &dir, false, None, None, &test_ctx()).is_err());
+            let without = argv(&["-U", "--no-multiline", flag, "a", "pairs.txt"]);
+            assert_eq!(super::super::exec::check_unsupported_flag_for_fallback("rg", &without), None);
+        }
 
         let r_only = run_command(
             r#"rg -U -n -o 'Button[^>]*>\n    <Icon' app.tsx"#,
