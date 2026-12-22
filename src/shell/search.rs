@@ -5046,6 +5046,75 @@ impl ShellCommand for FindCommand {
     }
 }
 
+/// Tells whether a `find` expression uses `-o` or parentheses, and refuses one that the built-in
+/// would read differently from GNU find.
+///
+/// The built-in is more lenient than GNU find in a few places. That is kept for plain
+/// expressions, but these ones may hand their matches to a command such as `rm`, so anything
+/// that could select other files belongs to the real `find`.
+fn grouped_find(expr: &[String]) -> Result<bool, String> {
+    let mut grouped = false;
+    let mut mismatch = None;
+    let mut i = 0;
+    while i < expr.len() {
+        let test = expr[i].as_str();
+        let value = expr.get(i + 1).map_or("", String::as_str);
+        let same = match test {
+            "(" | ")" | "-o" | "-or" => {
+                grouped = true;
+                i += 1;
+                continue;
+            }
+            "-name" | "-iname" | "-path" => {
+                !["\\", "**", "[^", "[:", "[.", "[="]
+                    .iter()
+                    .any(|syntax| value.contains(syntax))
+                    && glob::Pattern::new(value).is_ok()
+            }
+            // An age such as `2h` or `2 days` means something else to GNU find.
+            "-newermt" => value.starts_with('@') || value.as_bytes().get(4) == Some(&b'-'),
+            "-maxdepth" | "-mindepth" | "-type" | "-size" => true,
+            "-exec" => {
+                let command = &expr[i + 1..];
+                let len = command
+                    .iter()
+                    .position(|word| word == ";" || word == "+")
+                    .unwrap_or(command.len());
+                i += len;
+                // `+` only ends a command after a `{}` of its own, the only one there is.
+                command.get(len).is_none_or(|end| end == ";")
+                    || (command[..len].last().is_some_and(|word| word == "{}")
+                        && command[..len].iter().filter(|w| w.contains("{}")).count() == 1)
+            }
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        if !same && mismatch.is_none() {
+            mismatch = Some(format!(
+                "unsupported '{test} {value}' together with '-o' or parentheses"
+            ));
+        }
+        i += 2;
+    }
+    match mismatch {
+        Some(why) if grouped => Err(why),
+        _ => Ok(grouped),
+    }
+}
+
+/// The name `-name` sees for a start point: the last part of the operand as it was typed, so
+/// `.` stays `.` and does not become the name of the current directory.
+fn start_point_name(raw: &str) -> String {
+    let name = raw
+        .trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("");
+    if name.is_empty() { "/" } else { name }.to_string()
+}
+
 /// Pre-scans `find` arguments for unsupported predicates so external fallback can run
 /// before the built-in walks the filesystem.
 ///
@@ -5065,6 +5134,9 @@ pub(super) fn check_find_unsupported_expr(args: &[String]) -> Option<String> {
             break;
         }
         i += 1;
+    }
+    if let Err(why) = grouped_find(&args[i..]) {
+        return Some(format!("find: {why}"));
     }
     while i < args.len() {
         if action {
@@ -5154,7 +5226,7 @@ enum FindExpr {
     True,
     Type(Vec<char>),
     Name { ci: bool, pat: glob::Pattern },
-    Path(glob::Pattern),
+    Path { exact: bool, pat: glob::Pattern },
     Size(SizeFilter),
     Newer(SystemTime),
     Not(Box<FindExpr>),
@@ -5162,10 +5234,17 @@ enum FindExpr {
     Or(Box<FindExpr>, Box<FindExpr>),
 }
 
+/// One start point of `find`: where it is, how to print what is below it, and its `-name`.
+struct FindStart {
+    root: PathBuf,
+    prefix: DisplayPrefix,
+    name: String,
+}
+
 struct FindEvalCtx<'a> {
     entry: &'a ignore::DirEntry,
     cwd: &'a Path,
-    displays: &'a [(PathBuf, DisplayPrefix)],
+    displays: &'a [FindStart],
     file_name: &'a str,
     file_name_lower: Option<String>,
     rel: Option<String>,
@@ -5183,10 +5262,10 @@ impl<'a> FindEvalCtx<'a> {
                 let start = path.ancestors().nth(self.entry.depth());
                 self.displays
                     .iter()
-                    .find(|(root, _)| Some(root.as_path()) == start)
+                    .find(|s| Some(s.root.as_path()) == start)
             };
             let rel = match display {
-                Some((root, prefix)) => prefix.format_walk_entry(root, path, None).into_owned(),
+                Some(s) => s.prefix.format_walk_entry(&s.root, path, None).into_owned(),
                 None => format_path_display(self.cwd, path),
             };
             self.rel = Some(rel);
@@ -5218,15 +5297,20 @@ impl<'a> FindEvalCtx<'a> {
                     .get_or_insert_with(|| self.file_name.to_ascii_lowercase());
                 pat.matches(lower)
             }
-            FindExpr::Path(pat) => {
+            FindExpr::Path { exact, pat } => {
                 let rel = self.rel();
                 // Retain support for matching a plain pattern against a dotted result.
                 pat.matches(rel)
-                    || rel
-                        .strip_prefix("./")
-                        .is_some_and(|plain| pat.matches(plain))
+                    || (!exact
+                        && rel
+                            .strip_prefix("./")
+                            .is_some_and(|plain| pat.matches(plain)))
             }
-            FindExpr::Size(size) => self.metadata().is_some_and(|m| size.matches(m.len())),
+            FindExpr::Size(size) => self.metadata().is_some_and(|m| {
+                // Git's `find` sees 0 bytes for a folder; Windows reports the size of its index.
+                let empty = cfg!(windows) && m.is_dir();
+                size.matches(if empty { 0 } else { m.len() })
+            }),
             FindExpr::Newer(cutoff) => {
                 // `-newermt` is strict: modified *after* the given instant.
                 self.metadata()
@@ -5249,6 +5333,8 @@ struct FindParser<'a> {
     printed: bool,
     exec_cmd: Option<(String, Vec<String>, bool)>,
     depth: usize,
+    nesting: usize,
+    grouped: bool,
     has_top_level_or: bool,
 }
 
@@ -5263,6 +5349,8 @@ impl<'a> FindParser<'a> {
             printed: false,
             exec_cmd: None,
             depth: 0,
+            nesting: 0,
+            grouped: false,
             has_top_level_or: false,
         }
     }
@@ -5300,6 +5388,7 @@ impl<'a> FindParser<'a> {
         if self.pos >= self.args.len() {
             return Ok(FindExpr::True);
         }
+        self.grouped = grouped_find(&self.args[self.pos..])?;
         let expr = self.parse_or()?;
         if let Some(extra) = self.peek() {
             if self.has_action() {
@@ -5354,6 +5443,17 @@ impl<'a> FindParser<'a> {
     }
 
     fn parse_not(&mut self) -> Result<FindExpr, String> {
+        const MAX_NESTING: usize = 100;
+        if self.nesting == MAX_NESTING {
+            return Err("expression is nested too deeply".to_string());
+        }
+        self.nesting += 1;
+        let expr = self.parse_negation();
+        self.nesting -= 1;
+        expr
+    }
+
+    fn parse_negation(&mut self) -> Result<FindExpr, String> {
         if matches!(self.peek(), Some("!" | "-not")) {
             self.pos += 1;
             if let Some(act @ ("-print" | "-print0" | "-exec")) = self.peek() {
@@ -5445,7 +5545,10 @@ impl<'a> FindParser<'a> {
                 let pat =
                     glob::Pattern::new(v).map_err(|e| format!("invalid -path '{v}': {e}"))?;
                 self.pos += 1;
-                Ok(FindExpr::Path(pat))
+                Ok(FindExpr::Path {
+                    exact: self.grouped,
+                    pat,
+                })
             }
             "-size" => {
                 self.pos += 1;
@@ -5647,7 +5750,7 @@ pub(super) fn run_find_raw_sync(
     };
     let mut err_out = String::new();
     let mut roots: Vec<PathBuf> = Vec::new();
-    let mut prefixes = Vec::new();
+    let mut displays = Vec::new();
     for raw in &start_points {
         // A `--root` violation stays fatal; a start point that simply does not exist is not.
         let resolved = ctx.resolve_path(cwd, raw, PathAccess::Read)?;
@@ -5663,7 +5766,11 @@ pub(super) fn run_find_raw_sync(
         // Keep the operand spelling separate from the canonical path used for I/O.
         let prefix =
             operand_prefix(raw, true).unwrap_or_else(|| DisplayPrefix::resolve(cwd, &root));
-        prefixes.push(prefix);
+        displays.push(FindStart {
+            root: root.clone(),
+            prefix,
+            name: start_point_name(raw),
+        });
         roots.push(root);
     }
 
@@ -5673,11 +5780,12 @@ pub(super) fn run_find_raw_sync(
     let min_depth = parser.min_depth;
     let exec_cmd = parser.exec_cmd;
     let null_sep = parser.null_sep;
+    let grouped = parser.grouped;
 
     let out_paths = Arc::new(Mutex::new(Vec::<String>::new()));
     let walk_errors = Arc::new(Mutex::new(Vec::<String>::new()));
     let cwd_owned = cwd.to_path_buf();
-    let displays = Arc::new(roots.iter().cloned().zip(prefixes).collect::<Vec<_>>());
+    let displays = Arc::new(displays);
 
     struct FlushFind {
         local: Vec<String>,
@@ -5750,11 +5858,13 @@ pub(super) fn run_find_raw_sync(
                 {
                     return WalkState::Continue;
                 }
-                let file_name = e
-                    .path()
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("");
+                let start = (e.depth() == 0)
+                    .then(|| displays.iter().find(|s| s.root == e.path()))
+                    .flatten();
+                let file_name = match start {
+                    Some(s) => s.name.as_str(),
+                    None => e.path().file_name().and_then(|n| n.to_str()).unwrap_or(""),
+                };
                 let mut eval_ctx = FindEvalCtx {
                     entry: &e,
                     cwd: &cwd_owned,
@@ -5812,7 +5922,13 @@ pub(super) fn run_find_raw_sync(
                 "find", &prog, full_args, cwd, env, ctx, None,
             );
             if out.exit_code != 0 {
-                found.code = out.exit_code;
+                // GNU find: a failing `-exec ... ;` is only a false test, `+` makes the run fail.
+                let gnu_code = grouped && !stats.abort_flag.load(Ordering::Relaxed);
+                found.code = if gnu_code {
+                    i32::from(batch_plus)
+                } else {
+                    out.exit_code
+                };
             }
             found.external |= out.external;
             found.stdout.extend_from_slice(&out.stdout);
@@ -7038,6 +7154,81 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_with_or_or_parentheses_selects_what_gnu_find_selects() {
+        let dir = temp_dir("find_like_gnu").join("fastsh");
+        for file in ["a.txt", "b.txt", "c.log", "sub/x.md", "big/x.tmp"] {
+            write_file(&dir, file, "");
+        }
+        // Enough entries for Windows to report a size for the folder itself.
+        for i in 0..60 {
+            write_file(&dir, &format!("big/f{i}.md"), "");
+        }
+        let run = |expr: &str| {
+            let args = argv(&expr.split(' ').collect::<Vec<_>>());
+            assert_eq!(check_find_unsupported_expr(&args), None, "{expr}");
+            let (code, out, _) = run_find_sync(&args, &dir, &HashMap::new(), &test_ctx()).unwrap();
+            (code, out.lines().collect::<Vec<_>>().join(" "))
+        };
+        for (expr, expected) in [
+            ("big ( -size +1k -o -name *.tmp )", "big/x.tmp"),
+            ("big -maxdepth 0 -size 0", "big"),
+            (". ( -path sub/* -o -name *.log )", "./c.log"),
+            (". ( -path ./sub/* -o -name *.log )", "./c.log ./sub/x.md"),
+            (". -maxdepth 2 ( -name *.mcp* -o -name *fastsh* )", ""),
+            // The start point keeps its typed name in plain expressions too.
+            (". -name *fastsh*", ""),
+            (". -maxdepth 0 -name .", "."),
+            ("sub/ -maxdepth 0 -name sub", "sub"),
+        ] {
+            assert_eq!(run(expr), (0, expected.to_string()), "{expr}");
+        }
+        // A failing command is a false test with `;`, and makes the whole run fail with `+`.
+        for (expr, code) in [
+            (". ( -name a.txt -o -name b.txt ) -exec grep -q foo {} ;", 0),
+            (". ( -name a.txt -o -name b.txt ) -exec grep -q foo {} +", 1),
+        ] {
+            assert_eq!(run(expr).0, code, "{expr}");
+        }
+
+        // What the built-in reads differently goes to the real `find`, and never runs here.
+        for test in [
+            "-name [^a]*.txt",
+            r"-name \[id\]*",
+            "-name [[:digit:]]*",
+            "-iname **.txt",
+            "-path ./[a",
+            "-newermt yesterday",
+            "-newermt 2h",
+        ] {
+            let grouped = argv(&format!(". ( {test} -o -name *.log )").split(' ').collect::<Vec<_>>());
+            assert!(check_find_unsupported_expr(&grouped).is_some(), "{test}");
+            assert!(run_find_sync(&grouped, &dir, &HashMap::new(), &test_ctx()).is_err());
+        }
+        for command in ["echo backup/{} +", "echo {} x +", "echo {} {} +", "echo +"] {
+            let expr = format!(". ( -name a.txt ) -exec {command}");
+            let args = argv(&expr.split(' ').collect::<Vec<_>>());
+            assert!(check_find_unsupported_expr(&args).is_some(), "{command}");
+        }
+        // Parentheses and `-o` that belong to a command or a value do not count.
+        for expr in [
+            ". -name [^a]* -exec grep -o ( {} ;",
+            ". -name ( -newermt 2h",
+        ] {
+            let args = argv(&expr.split(' ').collect::<Vec<_>>());
+            assert_eq!(check_find_unsupported_expr(&args), None, "{expr}");
+        }
+
+        // Deep nesting is an error, not a stack overflow.
+        for (open, close) in [("( ", " )"), ("! ", "")] {
+            let expr = format!(". {}-type f{}", open.repeat(5000), close.repeat(5000));
+            let args = argv(&expr.split(' ').collect::<Vec<_>>());
+            let err = run_find_sync(&args, &dir, &HashMap::new(), &test_ctx()).unwrap_err();
+            assert!(err.contains("nested too deeply"), "{err}");
+        }
+        let _ = fs::remove_dir_all(dir.parent().unwrap());
     }
 
     #[tokio::test]
