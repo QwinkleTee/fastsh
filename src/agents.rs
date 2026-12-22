@@ -174,6 +174,7 @@ pub enum AgentHookKind {
     DshGuard,
     PiGuardTs,
     OmpGuardTs,
+    OpenCodeGuardJs,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -616,7 +617,11 @@ pub const AGENTS: &[AgentSpec] = &[
             },
             requires_dir: None,
         }],
-        hook: None,
+        hook: Some(AgentHookSpec {
+            kind: AgentHookKind::OpenCodeGuardJs,
+            base: HomeBase::XdgConfig,
+            rel_path: &["opencode", "plugins", "fastsh-guard.js"],
+        }),
     },
     // 13. Muse
     AgentSpec {
