@@ -6936,6 +6936,111 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn find_supports_or_and_grouping_parentheses() {
+        let dir = temp_dir("find_or_group");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.jsonl"), "{\"id\":1}\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "hello\n").unwrap();
+        std::fs::write(dir.join("c.log"), "skip\n").unwrap();
+        std::fs::write(dir.join("sub").join("deep.txt"), "deep\n").unwrap();
+        std::fs::write(dir.join("sub").join("my.mcp.json"), "{}\n").unwrap();
+        std::fs::write(dir.join("sub").join("fastsh.rs"), "fn main(){}\n").unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+
+        // Issue #245 example 1: -maxdepth 1 with -o
+        let r1 = run_command(
+            "find . -maxdepth 1 -name '*.jsonl' -o -name '*.txt'",
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r1.exit_code, 0, "stderr: {}", r1.stderr);
+        assert_eq!(sorted_lines(&r1.stdout), vec!["a.jsonl", "b.txt"]);
+
+        // Issue #245 example 2: grouped \( ... -o ... \)
+        let r2 = run_command(
+            r#"find . -maxdepth 2 -type f \( -name '*.mcp*' -o -name '*fastsh*' \)"#,
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r2.exit_code, 0, "stderr: {}", r2.stderr);
+        assert_eq!(
+            sorted_lines(&r2.stdout),
+            vec!["sub/fastsh.rs", "sub/my.mcp.json"]
+        );
+
+        // Precedence: AND binds tighter than OR, plus `-or` alias and implicit `.` before `(`
+        let r3 = run_command(
+            r#"find \( -type f -name '*.jsonl' -or -type d -name 'sub' \)"#,
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r3.exit_code, 0, "stderr: {}", r3.stderr);
+        assert_eq!(sorted_lines(&r3.stdout), vec!["a.jsonl", "sub"]);
+
+        // Negated group: ! \( ... -o ... \)
+        let r4 = run_command(
+            r#"find . -maxdepth 1 -type f ! \( -name '*.log' -o -name '*.txt' \)"#,
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r4.exit_code, 0, "stderr: {}", r4.stderr);
+        assert_eq!(sorted_lines(&r4.stdout), vec!["a.jsonl"]);
+
+        // Grouped -o combined with trailing top-level action (-exec)
+        let r5 = run_command(
+            r#"find . -maxdepth 1 \( -name '*.jsonl' -o -name '*.txt' \) -exec echo hit:{} \;"#,
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r5.exit_code, 0, "stderr: {}", r5.stderr);
+        assert_eq!(
+            sorted_lines(&r5.stdout),
+            vec!["hit:./a.jsonl", "hit:./b.txt"]
+        );
+
+        // Unmatched parentheses fail cleanly.
+        let r_bad = run_command(r#"find . \( -name '*.txt'"#, Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_ne!(r_bad.exit_code, 0, "expected error for unmatched '('");
+
+        // Actions combined with ungrouped top-level `-o` or inside `(...)` defer to external find.
+        let argv = |s: &[&str]| s.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        assert!(
+            check_find_unsupported_expr(&argv(&[".", "-name", "*.a", "-o", "-name", "*.b"]))
+                .is_none()
+        );
+        assert!(
+            check_find_unsupported_expr(&argv(&[
+                ".", "(", "-name", "*.a", "-o", "-name", "*.b", ")", "-print0"
+            ]))
+            .is_none()
+        );
+        assert!(
+            check_find_unsupported_expr(&argv(&[
+                ".", "-name", "*.a", "-o", "-name", "*.b", "-print"
+            ]))
+            .is_some()
+        );
+        assert!(
+            check_find_unsupported_expr(&argv(&[".", "(", "-name", "*.a", "-print", ")"]))
+                .is_some()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn find_path_patterns_with_a_leading_dot_slash_match_and_keep_it() {
         let dir = temp_dir("find_path");
         write_file(&dir, "src/lib.rs", "x");
@@ -7915,111 +8020,6 @@ mod tests {
             "{:?}",
             globbed.hint
         );
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn find_supports_or_and_grouping_parentheses() {
-        let dir = temp_dir("find_or_group");
-        std::fs::create_dir_all(dir.join("sub")).unwrap();
-        std::fs::write(dir.join("a.jsonl"), "{\"id\":1}\n").unwrap();
-        std::fs::write(dir.join("b.txt"), "hello\n").unwrap();
-        std::fs::write(dir.join("c.log"), "skip\n").unwrap();
-        std::fs::write(dir.join("sub").join("deep.txt"), "deep\n").unwrap();
-        std::fs::write(dir.join("sub").join("my.mcp.json"), "{}\n").unwrap();
-        std::fs::write(dir.join("sub").join("fastsh.rs"), "fn main(){}\n").unwrap();
-        let cwd = dir.to_string_lossy().into_owned();
-
-        // Issue #245 example 1: -maxdepth 1 with -o
-        let r1 = run_command(
-            "find . -maxdepth 1 -name '*.jsonl' -o -name '*.txt'",
-            Some(&cwd),
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(r1.exit_code, 0, "stderr: {}", r1.stderr);
-        assert_eq!(sorted_lines(&r1.stdout), vec!["a.jsonl", "b.txt"]);
-
-        // Issue #245 example 2: grouped \( ... -o ... \)
-        let r2 = run_command(
-            r#"find . -maxdepth 2 -type f \( -name '*.mcp*' -o -name '*fastsh*' \)"#,
-            Some(&cwd),
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(r2.exit_code, 0, "stderr: {}", r2.stderr);
-        assert_eq!(
-            sorted_lines(&r2.stdout),
-            vec!["sub/fastsh.rs", "sub/my.mcp.json"]
-        );
-
-        // Precedence: AND binds tighter than OR, plus `-or` alias and implicit `.` before `(`
-        let r3 = run_command(
-            r#"find \( -type f -name '*.jsonl' -or -type d -name 'sub' \)"#,
-            Some(&cwd),
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(r3.exit_code, 0, "stderr: {}", r3.stderr);
-        assert_eq!(sorted_lines(&r3.stdout), vec!["a.jsonl", "sub"]);
-
-        // Negated group: ! \( ... -o ... \)
-        let r4 = run_command(
-            r#"find . -maxdepth 1 -type f ! \( -name '*.log' -o -name '*.txt' \)"#,
-            Some(&cwd),
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(r4.exit_code, 0, "stderr: {}", r4.stderr);
-        assert_eq!(sorted_lines(&r4.stdout), vec!["a.jsonl"]);
-
-        // Grouped -o combined with trailing top-level action (-exec)
-        let r5 = run_command(
-            r#"find . -maxdepth 1 \( -name '*.jsonl' -o -name '*.txt' \) -exec echo hit:{} \;"#,
-            Some(&cwd),
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(r5.exit_code, 0, "stderr: {}", r5.stderr);
-        assert_eq!(
-            sorted_lines(&r5.stdout),
-            vec!["hit:./a.jsonl", "hit:./b.txt"]
-        );
-
-        // Unmatched parentheses fail cleanly.
-        let r_bad = run_command(r#"find . \( -name '*.txt'"#, Some(&cwd), None)
-            .await
-            .unwrap();
-        assert_ne!(r_bad.exit_code, 0, "expected error for unmatched '('");
-
-        // Actions combined with ungrouped top-level `-o` or inside `(...)` defer to external find.
-        let argv = |s: &[&str]| s.iter().map(|v| v.to_string()).collect::<Vec<_>>();
-        assert!(
-            check_find_unsupported_expr(&argv(&[".", "-name", "*.a", "-o", "-name", "*.b"]))
-                .is_none()
-        );
-        assert!(
-            check_find_unsupported_expr(&argv(&[
-                ".", "(", "-name", "*.a", "-o", "-name", "*.b", ")", "-print0"
-            ]))
-            .is_none()
-        );
-        assert!(
-            check_find_unsupported_expr(&argv(&[
-                ".", "-name", "*.a", "-o", "-name", "*.b", "-print"
-            ]))
-            .is_some()
-        );
-        assert!(
-            check_find_unsupported_expr(&argv(&[".", "(", "-name", "*.a", "-print", ")"]))
-                .is_some()
-        );
-
         let _ = fs::remove_dir_all(&dir);
     }
 }
