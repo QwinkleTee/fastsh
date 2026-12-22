@@ -17,14 +17,19 @@ use crate::shell::OutputTap;
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, SetHandleInformation, ERROR_INVALID_PARAMETER, ERROR_IO_PENDING,
-    ERROR_OPERATION_ABORTED, GENERIC_READ, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT,
+    ERROR_OPERATION_ABORTED, FILETIME, GENERIC_READ, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT,
     INVALID_HANDLE_VALUE, STILL_ACTIVE,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, GetVolumeInformationW, GetVolumePathNameW, ReadFile, WriteFile,
-    FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
-    FILE_WRITE_ATTRIBUTES, OPEN_EXISTING, PIPE_ACCESS_INBOUND, PIPE_ACCESS_OUTBOUND,
+    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, OPEN_EXISTING,
+    PIPE_ACCESS_INBOUND, PIPE_ACCESS_OUTBOUND,
+};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
@@ -40,18 +45,18 @@ use windows_sys::Win32::System::Pipes::{
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, CreateProcessW, DeleteProcThreadAttributeList, GetCurrentThreadStackLimits,
-    GetExitCodeProcess,
-    InitializeProcThreadAttributeList, OpenProcess, QueryFullProcessImageNameW,
-    RegisterWaitForSingleObject, ResetEvent, ResumeThread, SetEvent, TerminateProcess,
-    UnregisterWaitEx, UpdateProcThreadAttribute, WaitForMultipleObjects, WaitForSingleObject,
-    CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
-    INFINITE, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SYNCHRONIZE, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW,
-    STARTUPINFOW, WT_EXECUTEONLYONCE,
+    GetExitCodeProcess, GetProcessTimes, InitializeProcThreadAttributeList, OpenProcess,
+    QueryFullProcessImageNameW, RegisterWaitForSingleObject, ResetEvent, ResumeThread, SetEvent,
+    TerminateProcess, UnregisterWaitEx, UpdateProcThreadAttribute, WaitForMultipleObjects,
+    WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
+    EXTENDED_STARTUPINFO_PRESENT, INFINITE, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
+    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
+    WT_EXECUTEONLYONCE,
 };
 use windows_sys::Win32::System::IO::{
-    CancelIoEx, CreateIoCompletionPort, GetOverlappedResult, GetQueuedCompletionStatus,
-    PostQueuedCompletionStatus, OVERLAPPED,
+    CancelIoEx, CreateIoCompletionPort, DeviceIoControl, GetOverlappedResult,
+    GetQueuedCompletionStatus, PostQueuedCompletionStatus, OVERLAPPED,
 };
 
 /// Stack the calling thread has not used yet.
@@ -67,6 +72,9 @@ const JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO: u32 = 4;
 const JOB_OBJECT_MSG_NEW_PROCESS: u32 = 6;
 const JOB_OBJECT_MSG_EXIT_PROCESS: u32 = 7;
 const JOB_OBJECT_MSG_ABNORMAL_EXIT_PROCESS: u32 = 8;
+
+const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8;
+const IO_REPARSE_TAG_APPEXECLINK: u32 = 0x8000_001B;
 
 const IOCP_KEY_JOB: usize = 1;
 const IOCP_KEY_STDOUT: usize = 2;
@@ -2868,6 +2876,130 @@ fn try_match_node_cmd_shim(
     Some((node_exe, prefix_args))
 }
 
+fn parse_app_exec_link_package(reparse_buf: &[u8]) -> Option<String> {
+    if reparse_buf.len() < 12 {
+        return None;
+    }
+    let tag = u32::from_le_bytes(reparse_buf[0..4].try_into().ok()?);
+    if tag != IO_REPARSE_TAG_APPEXECLINK {
+        return None;
+    }
+    let data_len = u16::from_le_bytes(reparse_buf[4..6].try_into().ok()?) as usize;
+    if data_len < 4 || 8 + data_len > reparse_buf.len() {
+        return None;
+    }
+    let str_bytes = &reparse_buf[12..8 + data_len];
+    let units: Vec<u16> = str_bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
+        .take_while(|&u| u != 0)
+        .collect();
+    if units.is_empty() {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&units))
+}
+
+fn read_app_exec_link_package(path: &Path) -> Option<String> {
+    use std::os::windows::fs::MetadataExt;
+    let meta = path.symlink_metadata().ok()?;
+    if meta.len() != 0 || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
+        return None;
+    }
+    let wide = to_wide_null(path.as_os_str());
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            null_mut(),
+        )
+    };
+    let handle = OwnedHandle(raw);
+    if !handle.is_valid() {
+        return None;
+    }
+    let mut buf = [0u32; 4096];
+    let mut bytes_returned: u32 = 0;
+    let ok = unsafe {
+        DeviceIoControl(
+            handle.raw(),
+            FSCTL_GET_REPARSE_POINT,
+            null(),
+            0,
+            buf.as_mut_ptr().cast::<c_void>(),
+            (buf.len() * std::mem::size_of::<u32>()) as u32,
+            &mut bytes_returned,
+            null_mut(),
+        )
+    };
+    if ok == 0 || bytes_returned < 12 {
+        return None;
+    }
+    let bytes = unsafe {
+        std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), bytes_returned as usize)
+    };
+    parse_app_exec_link_package(bytes)
+}
+
+fn python_manager_bin_candidate(program: &Path) -> Option<PathBuf> {
+    let file_name = program.file_name()?;
+    let lower = file_name.to_str()?.to_ascii_lowercase();
+    if !matches!(lower.as_str(), "python.exe" | "python3.exe" | "pythonw.exe") {
+        return None;
+    }
+    let parent = program.parent()?;
+    let parent_name = parent.file_name()?.to_str()?;
+    let windows_apps = if parent_name.eq_ignore_ascii_case("WindowsApps") {
+        parent
+    } else {
+        let grand = parent.parent()?;
+        if !grand
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("WindowsApps"))
+        {
+            return None;
+        }
+        grand
+    };
+    let microsoft = windows_apps.parent()?;
+    if !microsoft
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("Microsoft"))
+    {
+        return None;
+    }
+    let local_appdata = microsoft.parent()?;
+    Some(local_appdata.join("Python").join("bin").join(file_name))
+}
+
+/// Resolves a Python Install Manager App Execution Alias (`WindowsApps\python*.exe`)
+/// to its non-alias `%LOCALAPPDATA%\Python\bin\python*.exe` launcher so the interpreter
+/// and its descendants stay inside fastsh's Job Object (reaped on exit, timeout, and hard kill).
+fn resolve_python_manager_alias(program: &Path) -> Option<PathBuf> {
+    use std::os::windows::fs::MetadataExt;
+    let candidate = python_manager_bin_candidate(program)?;
+    let pkg = read_app_exec_link_package(program)?;
+    if !pkg
+        .to_ascii_lowercase()
+        .starts_with("pythonsoftwarefoundation.pythonmanager_")
+    {
+        return None;
+    }
+    let meta = candidate.symlink_metadata().ok()?;
+    if !meta.is_file() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return None;
+    }
+    Some(candidate)
+}
+
 fn resolve_direct_launch(
     program: &Path,
     args: &[OsString],
@@ -2892,6 +3024,11 @@ fn resolve_direct_launch(
         let comspec = resolve_comspec(env);
         let cmdline = build_cmd_batch_command_line(&comspec, program, args)?;
         Ok((comspec, cmdline))
+    } else if let Some(real_prog) = resolve_python_manager_alias(program) {
+        Ok((
+            real_prog.clone(),
+            build_command_line(&real_prog, args, cwd)?,
+        ))
     } else {
         Ok((
             program.to_path_buf(),
@@ -3458,6 +3595,10 @@ const JOB_COUNT_POLL: Duration = Duration::from_millis(200);
 /// How long a stopped command waits for its terminated processes to be gone.
 const STOPPED_SESSION_REAP: Duration = Duration::from_secs(2);
 const STOPPED_COMMAND_REAP: Duration = Duration::from_millis(250);
+/// Grace period to finish draining output pipes after the Job Object reports zero live
+/// processes (prevents hanging indefinitely when an App Execution Alias grandchild escapes
+/// the Job Object while holding inherited stdout/stderr handles open).
+const JOB_ZERO_PIPE_GRACE: Duration = Duration::from_millis(150);
 
 impl ManagedChild {
     pub(crate) fn spawn(
@@ -3663,6 +3804,8 @@ impl ManagedChild {
         let mut timed_out = false;
         let mut reap_deadline: Option<Instant> = None;
         let mut zero_fallback_deadline: Option<Instant> = None;
+        let mut job_zero_pipe_deadline: Option<Instant> = None;
+        let mut job_zero_pipe_expired = false;
         // Session mode: handles of every helper seen, so completion can wait for the processes
         // themselves (a job reports zero shortly before the last process object is signalled).
         let mut helper_handles: Vec<OwnedHandle> = Vec::new();
@@ -3694,6 +3837,15 @@ impl ManagedChild {
             }
             if pipes_done && job_zero {
                 break;
+            }
+            if (mode == ChildMode::OneShot || self.ends_helpers) && job_zero && !pipes_done {
+                if job_zero_pipe_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    job_zero_pipe_expired = true;
+                    break;
+                }
+                if job_zero_pipe_deadline.is_none() {
+                    job_zero_pipe_deadline = Some(Instant::now() + JOB_ZERO_PIPE_GRACE);
+                }
             }
 
             if abort_flag.load(Ordering::Acquire)
@@ -3732,6 +3884,7 @@ impl ManagedChild {
                 deadline,
                 reap_deadline,
                 zero_fallback_deadline,
+                job_zero_pipe_deadline,
                 helper_end_at,
                 job_poll_at.filter(|_| !job_zero),
             ]
@@ -3825,6 +3978,8 @@ impl ManagedChild {
         }
 
         if timed_out {
+            // Snapshot escaped descendants before terminating the job so parent links stay intact.
+            let escaped = collect_escaped_descendants(self.pid, &self.process, &self.job);
             if !reaped_done {
                 reaped_helpers = count_non_console_helpers(&helper_pids);
             }
@@ -3832,6 +3987,13 @@ impl ManagedChild {
                 TerminateJobObject(self.job.raw(), 124);
                 TerminateProcess(self.process.raw(), 124);
             }
+            for h in &escaped {
+                if unsafe { TerminateProcess(h.raw(), 124) } != 0 {
+                    reaped_helpers += 1;
+                }
+            }
+        }
+        if timed_out || job_zero_pipe_expired {
             stdout_slot.cancel_io();
             stderr_slot.cancel_io();
 
@@ -4047,6 +4209,113 @@ fn read_primary_exit_code(process: &OwnedHandle) -> i32 {
         GetExitCodeProcess(process.raw(), &mut raw_code);
         raw_code as i32
     }
+}
+
+fn process_creation_time(handle: HANDLE) -> Option<u64> {
+    let mut created = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut exit = created;
+    let mut kernel = created;
+    let mut user = created;
+    let ok = unsafe { GetProcessTimes(handle, &mut created, &mut exit, &mut kernel, &mut user) };
+    (ok != 0).then_some(((created.dwHighDateTime as u64) << 32) | (created.dwLowDateTime as u64))
+}
+
+fn is_console_host_handle(handle: HANDLE) -> bool {
+    let mut img_buf = [0u16; 1024];
+    let mut img_len = img_buf.len() as u32;
+    if unsafe { QueryFullProcessImageNameW(handle, 0, img_buf.as_mut_ptr(), &mut img_len) } != 0 {
+        let full = OsString::from_wide(&img_buf[..img_len as usize]);
+        let base = Path::new(&full)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.to_ascii_lowercase())
+            .unwrap_or_default();
+        return base == "conhost.exe" || base == "openconsole.exe";
+    }
+    false
+}
+
+/// Collects live descendant processes of `root_pid` that are NOT members of `job`
+/// (e.g., interpreters spawned outside our Job Object by a Windows App Execution Alias).
+/// Verifies `child_creation_time >= parent_creation_time` along each hop to avoid PID reuse.
+fn collect_escaped_descendants(
+    root_pid: u32,
+    root_process: &OwnedHandle,
+    job: &OwnedHandle,
+) -> Vec<OwnedHandle> {
+    if !root_process.is_valid() || !job.is_valid() || root_pid == 0 {
+        return Vec::new();
+    }
+    let Some(root_created) = process_creation_time(root_process.raw()) else {
+        return Vec::new();
+    };
+    let snap = OwnedHandle(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) });
+    if !snap.is_valid() {
+        return Vec::new();
+    }
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    let mut ok = unsafe { Process32FirstW(snap.raw(), &mut entry) };
+    while ok != 0 {
+        if entry.th32ProcessID != 0 && entry.th32ParentProcessID != 0 {
+            children
+                .entry(entry.th32ParentProcessID)
+                .or_default()
+                .push(entry.th32ProcessID);
+        }
+        ok = unsafe { Process32NextW(snap.raw(), &mut entry) };
+    }
+    drop(snap);
+
+    let self_pid = std::process::id();
+    let mut visited = HashSet::new();
+    visited.insert(root_pid);
+    let mut queue = vec![(root_pid, root_created)];
+    let mut escaped = Vec::new();
+    while let Some((parent_pid, parent_created)) = queue.pop() {
+        let Some(kids) = children.get(&parent_pid) else {
+            continue;
+        };
+        for &pid in kids {
+            if pid == 0 || pid == 4 || pid == self_pid || !visited.insert(pid) {
+                continue;
+            }
+            let raw = unsafe {
+                OpenProcess(
+                    PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION,
+                    0,
+                    pid,
+                )
+            };
+            if raw.is_null() {
+                continue;
+            }
+            let proc_h = OwnedHandle(raw);
+            let Some(child_created) = process_creation_time(proc_h.raw()) else {
+                continue;
+            };
+            if child_created < parent_created {
+                continue;
+            }
+            let mut exit_code: u32 = 0;
+            if unsafe { GetExitCodeProcess(proc_h.raw(), &mut exit_code) } == 0
+                || exit_code != STILL_ACTIVE as u32
+            {
+                continue;
+            }
+            queue.push((pid, child_created));
+            let mut member = 0;
+            let in_job = unsafe { IsProcessInJob(proc_h.raw(), job.raw(), &mut member) };
+            if in_job != 0 && member == 0 && !is_console_host_handle(proc_h.raw()) {
+                escaped.push(proc_h);
+            }
+        }
+    }
+    escaped
 }
 
 fn is_ignored_or_exited_helper_pid(pid: u32) -> bool {
@@ -5189,5 +5458,241 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parse_app_exec_link_package_handles_valid_and_malformed_buffers() {
+        let build_buf = |tag: u32, payload: &[u16]| -> Vec<u8> {
+            let data_len = 4 + payload.len() * 2;
+            let mut buf = Vec::with_capacity(8 + data_len);
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&(data_len as u16).to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes()); // Reserved
+            buf.extend_from_slice(&3u32.to_le_bytes()); // Version 3
+            for &unit in payload {
+                buf.extend_from_slice(&unit.to_le_bytes());
+            }
+            buf
+        };
+
+        let pkg = "PythonSoftwareFoundation.PythonManager_3847v3x7pw1km\0ignored\0";
+        let units: Vec<u16> = pkg.encode_utf16().collect();
+        let valid = build_buf(IO_REPARSE_TAG_APPEXECLINK, &units);
+        assert_eq!(
+            parse_app_exec_link_package(&valid).as_deref(),
+            Some("PythonSoftwareFoundation.PythonManager_3847v3x7pw1km")
+        );
+
+        let wrong_tag = build_buf(0xA000_000C, &units);
+        assert!(parse_app_exec_link_package(&wrong_tag).is_none());
+
+        assert!(parse_app_exec_link_package(&valid[..10]).is_none());
+        assert!(parse_app_exec_link_package(&valid[..valid.len() - 1]).is_none());
+
+        let empty = build_buf(IO_REPARSE_TAG_APPEXECLINK, &[0]);
+        assert!(parse_app_exec_link_package(&empty).is_none());
+    }
+
+    #[test]
+    fn python_manager_bin_candidate_maps_only_expected_windowsapps_paths() {
+        assert_eq!(
+            python_manager_bin_candidate(Path::new(
+                r"C:\Users\u\AppData\Local\Microsoft\WindowsApps\python.exe"
+            )),
+            Some(PathBuf::from(
+                r"C:\Users\u\AppData\Local\Python\bin\python.exe"
+            ))
+        );
+        assert_eq!(
+            python_manager_bin_candidate(Path::new(
+                r"C:\Users\u\AppData\Local\Microsoft\WindowsApps\python3.exe"
+            )),
+            Some(PathBuf::from(
+                r"C:\Users\u\AppData\Local\Python\bin\python3.exe"
+            ))
+        );
+        assert_eq!(
+            python_manager_bin_candidate(Path::new(
+                r"C:\Users\u\AppData\Local\Microsoft\WindowsApps\PythonSoftwareFoundation.PythonManager_3847v3x7pw1km\pythonw.exe"
+            )),
+            Some(PathBuf::from(
+                r"C:\Users\u\AppData\Local\Python\bin\pythonw.exe"
+            ))
+        );
+        // `py.exe` can take version-selection flags like `-V:3.13`, so it must not be remapped.
+        assert!(python_manager_bin_candidate(Path::new(
+            r"C:\Users\u\AppData\Local\Microsoft\WindowsApps\py.exe"
+        ))
+        .is_none());
+        assert!(python_manager_bin_candidate(Path::new(
+            r"C:\Users\u\AppData\Local\Other\WindowsApps\python.exe"
+        ))
+        .is_none());
+        assert!(python_manager_bin_candidate(Path::new(r"C:\Python314\python.exe")).is_none());
+    }
+
+    #[test]
+    fn app_exec_alias_orphan_pipe_and_timeout_cleanup() {
+        let Some(local_appdata) = std::env::var_os("LOCALAPPDATA") else {
+            return;
+        };
+        let py_alias = PathBuf::from(local_appdata)
+            .join("Microsoft")
+            .join("WindowsApps")
+            .join("py.exe");
+        let Some(pkg) = read_app_exec_link_package(&py_alias) else {
+            return;
+        };
+        if !pkg
+            .to_ascii_lowercase()
+            .starts_with("pythonsoftwarefoundation.pythonmanager_")
+        {
+            return;
+        }
+        let env = cached_process_env();
+        let cwd = std::env::temp_dir();
+
+        // 1. Escaped grandchild holding stdout open must not stall after the primary exits.
+        let abort = AtomicBool::new(false);
+        let t0 = Instant::now();
+        let res = run_external::<std::io::Empty>(
+            &py_alias,
+            &[
+                OsString::from("-c"),
+                OsString::from(
+                    "import subprocess, sys, os; \
+                     p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(6)']); \
+                     print(f'PARENT_DONE PID={p.pid}', flush=True); os._exit(0)",
+                ),
+            ],
+            &cwd,
+            &env,
+            None,
+            Some(Instant::now() + Duration::from_secs(5)),
+            &abort,
+            None,
+        )
+        .unwrap();
+        let elapsed = t0.elapsed();
+        let stdout = String::from_utf8_lossy(&res.stdout);
+        // Reap the detached test sleeper so we leave no stray process behind.
+        if let Some(pid) = stdout
+            .split("PID=")
+            .nth(1)
+            .and_then(|s| s.split_whitespace().next())
+            .and_then(|s| s.parse::<u32>().ok())
+        {
+            let raw = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+            if !raw.is_null() {
+                let h = OwnedHandle(raw);
+                unsafe { TerminateProcess(h.raw(), 0) };
+            }
+        }
+        assert_eq!(res.exit_code, 0, "stdout={stdout:?}");
+        assert!(!res.timed_out);
+        assert!(stdout.contains("PARENT_DONE"), "got stdout: {stdout:?}");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "escaped orphan pipe stalled for {elapsed:?}"
+        );
+
+        // 2. Timeout must terminate escaped descendants whose ppid chain traces to `py.exe`.
+        let abort2 = AtomicBool::new(false);
+        let res2 = run_external::<std::io::Empty>(
+            &py_alias,
+            &[
+                OsString::from("-c"),
+                OsString::from(
+                    "import subprocess, sys, os; \
+                     p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(20)']); \
+                     print(f'CHILD_PID={p.pid}', flush=True); \
+                     p.wait()",
+                ),
+            ],
+            &cwd,
+            &env,
+            None,
+            Some(Instant::now() + Duration::from_millis(1500)),
+            &abort2,
+            None,
+        )
+        .unwrap();
+        let stdout2 = String::from_utf8_lossy(&res2.stdout);
+        assert!(res2.timed_out);
+        assert_eq!(res2.exit_code, 124);
+        let child_pid: u32 = stdout2
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("CHILD_PID="))
+            .expect("expected CHILD_PID in stdout")
+            .parse()
+            .unwrap();
+        let raw = unsafe {
+            OpenProcess(
+                PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE,
+                0,
+                child_pid,
+            )
+        };
+        if !raw.is_null() {
+            let h = OwnedHandle(raw);
+            let wait = unsafe { WaitForSingleObject(h.raw(), 500) };
+            let mut code: u32 = 0;
+            let still_alive = wait != 0
+                && unsafe { GetExitCodeProcess(h.raw(), &mut code) } != 0
+                && code == STILL_ACTIVE as u32;
+            if still_alive {
+                unsafe { TerminateProcess(h.raw(), 1) };
+            }
+            assert!(
+                !still_alive,
+                "escaped grandchild PID {child_pid} survived timeout"
+            );
+        }
+
+        // 3. PythonManager `python.exe` alias resolves to `Python\bin\python.exe` and stays in job.
+        let pm_python = py_alias
+            .parent()
+            .and_then(|p| std::fs::read_dir(p).ok())
+            .and_then(|entries| {
+                entries.flatten().find_map(|entry| {
+                    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    name.starts_with("pythonsoftwarefoundation.pythonmanager_")
+                        .then(|| entry.path().join("python.exe"))
+                })
+            });
+        if let Some((pm_python, resolved)) =
+            pm_python.and_then(|p| resolve_python_manager_alias(&p).map(|r| (p, r)))
+        {
+            let abort3 = AtomicBool::new(false);
+            let t3 = Instant::now();
+            let res3 = run_external::<std::io::Empty>(
+                &pm_python,
+                &[
+                    OsString::from("-c"),
+                    OsString::from(
+                        "import subprocess, sys, os; \
+                         subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(10)']); \
+                         print('PM_DONE', flush=True); os._exit(0)",
+                    ),
+                ],
+                &cwd,
+                &env,
+                None,
+                Some(Instant::now() + Duration::from_secs(5)),
+                &abort3,
+                None,
+            )
+            .unwrap();
+            let out3 = String::from_utf8_lossy(&res3.stdout);
+            assert_eq!(res3.exit_code, 0, "resolved={resolved:?} out={out3:?}");
+            assert!(!res3.timed_out);
+            assert!(out3.contains("PM_DONE"), "out={out3:?}");
+            assert!(
+                res3.reaped_helpers >= 1,
+                "expected PythonManager alias resolved to {resolved:?} to stay in Job Object and reap helper, got {}",
+                res3.reaped_helpers
+            );
+            assert!(t3.elapsed() < Duration::from_secs(2));
+        }
     }
 }
