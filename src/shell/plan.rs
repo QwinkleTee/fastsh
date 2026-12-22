@@ -16052,6 +16052,13 @@ mod tests {
             native_bin.as_os_str().to_os_string(),
         );
 
+        let route_kind = |r: &super::Route| match r {
+            super::Route::Native(_) => "Native",
+            super::Route::GitBash(_) => "GitBash",
+            super::Route::Windows(_) => "Windows",
+            super::Route::Refuse(_) => "Refuse",
+        };
+
         let r_native = super::decide_route(
             r#"native_tool --check <(echo "const x = 1;")"#,
             &env,
@@ -16065,7 +16072,10 @@ mod tests {
                 assert!(msg.contains("native_tool"), "msg={msg}");
                 assert!(msg.contains("/proc/.../fd/N"), "msg={msg}");
             }
-            other => panic!("expected Refuse for native executable, got {other:?}"),
+            ref other => panic!(
+                "expected Refuse for native executable, got {}",
+                route_kind(other)
+            ),
         }
 
         let r_msys = super::decide_route(
@@ -16078,7 +16088,8 @@ mod tests {
         );
         assert!(
             matches!(r_msys, super::Route::GitBash(_)),
-            "expected GitBash for MSYS tool comm, got {r_msys:?}"
+            "expected GitBash for MSYS tool comm, got {}",
+            route_kind(&r_msys)
         );
 
         let r_diff = super::decide_route(
@@ -16091,7 +16102,8 @@ mod tests {
         );
         assert!(
             matches!(r_diff, super::Route::Native(_)),
-            "expected Native for diff <(...), got {r_diff:?}"
+            "expected Native for diff <(...), got {}",
+            route_kind(&r_diff)
         );
 
         let _ = std::fs::remove_dir_all(&base);
