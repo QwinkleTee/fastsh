@@ -2697,14 +2697,17 @@ fn decide_route(
     };
     match (parsed, reason, bash) {
         (_, Some(_), Some(bash)) => {
-            if let Some(name) = check.proc_sub_consumers.iter().find(|name| {
-                !is_shell_builtin(name)
-                    && !ships_with_git_bash(&bash, name)
-                    && runner_win::resolve_executable(OsStr::new(name.as_str()), cwd, env).is_ok()
-            }) {
-                return Route::Refuse(format!(
-                    "not supported by fastsh: `<(...)` with native Windows executable `{name}` (Git Bash passes MSYS2 `/proc/.../fd/N` paths that native Windows programs cannot open; use a pipe or a temporary file; nothing was run)"
-                ));
+            if git_bash_tools(&bash).is_dir() {
+                if let Some(name) = check.proc_sub_consumers.iter().find(|name| {
+                    !is_shell_builtin(name)
+                        && !ships_with_git_bash(&bash, name)
+                        && runner_win::resolve_executable(OsStr::new(name.as_str()), cwd, env)
+                            .is_ok()
+                }) {
+                    return Route::Refuse(format!(
+                        "not supported by fastsh: `<(...)` with native Windows executable `{name}` (Git Bash passes MSYS2 `/proc/.../fd/N` paths that native Windows programs cannot open; use a pipe or a temporary file; nothing was run)"
+                    ));
+                }
             }
             Route::GitBash(bash)
         }
