@@ -5059,13 +5059,20 @@ pub(super) fn check_find_unsupported_expr(args: &[String]) -> Option<String> {
         i += 1;
     }
     while i < args.len() {
+        if action {
+            // The built-in applies every test first, then runs one action.
+            return Some(format!(
+                "find: unsupported flag/expression '{}' after an action",
+                args[i]
+            ));
+        }
         match args[i].as_str() {
             "!" | "-not" | "-a" | "-and" => i += 1,
             "-print" => {
                 action = true;
                 i += 1;
             }
-            "-print0" if !action && i + 1 == args.len() => i += 1,
+            "-print0" if i + 1 == args.len() => i += 1,
             "-maxdepth" | "-mindepth" | "-type" | "-name" | "-iname" | "-path" | "-size"
             | "-newermt" => {
                 i += 2;
@@ -5231,6 +5238,9 @@ pub(super) fn run_find_raw_sync(
     let mut next_negated = false;
     while i < args.len() {
         let a = &args[i];
+        if printed || exec_cmd.is_some() {
+            return Err(format!("unsupported expression '{a}' after an action"));
+        }
         match a.as_str() {
             "!" | "-not" => {
                 next_negated = !next_negated;
@@ -5326,7 +5336,7 @@ pub(super) fn run_find_raw_sync(
                 next_negated = false;
                 i += 1;
             }
-            "-print0" if !printed && exec_cmd.is_none() && i + 1 == args.len() => {
+            "-print0" if i + 1 == args.len() => {
                 null_sep = true;
                 i += 1;
             }
@@ -6828,6 +6838,45 @@ mod tests {
         assert_eq!((code, out.as_str()), (1, "./a.bin\n"));
         assert!(err.contains("find: 'nonexist'"), "{err}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_leaves_actions_that_are_not_last_to_the_real_program() {
+        let dir = canonical_temp_dir("find_actions");
+        write_file(&dir, "a", "X\n");
+        write_file(&dir, "b", "o\n");
+        let find = |expr: &str| {
+            let args: Vec<String> = format!(". -type f {expr}")
+                .split(' ')
+                .map(str::to_string)
+                .collect();
+            let ran = run_find_raw_sync(&args, &dir, &HashMap::new(), &test_ctx());
+            (check_find_unsupported_expr(&args), ran)
+        };
+        for expr in [
+            "-exec grep -q X {} ; -exec rm {} ;",
+            "! -exec grep -q X {} ; -exec rm {} ;",
+            "-exec grep -l X {} ; -exec rm {} +",
+            "-exec rm {} ; -name none",
+            "-exec grep -q X {} ; -print",
+            "-print -exec rm {} ;",
+            "-print -name a",
+        ] {
+            let (reason, ran) = find(expr);
+            assert!(reason.is_some() && ran.is_err(), "{expr}: {reason:?}");
+            assert!(dir.join("a").exists() && dir.join("b").exists(), "{expr}");
+        }
+        for (expr, stdout) in [
+            ("-exec cat {} ;", "X\no\n"),
+            ("-exec cat {} +", "X\no\n"),
+            ("-name a -a -print", "./a\n"),
+            ("-name a -print0", "./a\0"),
+        ] {
+            let (reason, ran) = find(expr);
+            assert_eq!(reason, None, "{expr}");
+            assert_eq!(String::from_utf8(ran.unwrap().stdout).unwrap(), stdout, "{expr}");
+        }
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
