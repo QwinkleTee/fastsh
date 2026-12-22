@@ -14,7 +14,9 @@ mod ledger;
 mod metrics;
 mod output;
 mod printf;
+mod redact;
 mod runner_win;
+mod sandbox_win;
 mod session;
 mod shell;
 mod trigram_index;
@@ -58,6 +60,36 @@ enum Commands {
         /// Timeout in milliseconds
         #[arg(long)]
         timeout_ms: Option<u64>,
+        /// Idle/stall timeout in milliseconds (kills command after silence on stdout/stderr)
+        #[arg(long)]
+        idle_timeout_ms: Option<u64>,
+        /// Maximum Job Object memory limit in MiB (also reads FASTSH_MAX_MEM_MB)
+        #[arg(long)]
+        max_mem_mb: Option<u64>,
+        /// Maximum active process count in Job Object (also reads FASTSH_MAX_PROCS)
+        #[arg(long)]
+        max_procs: Option<u32>,
+        /// Hard CPU rate cap percentage 1..=100 (also reads FASTSH_CPU_RATE)
+        #[arg(long)]
+        cpu_rate: Option<u32>,
+        /// OS sandbox for external processes: none, appcontainer, or low-il (also reads FASTSH_SANDBOX)
+        #[arg(long)]
+        sandbox: Option<String>,
+        /// Allow outbound internet access when using --sandbox appcontainer
+        #[arg(long)]
+        allow_network: bool,
+        /// Redact high-confidence secrets from output (also reads FASTSH_REDACT=1)
+        #[arg(long)]
+        redact: bool,
+        /// Scrub credential-like environment variables before spawning external commands
+        #[arg(long)]
+        env_scrub: bool,
+        /// Explicit environment variable names to strip (comma-separated)
+        #[arg(long, value_delimiter = ',')]
+        env_strip: Vec<String>,
+        /// Output machine-readable JSON result object
+        #[arg(long)]
+        json: bool,
         /// Suppress the timing footnote (also honors FASTSH_QUIET=1)
         #[arg(short = 'q', long)]
         quiet: bool,
@@ -84,6 +116,9 @@ enum Commands {
         /// Read JSON array of strings or {cmd, cwd?, timeout_ms?} objects from stdin
         #[arg(long)]
         stdin: bool,
+        /// Output machine-readable JSON batch summary
+        #[arg(long)]
+        json: bool,
     },
     /// Run 1-second latency profiler and Windows 11 Dev Drive check
     Doctor,
@@ -188,56 +223,73 @@ enum StdinBatchItem {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct RunArgs {
-    /// POSIX/bash command or multi-line script (/f/... and F:\... paths both work)
+    /// POSIX/bash command or script
     cmd: String,
-    /// Optional working directory (accepts /f/..., F:/..., or F:\...)
+    /// Working directory
     cwd: Option<String>,
-    /// Optional timeout in milliseconds for the command itself (the MCP client may end the call sooner; use `session` for work that may pass 2 minutes)
+    /// Timeout in ms (use `session` past 2m)
     timeout_ms: Option<u64>,
-    /// Fold repetitive build/test chatter and duplicate lines (default false)
+    /// Fold repetitive log noise
     compact: Option<bool>,
-    /// Max response bytes before content-typed framing + %TEMP% spill (default 8800 on Antigravity/unknown, 16384 on Claude/Codex/Cursor; >9500 spills in Antigravity; 0 disables)
+    /// Max response bytes (0 disables)
     max_output_bytes: Option<usize>,
+    /// Kill after silence in ms
+    idle_timeout_ms: Option<u64>,
+    /// Job memory limit (MiB)
+    max_mem_mb: Option<u64>,
+    /// Job process limit
+    max_procs: Option<u32>,
+    /// Job CPU cap (1..=100)
+    cpu_rate: Option<u32>,
+    /// Redact secrets
+    redact: Option<bool>,
+    /// Strip credential env vars
+    env_scrub: Option<bool>,
+    /// Extra env vars
+    env: Option<std::collections::HashMap<String, String>>,
+    /// Stdin text
+    stdin: Option<String>,
+    /// none|appcontainer|low-il
+    sandbox: Option<String>,
+    /// Allow net in appcontainer
+    allow_network: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct BatchJobArg {
-    /// Optional job ID for DAG dependencies (`$OUT_<id>` / `$FILE_<id>`)
+    /// Job ID (`$OUT_<id>` / `$FILE_<id>`)
     id: Option<String>,
-    /// POSIX/bash command or multi-line script
+    /// POSIX/bash command or script
     cmd: String,
-    /// Optional working directory for this job (defaults to top-level `cwd`)
+    /// Working directory
     cwd: Option<String>,
-    /// Optional timeout in milliseconds for this job (defaults to top-level `timeout_ms`)
+    /// Timeout in ms
     timeout_ms: Option<u64>,
-    /// Wait for these job IDs to succeed (`exit 0`) before starting
+    /// Wait for IDs to exit 0
     after: Option<Vec<String>>,
-    /// Wait for these job IDs to finish (any exit status) before starting
+    /// Wait for IDs to finish
     after_any: Option<Vec<String>>,
-    /// Best-effort body bytes after batch overhead. Zero or omitted uses the shared preview
-    /// (up to 256 B per job). Previews can reduce reservations even when requests alone fit.
-    /// Smaller needs go first, equal needs share evenly, and unused bytes are redistributed.
-    /// A small positive request can show less than the default preview under pressure.
+    /// Body byte reservation
     reserve_output_bytes: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct RunBatchArgs {
-    /// Shorthand command strings sharing top-level `cwd` (use this or `jobs`)
+    /// Commands sharing `cwd`
     cmds: Option<Vec<String>>,
-    /// Detailed job objects supporting per-job `cwd`, `reserve_output_bytes`, and DAG `id`/`after` dependencies
+    /// DAG job objects
     jobs: Option<Vec<BatchJobArg>>,
-    /// Default working directory for all jobs in this batch
+    /// Default working directory
     cwd: Option<String>,
-    /// Default per-job timeout in milliseconds
+    /// Default timeout in ms
     timeout_ms: Option<u64>,
-    /// Maximum concurrent jobs (defaults to CPU count, up to 32)
+    /// Max parallel jobs (max 32)
     max_concurrency: Option<usize>,
-    /// Total batch response byte cap (auto-sized to host client budget; 0 disables)
+    /// Total byte cap (0 disables)
     max_output_bytes: Option<usize>,
-    /// Fold repetitive build/test chatter and duplicate lines (default false)
+    /// Fold repetitive log noise
     compact: Option<bool>,
-    /// Skip unstarted non-`after_any` jobs on first failure; already-running jobs and `after_any` cleanup jobs continue (default false)
+    /// Skip unstarted on failure
     fail_fast: Option<bool>,
 }
 
@@ -245,31 +297,41 @@ fn session_action_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Sche
     schemars::json_schema!({
         "type": "string",
         "enum": ["start", "read", "write", "kill", "list"],
-        "description": "Session action: start, read, write, kill, or list"
+        "description": "start|read|write|kill|list"
     })
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct SessionArgs {
-    /// Session action: "start", "read", "write", "kill", or "list"
+    /// start|read|write|kill|list
     #[schemars(schema_with = "session_action_schema")]
     action: String,
-    /// Session ID returned by "start" (required for read, write, kill)
+    /// Session ID or label
     id: Option<String>,
-    /// Command to launch (required for "start")
+    /// Command to start
     cmd: Option<String>,
-    /// Optional working directory for "start"
+    /// Working directory
     cwd: Option<String>,
-    /// Text to send to stdin (required for "write")
+    /// Stdin text to write
     input: Option<String>,
-    /// Optional wait time in milliseconds for "read" / "write" when buffer is empty (max 170000)
+    /// Wait ms when empty
     wait_ms: Option<u64>,
-    /// Wait until output matches this regex, `port:<N>` accepts TCP, or `@exit`: the process and its helpers have finished (start, read, write)
+    /// Regex, `port:<N>`, or `@exit`
     wait_for: Option<String>,
-    /// Max milliseconds to wait for `wait_for` (default 10000, max 170000)
+    /// Max ms for `wait_for`
     timeout_ms: Option<u64>,
-    /// Max response bytes (default 8800 on Antigravity/unknown, 16384 on Claude/Codex/Cursor; 0 disables)
+    /// Max bytes (0 disables)
     max_output_bytes: Option<usize>,
+    /// Label for reuse/lookup
+    label: Option<String>,
+    /// Replay byte offset
+    offset: Option<u64>,
+    /// Use Windows ConPTY
+    pty: Option<bool>,
+    /// ConPTY cols (default 120)
+    cols: Option<u16>,
+    /// ConPTY rows (default 40)
+    rows: Option<u16>,
 }
 
 /// Rewrites a generated input schema into the plain subset that strict function-calling
@@ -312,6 +374,11 @@ fn plain_input_schema(schema: &rmcp::model::JsonObject) -> rmcp::model::JsonObje
         }
         if let Some(items) = obj.get_mut("items") {
             simplify(items, defs);
+        }
+        if let Some(additional) = obj.get_mut("additionalProperties") {
+            if additional.is_object() {
+                simplify(additional, defs);
+            }
         }
     }
     let mut plain = schema.clone();
@@ -731,7 +798,7 @@ fn start_progress_heartbeat(
 #[tool_router]
 impl FastshMcp {
     #[tool(
-        description = "Run a POSIX/bash command or multi-line script (loops, functions, heredocs) with fast built-ins (rg, grep, fd, find, ls, cat, head, tail, wc, sort, uniq, sed, diff, cut, tr, awk, jq, xargs, tee, nl, stat, du, outline, slice, fetch, websearch, mkdir, rm, cp, mv, fold, compact) and any Windows program, without orphan-pipe hangs. Use `session` for work that may pass 2 minutes."
+        description = "Run a POSIX/bash command or script with fast built-ins and Windows programs."
     )]
     async fn run(
         &self,
@@ -747,32 +814,86 @@ impl FastshMcp {
             .unwrap_or_else(|| self.default_run_cap_for_cmd(&budget_client, &args.cmd));
         let (cancel, _guard) = link_mcp_cancel(&ctx);
         let _progress = start_progress_heartbeat(&ctx);
-        let res = match self.host_deadline(&budget_client, t0) {
-            Some(host) => {
-                let job = handover::Job {
-                    cmd: args.cmd.clone(),
-                    cwd: args.cwd.clone(),
-                    timeout_ms: args.timeout_ms,
-                    root: self.root.clone(),
-                    env: Default::default(),
-                    allowed_read_files: Vec::new(),
-                    keep: None,
-                };
-                handover::run(job, Some(&cancel), &host).await
+        let mut rt_opts = runner_win::ExternalRuntimeOpts::from_env();
+        if let Some(ms) = args.idle_timeout_ms.filter(|&v| v > 0) {
+            rt_opts.idle_timeout = Some(Duration::from_millis(ms));
+        }
+        rt_opts.job_limits = runner_win::JobLimits {
+            max_memory_mb: args.max_mem_mb,
+            max_procs: args.max_procs,
+            cpu_rate_pct: args.cpu_rate.map(|v| v.clamp(1, 100)),
+        }
+        .merged_with(rt_opts.job_limits);
+        if let Some(ref sb_raw) = args.sandbox {
+            match sandbox_win::SandboxMode::parse(sb_raw, args.allow_network.unwrap_or(false)) {
+                Ok(mode) => rt_opts.sandbox = mode,
+                Err(msg) => {
+                    return Ok(CallToolResult::error(vec![ContentBlock::text(
+                        output::cap_strict_envelope(format!("{msg}\n[0ms · error]"), cap),
+                    )]));
+                }
             }
-            None => {
-                shell::run_command_with_root_cancel(
-                    &args.cmd,
-                    args.cwd.as_deref(),
-                    args.timeout_ms,
-                    self.root.as_deref(),
-                    Some(cancel),
-                )
-                .await
+        }
+        rt_opts.sandbox_root = self.root.clone();
+        if let Some(scrub) = args.env_scrub {
+            rt_opts.env_scrub = scrub;
+        }
+        if let Some(extra) = args.env {
+            for (k, v) in extra {
+                rt_opts
+                    .extra_env
+                    .insert(std::ffi::OsString::from(k), std::ffi::OsString::from(v));
+            }
+        }
+        let rt_opts_arc = Arc::new(rt_opts);
+        let cancel_with_opts = cancel.clone().with_runtime_opts(rt_opts_arc);
+        let res = if args.stdin.is_some() {
+            shell::run_command_with_stdin_bytes_opts(
+                &args.cmd,
+                args.cwd.as_deref(),
+                args.timeout_ms,
+                self.root.as_deref(),
+                args.stdin.map(String::into_bytes),
+                Some(cancel_with_opts),
+            )
+            .await
+        } else {
+            match self.host_deadline(&budget_client, t0) {
+                Some(host) => {
+                    let job = handover::Job {
+                        cmd: args.cmd.clone(),
+                        cwd: args.cwd.clone(),
+                        timeout_ms: args.timeout_ms,
+                        root: self.root.clone(),
+                        env: Default::default(),
+                        allowed_read_files: Vec::new(),
+                        keep: None,
+                    };
+                    handover::run(job, Some(&cancel_with_opts), &host).await
+                }
+                None => {
+                    shell::run_command_with_root_cancel(
+                        &args.cmd,
+                        args.cwd.as_deref(),
+                        args.timeout_ms,
+                        self.root.as_deref(),
+                        Some(cancel_with_opts),
+                    )
+                    .await
+                }
             }
         };
         match res {
             Ok(mut out) => {
+                let redact_flag = args.redact;
+                if redact_flag.unwrap_or_else(redact::env_redact_enabled) {
+                    if let std::borrow::Cow::Owned(s) = redact::redact_secrets(&out.stdout) {
+                        out.stdout = s;
+                    }
+                    if let std::borrow::Cow::Owned(s) = redact::redact_secrets(&out.stderr) {
+                        out.stderr = s;
+                    }
+                }
                 let session = handover::session_of(&out).map(str::to_string);
                 if ctx.ct.is_cancelled() {
                     self.end_unannounced(session.iter().cloned().collect()).await;
@@ -792,8 +913,10 @@ impl FastshMcp {
                         .unwrap_or_default();
                     host_stop_notice(t0.elapsed(), &asked)
                 }));
-                let measured = render_with_notice(cap, notice.as_deref(), |b| {
-                    output::format_capped_run_measured_for_cmd(&out, Some(&args.cmd), b, compact)
+                let measured = output::with_redaction(redact_flag, || {
+                    render_with_notice(cap, notice.as_deref(), |b| {
+                        output::format_capped_run_measured_for_cmd(&out, Some(&args.cmd), b, compact)
+                    })
                 });
                 let mut ev = metrics::build_run_event(
                     &client,
@@ -828,6 +951,9 @@ impl FastshMcp {
                     used_external: false,
                     reaped_helpers: 0,
                     timed_out: false,
+                    exit_reason: runner_win::ExitReason::Normal,
+                    peak_mem_bytes: 0,
+                    cpu_time_ms: 0,
                     web_tag: None,
                     hint: None,
                     source_ref: None,
@@ -858,7 +984,7 @@ impl FastshMcp {
         }
     }
 
-    #[tool(description = "Run N commands in parallel (or DAG `after` order) using shorthand `cmds` + top-level `cwd` or `jobs` objects, enforcing a compact total response budget.")]
+    #[tool(description = "Run parallel or DAG commands via `cmds` or `jobs` within a compact budget.")]
     async fn run_batch(
         &self,
         ctx: rmcp::service::RequestContext<rmcp::RoleServer>,
@@ -946,7 +1072,7 @@ impl FastshMcp {
     }
 
     #[tool(
-        description = "Run servers, REPLs and jobs that may pass 2 minutes in the background (start, read, write, kill, list). `wait_for` takes a regex, `port:<N>`, or `@exit` for a finished job. Multi-line `wait_for` regexes (`\\r?\\n`, `(?s)`) must start within the last 16 KiB before new output."
+        description = "Manage background servers, REPLs, and long jobs (start, read, write, kill, list) with ConPTY, labels, and offset replay. `wait_for`: regex, `port:<N>`, or `@exit`."
     )]
     async fn session(
         &self,
@@ -997,7 +1123,13 @@ impl FastshMcp {
                         .cmd
                         .as_deref()
                         .ok_or_else(|| "session start requires `cmd`".to_string())?;
-                    sessions.start_with_root_opts_cancel_cap(
+                    let start_opts = session::SessionStartOpts {
+                        label: args.label,
+                        pty: args.pty.unwrap_or(false),
+                        cols: args.cols,
+                        rows: args.rows,
+                    };
+                    sessions.start_with_root_opts_cancel_cap_ext(
                         cmd,
                         args.cwd.as_deref(),
                         root.as_deref(),
@@ -1005,6 +1137,7 @@ impl FastshMcp {
                         args.timeout_ms.or(args.wait_ms),
                         cancel_ref,
                         Some(session_cap),
+                        &start_opts,
                     )
                 }
                 "read" => {
@@ -1012,14 +1145,18 @@ impl FastshMcp {
                         .id
                         .as_deref()
                         .ok_or_else(|| "session read requires `id`".to_string())?;
-                    sessions.read_opts_cancel_cap(
-                        id,
-                        args.wait_ms,
-                        args.wait_for.as_deref(),
-                        args.timeout_ms,
-                        cancel_ref,
-                        Some(session_cap),
-                    )
+                    if let Some(off) = args.offset {
+                        sessions.read_from_offset_cap(id, off, Some(session_cap))
+                    } else {
+                        sessions.read_opts_cancel_cap(
+                            id,
+                            args.wait_ms,
+                            args.wait_for.as_deref(),
+                            args.timeout_ms,
+                            cancel_ref,
+                            Some(session_cap),
+                        )
+                    }
                 }
                 "write" => {
                     let id = args
@@ -1328,6 +1465,16 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             cmd,
             cwd,
             timeout_ms,
+            idle_timeout_ms,
+            max_mem_mb,
+            max_procs,
+            cpu_rate,
+            sandbox,
+            allow_network,
+            redact,
+            env_scrub,
+            env_strip,
+            json,
             quiet,
             stdin,
             no_stdin,
@@ -1346,28 +1493,78 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             } else {
                 cwd.clone()
             };
-            let mut out = shell::run_cli_command_with_root_and_stdin(
+            let mut rt_opts = runner_win::ExternalRuntimeOpts::from_env();
+            if let Some(ms) = idle_timeout_ms.filter(|&v| v > 0) {
+                rt_opts.idle_timeout = Some(Duration::from_millis(ms));
+            }
+            rt_opts.job_limits = runner_win::JobLimits {
+                max_memory_mb: max_mem_mb,
+                max_procs,
+                cpu_rate_pct: cpu_rate.map(|v| v.clamp(1, 100)),
+            }
+            .merged_with(rt_opts.job_limits);
+            if let Some(ref sb_raw) = sandbox {
+                rt_opts.sandbox =
+                    sandbox_win::SandboxMode::parse(sb_raw, allow_network).map_err(anyhow::Error::msg)?;
+            }
+            rt_opts.sandbox_root = resolved_root.clone();
+            if env_scrub {
+                rt_opts.env_scrub = true;
+            }
+            rt_opts.env_strip = env_strip;
+            let mut out = shell::run_cli_command_with_root_stdin_opts(
                 &cmd,
                 effective_cwd.as_deref().map(Path::new),
                 resolved_root.as_deref(),
                 timeout_ms,
                 stdin_mode,
+                Some(Arc::new(rt_opts)),
             )
             .await?;
+            let do_redact = redact || redact::env_redact_enabled();
+            if do_redact {
+                if let std::borrow::Cow::Owned(s) = redact::redact_secrets(&out.stdout) {
+                    out.stdout = s;
+                }
+                if let std::borrow::Cow::Owned(s) = redact::redact_secrets(&out.stderr) {
+                    out.stderr = s;
+                }
+            }
             let raw_bytes = apply_cli_fetch_digest(&mut out);
             metrics::attach_replaceable_hint(&mut out, &cmd);
             let mut stdout = std::io::stdout();
             let mut stderr = std::io::stderr();
-            let suppress_footer = quiet || env_flag_truthy("FASTSH_QUIET");
             let stdout_is_tty = stdout.is_terminal();
-            write_cli_run_output(
-                &out,
-                suppress_footer,
-                stdout_is_tty,
-                stderr.is_terminal(),
-                &mut stdout,
-                &mut stderr,
-            )?;
+            if json {
+                let payload = serde_json::json!({
+                    "stdout": out.stdout,
+                    "stderr": out.stderr,
+                    "exit_code": out.exit_code,
+                    "exit_reason": out.exit_reason.as_str(),
+                    "timed_out": out.timed_out,
+                    "idle_timed_out": out.exit_reason == runner_win::ExitReason::IdleTimedOut,
+                    "oom_killed": out.exit_reason == runner_win::ExitReason::OomKilled,
+                    "cancelled": out.exit_reason == runner_win::ExitReason::Cancelled,
+                    "elapsed_ms": out.elapsed_ms,
+                    "peak_mem_bytes": out.peak_mem_bytes,
+                    "cpu_time_ms": out.cpu_time_ms,
+                    "reaped_helpers": out.reaped_helpers,
+                    "used_builtin": out.used_builtin,
+                    "used_external": out.used_external,
+                });
+                writeln!(stdout, "{payload}")?;
+                stdout.flush()?;
+            } else {
+                let suppress_footer = quiet || env_flag_truthy("FASTSH_QUIET");
+                write_cli_run_output(
+                    &out,
+                    suppress_footer,
+                    stdout_is_tty,
+                    stderr.is_terminal(),
+                    &mut stdout,
+                    &mut stderr,
+                )?;
+            }
 
             let sent_stdout_bytes = if !stdout_is_tty {
                 out.raw_stdout_bytes
@@ -1401,6 +1598,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             max_concurrency,
             timeout_ms,
             stdin,
+            json,
         } => {
             let resolved_root = resolve_cli_root(None)?;
             let mut jobs = Vec::new();
@@ -1474,7 +1672,44 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 &batch_out,
                 &measured,
             ));
-            println!("{formatted_text}");
+            if json {
+                let items: Vec<serde_json::Value> = batch_out
+                    .results
+                    .iter()
+                    .zip(jobs.iter())
+                    .map(|(r, job)| match r {
+                        Ok(o) => serde_json::json!({
+                            "id": job.id,
+                            "cmd": job.cmd,
+                            "stdout": o.stdout,
+                            "stderr": o.stderr,
+                            "exit_code": o.exit_code,
+                            "exit_reason": o.exit_reason.as_str(),
+                            "timed_out": o.timed_out,
+                            "elapsed_ms": o.elapsed_ms,
+                            "peak_mem_bytes": o.peak_mem_bytes,
+                            "cpu_time_ms": o.cpu_time_ms,
+                            "reaped_helpers": o.reaped_helpers,
+                        }),
+                        Err(e) => serde_json::json!({
+                            "id": job.id,
+                            "cmd": job.cmd,
+                            "error": e,
+                            "exit_code": 1,
+                            "exit_reason": "error",
+                        }),
+                    })
+                    .collect();
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "total_elapsed_ms": batch_out.total_elapsed_ms,
+                        "jobs": items,
+                    })
+                );
+            } else {
+                println!("{formatted_text}");
+            }
             workspace_cache::global().flush_pending_index_writes();
             let mut exit_code = 0i32;
             for r in &batch_out.results {
@@ -1748,6 +1983,9 @@ mod tests {
             used_external: false,
             reaped_helpers: 0,
             timed_out: false,
+            exit_reason: runner_win::ExitReason::Normal,
+            peak_mem_bytes: 0,
+            cpu_time_ms: 0,
             web_tag: None,
             hint: None,
             source_ref: None,
@@ -1803,6 +2041,9 @@ mod tests {
             used_external: false,
             reaped_helpers: 0,
             timed_out: false,
+            exit_reason: runner_win::ExitReason::Normal,
+            peak_mem_bytes: 0,
+            cpu_time_ms: 0,
             web_tag: Some("web · cached".into()),
             hint: None,
             source_ref: has_ref.then(|| shell::SourceRef {
@@ -2734,6 +2975,9 @@ mod tests {
             used_external: false,
             reaped_helpers: 0,
             timed_out: false,
+            exit_reason: runner_win::ExitReason::Normal,
+            peak_mem_bytes: 0,
+            cpu_time_ms: 0,
             web_tag: None,
             hint: None,
             source_ref: None,

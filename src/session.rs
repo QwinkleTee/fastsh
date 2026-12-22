@@ -17,6 +17,8 @@ use crate::shell::{self, BatchJob, CancelHandle, OutputTap, RunOutput};
 use crate::workspace_cache;
 
 const MAX_SESSION_BUF_BYTES: usize = 1024 * 1024;
+const MAX_SESSION_SPOOL_BYTES: u64 = 16 * 1024 * 1024;
+static SESSION_SPOOL_SEQ: AtomicU64 = AtomicU64::new(1);
 const STDIN_STALL_MS: u64 = 10_000;
 /// Longest wait a caller can ask for: it ends before clients that drop a call after 180 s.
 const MAX_REQUESTED_WAIT_MS: u64 = 170_000;
@@ -127,9 +129,66 @@ impl Stream {
     }
 }
 
+/// Options for starting a background session (label reuse, ConPTY mode, dimensions).
+#[derive(Clone, Debug, Default)]
+pub struct SessionStartOpts {
+    pub label: Option<String>,
+    pub pty: bool,
+    pub cols: Option<u16>,
+    pub rows: Option<u16>,
+}
+
+struct SessionSpool {
+    path: PathBuf,
+    file: std::fs::File,
+    bytes_written: u64,
+}
+
+impl SessionSpool {
+    fn create() -> Option<Self> {
+        let pid = std::process::id();
+        let seq = SESSION_SPOOL_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!("fastsh-session-{pid}-{seq}.log"));
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(&path)
+            .ok()?;
+        Some(Self {
+            path,
+            file,
+            bytes_written: 0,
+        })
+    }
+
+    fn append(&mut self, data: &[u8]) {
+        use std::io::Write as _;
+        if self.bytes_written >= MAX_SESSION_SPOOL_BYTES || data.is_empty() {
+            return;
+        }
+        let take = (MAX_SESSION_SPOOL_BYTES - self.bytes_written).min(data.len() as u64) as usize;
+        if self.file.write_all(&data[..take]).is_ok() {
+            self.bytes_written += take as u64;
+        }
+    }
+}
+
+impl Drop for SessionSpool {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 #[derive(Default)]
 struct SessionOutputState {
     buf: VecDeque<u8>,
+    /// Non-destructive replay ring buffer retaining the latest `MAX_SESSION_BUF_BYTES`.
+    history: VecDeque<u8>,
+    history_base: u64,
+    history_total: u64,
+    /// Optional bounded disk spool created once `history` rolls past `MAX_SESSION_BUF_BYTES`.
+    spool: Option<SessionSpool>,
     /// The stream whose unfinished line is the end of `buf`, and when it last wrote.
     open_line: Option<(Stream, Instant)>,
     /// What the other stream wrote since then. Programs such as Python send a line and its end
@@ -284,10 +343,89 @@ impl SessionOutputState {
         self.end_stream(Stream::Stderr);
     }
 
+    fn record_history(&mut self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        self.history_total = self.history_total.saturating_add(data.len() as u64);
+        if self.history.len() + data.len() > MAX_SESSION_BUF_BYTES {
+            let overflow = (self.history.len() + data.len()) - MAX_SESSION_BUF_BYTES;
+            if self.spool.is_none() {
+                if let Some(mut sp) = SessionSpool::create() {
+                    let (a, b) = self.history.as_slices();
+                    sp.append(a);
+                    sp.append(b);
+                    self.spool = Some(sp);
+                }
+            }
+            if let Some(ref mut sp) = self.spool {
+                sp.append(data);
+            }
+            if overflow >= self.history.len() {
+                let skip = data.len() - MAX_SESSION_BUF_BYTES.min(data.len());
+                self.history_base = self
+                    .history_base
+                    .saturating_add((self.history.len() + skip) as u64);
+                self.history.clear();
+                self.history.extend(&data[skip..]);
+            } else {
+                self.history.drain(..overflow);
+                self.history_base = self.history_base.saturating_add(overflow as u64);
+                self.history.extend(data);
+            }
+        } else {
+            if let Some(ref mut sp) = self.spool {
+                sp.append(data);
+            }
+            self.history.extend(data);
+        }
+    }
+
+    fn read_from_offset(&self, offset: u64, max_bytes: usize) -> (String, u64, u64) {
+        let cap = if max_bytes == 0 {
+            MAX_SESSION_BUF_BYTES
+        } else {
+            max_bytes.min(MAX_SESSION_BUF_BYTES)
+        };
+        let end = self.history_total;
+        let dropped_before = if self.spool.is_some() { 0 } else { self.history_base };
+        if offset >= end {
+            return (String::new(), end, dropped_before);
+        }
+        let mut bytes = Vec::new();
+        if offset < self.history_base {
+            if let Some(ref sp) = self.spool {
+                use std::io::{Read as _, Seek as _, SeekFrom};
+                if let Ok(mut f) = std::fs::File::open(&sp.path) {
+                    if offset < sp.bytes_written && f.seek(SeekFrom::Start(offset)).is_ok() {
+                        let want = (sp.bytes_written - offset).min(cap as u64) as usize;
+                        bytes.resize(want, 0);
+                        let n = f.read(&mut bytes).unwrap_or(0);
+                        bytes.truncate(n);
+                    }
+                }
+            }
+        }
+        if bytes.len() < cap {
+            let mem_start = offset.max(self.history_base);
+            if mem_start < end && mem_start >= self.history_base {
+                let rel = (mem_start - self.history_base) as usize;
+                if rel < self.history.len() {
+                    let take = (self.history.len() - rel).min(cap - bytes.len());
+                    bytes.extend(self.history.iter().skip(rel).take(take).copied());
+                }
+            }
+        }
+        let next_offset = offset.max(dropped_before).saturating_add(bytes.len() as u64);
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        (text, next_offset, dropped_before)
+    }
+
     fn push_bytes_with_cap(&mut self, data: &[u8], cap: usize) {
         if data.is_empty() || cap == 0 {
             return;
         }
+        self.record_history(data);
         self.generation = self.generation.wrapping_add(1);
         if data.len() >= cap {
             let drop_old = self.buf.len();
@@ -553,6 +691,8 @@ impl SessionInput {
 
 struct Session {
     pid: u32,
+    label: Option<String>,
+    is_pty: bool,
     job: Option<Arc<OwnedHandle>>,
     active_jobs: Arc<Mutex<Vec<Arc<OwnedHandle>>>>,
     stdin_write: Arc<Mutex<Option<SessionInput>>>,
@@ -645,7 +785,14 @@ impl RunningOutput {
     }
 }
 
-type SessionSnapshotRow = (String, u32, Arc<(Mutex<SessionOutputState>, Condvar)>);
+type SessionSnapshotRow = (
+    String,
+    u32,
+    Option<String>,
+    bool,
+    Arc<(Mutex<SessionOutputState>, Condvar)>,
+);
+type SessionListRow = (u64, String, u32, Option<String>, bool, String, usize);
 
 /// Manages long-running background sessions separately from one-shot `run` / `run_batch`.
 pub struct SessionManager {
@@ -988,6 +1135,8 @@ impl SessionManager {
         lock_unpoisoned(&output.0 .0).last_read = Some(Instant::now());
         let session = Session {
             pid: 0,
+            label: None,
+            is_pty: false,
             job: None,
             active_jobs: Arc::default(),
             stdin_write: Arc::default(),
@@ -1053,17 +1202,44 @@ impl SessionManager {
         self.list_cap(None)
     }
 
+    fn resolve_session_id(&self, id_or_label: &str) -> Option<String> {
+        let guard = lock_unpoisoned(&self.sessions);
+        if guard.contains_key(id_or_label) {
+            return Some(id_or_label.to_string());
+        }
+        guard.iter().find_map(|(id, sess)| {
+            let matches_label = sess.label.as_deref() == Some(id_or_label);
+            let live = !lock_unpoisoned(&sess.shared.0).exited;
+            (matches_label && live).then(|| id.clone())
+        }).or_else(|| {
+            guard.iter().find_map(|(id, sess)| {
+                (sess.label.as_deref() == Some(id_or_label)).then(|| id.clone())
+            })
+        })
+    }
+
+    fn find_live_by_label(&self, label: &str) -> Option<(String, u32, bool)> {
+        let guard = lock_unpoisoned(&self.sessions);
+        guard.iter().find_map(|(id, sess)| {
+            if sess.label.as_deref() == Some(label) && !lock_unpoisoned(&sess.shared.0).exited {
+                Some((id.clone(), sess.pid, sess.is_pty))
+            } else {
+                None
+            }
+        })
+    }
+
     pub fn list_cap(&self, max_output_bytes: Option<usize>) -> Result<String, String> {
         let t0 = Instant::now();
         let snap: Vec<SessionSnapshotRow> = {
             let guard = lock_unpoisoned(&self.sessions);
             guard
                 .iter()
-                .map(|(id, s)| (id.clone(), s.pid, s.shared.clone()))
+                .map(|(id, s)| (id.clone(), s.pid, s.label.clone(), s.is_pty, s.shared.clone()))
                 .collect()
         };
-        let mut rows: Vec<(u64, String, u32, String, usize)> = Vec::with_capacity(snap.len());
-        for (id, pid, shared) in snap {
+        let mut rows: Vec<SessionListRow> = Vec::with_capacity(snap.len());
+        for (id, pid, label, is_pty, shared) in snap {
             let num = id.strip_prefix('s').and_then(|n| n.parse::<u64>().ok()).unwrap_or(u64::MAX);
             let (lock, _) = &*shared;
             let st = lock_unpoisoned(lock);
@@ -1075,7 +1251,7 @@ impl SessionManager {
                     None => "running".to_string(),
                 }
             };
-            rows.push((num, id, pid, status, st.buf.len()));
+            rows.push((num, id, pid, label, is_pty, status, st.buf.len()));
         }
         rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         let ms = t0.elapsed().as_millis();
@@ -1087,8 +1263,15 @@ impl SessionManager {
             ));
         }
         let mut out = String::new();
-        for (_, id, pid, status, buf_len) in &rows {
-            out.push_str(&format!("{id} · pid {pid} · {status} · buffered {buf_len}B\n"));
+        for (_, id, pid, label, is_pty, status, buf_len) in &rows {
+            let lbl = label
+                .as_deref()
+                .map(|l| format!(" · label '{l}'"))
+                .unwrap_or_default();
+            let pty_tag = if *is_pty { " · pty" } else { "" };
+            out.push_str(&format!(
+                "{id}{lbl}{pty_tag} · pid {pid} · {status} · buffered {buf_len}B\n"
+            ));
         }
         let plural = if rows.len() == 1 { "" } else { "s" };
         out.push_str(&format!("[{ms}ms · {} session{plural}]", rows.len()));
@@ -1120,6 +1303,7 @@ impl SessionManager {
         self.start_with_root_opts_cancel_cap(cmd, cwd, root, wait_for, timeout_ms, cancel, None)
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub fn start_with_root_opts_cancel_cap(
         &self,
@@ -1131,10 +1315,49 @@ impl SessionManager {
         cancel: Option<&AtomicBool>,
         max_output_bytes: Option<usize>,
     ) -> Result<String, String> {
+        self.start_with_root_opts_cancel_cap_ext(
+            cmd,
+            cwd,
+            root,
+            wait_for,
+            timeout_ms,
+            cancel,
+            max_output_bytes,
+            &SessionStartOpts::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_with_root_opts_cancel_cap_ext(
+        &self,
+        cmd: &str,
+        cwd: Option<&str>,
+        root: Option<&Path>,
+        wait_for: Option<&str>,
+        timeout_ms: Option<u64>,
+        cancel: Option<&AtomicBool>,
+        max_output_bytes: Option<usize>,
+        opts: &SessionStartOpts,
+    ) -> Result<String, String> {
         if is_cancelled(cancel) {
             return Err("session request cancelled".to_string());
         }
         let t0 = Instant::now();
+        let clean_label = opts
+            .label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if let Some(ref lbl) = clean_label {
+            if let Some((existing_id, existing_pid, existing_pty)) = self.find_live_by_label(lbl) {
+                let pty_note = if existing_pty { " · pty" } else { "" };
+                let ms = t0.elapsed().as_millis();
+                return Ok(format!(
+                    "session {existing_id} (label '{lbl}'{pty_note}) already running (pid {existing_pid})\n[{ms}ms · session {existing_id} · reused]"
+                ));
+            }
+        }
         let resolved_cwd = match (root, cwd) {
             (Some(r), None) => shell::canonicalize_clean(r).unwrap_or_else(|_| r.to_path_buf()),
             (Some(r), Some(raw)) if raw.trim().is_empty() => {
@@ -1184,7 +1407,80 @@ impl SessionManager {
             Condvar::new(),
         ));
 
-        let (pid, job, stdin_opt, pump_thread) = match launch {
+        let (pid, job, stdin_opt, pump_thread) = if opts.pty {
+            let (program, args, launch_env) = match &launch {
+                SessionLaunch::Direct(p, a, e) => (p.clone(), a.clone(), e.clone()),
+                SessionLaunch::CmdRaw(raw_cmd) => {
+                    let comspec = runner_win::resolve_comspec(&env);
+                    let args = vec![
+                        OsString::from("/d"),
+                        OsString::from("/s"),
+                        OsString::from("/c"),
+                        OsString::from(raw_cmd),
+                    ];
+                    (comspec, args, env.clone())
+                }
+                SessionLaunch::Plan(_) => {
+                    return Err("pty mode supports direct commands and cmd.exe sessions (not multi-line bash scripts)".to_string());
+                }
+            };
+            let cols = opts.cols.unwrap_or(120);
+            let rows = opts.rows.unwrap_or(40);
+            let limits = runner_win::JobLimits::from_env();
+            let mut pty_child = runner_win::ConPtyChild::spawn(
+                &program,
+                &args,
+                &resolved_cwd,
+                &launch_env,
+                cols,
+                rows,
+                limits,
+            )?;
+            let pid = pty_child.pid();
+            let job = pty_child.job().clone();
+            lock_unpoisoned(&shared.0).job = Some(job.clone());
+            let stdin_h = pty_child.take_stdin_write().expect("pty stdin_write");
+            let stdout_h = pty_child.take_stdout_read().expect("pty stdout_read");
+            let shared_reader = shared.clone();
+            let reader_thread = thread::spawn(move || {
+                let mut buf = [0u8; 8192];
+                loop {
+                    let mut read_bytes: u32 = 0;
+                    let ok = unsafe {
+                        windows_sys::Win32::Storage::FileSystem::ReadFile(
+                            stdout_h.raw(),
+                            buf.as_mut_ptr(),
+                            buf.len() as u32,
+                            &mut read_bytes,
+                            std::ptr::null_mut(),
+                        )
+                    };
+                    if ok == 0 || read_bytes == 0 {
+                        break;
+                    }
+                    let chunk = String::from_utf8_lossy(&buf[..read_bytes as usize]);
+                    let stripped = output::strip_ansi_cow(&chunk);
+                    let (lock, cvar) = &*shared_reader;
+                    let mut guard = lock_unpoisoned(lock);
+                    guard.push_stream(Stream::Stdout, stripped.as_bytes(), MAX_SESSION_BUF_BYTES);
+                    cvar.notify_all();
+                }
+            });
+            let shared_pump = shared.clone();
+            let abort_pump = abort_flag.clone();
+            let pump_thread = thread::spawn(move || {
+                let code = pty_child.wait_for_exit(&abort_pump);
+                let _ = reader_thread.join();
+                let (lock, cvar) = &*shared_pump;
+                let mut guard = lock_unpoisoned(lock);
+                guard.exited = true;
+                guard.exit_code = Some(code);
+                guard.end_both_streams();
+                cvar.notify_all();
+            });
+            (pid, Some(job), Some(stdin_h), pump_thread)
+        } else {
+            match launch {
             SessionLaunch::Direct(..) | SessionLaunch::CmdRaw(_) => {
                 let mut child = match &launch {
                     SessionLaunch::Direct(program, args, launch_env) => ManagedChild::spawn(
@@ -1316,11 +1612,14 @@ impl SessionManager {
                 });
                 (0u32, None, None, pump_thread)
             }
+        }
         };
 
         let id = format!("s{}", self.next_id.fetch_add(1, Ordering::Relaxed));
         let session = Session {
             pid,
+            label: clean_label,
+            is_pty: opts.pty,
             job,
             active_jobs,
             stdin_write: Arc::new(Mutex::new(stdin_opt.map(|handle| SessionInput {
@@ -1441,7 +1740,7 @@ impl SessionManager {
 
     pub fn read_opts_cancel_cap(
         &self,
-        id: &str,
+        id_or_label: &str,
         wait_ms: Option<u64>,
         wait_for: Option<&str>,
         timeout_ms: Option<u64>,
@@ -1449,6 +1748,10 @@ impl SessionManager {
         max_output_bytes: Option<usize>,
     ) -> Result<String, String> {
         let t0 = Instant::now();
+        let resolved_id = self
+            .resolve_session_id(id_or_label)
+            .ok_or_else(|| unknown_session(id_or_label))?;
+        let id = resolved_id.as_str();
         let wait_spec = match wait_for {
             Some(pattern) => Some(self.parse_wait_for_cached(pattern)?),
             None => None,
@@ -1574,7 +1877,7 @@ impl SessionManager {
     #[allow(clippy::too_many_arguments)]
     pub fn write_opts_cancel_cap(
         &self,
-        id: &str,
+        id_or_label: &str,
         input: &str,
         wait_ms: Option<u64>,
         wait_for: Option<&str>,
@@ -1583,6 +1886,10 @@ impl SessionManager {
         max_output_bytes: Option<usize>,
     ) -> Result<String, String> {
         let t0 = Instant::now();
+        let resolved_id = self
+            .resolve_session_id(id_or_label)
+            .ok_or_else(|| unknown_session(id_or_label))?;
+        let id = resolved_id.as_str();
         let wait_spec = match wait_for {
             Some(pattern) => Some(self.parse_wait_for_cached(pattern)?),
             None => None,
@@ -1700,15 +2007,52 @@ impl SessionManager {
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn read_from_offset_cap(
+        &self,
+        id_or_label: &str,
+        offset: u64,
+        max_output_bytes: Option<usize>,
+    ) -> Result<String, String> {
+        let t0 = Instant::now();
+        let id = self
+            .resolve_session_id(id_or_label)
+            .ok_or_else(|| unknown_session(id_or_label))?;
+        let shared = {
+            let guard = lock_unpoisoned(&self.sessions);
+            let sess = guard.get(&id).ok_or_else(|| unknown_session(&id))?;
+            sess.shared.clone()
+        };
+        let cap = resolve_session_cap(max_output_bytes);
+        let (text, next_offset, dropped_before, exited, exit_code) = {
+            let mut st = lock_unpoisoned(&shared.0);
+            st.last_read = Some(Instant::now());
+            let (text, next_offset, dropped_before) = st.read_from_offset(offset, cap);
+            (text, next_offset, dropped_before, st.exited, st.exit_code)
+        };
+        let ms = t0.elapsed().as_millis();
+        let status = format_session_status(&id, None, exited, exit_code, false, &shared);
+        let drop_note = if dropped_before > offset {
+            format!(" · dropped_before {dropped_before}")
+        } else {
+            String::new()
+        };
+        let footer = format!("[{ms}ms · session {id} · {status} · next_offset {next_offset}{drop_note}]");
+        Ok(assemble_capped_session_output("", text, &footer, max_output_bytes))
+    }
+
     pub fn kill(&self, id: &str) -> Result<String, String> {
         self.kill_cap(id, None)
     }
 
-    pub fn kill_cap(&self, id: &str, max_output_bytes: Option<usize>) -> Result<String, String> {
+    pub fn kill_cap(&self, id_or_label: &str, max_output_bytes: Option<usize>) -> Result<String, String> {
         let t0 = Instant::now();
+        let id = self
+            .resolve_session_id(id_or_label)
+            .ok_or_else(|| unknown_session(id_or_label))?;
         let sess = {
             let mut guard = lock_unpoisoned(&self.sessions);
-            guard.remove(id).ok_or_else(|| unknown_session(id))?
+            guard.remove(&id).ok_or_else(|| unknown_session(&id))?
         };
 
         let pid = sess.pid;
@@ -2894,11 +3238,29 @@ pub async fn run_doctor() -> String {
         misses
     ));
 
+    report.push_str("\nHeadless capabilities:\n");
+    report.push_str("  ConPTY:   available (native CreatePseudoConsole)\n");
+    report.push_str(&format!("  Sandbox:  {}\n", crate::sandbox_win::doctor_status()));
+
     report.push_str("\nTools on PATH:\n");
-    for tool in ["git", "python", "node", "cargo"] {
+    for tool in ["git", "python", "python3", "py", "node", "cargo"] {
         match which::which(tool) {
-            Ok(p) => report.push_str(&format!("  {tool:<7} -> {}\n", p.display())),
-            Err(_) => report.push_str(&format!("  {tool:<7} -> not found\n")),
+            Ok(p) => {
+                let mut note = String::new();
+                if let Some(pkg) = runner_win::read_app_exec_link_package(&p) {
+                    if let Some(real) = runner_win::resolve_python_manager_alias(&p) {
+                        note = format!(" [AppExecutionAlias {pkg} -> redirected to {}]", real.display());
+                    } else {
+                        note = format!(" [AppExecutionAlias {pkg}; orphan-pipe grace + timeout tree cleanup active]");
+                    }
+                }
+                report.push_str(&format!("  {tool:<7} -> {}{note}\n", p.display()));
+            }
+            Err(_) => {
+                if matches!(tool, "git" | "python" | "node" | "cargo") {
+                    report.push_str(&format!("  {tool:<7} -> not found\n"));
+                }
+            }
         }
     }
 
@@ -5742,5 +6104,80 @@ mod tests {
         guard.push_stream(Stream::Stderr, b"done\n", MAX_SESSION_BUF_BYTES);
         guard.end_stream(Stream::Stdout);
         assert_eq!(guard.drain_string(), "50 %done\n");
+    }
+
+    #[test]
+    fn session_label_reuses_live_session_and_supports_offset_replay() {
+        let mgr = SessionManager::new();
+        let opts = SessionStartOpts {
+            label: Some("worker-test".to_string()),
+            ..Default::default()
+        };
+        let started = mgr
+            .start_with_root_opts_cancel_cap_ext(
+                "cmd /c echo LINE1 & echo LINE2 & ping -n 3 127.0.0.1 >nul",
+                None,
+                None,
+                Some("LINE2"),
+                Some(5000),
+                None,
+                None,
+                &opts,
+            )
+            .unwrap();
+        assert!(started.contains("LINE1") && started.contains("LINE2"), "{started}");
+
+        // Starting again with the same label reuses the live session instead of duplicating.
+        let reused = mgr
+            .start_with_root_opts_cancel_cap_ext(
+                "cmd /c echo SHOULD_NOT_START",
+                None,
+                None,
+                None,
+                Some(5000),
+                None,
+                None,
+                &opts,
+            )
+            .unwrap();
+        assert!(reused.contains("reused") && reused.contains("worker-test"), "{reused}");
+
+        // Non-destructive offset replay returns the same bytes twice.
+        let r1 = mgr.read_from_offset_cap("worker-test", 0, None).unwrap();
+        let r2 = mgr.read_from_offset_cap("worker-test", 0, None).unwrap();
+        assert!(r1.contains("LINE1") && r1.contains("LINE2"), "{r1}");
+        assert!(r2.contains("LINE1") && r2.contains("LINE2"), "{r2}");
+        assert!(r1.contains("next_offset "), "{r1}");
+
+        // List displays the label; kill resolves by label.
+        let list = mgr.list().unwrap();
+        assert!(list.contains("worker-test"), "{list}");
+        let killed = mgr.kill("worker-test").unwrap();
+        assert!(killed.contains("killed"), "{killed}");
+    }
+
+    #[test]
+    fn session_pty_mode_captures_output_cleanly() {
+        let mgr = SessionManager::new();
+        let opts = SessionStartOpts {
+            pty: true,
+            cols: Some(100),
+            rows: Some(30),
+            ..Default::default()
+        };
+        let started = mgr
+            .start_with_root_opts_cancel_cap_ext(
+                "cmd /c echo PTY_SESSION_OK",
+                None,
+                None,
+                Some("@exit"),
+                Some(10_000),
+                None,
+                None,
+                &opts,
+            )
+            .unwrap();
+        assert!(started.contains("PTY_SESSION_OK"), "{started}");
+        assert!(started.contains("exited 0"), "{started}");
     }
 }

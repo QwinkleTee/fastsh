@@ -26,9 +26,10 @@ pub use exec::run_command_with_root;
 #[allow(unused_imports)]
 pub use exec::run_cli_command_with_root;
 pub use exec::{
-    is_builtin_name, run_cli_command_with_root_and_stdin, run_command,
+    is_builtin_name, run_cli_command_with_root_stdin_opts, run_command,
     run_command_with_root_cancel, CliStdinMode,
 };
+pub(crate) use exec::run_command_with_stdin_bytes_opts;
 pub(crate) use fence::{
     check_path_within_clean_root, check_path_within_root_access, paths_equal_ci,
     raw_implies_dir_target, validate_safe_write_path_components, ExecCtx, PathAccess,
@@ -57,6 +58,8 @@ pub struct CancelHandle {
     notify: Arc<tokio::sync::Notify>,
     /// Receives a copy of the command's output while it runs.
     tap: Option<OutputTap>,
+    /// Per-call external process options (job limits, idle timeout, sandbox, env scrub).
+    runtime_opts: Option<Arc<crate::runner_win::ExternalRuntimeOpts>>,
 }
 
 /// Sees every chunk of a command's own stdout and stderr as it arrives.
@@ -89,6 +92,14 @@ impl CancelHandle {
             tap: Some(tap),
             ..Self::default()
         }
+    }
+
+    pub(crate) fn with_runtime_opts(
+        mut self,
+        opts: Arc<crate::runner_win::ExternalRuntimeOpts>,
+    ) -> Self {
+        self.runtime_opts = Some(opts);
+        self
     }
 
     pub fn cancel(&self) {
@@ -137,6 +148,9 @@ pub struct ExecStats {
     pub used_external: AtomicBool,
     pub reaped_helpers: AtomicUsize,
     pub timed_out: AtomicBool,
+    pub exit_reason: std::sync::atomic::AtomicU8,
+    pub peak_mem_bytes: std::sync::atomic::AtomicU64,
+    pub cpu_time_ms: std::sync::atomic::AtomicU64,
     pub abort_flag: Arc<AtomicBool>,
     pub(crate) arith_failed: AtomicBool,
     pub(crate) ephemeral: bool,
@@ -147,12 +161,36 @@ pub struct ExecStats {
     pub web_cached_hits: AtomicUsize,
     /// Set on the outermost level only: nested captures reach it through their parent.
     pub(crate) tap: Option<OutputTap>,
+    pub(crate) runtime_opts: Option<Arc<crate::runner_win::ExternalRuntimeOpts>>,
 }
 
 impl ExecStats {
+    pub(crate) fn record_exit_reason(&self, reason: crate::runner_win::ExitReason) {
+        let v = match reason {
+            crate::runner_win::ExitReason::Normal => 0,
+            crate::runner_win::ExitReason::TimedOut => 1,
+            crate::runner_win::ExitReason::IdleTimedOut => 2,
+            crate::runner_win::ExitReason::OomKilled => 3,
+            crate::runner_win::ExitReason::Cancelled => 4,
+        };
+        if v != 0 {
+            self.exit_reason.store(v, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn load_exit_reason(&self) -> crate::runner_win::ExitReason {
+        match self.exit_reason.load(Ordering::Relaxed) {
+            1 => crate::runner_win::ExitReason::TimedOut,
+            2 => crate::runner_win::ExitReason::IdleTimedOut,
+            3 => crate::runner_win::ExitReason::OomKilled,
+            4 => crate::runner_win::ExitReason::Cancelled,
+            _ => crate::runner_win::ExitReason::Normal,
+        }
+    }
     pub(crate) fn for_request(cancel: Option<&CancelHandle>) -> Self {
         Self {
             tap: cancel.and_then(|c| c.tap.clone()),
+            runtime_opts: cancel.and_then(|c| c.runtime_opts.clone()),
             ..Self::default()
         }
     }
@@ -180,6 +218,9 @@ pub struct RunOutput {
     pub used_external: bool,
     pub reaped_helpers: usize,
     pub timed_out: bool,
+    pub exit_reason: crate::runner_win::ExitReason,
+    pub peak_mem_bytes: u64,
+    pub cpu_time_ms: u64,
     pub web_tag: Option<String>,
     pub hint: Option<String>,
     pub source_ref: Option<SourceRef>,
@@ -213,7 +254,15 @@ impl RunOutput {
             }
         }
         if self.timed_out {
-            parts.push("timed out".to_string());
+            let label = match self.exit_reason {
+                crate::runner_win::ExitReason::IdleTimedOut => "idle timed out",
+                crate::runner_win::ExitReason::OomKilled => "OOM killed",
+                crate::runner_win::ExitReason::Cancelled => "cancelled",
+                _ => "timed out",
+            };
+            parts.push(label.to_string());
+        } else if self.exit_reason == crate::runner_win::ExitReason::OomKilled {
+            parts.push("OOM killed".to_string());
         } else if self.exit_code != 0 {
             parts.push(format!("exit {}", self.exit_code));
         }

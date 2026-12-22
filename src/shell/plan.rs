@@ -10865,7 +10865,25 @@ fn run_streaming_external(
         }
         None => (stdin_file, None),
     };
-    let mut child = ManagedChild::spawn_with_stdin_file(exe, args, cwd, env, stdin_file)?;
+    let rt_opts = frame
+        .stats
+        .runtime_opts
+        .clone()
+        .unwrap_or_else(|| Arc::new(runner_win::ExternalRuntimeOpts::from_env()));
+    let eff_env_owned;
+    let eff_env = if rt_opts.env_scrub || !rt_opts.env_strip.is_empty() || !rt_opts.extra_env.is_empty()
+    {
+        let mut cloned = env.clone();
+        crate::redact::scrub_env(&mut cloned, rt_opts.env_scrub, &rt_opts.env_strip);
+        for (k, v) in &rt_opts.extra_env {
+            cloned.insert(k.clone(), v.clone());
+        }
+        eff_env_owned = cloned;
+        &eff_env_owned
+    } else {
+        env
+    };
+    let mut child = ManagedChild::spawn_with_stdin_file_opts(exe, args, cwd, eff_env, stdin_file, &rt_opts)?;
     let job = child.job().clone();
     if let Some(ref sess_rt) = frame.session {
         let mut guard = sess_rt.active_jobs.lock().unwrap_or_else(|e| e.into_inner());
@@ -10908,11 +10926,12 @@ fn run_streaming_external(
         ChildMode::OneShot
     };
     let hooks = ChildHooks::default();
-    let res = child.drive(
+    let res = child.drive_with_idle(
         mode,
         &mut stdout_sink,
         &mut stderr_sink,
         frame.deadline,
+        rt_opts.idle_timeout,
         (&frame.stats.abort_flag, frame.abort_event.as_deref()),
         hooks,
     );
@@ -10936,7 +10955,19 @@ fn run_streaming_external(
             .reaped_helpers
             .fetch_add(res.reaped_helpers, Ordering::Relaxed);
     }
-    if res.timed_out && frame.deadline.is_some_and(|dl| Instant::now() >= dl) {
+    frame.stats.record_exit_reason(res.exit_reason);
+    frame
+        .stats
+        .peak_mem_bytes
+        .fetch_max(res.peak_mem_bytes, Ordering::Relaxed);
+    frame
+        .stats
+        .cpu_time_ms
+        .fetch_add(res.cpu_time_ms, Ordering::Relaxed);
+    if res.timed_out
+        && (frame.deadline.is_some_and(|dl| Instant::now() >= dl)
+            || res.exit_reason == runner_win::ExitReason::IdleTimedOut)
+    {
         frame.stats.timed_out.store(true, Ordering::Relaxed);
     }
     if !has_live_out {
@@ -12483,6 +12514,9 @@ pub(crate) fn run_compound_plan_sync(
             used_external: false,
             reaped_helpers: 0,
             timed_out: false,
+            exit_reason: crate::runner_win::ExitReason::Normal,
+            peak_mem_bytes: 0,
+            cpu_time_ms: 0,
             web_tag: None,
             hint: None,
             source_ref: None,
@@ -12590,6 +12624,9 @@ pub(crate) fn run_compound_plan_sync(
         used_external: stats.used_external.load(Ordering::Relaxed),
         reaped_helpers: stats.reaped_helpers.load(Ordering::Relaxed),
         timed_out: stats.timed_out.load(Ordering::Relaxed),
+        exit_reason: stats.load_exit_reason(),
+        peak_mem_bytes: stats.peak_mem_bytes.load(Ordering::Relaxed),
+        cpu_time_ms: stats.cpu_time_ms.load(Ordering::Relaxed),
         web_tag,
         hint,
         source_ref,

@@ -262,6 +262,10 @@ fn gc_overflow_files_in_dir(dir: &std::path::Path, max_age_secs: u64, max_files:
 pub fn save_overflow_file_registered(
     text: &str,
 ) -> Result<(PathBuf, Option<u64>, usize, usize), std::io::Error> {
+    if should_redact_now() {
+        let scrubbed = crate::redact::redact_secrets(text);
+        return save_overflow_file_registered_with_writer(|w| w.write_all(scrubbed.as_bytes()));
+    }
     save_overflow_file_registered_with_writer(|w| w.write_all(text.as_bytes()))
 }
 
@@ -276,6 +280,24 @@ type SavedSpill = (PathBuf, Option<u64>, usize, usize);
 thread_local! {
     /// `Some` while one tool result is being rendered; holds the file it already saved.
     static SHARED_SPILL: RefCell<Option<Option<SavedSpill>>> = const { RefCell::new(None) };
+    /// Scoped opt-in secret redaction override for the active output formatting call.
+    static REDACT_SCOPED: RefCell<Option<bool>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn should_redact_now() -> bool {
+    REDACT_SCOPED.with(|c| c.borrow().unwrap_or_else(crate::redact::env_redact_enabled))
+}
+
+/// Runs `f` with secret redaction explicitly enabled or disabled for both inline output
+/// and any `%TEMP%` overflow spill files written during the call.
+pub(crate) fn with_redaction<R>(enabled: Option<bool>, f: impl FnOnce() -> R) -> R {
+    let Some(flag) = enabled else {
+        return f();
+    };
+    let prev = REDACT_SCOPED.with(|c| c.replace(Some(flag)));
+    let res = f();
+    REDACT_SCOPED.with(|c| c.replace(prev));
+    res
 }
 
 /// Runs every render pass of ONE tool result (budget retries included) so that they all point at
@@ -4519,6 +4541,9 @@ mod tests {
             used_external: false,
             reaped_helpers: 0,
             timed_out: false,
+            exit_reason: crate::runner_win::ExitReason::Normal,
+            peak_mem_bytes: 0,
+            cpu_time_ms: 0,
             web_tag: None,
             hint: None,
             source_ref: None,

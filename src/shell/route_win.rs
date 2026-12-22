@@ -1191,9 +1191,13 @@ pub(crate) async fn run(script: &str, dialect: &Dialect, call: RouteCall<'_>) ->
     let deadline = call.timeout_ms.map(|ms| start + Duration::from_millis(ms));
     let (cwd, stdin, ephemeral) = (call.cwd.to_path_buf(), call.stdin, call.ephemeral);
     let (flag, event) = (abort_flag.clone(), abort_event.clone());
+    let rt_opts = call
+        .cancel
+        .and_then(|c| c.runtime_opts.clone())
+        .unwrap_or_else(|| Arc::new(runner_win::ExternalRuntimeOpts::from_env()));
     let mut task = tokio::task::spawn_blocking(move || {
         let pref = crate::encoding::fallback_preference_from_env_map(Some(&env));
-        let result = runner_win::run_external(
+        let result = runner_win::run_external_with_cap_opts(
             &launch.program,
             &launch.args,
             &cwd,
@@ -1202,6 +1206,9 @@ pub(crate) async fn run(script: &str, dialect: &Dialect, call: RouteCall<'_>) ->
             deadline,
             &flag,
             event.as_deref(),
+            runner_win::MAX_PIPE_CAPTURE_BYTES,
+            None,
+            &rt_opts,
         );
         drop(launch);
         workspace_cache::global().invalidate_tree(&cwd);
@@ -1222,6 +1229,9 @@ pub(crate) async fn run(script: &str, dialect: &Dialect, call: RouteCall<'_>) ->
             done.raw_stdout_bytes = raw;
             done.reaped_helpers = ext.reaped_helpers;
             done.timed_out = ext.timed_out;
+            done.exit_reason = ext.exit_reason;
+            done.peak_mem_bytes = ext.peak_mem_bytes;
+            done.cpu_time_ms = ext.cpu_time_ms;
             done
         })
     });
@@ -1290,6 +1300,9 @@ fn output(start: Instant, stdout: String, stderr: String, exit_code: i32) -> Run
         used_external: true,
         reaped_helpers: 0,
         timed_out: false,
+        exit_reason: runner_win::ExitReason::Normal,
+        peak_mem_bytes: 0,
+        cpu_time_ms: 0,
         web_tag: None,
         hint: None,
         source_ref: None,

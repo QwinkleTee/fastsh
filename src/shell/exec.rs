@@ -4822,7 +4822,11 @@ impl ShellCommand for ExternalWinCommand {
                     let _ = stderr.write_line(&msg);
                     return 1;
                 }
-                let res = runner_win::run_external(
+                let rt_opts = stats_for_ext
+                    .runtime_opts
+                    .clone()
+                    .unwrap_or_else(|| Arc::new(runner_win::ExternalRuntimeOpts::from_env()));
+                let res = runner_win::run_external_with_cap_opts(
                     &exe,
                     &args,
                     &cwd,
@@ -4831,6 +4835,9 @@ impl ShellCommand for ExternalWinCommand {
                     deadline,
                     &stats_for_ext.abort_flag,
                     abort_ev.as_deref(),
+                    runner_win::MAX_PIPE_CAPTURE_BYTES,
+                    stats_for_ext.tap.as_ref(),
+                    &rt_opts,
                 );
                 if !is_readonly_external(&command_name, &args) {
                     workspace_cache::global().invalidate_tree(ctx.root.as_deref().unwrap_or(&cwd));
@@ -4845,6 +4852,13 @@ impl ShellCommand for ExternalWinCommand {
                         if ext.timed_out {
                             stats_for_ext.timed_out.store(true, Ordering::Relaxed);
                         }
+                        stats_for_ext.record_exit_reason(ext.exit_reason);
+                        stats_for_ext
+                            .peak_mem_bytes
+                            .fetch_max(ext.peak_mem_bytes, Ordering::Relaxed);
+                        stats_for_ext
+                            .cpu_time_ms
+                            .fetch_add(ext.cpu_time_ms, Ordering::Relaxed);
                         note_nested_truncation(
                             &stats_for_ext,
                             &command_name,
@@ -5017,6 +5031,7 @@ fn forwarded_cli_stdin(mode: CliStdinMode) -> Option<ShellPipeReader> {
 }
 
 /// CLI `fastsh run` entry point with explicit stdin forwarding control.
+#[cfg(test)]
 pub async fn run_cli_command_with_root_and_stdin(
     cmd: &str,
     cwd: Option<&Path>,
@@ -5024,17 +5039,72 @@ pub async fn run_cli_command_with_root_and_stdin(
     timeout_ms: Option<u64>,
     stdin_mode: CliStdinMode,
 ) -> anyhow::Result<RunOutput> {
+    run_cli_command_with_root_stdin_opts(cmd, cwd, root, timeout_ms, stdin_mode, None).await
+}
+
+pub async fn run_cli_command_with_root_stdin_opts(
+    cmd: &str,
+    cwd: Option<&Path>,
+    root: Option<&Path>,
+    timeout_ms: Option<u64>,
+    stdin_mode: CliStdinMode,
+    runtime_opts: Option<Arc<runner_win::ExternalRuntimeOpts>>,
+) -> anyhow::Result<RunOutput> {
     let cwd_str = cwd.map(|p| p.to_string_lossy().into_owned());
-    run_cli_command_with_root_str_cwd_and_stdin(
+    let cancel = runtime_opts.map(|o| CancelHandle::new().with_runtime_opts(o));
+    let stdin = forwarded_cli_stdin(stdin_mode);
+    let late_stdin = stdin_mode == CliStdinMode::Auto
+        && stdin.as_ref().is_some_and(|r| !pipe_has_input_or_eof(r));
+    run_command_core(
         cmd,
         cwd_str.as_deref(),
-        root,
         timeout_ms,
-        stdin_mode,
+        root,
+        None,
+        Vec::new(),
+        cancel,
+        true,
+        stdin,
+        late_stdin,
     )
     .await
 }
 
+/// Runs a single command with explicit UTF-8 stdin bytes and optional `ExternalRuntimeOpts`.
+pub(crate) async fn run_command_with_stdin_bytes_opts(
+    cmd: &str,
+    cwd: Option<&str>,
+    timeout_ms: Option<u64>,
+    root: Option<&Path>,
+    stdin_bytes: Option<Vec<u8>>,
+    cancel: Option<CancelHandle>,
+) -> anyhow::Result<RunOutput> {
+    let stdin_reader = match stdin_bytes {
+        Some(bytes) => {
+            let (r, mut w) = std::io::pipe()?;
+            std::thread::spawn(move || {
+                let _ = std::io::Write::write_all(&mut w, &bytes);
+            });
+            Some(ShellPipeReader::from_raw(r))
+        }
+        None => None,
+    };
+    run_command_core(
+        cmd,
+        cwd,
+        timeout_ms,
+        root,
+        None,
+        Vec::new(),
+        cancel,
+        false,
+        stdin_reader,
+        false,
+    )
+    .await
+}
+
+#[allow(dead_code)]
 async fn run_cli_command_with_root_str_cwd_and_stdin(
     cmd: &str,
     cwd: Option<&str>,
@@ -5099,6 +5169,9 @@ fn quick_error_output(start: Instant, msg: &str, exit_code: i32) -> RunOutput {
         used_external: false,
         reaped_helpers: 0,
         timed_out: false,
+        exit_reason: crate::runner_win::ExitReason::Normal,
+        peak_mem_bytes: 0,
+        cpu_time_ms: 0,
         web_tag: None,
         hint: None,
         source_ref: None,
@@ -5171,6 +5244,9 @@ fn direct_run_output(
         used_external: stats.used_external.load(Ordering::Relaxed),
         reaped_helpers: stats.reaped_helpers.load(Ordering::Relaxed),
         timed_out: stats.timed_out.load(Ordering::Relaxed),
+        exit_reason: stats.load_exit_reason(),
+        peak_mem_bytes: stats.peak_mem_bytes.load(Ordering::Relaxed),
+        cpu_time_ms: stats.cpu_time_ms.load(Ordering::Relaxed),
         web_tag,
         hint,
         source_ref,
@@ -5299,7 +5375,11 @@ async fn try_direct_external(
         if let Some(msg) = refuse_program_outside_root(&name_owned, &exe, root_owned.as_deref()) {
             return (1, String::new(), format!("{msg}\n"));
         }
-        let res = runner_win::run_external_with_cap(
+        let rt_opts = stats_for_ext
+            .runtime_opts
+            .clone()
+            .unwrap_or_else(|| Arc::new(runner_win::ExternalRuntimeOpts::from_env()));
+        let res = runner_win::run_external_with_cap_opts(
             &exe,
             &os_args,
             &cwd_owned,
@@ -5310,6 +5390,7 @@ async fn try_direct_external(
             abort_ev_for_ext.as_deref(),
             runner_win::MAX_PIPE_CAPTURE_BYTES,
             stats_for_ext.tap.as_ref(),
+            &rt_opts,
         );
         if !is_readonly_external(&name_owned, &os_args) {
             workspace_cache::global().invalidate_tree(&inv_root);
@@ -5324,6 +5405,13 @@ async fn try_direct_external(
                 if ext.timed_out {
                     stats_for_ext.timed_out.store(true, Ordering::Relaxed);
                 }
+                stats_for_ext.record_exit_reason(ext.exit_reason);
+                stats_for_ext
+                    .peak_mem_bytes
+                    .fetch_max(ext.peak_mem_bytes, Ordering::Relaxed);
+                stats_for_ext
+                    .cpu_time_ms
+                    .fetch_add(ext.cpu_time_ms, Ordering::Relaxed);
                 let pref = crate::encoding::fallback_preference_from_env_map(None);
                 let (dec_out, raw_bin) = decode_top_level_stdout(ext.stdout, pref, ephemeral);
                 stats_for_ext.meta.lock().raw_stdout_bytes = raw_bin;
@@ -5444,7 +5532,11 @@ async fn run_direct_external_fallback(
     let event_ext = abort_event.clone();
     let ext_stdin = stdin.map(PipeReadAdapter);
     let mut handle = tokio::task::spawn_blocking(move || {
-        runner_win::run_external(
+        let rt_opts = stats_ext
+            .runtime_opts
+            .clone()
+            .unwrap_or_else(|| Arc::new(runner_win::ExternalRuntimeOpts::from_env()));
+        let res = runner_win::run_external_with_cap_opts(
             &exe,
             &os_args,
             &cwd_owned,
@@ -5453,7 +5545,20 @@ async fn run_direct_external_fallback(
             ext_deadline,
             &stats_ext.abort_flag,
             event_ext.as_deref(),
-        )
+            runner_win::MAX_PIPE_CAPTURE_BYTES,
+            stats_ext.tap.as_ref(),
+            &rt_opts,
+        );
+        if let Ok(ref ext) = res {
+            stats_ext.record_exit_reason(ext.exit_reason);
+            stats_ext
+                .peak_mem_bytes
+                .fetch_max(ext.peak_mem_bytes, Ordering::Relaxed);
+            stats_ext
+                .cpu_time_ms
+                .fetch_add(ext.cpu_time_ms, Ordering::Relaxed);
+        }
+        res
     });
     let ext_res = if !watch {
         handle
@@ -5511,6 +5616,13 @@ async fn run_direct_external_fallback(
                         exit_code: 124,
                         reaped_helpers: 0,
                         timed_out: is_timeout,
+                        exit_reason: if is_timeout {
+                            runner_win::ExitReason::TimedOut
+                        } else {
+                            runner_win::ExitReason::Cancelled
+                        },
+                        peak_mem_bytes: 0,
+                        cpu_time_ms: 0,
                         truncated_stdout_bytes: 0,
                         truncated_stderr_bytes: 0,
                     }),
@@ -6912,7 +7024,14 @@ async fn run_command_core(
         let meta = stats.meta.lock();
         (meta.web_tag.clone(), meta.hint.clone(), meta.source_ref.clone())
     };
-    Ok(RunOutput {
+        let timed_out = watchdog_timed_out.unwrap_or_else(|| stats.timed_out.load(Ordering::Relaxed));
+        let exit_reason = match stats.load_exit_reason() {
+            crate::runner_win::ExitReason::Normal if timed_out => {
+                crate::runner_win::ExitReason::TimedOut
+            }
+            other => other,
+        };
+        Ok(RunOutput {
         stdout,
         raw_stdout_bytes,
         stderr,
@@ -6922,7 +7041,10 @@ async fn run_command_core(
         used_builtin: stats.used_builtin.load(Ordering::Relaxed),
         used_external: stats.used_external.load(Ordering::Relaxed),
         reaped_helpers: stats.reaped_helpers.load(Ordering::Relaxed),
-        timed_out: watchdog_timed_out.unwrap_or_else(|| stats.timed_out.load(Ordering::Relaxed)),
+        timed_out,
+        exit_reason,
+        peak_mem_bytes: stats.peak_mem_bytes.load(Ordering::Relaxed),
+        cpu_time_ms: stats.cpu_time_ms.load(Ordering::Relaxed),
         web_tag,
         hint,
         source_ref,
@@ -7337,7 +7459,12 @@ fn dispatch_subcommand_inner(
         .map(|a| OsString::from(&*super::preprocess::to_native_program_arg(a)))
         .collect();
     let ext_stdin = stdin_opt.map(PipeReadAdapter);
-    let res = runner_win::run_external(
+    let rt_opts = ctx
+        .stats
+        .runtime_opts
+        .clone()
+        .unwrap_or_else(|| Arc::new(runner_win::ExternalRuntimeOpts::from_env()));
+    let res = runner_win::run_external_with_cap_opts(
         &exe,
         &os_args,
         cwd,
@@ -7346,19 +7473,34 @@ fn dispatch_subcommand_inner(
         None,
         &ctx.stats.abort_flag,
         ctx.abort_event.as_deref(),
+        runner_win::MAX_PIPE_CAPTURE_BYTES,
+        ctx.stats.tap.as_ref(),
+        &rt_opts,
     );
     if !is_readonly_external(cmd_name, &os_args) {
         workspace_cache::global().invalidate_tree(ctx.root.as_deref().unwrap_or(cwd));
     }
     DispatchCapture::Raw(match res {
-        Ok(ext) => SubcommandOutput {
-            exit_code: ext.exit_code,
-            stdout: ext.stdout,
-            stderr: ext.stderr,
-            truncated_stdout_bytes: ext.truncated_stdout_bytes,
-            truncated_stderr_bytes: ext.truncated_stderr_bytes,
-            external: true,
-        },
+        Ok(ext) => {
+            if ext.timed_out {
+                ctx.stats.timed_out.store(true, Ordering::Relaxed);
+            }
+            ctx.stats.record_exit_reason(ext.exit_reason);
+            ctx.stats
+                .peak_mem_bytes
+                .fetch_max(ext.peak_mem_bytes, Ordering::Relaxed);
+            ctx.stats
+                .cpu_time_ms
+                .fetch_add(ext.cpu_time_ms, Ordering::Relaxed);
+            SubcommandOutput {
+                exit_code: ext.exit_code,
+                stdout: ext.stdout,
+                stderr: ext.stderr,
+                truncated_stdout_bytes: ext.truncated_stdout_bytes,
+                truncated_stderr_bytes: ext.truncated_stderr_bytes,
+                external: true,
+            }
+        }
         Err(msg) => SubcommandOutput {
             exit_code: 1,
             stderr: format!("{msg}\n").into_bytes(),

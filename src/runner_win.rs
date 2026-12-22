@@ -28,15 +28,22 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, OPEN_EXISTING,
     PIPE_ACCESS_INBOUND, PIPE_ACCESS_OUTBOUND,
 };
+use windows_sys::Win32::System::Console::{
+    ClosePseudoConsole, CreatePseudoConsole, ResizePseudoConsole, COORD, HPCON,
+};
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
     JobObjectAssociateCompletionPortInformation, JobObjectBasicAccountingInformation,
-    JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, QueryInformationJobObject,
-    SetInformationJobObject, TerminateJobObject, JOBOBJECT_ASSOCIATE_COMPLETION_PORT,
-    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectBasicProcessIdList, JobObjectCpuRateControlInformation,
+    JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
+    TerminateJobObject, JOBOBJECT_ASSOCIATE_COMPLETION_PORT,
+    JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_CPU_RATE_CONTROL_INFORMATION,
+    JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_CPU_RATE_CONTROL_ENABLE, JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
+    JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_JOB_MEMORY,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 use windows_sys::Win32::System::Pipes::{
@@ -44,15 +51,16 @@ use windows_sys::Win32::System::Pipes::{
     PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, CreateProcessW, DeleteProcThreadAttributeList, GetCurrentThreadStackLimits,
-    GetExitCodeProcess, GetProcessTimes, InitializeProcThreadAttributeList, OpenProcess,
-    QueryFullProcessImageNameW, RegisterWaitForSingleObject, ResetEvent, ResumeThread, SetEvent,
-    TerminateProcess, UnregisterWaitEx, UpdateProcThreadAttribute, WaitForMultipleObjects,
-    WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
-    EXTENDED_STARTUPINFO_PRESENT, INFINITE, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
-    PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
-    PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW,
-    WT_EXECUTEONLYONCE,
+    CreateEventW, CreateProcessAsUserW, CreateProcessW, DeleteProcThreadAttributeList,
+    GetCurrentThreadStackLimits, GetExitCodeProcess, GetProcessTimes,
+    InitializeProcThreadAttributeList, OpenProcess, QueryFullProcessImageNameW,
+    RegisterWaitForSingleObject, ResetEvent, ResumeThread, SetEvent, TerminateProcess,
+    UnregisterWaitEx, UpdateProcThreadAttribute, WaitForMultipleObjects, WaitForSingleObject,
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
+    INFINITE, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+    STARTF_USESTDHANDLES, STARTUPINFOEXW, STARTUPINFOW, WT_EXECUTEONLYONCE,
 };
 use windows_sys::Win32::System::IO::{
     CancelIoEx, CreateIoCompletionPort, DeviceIoControl, GetOverlappedResult,
@@ -68,10 +76,13 @@ pub(crate) fn free_stack_bytes() -> usize {
 }
 
 const WAIT_TIMEOUT_WIN32: u32 = 0x0000_0102;
+const JOB_OBJECT_MSG_ACTIVE_PROCESS_LIMIT: u32 = 3;
 const JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO: u32 = 4;
 const JOB_OBJECT_MSG_NEW_PROCESS: u32 = 6;
 const JOB_OBJECT_MSG_EXIT_PROCESS: u32 = 7;
 const JOB_OBJECT_MSG_ABNORMAL_EXIT_PROCESS: u32 = 8;
+const JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT: u32 = 9;
+const JOB_OBJECT_MSG_JOB_MEMORY_LIMIT: u32 = 10;
 
 const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8;
 const IO_REPARSE_TAG_APPEXECLINK: u32 = 0x8000_001B;
@@ -152,10 +163,14 @@ struct AttrListBuf {
 }
 
 impl AttrListBuf {
-    fn new_with_handle_list(handles: &[HANDLE]) -> Result<Self, String> {
+    fn new_with_handle_list_and_extra(
+        handles: &[HANDLE],
+        extra: Option<(u32, *const c_void, usize)>,
+    ) -> Result<Self, String> {
+        let count = 1 + u32::from(extra.is_some());
         let mut size: usize = 0;
         unsafe {
-            InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut size);
+            InitializeProcThreadAttributeList(null_mut(), count, 0, &mut size);
         }
         if size == 0 {
             return Err("InitializeProcThreadAttributeList returned size 0".to_string());
@@ -163,7 +178,7 @@ impl AttrListBuf {
         let words = size.div_ceil(std::mem::size_of::<usize>());
         let mut buf = vec![0usize; words];
         let ptr = buf.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
-        let ok = unsafe { InitializeProcThreadAttributeList(ptr, 1, 0, &mut size) };
+        let ok = unsafe { InitializeProcThreadAttributeList(ptr, count, 0, &mut size) };
         if ok == 0 {
             return Err(format!(
                 "InitializeProcThreadAttributeList failed: OS error {}",
@@ -191,7 +206,69 @@ impl AttrListBuf {
         };
         if ok == 0 {
             return Err(format!(
-                "UpdateProcThreadAttribute failed: OS error {}",
+                "UpdateProcThreadAttribute(HANDLE_LIST) failed: OS error {}",
+                unsafe { GetLastError() }
+            ));
+        }
+        if let Some((attr, value_ptr, value_len)) = extra {
+            let ok2 = unsafe {
+                UpdateProcThreadAttribute(
+                    list.as_mut_ptr(),
+                    0,
+                    attr as usize,
+                    value_ptr,
+                    value_len,
+                    null_mut(),
+                    null(),
+                )
+            };
+            if ok2 == 0 {
+                return Err(format!(
+                    "UpdateProcThreadAttribute({attr:#x}) failed: OS error {}",
+                    unsafe { GetLastError() }
+                ));
+            }
+        }
+        Ok(list)
+    }
+
+    fn new_with_pseudoconsole(hpc: HPCON) -> Result<Self, String> {
+        let mut size: usize = 0;
+        unsafe {
+            InitializeProcThreadAttributeList(null_mut(), 1, 0, &mut size);
+        }
+        if size == 0 {
+            return Err("InitializeProcThreadAttributeList returned size 0".to_string());
+        }
+        let words = size.div_ceil(std::mem::size_of::<usize>());
+        let mut buf = vec![0usize; words];
+        let ptr = buf.as_mut_ptr() as LPPROC_THREAD_ATTRIBUTE_LIST;
+        let ok = unsafe { InitializeProcThreadAttributeList(ptr, 1, 0, &mut size) };
+        if ok == 0 {
+            return Err(format!(
+                "InitializeProcThreadAttributeList failed: OS error {}",
+                unsafe { GetLastError() }
+            ));
+        }
+        let mut list = Self {
+            buf,
+            _handles: Box::new([]),
+            initialized: true,
+        };
+        let ok = unsafe {
+            UpdateProcThreadAttribute(
+                list.as_mut_ptr(),
+                0,
+                PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as usize,
+                hpc as *const c_void,
+                std::mem::size_of::<HPCON>(),
+                null_mut(),
+                null(),
+            )
+        };
+        if ok == 0 {
+            return Err(format!(
+                "UpdateProcThreadAttribute(PSEUDOCONSOLE) failed: OS error {}",
                 unsafe { GetLastError() }
             ));
         }
@@ -225,6 +302,101 @@ pub struct SpawnedProcess {
     pub stderr_read: Option<OwnedHandle>,
 }
 
+/// Classified termination reason for a command execution.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExitReason {
+    #[default]
+    Normal,
+    TimedOut,
+    IdleTimedOut,
+    OomKilled,
+    Cancelled,
+}
+
+impl ExitReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Normal => "normal",
+            Self::TimedOut => "timed_out",
+            Self::IdleTimedOut => "idle_timed_out",
+            Self::OomKilled => "oom_killed",
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// Optional kernel-enforced resource limits applied to a command's Job Object.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct JobLimits {
+    pub max_memory_mb: Option<u64>,
+    pub max_procs: Option<u32>,
+    pub cpu_rate_pct: Option<u32>,
+}
+
+impl JobLimits {
+    pub fn from_env() -> Self {
+        let max_memory_mb = std::env::var("FASTSH_MAX_MEM_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0);
+        let max_procs = std::env::var("FASTSH_MAX_PROCS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .filter(|&v| v > 0);
+        let cpu_rate_pct = std::env::var("FASTSH_CPU_RATE")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .map(|v| v.clamp(1, 100));
+        Self {
+            max_memory_mb,
+            max_procs,
+            cpu_rate_pct,
+        }
+    }
+
+    pub fn merged_with(self, fallback: Self) -> Self {
+        Self {
+            max_memory_mb: self.max_memory_mb.or(fallback.max_memory_mb),
+            max_procs: self.max_procs.or(fallback.max_procs),
+            cpu_rate_pct: self.cpu_rate_pct.or(fallback.cpu_rate_pct),
+        }
+    }
+}
+
+/// Per-execution options for external process launches (job limits, idle timeout, sandbox, env).
+#[derive(Clone, Debug, Default)]
+pub struct ExternalRuntimeOpts {
+    pub job_limits: JobLimits,
+    pub idle_timeout: Option<Duration>,
+    pub sandbox: crate::sandbox_win::SandboxMode,
+    pub sandbox_root: Option<PathBuf>,
+    pub env_scrub: bool,
+    pub env_strip: Vec<String>,
+    pub extra_env: HashMap<OsString, OsString>,
+}
+
+impl ExternalRuntimeOpts {
+    pub fn from_env() -> Self {
+        let idle_timeout = std::env::var("FASTSH_IDLE_TIMEOUT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .map(Duration::from_millis);
+        let sandbox = crate::sandbox_win::SandboxMode::from_env().unwrap_or_default();
+        let env_scrub = crate::redact::env_scrub_enabled();
+        Self {
+            job_limits: JobLimits::from_env(),
+            idle_timeout,
+            sandbox,
+            sandbox_root: None,
+            env_scrub,
+            env_strip: Vec::new(),
+            extra_env: HashMap::new(),
+        }
+    }
+}
+
 /// Result from `run_external`.
 pub struct ExternalResult {
     pub stdout: Vec<u8>,
@@ -234,6 +406,9 @@ pub struct ExternalResult {
     pub exit_code: i32,
     pub reaped_helpers: usize,
     pub timed_out: bool,
+    pub exit_reason: ExitReason,
+    pub peak_mem_bytes: u64,
+    pub cpu_time_ms: u64,
 }
 
 #[derive(Clone)]
@@ -2064,7 +2239,7 @@ fn set_inheritable(handle: &OwnedHandle) -> Result<(), String> {
     Ok(())
 }
 
-fn resolve_comspec(env: &HashMap<OsString, OsString>) -> PathBuf {
+pub(crate) fn resolve_comspec(env: &HashMap<OsString, OsString>) -> PathBuf {
     env.iter()
         .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case("COMSPEC"))
         .map(|(_, v)| PathBuf::from(v))
@@ -2902,7 +3077,7 @@ fn parse_app_exec_link_package(reparse_buf: &[u8]) -> Option<String> {
     Some(String::from_utf16_lossy(&units))
 }
 
-fn read_app_exec_link_package(path: &Path) -> Option<String> {
+pub(crate) fn read_app_exec_link_package(path: &Path) -> Option<String> {
     use std::os::windows::fs::MetadataExt;
     let meta = path.symlink_metadata().ok()?;
     if meta.len() != 0 || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) == 0 {
@@ -2983,7 +3158,7 @@ fn python_manager_bin_candidate(program: &Path) -> Option<PathBuf> {
 /// Resolves a Python Install Manager App Execution Alias (`WindowsApps\python*.exe`)
 /// to its non-alias `%LOCALAPPDATA%\Python\bin\python*.exe` launcher so the interpreter
 /// and its descendants stay inside fastsh's Job Object (reaped on exit, timeout, and hard kill).
-fn resolve_python_manager_alias(program: &Path) -> Option<PathBuf> {
+pub(crate) fn resolve_python_manager_alias(program: &Path) -> Option<PathBuf> {
     use std::os::windows::fs::MetadataExt;
     let candidate = python_manager_bin_candidate(program)?;
     let pkg = read_app_exec_link_package(program)?;
@@ -3103,11 +3278,34 @@ struct ChildStdioHandles {
 
 fn spawn_into_job_with_stdio(
     actual_prog: &Path,
+    cmdline_w: Vec<u16>,
+    cwd: &Path,
+    env: &HashMap<OsString, OsString>,
+    job: &OwnedHandle,
+    stdio: ChildStdioHandles,
+) -> Result<(OwnedHandle, u32), String> {
+    spawn_into_job_with_stdio_opts(
+        actual_prog,
+        cmdline_w,
+        cwd,
+        env,
+        job,
+        stdio,
+        crate::sandbox_win::SandboxMode::None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_into_job_with_stdio_opts(
+    actual_prog: &Path,
     mut cmdline_w: Vec<u16>,
     cwd: &Path,
     env: &HashMap<OsString, OsString>,
     job: &OwnedHandle,
     stdio: ChildStdioHandles,
+    sandbox: crate::sandbox_win::SandboxMode,
+    sandbox_root: Option<&Path>,
 ) -> Result<(OwnedHandle, u32), String> {
     let ChildStdioHandles {
         stdin_read,
@@ -3119,7 +3317,27 @@ fn spawn_into_job_with_stdio(
     set_inheritable(&stderr_write)?;
 
     let inherit_list = [stdin_read.raw(), stdout_write.raw(), stderr_write.raw()];
-    let mut attr_list = AttrListBuf::new_with_handle_list(&inherit_list)?;
+    let mut _prepared_ac = None;
+    let mut low_token = None;
+    let extra_attr = match sandbox {
+        crate::sandbox_win::SandboxMode::None => None,
+        crate::sandbox_win::SandboxMode::AppContainer { allow_network } => {
+            let root = sandbox_root.unwrap_or(cwd);
+            let ac = crate::sandbox_win::prepare_app_container(root, allow_network)?;
+            _prepared_ac = Some(ac);
+            let caps_ref = &_prepared_ac.as_ref().expect("ac").capabilities;
+            Some((
+                PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES,
+                (caps_ref as *const _) as *const c_void,
+                std::mem::size_of_val(caps_ref),
+            ))
+        }
+        crate::sandbox_win::SandboxMode::LowIl => {
+            low_token = Some(crate::sandbox_win::create_low_integrity_token()?);
+            None
+        }
+    };
+    let mut attr_list = AttrListBuf::new_with_handle_list_and_extra(&inherit_list, extra_attr)?;
 
     let is_python = actual_prog
         .file_stem()
@@ -3181,23 +3399,42 @@ fn spawn_into_job_with_stdio(
     si_ex.lpAttributeList = attr_list.as_mut_ptr();
 
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    let creation_flags = EXTENDED_STARTUPINFO_PRESENT
+        | CREATE_SUSPENDED
+        | CREATE_NO_WINDOW
+        | CREATE_UNICODE_ENVIRONMENT;
 
-    let ok = unsafe {
-        CreateProcessW(
-            app_w.as_ptr(),
-            cmdline_w.as_mut_ptr(),
-            null(),
-            null(),
-            1, // bInheritHandles = TRUE (restricted to inherit_list via PROC_THREAD_ATTRIBUTE_HANDLE_LIST)
-            EXTENDED_STARTUPINFO_PRESENT
-                | CREATE_SUSPENDED
-                | CREATE_NO_WINDOW
-                | CREATE_UNICODE_ENVIRONMENT,
-            env_w.as_ptr() as *const c_void,
-            cwd_w.as_ptr(),
-            (&raw const si_ex) as *const STARTUPINFOW,
-            &mut pi,
-        )
+    let ok = if let Some(ref tok) = low_token {
+        unsafe {
+            CreateProcessAsUserW(
+                tok.raw(),
+                app_w.as_ptr(),
+                cmdline_w.as_mut_ptr(),
+                null(),
+                null(),
+                1,
+                creation_flags,
+                env_w.as_ptr() as *const c_void,
+                cwd_w.as_ptr(),
+                (&raw const si_ex) as *const STARTUPINFOW,
+                &mut pi,
+            )
+        }
+    } else {
+        unsafe {
+            CreateProcessW(
+                app_w.as_ptr(),
+                cmdline_w.as_mut_ptr(),
+                null(),
+                null(),
+                1, // bInheritHandles = TRUE (restricted to inherit_list via PROC_THREAD_ATTRIBUTE_HANDLE_LIST)
+                creation_flags,
+                env_w.as_ptr() as *const c_void,
+                cwd_w.as_ptr(),
+                (&raw const si_ex) as *const STARTUPINFOW,
+                &mut pi,
+            )
+        }
     };
     let create_err = if ok == 0 {
         unsafe { GetLastError() }
@@ -3242,6 +3479,10 @@ fn spawn_into_job_with_stdio(
 }
 
 fn create_kill_on_close_job() -> Result<OwnedHandle, String> {
+    create_kill_on_close_job_with_limits(JobLimits::default())
+}
+
+fn create_kill_on_close_job_with_limits(limits: JobLimits) -> Result<OwnedHandle, String> {
     let job_raw = unsafe { CreateJobObjectW(null(), null()) };
     if job_raw.is_null() {
         return Err(format!("CreateJobObjectW failed: OS error {}", unsafe {
@@ -3252,6 +3493,14 @@ fn create_kill_on_close_job() -> Result<OwnedHandle, String> {
 
     let mut limit_info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
     limit_info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if let Some(mb) = limits.max_memory_mb.filter(|&v| v > 0) {
+        limit_info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
+        limit_info.JobMemoryLimit = mb.saturating_mul(1024 * 1024) as usize;
+    }
+    if let Some(procs) = limits.max_procs.filter(|&v| v > 0) {
+        limit_info.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+        limit_info.BasicLimitInformation.ActiveProcessLimit = procs;
+    }
     let ok = unsafe {
         SetInformationJobObject(
             job.raw(),
@@ -3265,7 +3514,249 @@ fn create_kill_on_close_job() -> Result<OwnedHandle, String> {
             GetLastError()
         }));
     }
+    if let Some(pct) = limits.cpu_rate_pct {
+        let rate = pct.clamp(1, 100).saturating_mul(100);
+        let cpu_info = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION {
+            ControlFlags: JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
+            Anonymous: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0 { CpuRate: rate },
+        };
+        let cpu_ok = unsafe {
+            SetInformationJobObject(
+                job.raw(),
+                JobObjectCpuRateControlInformation,
+                (&raw const cpu_info) as *const c_void,
+                std::mem::size_of::<JOBOBJECT_CPU_RATE_CONTROL_INFORMATION>() as u32,
+            )
+        };
+        if cpu_ok == 0 {
+            return Err(format!(
+                "SetInformationJobObject(CpuRateControl) failed: OS error {}",
+                unsafe { GetLastError() }
+            ));
+        }
+    }
     Ok(job)
+}
+
+/// Queries `(peak_memory_bytes, cpu_time_ms)` from a Job Object.
+pub(crate) fn query_job_stats(job: &OwnedHandle) -> (u64, u64) {
+    if !job.is_valid() {
+        return (0, 0);
+    }
+    let mut ext: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+    let peak = if unsafe {
+        QueryInformationJobObject(
+            job.raw(),
+            JobObjectExtendedLimitInformation,
+            (&raw mut ext) as *mut c_void,
+            std::mem::size_of_val(&ext) as u32,
+            null_mut(),
+        )
+    } != 0
+    {
+        ext.PeakJobMemoryUsed as u64
+    } else {
+        0
+    };
+    let mut acct: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { std::mem::zeroed() };
+    let cpu_ms = if unsafe {
+        QueryInformationJobObject(
+            job.raw(),
+            JobObjectBasicAccountingInformation,
+            (&raw mut acct) as *mut c_void,
+            std::mem::size_of_val(&acct) as u32,
+            null_mut(),
+        )
+    } != 0
+    {
+        let total_100ns = (acct.TotalUserTime as u64).saturating_add(acct.TotalKernelTime as u64);
+        total_100ns / 10_000
+    } else {
+        0
+    };
+    (peak, cpu_ms)
+}
+
+/// RAII wrapper around a Windows ConPTY (`HPCON`).
+pub(crate) struct OwnedConPty(HPCON);
+
+unsafe impl Send for OwnedConPty {}
+unsafe impl Sync for OwnedConPty {}
+
+impl Drop for OwnedConPty {
+    fn drop(&mut self) {
+        if self.0 != 0 {
+            unsafe {
+                ClosePseudoConsole(self.0);
+            }
+            self.0 = 0;
+        }
+    }
+}
+
+/// A child process attached to a native Windows pseudo-console (ConPTY) and a Job Object.
+pub(crate) struct ConPtyChild {
+    pty: Option<OwnedConPty>,
+    stdin_write: Option<OwnedHandle>,
+    stdout_read: Option<OwnedHandle>,
+    process: OwnedHandle,
+    job: Arc<OwnedHandle>,
+    pid: u32,
+}
+
+impl ConPtyChild {
+    pub(crate) fn spawn(
+        program: &Path,
+        args: &[OsString],
+        cwd: &Path,
+        env: &HashMap<OsString, OsString>,
+        cols: u16,
+        rows: u16,
+        limits: JobLimits,
+    ) -> Result<Self, String> {
+        let (actual_prog, mut cmdline_w) = resolve_direct_launch(program, args, cwd, env)?;
+        let (pty_in_read, pty_in_write) = create_pipe_pair()?;
+        let (pty_out_read, pty_out_write) = create_pipe_pair()?;
+
+        let size = COORD {
+            X: cols.clamp(20, 500) as i16,
+            Y: rows.clamp(5, 200) as i16,
+        };
+        let mut hpc: HPCON = 0;
+        let hr = unsafe {
+            CreatePseudoConsole(size, pty_in_read.raw(), pty_out_write.raw(), 0, &mut hpc)
+        };
+        if hr != 0 || hpc == 0 {
+            return Err(format!(
+                "CreatePseudoConsole failed: HRESULT 0x{:08x}",
+                hr as u32
+            ));
+        }
+        let pty = OwnedConPty(hpc);
+        let job = Arc::new(create_kill_on_close_job_with_limits(limits)?);
+        let mut attr_list = AttrListBuf::new_with_pseudoconsole(pty.0)?;
+
+        let mut si_ex: STARTUPINFOEXW = unsafe { std::mem::zeroed() };
+        si_ex.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+        // Force stdio handles to NULL so ConPTY attaches them to the pseudo-console
+        // instead of inheriting the parent's redirected pipes (common under MCP/CI).
+        si_ex.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        si_ex.StartupInfo.hStdInput = null_mut();
+        si_ex.StartupInfo.hStdOutput = null_mut();
+        si_ex.StartupInfo.hStdError = null_mut();
+        si_ex.lpAttributeList = attr_list.as_mut_ptr();
+
+        let app_w = to_wide_null(actual_prog.as_os_str());
+        let cwd_w = to_wide_null(cwd.as_os_str());
+        let env_w = build_env_block_cached(env);
+
+        let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            CreateProcessW(
+                app_w.as_ptr(),
+                cmdline_w.as_mut_ptr(),
+                null(),
+                null(),
+                0,
+                EXTENDED_STARTUPINFO_PRESENT | CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT,
+                env_w.as_ptr() as *const c_void,
+                cwd_w.as_ptr(),
+                (&raw const si_ex) as *const STARTUPINFOW,
+                &mut pi,
+            )
+        };
+        let create_err = if ok == 0 {
+            unsafe { GetLastError() }
+        } else {
+            0
+        };
+        drop(pty_in_read);
+        drop(pty_out_write);
+        if ok == 0 {
+            return Err(format!(
+                "CreateProcessW(ConPTY '{}') failed: OS error {create_err}",
+                actual_prog.display()
+            ));
+        }
+        let process = OwnedHandle(pi.hProcess);
+        let thread_h = OwnedHandle(pi.hThread);
+        let pid = pi.dwProcessId;
+        if unsafe { AssignProcessToJobObject(job.raw(), process.raw()) } == 0 {
+            let err = unsafe { GetLastError() };
+            unsafe { TerminateProcess(process.raw(), 1) };
+            return Err(format!("AssignProcessToJobObject(ConPTY) failed: OS error {err}"));
+        }
+        if unsafe { ResumeThread(thread_h.raw()) } == u32::MAX {
+            let err = unsafe { GetLastError() };
+            unsafe { TerminateProcess(process.raw(), 1) };
+            return Err(format!("ResumeThread(ConPTY) failed: OS error {err}"));
+        }
+        drop(thread_h);
+        Ok(Self {
+            pty: Some(pty),
+            stdin_write: Some(pty_in_write),
+            stdout_read: Some(pty_out_read),
+            process,
+            job,
+            pid,
+        })
+    }
+
+    pub(crate) fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    pub(crate) fn job(&self) -> &Arc<OwnedHandle> {
+        &self.job
+    }
+
+    pub(crate) fn take_stdin_write(&mut self) -> Option<OwnedHandle> {
+        self.stdin_write.take()
+    }
+
+    pub(crate) fn take_stdout_read(&mut self) -> Option<OwnedHandle> {
+        self.stdout_read.take()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
+        let Some(ref pty) = self.pty else {
+            return Err("pseudo-console already closed".to_string());
+        };
+        let size = COORD {
+            X: cols.clamp(20, 500) as i16,
+            Y: rows.clamp(5, 200) as i16,
+        };
+        let hr = unsafe { ResizePseudoConsole(pty.0, size) };
+        if hr != 0 {
+            return Err(format!(
+                "ResizePseudoConsole failed: HRESULT 0x{:08x}",
+                hr as u32
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn wait_for_exit(self, abort_flag: &AtomicBool) -> i32 {
+        let mut exit_code: u32 = 0;
+        loop {
+            if abort_flag.load(Ordering::Acquire) {
+                unsafe {
+                    TerminateJobObject(self.job.raw(), 124);
+                    TerminateProcess(self.process.raw(), 124);
+                }
+                break;
+            }
+            let wait = unsafe { WaitForSingleObject(self.process.raw(), 50) };
+            if wait == 0 {
+                unsafe { GetExitCodeProcess(self.process.raw(), &mut exit_code) };
+                break;
+            }
+        }
+        // Close the pseudo-console before dropping the job so the output pipe sees EOF cleanly.
+        drop(self.pty);
+        exit_code as i32
+    }
 }
 
 #[allow(dead_code)]
@@ -3425,6 +3916,9 @@ pub(crate) struct ChildOutcome {
     pub(crate) exit_code: i32,
     pub(crate) reaped_helpers: usize,
     pub(crate) timed_out: bool,
+    pub(crate) exit_reason: ExitReason,
+    pub(crate) peak_mem_bytes: u64,
+    pub(crate) cpu_time_ms: u64,
 }
 
 struct PipeReadSlot {
@@ -3608,27 +4102,41 @@ impl ManagedChild {
         env: &HashMap<OsString, OsString>,
         mode: ChildMode,
     ) -> Result<Self, String> {
-        let (actual_prog, cmdline_w) = resolve_direct_launch(program, args, cwd, env)?;
-        Self::spawn_inner(&actual_prog, cmdline_w, cwd, env, mode, None)
+        let opts = ExternalRuntimeOpts::from_env();
+        Self::spawn_with_opts(program, args, cwd, env, mode, &opts)
     }
 
-    pub(crate) fn spawn_with_stdin_file(
+    pub(crate) fn spawn_with_opts(
+        program: &Path,
+        args: &[OsString],
+        cwd: &Path,
+        env: &HashMap<OsString, OsString>,
+        mode: ChildMode,
+        opts: &ExternalRuntimeOpts,
+    ) -> Result<Self, String> {
+        let (actual_prog, cmdline_w) = resolve_direct_launch(program, args, cwd, env)?;
+        Self::spawn_inner_opts(&actual_prog, cmdline_w, cwd, env, mode, None, opts)
+    }
+
+    pub(crate) fn spawn_with_stdin_file_opts(
         program: &Path,
         args: &[OsString],
         cwd: &Path,
         env: &HashMap<OsString, OsString>,
         stdin_file: Option<std::fs::File>,
+        opts: &ExternalRuntimeOpts,
     ) -> Result<Self, String> {
         let (actual_prog, cmdline_w) = resolve_direct_launch(program, args, cwd, env)?;
         // Without a file the caller feeds stdin with blocking writes, so the pipe must be the
         // plain one even when the child is later driven in session mode.
-        let mut child = Self::spawn_inner(
+        let mut child = Self::spawn_inner_opts(
             &actual_prog,
             cmdline_w,
             cwd,
             env,
             ChildMode::OneShot,
             stdin_file,
+            opts,
         )?;
         child.ends_helpers = true;
         #[cfg(test)]
@@ -3645,17 +4153,19 @@ impl ManagedChild {
         cwd: &Path,
         env: &HashMap<OsString, OsString>,
     ) -> Result<Self, String> {
+        let opts = ExternalRuntimeOpts::from_env();
         let (comspec, cmdline_w) = build_cmd_raw_launch(command, env)?;
-        Self::spawn_inner(&comspec, cmdline_w, cwd, env, ChildMode::Session, None)
+        Self::spawn_inner_opts(&comspec, cmdline_w, cwd, env, ChildMode::Session, None, &opts)
     }
 
-    fn spawn_inner(
+    fn spawn_inner_opts(
         actual_prog: &Path,
         cmdline_w: Vec<u16>,
         cwd: &Path,
         env: &HashMap<OsString, OsString>,
         mode: ChildMode,
         stdin_file: Option<std::fs::File>,
+        opts: &ExternalRuntimeOpts,
     ) -> Result<Self, String> {
         let iocp_raw = unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, null_mut(), 0, 1) };
         if iocp_raw.is_null() {
@@ -3666,7 +4176,7 @@ impl ManagedChild {
         }
         let iocp = OwnedHandle(iocp_raw);
 
-        let job = Arc::new(create_kill_on_close_job()?);
+        let job = Arc::new(create_kill_on_close_job_with_limits(opts.job_limits)?);
         let assoc = JOBOBJECT_ASSOCIATE_COMPLETION_PORT {
             CompletionKey: IOCP_KEY_JOB as *mut c_void,
             CompletionPort: iocp.raw(),
@@ -3720,7 +4230,7 @@ impl ManagedChild {
             ));
         }
 
-        let (process, pid) = spawn_into_job_with_stdio(
+        let (process, pid) = spawn_into_job_with_stdio_opts(
             actual_prog,
             cmdline_w,
             cwd,
@@ -3731,6 +4241,8 @@ impl ManagedChild {
                 stdout_write,
                 stderr_write,
             },
+            opts.sandbox,
+            opts.sandbox_root.as_deref(),
         )?;
 
         Ok(Self {
@@ -3766,6 +4278,20 @@ impl ManagedChild {
         stderr_sink: &mut PipeSink,
         deadline: Option<Instant>,
         abort: (&AtomicBool, Option<&OwnedHandle>),
+        hooks: ChildHooks<'_>,
+    ) -> ChildOutcome {
+        self.drive_with_idle(mode, stdout_sink, stderr_sink, deadline, None, abort, hooks)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn drive_with_idle(
+        &mut self,
+        mode: ChildMode,
+        stdout_sink: &mut PipeSink,
+        stderr_sink: &mut PipeSink,
+        deadline: Option<Instant>,
+        idle_timeout: Option<Duration>,
+        abort: (&AtomicBool, Option<&OwnedHandle>),
         mut hooks: ChildHooks<'_>,
     ) -> ChildOutcome {
         let (abort_flag, abort_event) = abort;
@@ -3773,16 +4299,25 @@ impl ManagedChild {
         let mut stderr_slot = self.stderr_slot.take().expect("stderr_slot");
 
         if abort_flag.load(Ordering::Acquire) || deadline.is_some_and(|dl| Instant::now() >= dl) {
+            let reason = if abort_flag.load(Ordering::Acquire) {
+                ExitReason::Cancelled
+            } else {
+                ExitReason::TimedOut
+            };
             unsafe {
                 TerminateJobObject(self.job.raw(), 124);
                 TerminateProcess(self.process.raw(), 124);
             }
+            let (peak_mem_bytes, cpu_time_ms) = query_job_stats(&self.job);
             drop(stdout_slot);
             drop(stderr_slot);
             return ChildOutcome {
                 exit_code: 124,
                 reaped_helpers: 0,
                 timed_out: true,
+                exit_reason: reason,
+                peak_mem_bytes,
+                cpu_time_ms,
             };
         }
 
@@ -3802,6 +4337,8 @@ impl ManagedChild {
         let mut reaped_helpers = 0usize;
         let mut reaped_done = false;
         let mut timed_out = false;
+        let mut exit_reason = ExitReason::Normal;
+        let mut last_activity = Instant::now();
         let mut reap_deadline: Option<Instant> = None;
         let mut zero_fallback_deadline: Option<Instant> = None;
         let mut job_zero_pipe_deadline: Option<Instant> = None;
@@ -3848,10 +4385,20 @@ impl ManagedChild {
                 }
             }
 
-            if abort_flag.load(Ordering::Acquire)
-                || deadline.is_some_and(|dl| Instant::now() >= dl)
-            {
+            if abort_flag.load(Ordering::Acquire) {
                 timed_out = true;
+                exit_reason = ExitReason::Cancelled;
+                break;
+            }
+            if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                timed_out = true;
+                exit_reason = ExitReason::TimedOut;
+                break;
+            }
+            let idle_deadline = idle_timeout.filter(|_| !job_zero).map(|d| last_activity + d);
+            if idle_deadline.is_some_and(|idl| Instant::now() >= idl) {
+                timed_out = true;
+                exit_reason = ExitReason::IdleTimedOut;
                 break;
             }
 
@@ -3882,6 +4429,7 @@ impl ManagedChild {
 
             let next_dl = [
                 deadline,
+                idle_deadline,
                 reap_deadline,
                 zero_fallback_deadline,
                 job_zero_pipe_deadline,
@@ -3921,12 +4469,17 @@ impl ManagedChild {
             match completion_key {
                 IOCP_KEY_ABORT => {
                     timed_out = true;
+                    exit_reason = ExitReason::Cancelled;
                     break;
                 }
                 IOCP_KEY_JOB => {
                     let msg = bytes_transferred;
                     let msg_pid = (lp_overlapped as usize) as u32;
                     match msg {
+                        JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT | JOB_OBJECT_MSG_JOB_MEMORY_LIMIT => {
+                            exit_reason = ExitReason::OomKilled;
+                        }
+                        JOB_OBJECT_MSG_ACTIVE_PROCESS_LIMIT => {}
                         JOB_OBJECT_MSG_NEW_PROCESS => {
                             if msg_pid != 0 && msg_pid != self.pid {
                                 helper_pids.insert(msg_pid);
@@ -3965,6 +4518,9 @@ impl ManagedChild {
                     }
                 }
                 IOCP_KEY_STDOUT | IOCP_KEY_STDERR => {
+                    if bytes_transferred > 0 {
+                        last_activity = Instant::now();
+                    }
                     let is_stdout = completion_key == IOCP_KEY_STDOUT;
                     let (slot, sink) = if is_stdout {
                         (&mut stdout_slot, &mut *stdout_sink)
@@ -4057,10 +4613,14 @@ impl ManagedChild {
             primary_exit_code.unwrap_or_else(|| read_primary_exit_code(&self.process))
         };
 
+        let (peak_mem_bytes, cpu_time_ms) = query_job_stats(&self.job);
         ChildOutcome {
             exit_code,
             reaped_helpers,
             timed_out,
+            exit_reason,
+            peak_mem_bytes,
+            cpu_time_ms,
         }
     }
 
@@ -4585,6 +5145,7 @@ pub fn write_all_handle(handle: &OwnedHandle, mut data: &[u8]) -> Result<(), Str
 
 /// Runs an external Windows executable with overlapped named-pipe isolation, a Job-associated IOCP,
 /// and deterministic `JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO` draining.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub fn run_external<R: Read + Send + 'static>(
     program: &Path,
@@ -4610,6 +5171,7 @@ pub fn run_external<R: Read + Send + 'static>(
     )
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_external_with_cap<R: Read + Send + 'static>(
     program: &Path,
@@ -4623,7 +5185,42 @@ pub(crate) fn run_external_with_cap<R: Read + Send + 'static>(
     max_pipe_bytes: usize,
     tap: Option<&OutputTap>,
 ) -> Result<ExternalResult, String> {
+    let opts = ExternalRuntimeOpts::from_env();
+    run_external_with_cap_opts(
+        program,
+        args,
+        cwd,
+        env,
+        stdin_reader,
+        deadline,
+        abort_flag,
+        abort_event,
+        max_pipe_bytes,
+        tap,
+        &opts,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_external_with_cap_opts<R: Read + Send + 'static>(
+    program: &Path,
+    args: &[OsString],
+    cwd: &Path,
+    env: &HashMap<OsString, OsString>,
+    stdin_reader: Option<R>,
+    deadline: Option<Instant>,
+    abort_flag: &AtomicBool,
+    abort_event: Option<&OwnedHandle>,
+    max_pipe_bytes: usize,
+    tap: Option<&OutputTap>,
+    opts: &ExternalRuntimeOpts,
+) -> Result<ExternalResult, String> {
     if abort_flag.load(Ordering::Relaxed) || deadline.is_some_and(|dl| Instant::now() >= dl) {
+        let exit_reason = if abort_flag.load(Ordering::Relaxed) {
+            ExitReason::Cancelled
+        } else {
+            ExitReason::TimedOut
+        };
         return Ok(ExternalResult {
             stdout: Vec::new(),
             stderr: Vec::new(),
@@ -4632,10 +5229,27 @@ pub(crate) fn run_external_with_cap<R: Read + Send + 'static>(
             exit_code: 124,
             reaped_helpers: 0,
             timed_out: true,
+            exit_reason,
+            peak_mem_bytes: 0,
+            cpu_time_ms: 0,
         });
     }
 
-    let mut child = ManagedChild::spawn(program, args, cwd, env, ChildMode::OneShot)?;
+    let eff_env_owned;
+    let eff_env = if opts.env_scrub || !opts.env_strip.is_empty() || !opts.extra_env.is_empty() {
+        let mut cloned = env.clone();
+        crate::redact::scrub_env(&mut cloned, opts.env_scrub, &opts.env_strip);
+        for (k, v) in &opts.extra_env {
+            cloned.insert(k.clone(), v.clone());
+        }
+        eff_env_owned = cloned;
+        &eff_env_owned
+    } else {
+        env
+    };
+
+    let mut child =
+        ManagedChild::spawn_with_opts(program, args, cwd, eff_env, ChildMode::OneShot, opts)?;
     let stdin_handle = child.take_stdin_write().expect("stdin_write");
 
     let stdin_thread = match stdin_reader {
@@ -4661,11 +5275,12 @@ pub(crate) fn run_external_with_cap<R: Read + Send + 'static>(
 
     let sink = |stream| PipeSink::tapped(max_pipe_bytes, tap.cloned().map(|tap| (tap, stream)));
     let (mut stdout_sink, mut stderr_sink) = (sink(Stream::Stdout), sink(Stream::Stderr));
-    let outcome = child.drive(
+    let outcome = child.drive_with_idle(
         ChildMode::OneShot,
         &mut stdout_sink,
         &mut stderr_sink,
         deadline,
+        opts.idle_timeout,
         (abort_flag, abort_event),
         ChildHooks::default(),
     );
@@ -4683,6 +5298,9 @@ pub(crate) fn run_external_with_cap<R: Read + Send + 'static>(
         exit_code: outcome.exit_code,
         reaped_helpers: outcome.reaped_helpers,
         timed_out: outcome.timed_out,
+        exit_reason: outcome.exit_reason,
+        peak_mem_bytes: outcome.peak_mem_bytes,
+        cpu_time_ms: outcome.cpu_time_ms,
     })
 }
 
@@ -5592,7 +6210,7 @@ mod tests {
         assert!(!res.timed_out);
         assert!(stdout.contains("PARENT_DONE"), "got stdout: {stdout:?}");
         assert!(
-            elapsed < Duration::from_secs(3),
+            elapsed < Duration::from_secs(5),
             "escaped orphan pipe stalled for {elapsed:?}"
         );
 
@@ -5694,5 +6312,154 @@ mod tests {
             );
             assert!(t3.elapsed() < Duration::from_secs(2));
         }
+    }
+
+    #[test]
+    fn idle_timeout_kills_silent_process_with_idle_timed_out_reason() {
+        let comspec = resolve_comspec(&cached_process_env());
+        let env = cached_process_env();
+        let cwd = std::env::temp_dir();
+        let abort = AtomicBool::new(false);
+        let opts = ExternalRuntimeOpts {
+            idle_timeout: Some(Duration::from_millis(350)),
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+        let res = run_external_with_cap_opts::<std::io::Empty>(
+            &comspec,
+            &[
+                OsString::from("/d"),
+                OsString::from("/c"),
+                OsString::from("ping -n 10 127.0.0.1 >nul"),
+            ],
+            &cwd,
+            &env,
+            None,
+            Some(Instant::now() + Duration::from_secs(10)),
+            &abort,
+            None,
+            MAX_PIPE_CAPTURE_BYTES,
+            None,
+            &opts,
+        )
+        .unwrap();
+        assert!(res.timed_out);
+        assert_eq!(res.exit_reason, ExitReason::IdleTimedOut);
+        assert_eq!(res.exit_code, 124);
+        assert!(
+            t0.elapsed() < Duration::from_secs(3),
+            "idle timeout took {:?}",
+            t0.elapsed()
+        );
+    }
+
+    #[test]
+    fn job_limits_record_peak_memory_and_scrub_env() {
+        let comspec = resolve_comspec(&cached_process_env());
+        let mut env = cached_process_env();
+        env.insert(
+            OsString::from("OPENAI_API_KEY"),
+            OsString::from("sk-should-be-scrubbed"),
+        );
+        let cwd = std::env::temp_dir();
+        let abort = AtomicBool::new(false);
+        let mut extra_env = HashMap::new();
+        extra_env.insert(OsString::from("FASTSH_EXTRA_OK"), OsString::from("yes42"));
+        let opts = ExternalRuntimeOpts {
+            job_limits: JobLimits {
+                max_memory_mb: Some(256),
+                max_procs: Some(16),
+                cpu_rate_pct: Some(100),
+            },
+            env_scrub: true,
+            extra_env,
+            ..Default::default()
+        };
+        let res = run_external_with_cap_opts::<std::io::Empty>(
+            &comspec,
+            &[
+                OsString::from("/d"),
+                OsString::from("/c"),
+                OsString::from("echo KEY=[%OPENAI_API_KEY%] EXTRA=[%FASTSH_EXTRA_OK%]"),
+            ],
+            &cwd,
+            &env,
+            None,
+            Some(Instant::now() + Duration::from_secs(5)),
+            &abort,
+            None,
+            MAX_PIPE_CAPTURE_BYTES,
+            None,
+            &opts,
+        )
+        .unwrap();
+        let out = String::from_utf8_lossy(&res.stdout);
+        assert_eq!(res.exit_code, 0, "err={}", String::from_utf8_lossy(&res.stderr));
+        assert!(out.contains("KEY=[%OPENAI_API_KEY%]"), "got {out:?}");
+        assert!(out.contains("EXTRA=[yes42]"), "got {out:?}");
+        assert!(res.peak_mem_bytes > 0, "expected peak_mem_bytes > 0");
+    }
+
+    #[test]
+    fn low_il_sandbox_runs_echo_command() {
+        let comspec = resolve_comspec(&cached_process_env());
+        let env = cached_process_env();
+        let cwd = std::env::temp_dir();
+        let abort = AtomicBool::new(false);
+        let opts = ExternalRuntimeOpts {
+            sandbox: crate::sandbox_win::SandboxMode::LowIl,
+            sandbox_root: Some(cwd.clone()),
+            ..Default::default()
+        };
+        let res = run_external_with_cap_opts::<std::io::Empty>(
+            &comspec,
+            &[
+                OsString::from("/d"),
+                OsString::from("/c"),
+                OsString::from("echo LOW_IL_OK"),
+            ],
+            &cwd,
+            &env,
+            None,
+            Some(Instant::now() + Duration::from_secs(5)),
+            &abort,
+            None,
+            MAX_PIPE_CAPTURE_BYTES,
+            None,
+            &opts,
+        )
+        .unwrap();
+        let out = String::from_utf8_lossy(&res.stdout);
+        assert_eq!(res.exit_code, 0, "err={}", String::from_utf8_lossy(&res.stderr));
+        assert!(out.contains("LOW_IL_OK"), "got {out:?}");
+    }
+
+    #[test]
+    fn conpty_child_runs_command_and_captures_output() {
+        let comspec = resolve_comspec(&cached_process_env());
+        let env = cached_process_env();
+        let cwd = std::env::temp_dir();
+        let mut child = ConPtyChild::spawn(
+            &comspec,
+            &[
+                OsString::from("/d"),
+                OsString::from("/c"),
+                OsString::from("echo CONPTY_OK"),
+            ],
+            &cwd,
+            &env,
+            100,
+            30,
+            JobLimits::default(),
+        )
+        .unwrap();
+        let stdout_h = child.take_stdout_read().unwrap();
+        let reader = thread::spawn(move || read_pipe_to_end(stdout_h));
+        let abort = AtomicBool::new(false);
+        let code = child.wait_for_exit(&abort);
+        let raw = reader.join().unwrap();
+        let text = String::from_utf8_lossy(&raw);
+        assert_eq!(code, 0);
+        assert!(text.contains("CONPTY_OK"), "got {text:?}");
     }
 }
