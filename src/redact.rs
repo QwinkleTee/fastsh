@@ -476,6 +476,24 @@ pub fn scrub_env(env: &mut HashMap<OsString, OsString>, scrub_defaults: bool, st
     });
 }
 
+/// Applies environment scrubbing and explicit overrides in hybrid precedence order:
+/// 1. `scrub_defaults` removes inherited credential variables.
+/// 2. `extra_env` inserts explicit per-call overrides (replacing keys case-insensitively).
+/// 3. `strip_keys` removes explicitly blocked variables last (always wins).
+pub fn apply_env_overrides(
+    env: &mut HashMap<OsString, OsString>,
+    scrub_defaults: bool,
+    extra_env: &HashMap<OsString, OsString>,
+    strip_keys: &[String],
+) {
+    scrub_env(env, scrub_defaults, &[]);
+    for (key, value) in extra_env {
+        env.retain(|k, _| !k.eq_ignore_ascii_case(key));
+        env.insert(key.clone(), value.clone());
+    }
+    scrub_env(env, false, strip_keys);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -562,5 +580,30 @@ mod tests {
         assert!(!env.contains_key(&OsString::from("OPENAI_API_KEY")));
         assert!(!env.contains_key(&OsString::from("MY_CUSTOM_SECRET")));
         assert!(!env.contains_key(&OsString::from("DROP_ME")));
+    }
+
+    #[test]
+    fn apply_env_overrides_uses_hybrid_precedence() {
+        let mut env = HashMap::new();
+        env.insert(OsString::from("PATH"), OsString::from("C:\\Windows"));
+        env.insert(OsString::from("AWS_SECRET_ACCESS_KEY"), OsString::from("inherited-aws"));
+        env.insert(OsString::from("OPENAI_API_KEY"), OsString::from("inherited-oai"));
+        env.insert(OsString::from("DROP_INHERITED"), OsString::from("bye"));
+
+        let mut extra = HashMap::new();
+        extra.insert(OsString::from("openai_api_key"), OsString::from("explicit-oai"));
+        extra.insert(OsString::from("DROP_EXPLICIT"), OsString::from("blocked"));
+        extra.insert(OsString::from("KEEP_EXTRA"), OsString::from("ok"));
+
+        let strip = vec![String::from("drop_inherited"), String::from("drop_explicit")];
+        apply_env_overrides(&mut env, true, &extra, &strip);
+
+        assert_eq!(env.get(&OsString::from("PATH")).map(|v| v.as_os_str()), Some(std::ffi::OsStr::new("C:\\Windows")));
+        assert!(!env.contains_key(&OsString::from("AWS_SECRET_ACCESS_KEY")));
+        assert!(!env.contains_key(&OsString::from("OPENAI_API_KEY")));
+        assert_eq!(env.get(&OsString::from("openai_api_key")).map(|v| v.as_os_str()), Some(std::ffi::OsStr::new("explicit-oai")));
+        assert_eq!(env.get(&OsString::from("KEEP_EXTRA")).map(|v| v.as_os_str()), Some(std::ffi::OsStr::new("ok")));
+        assert!(!env.contains_key(&OsString::from("DROP_INHERITED")));
+        assert!(!env.contains_key(&OsString::from("DROP_EXPLICIT")));
     }
 }

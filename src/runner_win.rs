@@ -5238,10 +5238,12 @@ pub(crate) fn run_external_with_cap_opts<R: Read + Send + 'static>(
     let eff_env_owned;
     let eff_env = if opts.env_scrub || !opts.env_strip.is_empty() || !opts.extra_env.is_empty() {
         let mut cloned = env.clone();
-        crate::redact::scrub_env(&mut cloned, opts.env_scrub, &opts.env_strip);
-        for (k, v) in &opts.extra_env {
-            cloned.insert(k.clone(), v.clone());
-        }
+        crate::redact::apply_env_overrides(
+            &mut cloned,
+            opts.env_scrub,
+            &opts.extra_env,
+            &opts.env_strip,
+        );
         eff_env_owned = cloned;
         &eff_env_owned
     } else {
@@ -6361,10 +6363,19 @@ mod tests {
             OsString::from("OPENAI_API_KEY"),
             OsString::from("sk-should-be-scrubbed"),
         );
+        env.insert(
+            OsString::from("ANTHROPIC_API_KEY"),
+            OsString::from("sk-ant-should-be-overridden"),
+        );
         let cwd = std::env::temp_dir();
         let abort = AtomicBool::new(false);
         let mut extra_env = HashMap::new();
         extra_env.insert(OsString::from("FASTSH_EXTRA_OK"), OsString::from("yes42"));
+        extra_env.insert(
+            OsString::from("ANTHROPIC_API_KEY"),
+            OsString::from("explicit-override"),
+        );
+        extra_env.insert(OsString::from("FASTSH_STRIP_ME"), OsString::from("blocked"));
         let opts = ExternalRuntimeOpts {
             job_limits: JobLimits {
                 max_memory_mb: Some(256),
@@ -6372,6 +6383,7 @@ mod tests {
                 cpu_rate_pct: Some(100),
             },
             env_scrub: true,
+            env_strip: vec![String::from("fastsh_strip_me")],
             extra_env,
             ..Default::default()
         };
@@ -6380,7 +6392,7 @@ mod tests {
             &[
                 OsString::from("/d"),
                 OsString::from("/c"),
-                OsString::from("echo KEY=[%OPENAI_API_KEY%] EXTRA=[%FASTSH_EXTRA_OK%]"),
+                OsString::from("echo KEY=[%OPENAI_API_KEY%] ANT=[%ANTHROPIC_API_KEY%] STRIP=[%FASTSH_STRIP_ME%] EXTRA=[%FASTSH_EXTRA_OK%]"),
             ],
             &cwd,
             &env,
@@ -6396,6 +6408,8 @@ mod tests {
         let out = String::from_utf8_lossy(&res.stdout);
         assert_eq!(res.exit_code, 0, "err={}", String::from_utf8_lossy(&res.stderr));
         assert!(out.contains("KEY=[%OPENAI_API_KEY%]"), "got {out:?}");
+        assert!(out.contains("ANT=[explicit-override]"), "got {out:?}");
+        assert!(out.contains("STRIP=[%FASTSH_STRIP_ME%]"), "got {out:?}");
         assert!(out.contains("EXTRA=[yes42]"), "got {out:?}");
         assert!(res.peak_mem_bytes > 0, "expected peak_mem_bytes > 0");
     }

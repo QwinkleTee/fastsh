@@ -202,19 +202,27 @@ mod tests {
     #[tokio::test]
     async fn deadline_path_preserves_request_options_for_shell_and_child() {
         let sessions = Arc::new(SessionManager::new());
-        let mut opts = crate::runner_win::ExternalRuntimeOpts::default();
+        let mut opts = crate::runner_win::ExternalRuntimeOpts {
+            env_scrub: true,
+            ..Default::default()
+        };
         opts.extra_env
             .insert("FASTSH_JOB_TEST".into(), "passed".into());
+        opts.extra_env
+            .insert("OPENAI_API_KEY".into(), "explicit-per-call".into());
         opts.extra_env
             .insert("FASTSH_JOB_HIDE".into(), "remove-me".into());
         opts.env_strip.push("fastsh_job_hide".into());
         let request = CancelHandle::new().with_runtime_opts(Arc::new(opts));
-        for cmd in ["echo $FASTSH_JOB_TEST", "cmd.exe /d /c set FASTSH_JOB_TEST"] {
+        for cmd in [
+            "echo $FASTSH_JOB_TEST:$OPENAI_API_KEY",
+            "cmd.exe /d /c echo %FASTSH_JOB_TEST%:%OPENAI_API_KEY%",
+        ] {
             let out = run(job(cmd, None), Some(&request), &host(&sessions, 10_000))
                 .await
                 .unwrap();
             assert_eq!(out.exit_code, 0, "{}", out.stderr);
-            assert!(out.stdout.contains("passed"), "{}", out.stdout);
+            assert!(out.stdout.contains("passed:explicit-per-call"), "{}", out.stdout);
             assert!(!request.is_cancelled());
         }
         let cmd = "echo start-$FASTSH_JOB_HIDE-end";

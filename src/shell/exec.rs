@@ -6304,13 +6304,13 @@ async fn run_script(
     extra_env: Option<&HashMap<OsString, OsString>>,
     allowed_read_files: Vec<PathBuf>,
     timeout_ms: Option<u64>,
-    cancel: Option<CancelHandle>,
+    mut cancel: Option<CancelHandle>,
     ephemeral_direct: bool,
     stdin: Option<ShellPipeReader>,
     late_stdin: bool,
     start: Instant,
 ) -> anyhow::Result<RunOutput> {
-    let env_vars = shell_environment(cancel.as_ref(), extra_env);
+    let env_vars = shell_environment(&mut cancel, extra_env);
     let stats = Arc::new(ExecStats::for_request(cancel.as_ref()));
     let abort_event = runner_win::create_manual_reset_event().ok().map(Arc::new);
     let cancel_bridge = cancel.as_ref().map(|c| {
@@ -6436,7 +6436,10 @@ async fn run_command_core(
         .filter(|o| !o.extra_env.is_empty())
     {
         let mut values = extra_env.cloned().unwrap_or_default();
-        values.extend(std::mem::take(&mut Arc::make_mut(opts).extra_env));
+        for (key, value) in std::mem::take(&mut Arc::make_mut(opts).extra_env) {
+            values.retain(|k, _| !k.eq_ignore_ascii_case(&key));
+            values.insert(key, value);
+        }
         merged_env = values;
         Some(&merged_env)
     } else {
@@ -6629,6 +6632,7 @@ async fn run_command_core(
         append_fg_done_sentinel(&mut list);
     }
 
+    let env_vars = shell_environment(&mut cancel, extra_env);
     let stats = Arc::new(ExecStats::for_request(cancel.as_ref()));
     if ast_info.has_builtin {
         stats.used_builtin.store(true, Ordering::Relaxed);
@@ -6638,8 +6642,6 @@ async fn run_command_core(
     }
 
     let abort_event = runner_win::create_manual_reset_event().ok().map(Arc::new);
-
-    let env_vars = shell_environment(cancel.as_ref(), extra_env);
     let handle = tokio::runtime::Handle::current();
     let stats_for_thread = stats.clone();
     let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
@@ -7035,7 +7037,7 @@ async fn run_command_core(
 }
 
 fn shell_environment(
-    cancel: Option<&CancelHandle>,
+    cancel: &mut Option<CancelHandle>,
     extra: Option<&HashMap<OsString, OsString>>,
 ) -> HashMap<OsString, OsString> {
     let mut vars = runner_win::cached_process_env();
@@ -7043,16 +7045,28 @@ fn shell_environment(
         sync_live_env_var(&mut vars, "FASTSH_NO_BUILTIN");
     }
     sync_live_env_var(&mut vars, "FASTSH_FALLBACK_ENCODING");
-    if let Some(extra) = extra {
-        for (key, value) in extra {
-            vars.retain(|k, _| !k.eq_ignore_ascii_case(key));
-            vars.insert(key.clone(), value.clone());
+    let empty = HashMap::new();
+    let extra = extra.unwrap_or(&empty);
+    if let Some(opts) = cancel.as_mut().and_then(|c| c.runtime_opts.as_mut()) {
+        crate::redact::apply_env_overrides(&mut vars, opts.env_scrub, extra, &opts.env_strip);
+        // Applied once before shell expansion so explicit per-call `env` and
+        // local script assignments survive into spawned children.
+        if opts.env_scrub || !opts.env_strip.is_empty() {
+            let o = Arc::make_mut(opts);
+            o.env_scrub = false;
+            o.env_strip.clear();
         }
-    }
-    if let Some(opts) = cancel.and_then(|c| c.runtime_opts.as_deref()) {
-        crate::redact::scrub_env(&mut vars, opts.env_scrub, &opts.env_strip);
-    } else if crate::redact::env_scrub_enabled() {
-        crate::redact::scrub_env(&mut vars, true, &[]);
+    } else {
+        let scrub = crate::redact::env_scrub_enabled();
+        crate::redact::apply_env_overrides(&mut vars, scrub, extra, &[]);
+        if scrub {
+            let mut opts = runner_win::ExternalRuntimeOpts::from_env();
+            opts.env_scrub = false;
+            match cancel.as_mut() {
+                Some(c) => c.runtime_opts = Some(Arc::new(opts)),
+                None => *cancel = Some(CancelHandle::new().with_runtime_opts(Arc::new(opts))),
+            }
+        }
     }
     vars
 }

@@ -10874,10 +10874,12 @@ fn run_streaming_external(
     let eff_env = if rt_opts.env_scrub || !rt_opts.env_strip.is_empty() || !rt_opts.extra_env.is_empty()
     {
         let mut cloned = env.clone();
-        crate::redact::scrub_env(&mut cloned, rt_opts.env_scrub, &rt_opts.env_strip);
-        for (k, v) in &rt_opts.extra_env {
-            cloned.insert(k.clone(), v.clone());
-        }
+        crate::redact::apply_env_overrides(
+            &mut cloned,
+            rt_opts.env_scrub,
+            &rt_opts.extra_env,
+            &rt_opts.env_strip,
+        );
         eff_env_owned = cloned;
         &eff_env_owned
     } else {
