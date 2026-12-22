@@ -5,6 +5,7 @@ use std::ffi::{c_void, OsStr, OsString};
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::io::Read;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -23,8 +24,10 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, GetVolumeInformationW, GetVolumePathNameW, ReadFile, WriteFile,
-    FILE_ATTRIBUTE_NORMAL, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED,
-    FILE_WRITE_ATTRIBUTES, OPEN_EXISTING, PIPE_ACCESS_INBOUND, PIPE_ACCESS_OUTBOUND,
+    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, OPEN_EXISTING,
+    PIPE_ACCESS_INBOUND, PIPE_ACCESS_OUTBOUND,
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
@@ -50,8 +53,8 @@ use windows_sys::Win32::System::Threading::{
     STARTUPINFOW, WT_EXECUTEONLYONCE,
 };
 use windows_sys::Win32::System::IO::{
-    CancelIoEx, CreateIoCompletionPort, GetOverlappedResult, GetQueuedCompletionStatus,
-    PostQueuedCompletionStatus, OVERLAPPED,
+    CancelIoEx, CreateIoCompletionPort, DeviceIoControl, GetOverlappedResult,
+    GetQueuedCompletionStatus, PostQueuedCompletionStatus, OVERLAPPED,
 };
 
 /// Stack the calling thread has not used yet.
@@ -67,6 +70,11 @@ const JOB_OBJECT_MSG_ACTIVE_PROCESS_ZERO: u32 = 4;
 const JOB_OBJECT_MSG_NEW_PROCESS: u32 = 6;
 const JOB_OBJECT_MSG_EXIT_PROCESS: u32 = 7;
 const JOB_OBJECT_MSG_ABNORMAL_EXIT_PROCESS: u32 = 8;
+
+const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8;
+const IO_REPARSE_TAG_APPEXECLINK: u32 = 0x8000_001B;
+const MAXIMUM_REPARSE_DATA_BUFFER_SIZE: usize = 16 * 1024;
+const ORPHAN_PIPE_GRACE: Duration = Duration::from_millis(150);
 
 const IOCP_KEY_JOB: usize = 1;
 const IOCP_KEY_STDOUT: usize = 2;
@@ -2964,6 +2972,116 @@ struct ChildStdioHandles {
     stderr_write: OwnedHandle,
 }
 
+/// Parses a Win32 `REPARSE_DATA_BUFFER` for `IO_REPARSE_TAG_APPEXECLINK` (v3).
+///
+/// Layout:
+/// - `0..4`: `ReparseTag` (`0x8000_001B`)
+/// - `4..6`: `ReparseDataLength`
+/// - `6..8`: `Reserved`
+/// - `8..12`: `Version` (`3`)
+/// - `12..`: NUL-terminated UTF-16LE strings: `[package_id, app_user_model_id, target_path, ...]`
+fn parse_app_exec_link_reparse_buffer(buf: &[u8]) -> Option<PathBuf> {
+    if buf.len() < 12 {
+        return None;
+    }
+    let tag = u32::from_le_bytes(buf[0..4].try_into().ok()?);
+    if tag != IO_REPARSE_TAG_APPEXECLINK {
+        return None;
+    }
+    let data_len = u16::from_le_bytes(buf[4..6].try_into().ok()?) as usize;
+    let end = 8usize.checked_add(data_len)?.min(buf.len());
+    if end < 12 {
+        return None;
+    }
+    let version = u32::from_le_bytes(buf[8..12].try_into().ok()?);
+    if version != 3 {
+        return None;
+    }
+    let payload = &buf[12..end];
+    let units: Vec<u16> = payload
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|&c| u16::from_le_bytes(c))
+        .collect();
+    let target_units = units.split(|&u| u == 0).nth(2)?;
+    if target_units.is_empty() {
+        return None;
+    }
+    let target = PathBuf::from(OsString::from_wide(target_units));
+    if !target.is_absolute() {
+        return None;
+    }
+    Some(target)
+}
+
+/// Resolves a Windows App Execution Alias (`%LOCALAPPDATA%\Microsoft\WindowsApps\*.exe`)
+/// to its real executable path so `CreateProcessW` launches the target directly inside
+/// fastsh's Job Object instead of through the Windows alias broker (issue #204).
+fn resolve_app_exec_alias(path: &Path) -> Option<PathBuf> {
+    let meta = std::fs::symlink_metadata(path).ok()?;
+    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0 {
+        return None;
+    }
+    let wide = to_wide_null(path.as_os_str());
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            null_mut(),
+        )
+    };
+    if raw == INVALID_HANDLE_VALUE || raw.is_null() {
+        return None;
+    }
+    let handle = OwnedHandle(raw);
+    let mut buf = vec![0u8; MAXIMUM_REPARSE_DATA_BUFFER_SIZE];
+    let mut bytes_returned: u32 = 0;
+    let ok = unsafe {
+        DeviceIoControl(
+            handle.raw(),
+            FSCTL_GET_REPARSE_POINT,
+            null(),
+            0,
+            buf.as_mut_ptr() as *mut c_void,
+            buf.len() as u32,
+            &mut bytes_returned,
+            null_mut(),
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    parse_app_exec_link_reparse_buffer(&buf[..bytes_returned as usize])
+}
+
+/// Replaces only the leading `argv[0]` token in a NUL-terminated UTF-16 Win32 command line
+/// with `new_prog` (quoted per Win32 rules), preserving all remaining arguments verbatim.
+fn replace_cmdline_argv0(cmdline_w: &[u16], new_prog: &Path) -> Option<Vec<u16>> {
+    let content = cmdline_w.strip_suffix(&[0]).unwrap_or(cmdline_w);
+    let mut i = 0usize;
+    let mut in_quotes = false;
+    while i < content.len() {
+        let u = content[i];
+        if u == b'"' as u16 {
+            in_quotes = !in_quotes;
+        } else if !in_quotes && (u == b' ' as u16 || u == b'\t' as u16) {
+            break;
+        }
+        i += 1;
+    }
+    let mut prefix = String::new();
+    append_quoted_arg(&mut prefix, new_prog.as_os_str());
+    let mut out: Vec<u16> = prefix.encode_utf16().collect();
+    out.extend_from_slice(&content[i..]);
+    out.push(0);
+    (out.len() <= MAX_WIN32_CMDLINE_UTF16).then_some(out)
+}
+
 fn spawn_into_job_with_stdio(
     actual_prog: &Path,
     mut cmdline_w: Vec<u16>,
@@ -2984,14 +3102,22 @@ fn spawn_into_job_with_stdio(
     let inherit_list = [stdin_read.raw(), stdout_write.raw(), stderr_write.raw()];
     let mut attr_list = AttrListBuf::new_with_handle_list(&inherit_list)?;
 
-    let is_python = actual_prog
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .map(|s| {
-            let low = s.to_ascii_lowercase();
-            low == "python" || low == "python3" || low == "pythonw" || low == "py"
-        })
-        .unwrap_or(false);
+    let alias_target = resolve_app_exec_alias(actual_prog);
+    let is_python_exe = |p: &Path| {
+        p.file_stem()
+            .and_then(|s| s.to_str())
+            .map(|s| {
+                let low = s.to_ascii_lowercase();
+                low == "python"
+                    || low == "python3"
+                    || low == "pythonw"
+                    || low == "py"
+                    || low.starts_with("python3.")
+            })
+            .unwrap_or(false)
+    };
+    let is_python = is_python_exe(actual_prog)
+        || alias_target.as_deref().is_some_and(is_python_exe);
     let eff_env: Cow<'_, HashMap<OsString, OsString>> = if is_python {
         let has_utf8 = env
             .keys()
@@ -3031,7 +3157,6 @@ fn spawn_into_job_with_stdio(
         Cow::Borrowed(env)
     };
 
-    let app_w = to_wide_null(actual_prog.as_os_str());
     let cwd_w = to_wide_null(cwd.as_os_str());
     let env_w = build_env_block_cached(eff_env.as_ref());
 
@@ -3044,24 +3169,52 @@ fn spawn_into_job_with_stdio(
     si_ex.lpAttributeList = attr_list.as_mut_ptr();
 
     let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
+    let creation_flags = EXTENDED_STARTUPINFO_PRESENT
+        | CREATE_SUSPENDED
+        | CREATE_NO_WINDOW
+        | CREATE_UNICODE_ENVIRONMENT;
 
-    let ok = unsafe {
-        CreateProcessW(
-            app_w.as_ptr(),
-            cmdline_w.as_mut_ptr(),
-            null(),
-            null(),
-            1, // bInheritHandles = TRUE (restricted to inherit_list via PROC_THREAD_ATTRIBUTE_HANDLE_LIST)
-            EXTENDED_STARTUPINFO_PRESENT
-                | CREATE_SUSPENDED
-                | CREATE_NO_WINDOW
-                | CREATE_UNICODE_ENVIRONMENT,
-            env_w.as_ptr() as *const c_void,
-            cwd_w.as_ptr(),
-            (&raw const si_ex) as *const STARTUPINFOW,
-            &mut pi,
-        )
-    };
+    // Prefer launching the resolved App Execution Alias target directly so it and its
+    // descendants stay inside fastsh's Job Object. If a packaged app refuses direct
+    // launch (e.g. ERROR_ACCESS_DENIED / MSIX activation required), fall back to the
+    // original alias path.
+    let mut ok = 0;
+    if let Some(ref target) = alias_target {
+        let target_w = to_wide_null(target.as_os_str());
+        let mut target_cmdline =
+            replace_cmdline_argv0(&cmdline_w, target).unwrap_or_else(|| cmdline_w.clone());
+        ok = unsafe {
+            CreateProcessW(
+                target_w.as_ptr(),
+                target_cmdline.as_mut_ptr(),
+                null(),
+                null(),
+                1,
+                creation_flags,
+                env_w.as_ptr() as *const c_void,
+                cwd_w.as_ptr(),
+                (&raw const si_ex) as *const STARTUPINFOW,
+                &mut pi,
+            )
+        };
+    }
+    if ok == 0 {
+        let app_w = to_wide_null(actual_prog.as_os_str());
+        ok = unsafe {
+            CreateProcessW(
+                app_w.as_ptr(),
+                cmdline_w.as_mut_ptr(),
+                null(),
+                null(),
+                1, // bInheritHandles = TRUE (restricted to inherit_list via PROC_THREAD_ATTRIBUTE_HANDLE_LIST)
+                creation_flags,
+                env_w.as_ptr() as *const c_void,
+                cwd_w.as_ptr(),
+                (&raw const si_ex) as *const STARTUPINFOW,
+                &mut pi,
+            )
+        };
+    }
     let create_err = if ok == 0 {
         unsafe { GetLastError() }
     } else {
@@ -3663,6 +3816,8 @@ impl ManagedChild {
         let mut timed_out = false;
         let mut reap_deadline: Option<Instant> = None;
         let mut zero_fallback_deadline: Option<Instant> = None;
+        let mut orphan_pipe_deadline: Option<Instant> = None;
+        let mut orphan_pipes_abandoned = false;
         // Session mode: handles of every helper seen, so completion can wait for the processes
         // themselves (a job reports zero shortly before the last process object is signalled).
         let mut helper_handles: Vec<OwnedHandle> = Vec::new();
@@ -3703,6 +3858,21 @@ impl ManagedChild {
                 break;
             }
 
+            if mode == ChildMode::OneShot && primary_exited && job_zero && !pipes_done {
+                // Every process in the Job Object has exited, yet stdout/stderr is still open
+                // (e.g., an App Execution Alias brokered child escaped the job and inherited the
+                // pipe). Drain any remaining output, then abandon the silent pipe instead of
+                // blocking until timeout.
+                if let Some(odl) = orphan_pipe_deadline {
+                    if Instant::now() >= odl {
+                        orphan_pipes_abandoned = true;
+                        break;
+                    }
+                } else {
+                    orphan_pipe_deadline = Some(Instant::now() + ORPHAN_PIPE_GRACE);
+                }
+            }
+
             if mode == ChildMode::OneShot && primary_exited && !job_zero && !reaped_done {
                 if !helper_pids.is_empty() {
                     let should_reap = pipes_done
@@ -3732,6 +3902,7 @@ impl ManagedChild {
                 deadline,
                 reap_deadline,
                 zero_fallback_deadline,
+                orphan_pipe_deadline,
                 helper_end_at,
                 job_poll_at.filter(|_| !job_zero),
             ]
@@ -3818,19 +3989,24 @@ impl ManagedChild {
                     } else {
                         (&mut stderr_slot, &mut *stderr_sink)
                     };
+                    if orphan_pipe_deadline.is_some() && ok != 0 && bytes_transferred > 0 {
+                        orphan_pipe_deadline = Some(Instant::now() + ORPHAN_PIPE_GRACE);
+                    }
                     handle_pipe_packet(ok, bytes_transferred, is_stdout, slot, sink, &mut hooks, true);
                 }
                 _ => {}
             }
         }
 
-        if timed_out {
-            if !reaped_done {
-                reaped_helpers = count_non_console_helpers(&helper_pids);
-            }
-            unsafe {
-                TerminateJobObject(self.job.raw(), 124);
-                TerminateProcess(self.process.raw(), 124);
+        if timed_out || orphan_pipes_abandoned {
+            if timed_out {
+                if !reaped_done {
+                    reaped_helpers = count_non_console_helpers(&helper_pids);
+                }
+                unsafe {
+                    TerminateJobObject(self.job.raw(), 124);
+                    TerminateProcess(self.process.raw(), 124);
+                }
             }
             stdout_slot.cancel_io();
             stderr_slot.cancel_io();
@@ -5189,5 +5365,110 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parse_app_exec_link_reparse_buffer_extracts_target_and_rejects_invalid() {
+        let make_buf = |tag: u32, version: u32, strings: &[&str]| -> Vec<u8> {
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&version.to_le_bytes());
+            for s in strings {
+                for u in s.encode_utf16().chain(std::iter::once(0)) {
+                    payload.extend_from_slice(&u.to_le_bytes());
+                }
+            }
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&payload);
+            buf
+        };
+
+        let target = r"C:\Program Files\WindowsApps\PythonSoftwareFoundation.Python.3.12_qbz5n2kfra8p0\python3.12.exe";
+        let valid = make_buf(
+            IO_REPARSE_TAG_APPEXECLINK,
+            3,
+            &[
+                "PythonSoftwareFoundation.Python.3.12_qbz5n2kfra8p0",
+                "PythonSoftwareFoundation.Python.3.12_qbz5n2kfra8p0!Python",
+                target,
+                "1",
+            ],
+        );
+        assert_eq!(
+            parse_app_exec_link_reparse_buffer(&valid),
+            Some(PathBuf::from(target))
+        );
+
+        // Wrong reparse tag is ignored.
+        let wrong_tag = make_buf(0xA000_000C, 3, &["a", "b", target]);
+        assert_eq!(parse_app_exec_link_reparse_buffer(&wrong_tag), None);
+
+        // Unsupported version is ignored.
+        let wrong_ver = make_buf(IO_REPARSE_TAG_APPEXECLINK, 2, &["a", "b", target]);
+        assert_eq!(parse_app_exec_link_reparse_buffer(&wrong_ver), None);
+
+        // Relative target or missing 3rd string is rejected.
+        let rel = make_buf(IO_REPARSE_TAG_APPEXECLINK, 3, &["a", "b", "python.exe"]);
+        assert_eq!(parse_app_exec_link_reparse_buffer(&rel), None);
+        let short = make_buf(IO_REPARSE_TAG_APPEXECLINK, 3, &["a", "b"]);
+        assert_eq!(parse_app_exec_link_reparse_buffer(&short), None);
+        assert_eq!(parse_app_exec_link_reparse_buffer(&[0u8; 8]), None);
+    }
+
+    #[test]
+    fn replace_cmdline_argv0_rewrites_only_program_token() {
+        let target = Path::new(r"C:\Program Files\WindowsApps\Py\python3.12.exe");
+
+        let quoted: Vec<u16> = r#""C:\Users\u\WindowsApps\python.exe" -c "print('hi')""#
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let rewritten = replace_cmdline_argv0(&quoted, target).unwrap();
+        let s = OsString::from_wide(rewritten.strip_suffix(&[0]).unwrap());
+        assert_eq!(
+            s.to_string_lossy(),
+            r#""C:\Program Files\WindowsApps\Py\python3.12.exe" -c "print('hi')""#
+        );
+
+        let bare: Vec<u16> = "python.exe"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let rewritten_bare = replace_cmdline_argv0(&bare, target).unwrap();
+        let s_bare = OsString::from_wide(rewritten_bare.strip_suffix(&[0]).unwrap());
+        assert_eq!(
+            s_bare.to_string_lossy(),
+            r#""C:\Program Files\WindowsApps\Py\python3.12.exe""#
+        );
+    }
+
+    #[test]
+    fn resolve_app_exec_alias_handles_regular_files_and_real_aliases() {
+        // Regular executable is not an App Execution Alias.
+        let comspec = resolve_comspec(&HashMap::new());
+        assert_eq!(resolve_app_exec_alias(&comspec), None);
+
+        // If the host has a real App Execution Alias in %LOCALAPPDATA%\Microsoft\WindowsApps,
+        // verify it resolves to an absolute executable path.
+        if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA") {
+            let winapps = PathBuf::from(local_appdata).join(r"Microsoft\WindowsApps");
+            if let Ok(entries) = std::fs::read_dir(&winapps) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
+                        if let Some(target) = resolve_app_exec_alias(&p) {
+                            assert!(target.is_absolute(), "target not absolute: {target:?}");
+                            assert!(
+                                target.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")),
+                                "unexpected target: {target:?}"
+                            );
+                            break;
+                        }
+                    }
+                }
+            }
+        }
     }
 }
