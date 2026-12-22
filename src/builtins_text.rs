@@ -5594,7 +5594,7 @@ impl AwkVm {
                 AwkAssignOp::Pow => a.powf(b),
                 AwkAssignOp::Assign => unreachable!(),
             };
-            let nv = AwkVal::Num(v);
+            let nv = AwkVal::Num(awk_nan_sign(v, a, b));
             self.eval_lvalue_set(target, key_opt, idx_opt, nv.clone())?;
             Ok(nv)
         }
@@ -5683,7 +5683,7 @@ impl AwkVm {
                     AwkBinOp::Pow => a.powf(b),
                     _ => unreachable!(),
                 };
-                Ok(AwkVal::Num(v))
+                Ok(AwkVal::Num(awk_nan_sign(v, a, b)))
             }
         }
     }
@@ -5785,14 +5785,15 @@ impl AwkVm {
                     *slot = self.eval_expr(a, depth + 1)?.as_num();
                 }
                 let [x, y] = values;
-                Ok(AwkVal::Num(match name {
+                let v = match name {
                     "sqrt" => x.sqrt(),
                     "exp" => x.exp(),
                     "log" => x.ln(),
                     "sin" => x.sin(),
                     "cos" => x.cos(),
                     _ => x.atan2(y),
-                }))
+                };
+                Ok(AwkVal::Num(awk_nan_sign(v, x, y)))
             }
             "sprintf" => {
                 let Some(fmt_e) = args.first() else {
@@ -6152,6 +6153,16 @@ fn awk_record_no_seed(val: &AwkVal) -> usize {
         n as usize
     } else {
         0
+    }
+}
+
+/// The sign of a fresh "not a number" depends on the processor: x86 sets it, ARM does not. gawk's
+/// recorded output has it set, so `sqrt(-1)` prints `-nan` on both.
+fn awk_nan_sign(v: f64, a: f64, b: f64) -> f64 {
+    if v.is_nan() && !a.is_nan() && !b.is_nan() {
+        f64::NAN.copysign(-1.0)
+    } else {
+        v
     }
 }
 
@@ -10436,6 +10447,7 @@ mod tests {
         ("awk 'BEGIN{print 1/3, 100/7, 1e6, 1e16, 2^53, -2^70, 0.1+0.2, 1234567.8, 1e-7}' f", 0, "0.333333 14.2857 1000000 10000000000000000 9007199254740992 -1180591620717411303424 0.3 1.23457e+06 1e-07\n"),
         ("awk 'BEGIN{print sqrt(160), exp(1), log(10), sin(1), cos(1), atan2(1,1), log(0), exp(1000)}' f", 0, "12.6491 2.71828 2.30259 0.841471 0.540302 0.785398 -inf +inf\n"),
         ("awk 'BEGIN{print sqrt(-1), log(-2)}' f", 0, "-nan -nan\n"),
+        ("awk 'BEGIN{x=exp(1000); print x-x, x*0, x%2, -log(-1); x-=x; print x}' f", 0, "-nan -nan -nan +nan\n-nan\n"),
         ("awk '{s+=$4} END{print s, s/NR; printf \"%.2f|%d|%i|%s\\n\", s, s, s, s/NR}' f", 0, "4110.75 1027.69\n4110.75|4110|4110|1027.69\n"),
         ("awk '{printf \"%-6s|%5d|%08.3f|%+d|%x|%X|%o|%e\\n\", $1, $2, $4, $2, $2, $2, $2, $4}' f", 0, "alice |   30|1200.500|+30|1e|1E|36|1.200500e+03\nbob   |   25|0900.000|+25|19|19|31|9.000000e+02\ncarol |   35|2000.250|+35|23|23|43|2.000250e+03\ndave  |   40|0010.000|+40|28|28|50|1.000000e+01\n"),
         ("awk 'BEGIN{printf \"%c%c|%c|\\n\", \"hello\", 233, 65}' f", 0, "hé|A|\n"),
