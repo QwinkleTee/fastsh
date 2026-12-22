@@ -5097,6 +5097,111 @@ mod tests {
     }
 
     #[test]
+    fn parse_app_exec_link_reparse_buffer_extracts_target_and_rejects_invalid() {
+        let make_buf = |tag: u32, version: u32, strings: &[&str]| -> Vec<u8> {
+            let mut payload = Vec::new();
+            payload.extend_from_slice(&version.to_le_bytes());
+            for s in strings {
+                for u in s.encode_utf16().chain(std::iter::once(0)) {
+                    payload.extend_from_slice(&u.to_le_bytes());
+                }
+            }
+            let mut buf = Vec::new();
+            buf.extend_from_slice(&tag.to_le_bytes());
+            buf.extend_from_slice(&(payload.len() as u16).to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&payload);
+            buf
+        };
+
+        let target = r"C:\Program Files\WindowsApps\PythonSoftwareFoundation.Python.3.12_qbz5n2kfra8p0\python3.12.exe";
+        let valid = make_buf(
+            IO_REPARSE_TAG_APPEXECLINK,
+            3,
+            &[
+                "PythonSoftwareFoundation.Python.3.12_qbz5n2kfra8p0",
+                "PythonSoftwareFoundation.Python.3.12_qbz5n2kfra8p0!Python",
+                target,
+                "1",
+            ],
+        );
+        assert_eq!(
+            parse_app_exec_link_reparse_buffer(&valid),
+            Some(PathBuf::from(target))
+        );
+
+        // Wrong reparse tag is ignored.
+        let wrong_tag = make_buf(0xA000_000C, 3, &["a", "b", target]);
+        assert_eq!(parse_app_exec_link_reparse_buffer(&wrong_tag), None);
+
+        // Unsupported version is ignored.
+        let wrong_ver = make_buf(IO_REPARSE_TAG_APPEXECLINK, 2, &["a", "b", target]);
+        assert_eq!(parse_app_exec_link_reparse_buffer(&wrong_ver), None);
+
+        // Relative target or missing 3rd string is rejected.
+        let rel = make_buf(IO_REPARSE_TAG_APPEXECLINK, 3, &["a", "b", "python.exe"]);
+        assert_eq!(parse_app_exec_link_reparse_buffer(&rel), None);
+        let short = make_buf(IO_REPARSE_TAG_APPEXECLINK, 3, &["a", "b"]);
+        assert_eq!(parse_app_exec_link_reparse_buffer(&short), None);
+        assert_eq!(parse_app_exec_link_reparse_buffer(&[0u8; 8]), None);
+    }
+
+    #[test]
+    fn replace_cmdline_argv0_rewrites_only_program_token() {
+        let target = Path::new(r"C:\Program Files\WindowsApps\Py\python3.12.exe");
+
+        let quoted: Vec<u16> = r#""C:\Users\u\WindowsApps\python.exe" -c "print('hi')""#
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let rewritten = replace_cmdline_argv0(&quoted, target).unwrap();
+        let s = OsString::from_wide(rewritten.strip_suffix(&[0]).unwrap());
+        assert_eq!(
+            s.to_string_lossy(),
+            r#""C:\Program Files\WindowsApps\Py\python3.12.exe" -c "print('hi')""#
+        );
+
+        let bare: Vec<u16> = "python.exe"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let rewritten_bare = replace_cmdline_argv0(&bare, target).unwrap();
+        let s_bare = OsString::from_wide(rewritten_bare.strip_suffix(&[0]).unwrap());
+        assert_eq!(
+            s_bare.to_string_lossy(),
+            r#""C:\Program Files\WindowsApps\Py\python3.12.exe""#
+        );
+    }
+
+    #[test]
+    fn resolve_app_exec_alias_handles_regular_files_and_real_aliases() {
+        // Regular executable is not an App Execution Alias.
+        let comspec = resolve_comspec(&HashMap::new());
+        assert_eq!(resolve_app_exec_alias(&comspec), None);
+
+        // If the host has a real App Execution Alias in %LOCALAPPDATA%\Microsoft\WindowsApps,
+        // verify it resolves to an absolute executable path.
+        if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA") {
+            let winapps = PathBuf::from(local_appdata).join(r"Microsoft\WindowsApps");
+            if let Ok(entries) = std::fs::read_dir(&winapps) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
+                        if let Some(target) = resolve_app_exec_alias(&p) {
+                            assert!(target.is_absolute(), "target not absolute: {target:?}");
+                            assert!(
+                                target.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")),
+                                "unexpected target: {target:?}"
+                            );
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn managed_child_timeout_and_abort_event_cancel_cleanly() {
         let comspec = resolve_comspec(&cached_process_env());
         let env = cached_process_env();
@@ -5365,110 +5470,5 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn parse_app_exec_link_reparse_buffer_extracts_target_and_rejects_invalid() {
-        let make_buf = |tag: u32, version: u32, strings: &[&str]| -> Vec<u8> {
-            let mut payload = Vec::new();
-            payload.extend_from_slice(&version.to_le_bytes());
-            for s in strings {
-                for u in s.encode_utf16().chain(std::iter::once(0)) {
-                    payload.extend_from_slice(&u.to_le_bytes());
-                }
-            }
-            let mut buf = Vec::new();
-            buf.extend_from_slice(&tag.to_le_bytes());
-            buf.extend_from_slice(&(payload.len() as u16).to_le_bytes());
-            buf.extend_from_slice(&0u16.to_le_bytes());
-            buf.extend_from_slice(&payload);
-            buf
-        };
-
-        let target = r"C:\Program Files\WindowsApps\PythonSoftwareFoundation.Python.3.12_qbz5n2kfra8p0\python3.12.exe";
-        let valid = make_buf(
-            IO_REPARSE_TAG_APPEXECLINK,
-            3,
-            &[
-                "PythonSoftwareFoundation.Python.3.12_qbz5n2kfra8p0",
-                "PythonSoftwareFoundation.Python.3.12_qbz5n2kfra8p0!Python",
-                target,
-                "1",
-            ],
-        );
-        assert_eq!(
-            parse_app_exec_link_reparse_buffer(&valid),
-            Some(PathBuf::from(target))
-        );
-
-        // Wrong reparse tag is ignored.
-        let wrong_tag = make_buf(0xA000_000C, 3, &["a", "b", target]);
-        assert_eq!(parse_app_exec_link_reparse_buffer(&wrong_tag), None);
-
-        // Unsupported version is ignored.
-        let wrong_ver = make_buf(IO_REPARSE_TAG_APPEXECLINK, 2, &["a", "b", target]);
-        assert_eq!(parse_app_exec_link_reparse_buffer(&wrong_ver), None);
-
-        // Relative target or missing 3rd string is rejected.
-        let rel = make_buf(IO_REPARSE_TAG_APPEXECLINK, 3, &["a", "b", "python.exe"]);
-        assert_eq!(parse_app_exec_link_reparse_buffer(&rel), None);
-        let short = make_buf(IO_REPARSE_TAG_APPEXECLINK, 3, &["a", "b"]);
-        assert_eq!(parse_app_exec_link_reparse_buffer(&short), None);
-        assert_eq!(parse_app_exec_link_reparse_buffer(&[0u8; 8]), None);
-    }
-
-    #[test]
-    fn replace_cmdline_argv0_rewrites_only_program_token() {
-        let target = Path::new(r"C:\Program Files\WindowsApps\Py\python3.12.exe");
-
-        let quoted: Vec<u16> = r#""C:\Users\u\WindowsApps\python.exe" -c "print('hi')""#
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let rewritten = replace_cmdline_argv0(&quoted, target).unwrap();
-        let s = OsString::from_wide(rewritten.strip_suffix(&[0]).unwrap());
-        assert_eq!(
-            s.to_string_lossy(),
-            r#""C:\Program Files\WindowsApps\Py\python3.12.exe" -c "print('hi')""#
-        );
-
-        let bare: Vec<u16> = "python.exe"
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let rewritten_bare = replace_cmdline_argv0(&bare, target).unwrap();
-        let s_bare = OsString::from_wide(rewritten_bare.strip_suffix(&[0]).unwrap());
-        assert_eq!(
-            s_bare.to_string_lossy(),
-            r#""C:\Program Files\WindowsApps\Py\python3.12.exe""#
-        );
-    }
-
-    #[test]
-    fn resolve_app_exec_alias_handles_regular_files_and_real_aliases() {
-        // Regular executable is not an App Execution Alias.
-        let comspec = resolve_comspec(&HashMap::new());
-        assert_eq!(resolve_app_exec_alias(&comspec), None);
-
-        // If the host has a real App Execution Alias in %LOCALAPPDATA%\Microsoft\WindowsApps,
-        // verify it resolves to an absolute executable path.
-        if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA") {
-            let winapps = PathBuf::from(local_appdata).join(r"Microsoft\WindowsApps");
-            if let Ok(entries) = std::fs::read_dir(&winapps) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")) {
-                        if let Some(target) = resolve_app_exec_alias(&p) {
-                            assert!(target.is_absolute(), "target not absolute: {target:?}");
-                            assert!(
-                                target.extension().is_some_and(|e| e.eq_ignore_ascii_case("exe")),
-                                "unexpected target: {target:?}"
-                            );
-                            break;
-                        }
-                    }
-                }
-            }
-        }
     }
 }
