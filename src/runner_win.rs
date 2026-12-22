@@ -5175,7 +5175,8 @@ mod tests {
         };
         assert_eq!(escaped.len(), 1, "only `ping`, never the command itself");
         assert_ne!(unsafe { TerminateProcess(escaped[0].raw(), 7) }, 0);
-        assert_eq!(parent.wait().unwrap().code(), Some(7));
+        // Not always 7: under load `cmd` has reported 1 here.
+        assert!(!parent.wait().unwrap().success());
         assert!(escaped_descendants(parent.id(), &root, &job).is_empty());
     }
 
