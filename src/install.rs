@@ -713,7 +713,8 @@ const SHELL_SUPPORT: &str = "Write normal Bash, multi-line if needed (loops, fun
 /// legacy `~/.gemini/antigravity/global_workflows/fastsh.md` as fastsh-owned before removing it.
 const RULE_CONTENT_HEADING: &str = "# fastsh Usage (Windows)";
 
-const POWERSHELL_HABITS_LINE: &str = "- PowerShell habits: `Get-Content` -> `cat`/`slice`, `Get-ChildItem` -> `fd`/`ls`, `Select-String` -> `rg`. Whole PowerShell scripts (`Get-CimInstance`, `Get-Service`, registry) run as they are; do not mix them with Bash.\n";
+/// Shared by every rule. Antigravity's always-on rule has a size limit, so it gets only this part.
+const POWERSHELL_HABITS: &str = "- PowerShell habits: `Get-Content` -> `cat`/`slice`, `Get-ChildItem` -> `fd`/`ls`, `Select-String` -> `rg`.";
 
 fn render_antigravity_always_on_rule(always_on_frontmatter: bool, include_allow_shell: bool) -> String {
     let mut out = String::new();
@@ -730,7 +731,8 @@ fn render_antigravity_always_on_rule(always_on_frontmatter: bool, include_allow_
     out.push_str(
         "- Batch independent lookups in 1 `run_batch` call; pass `compact: true` or `max_output_bytes`, and narrow reads with `outline`/`slice`/`rg --counts`.\n",
     );
-    out.push_str(POWERSHELL_HABITS_LINE);
+    out.push_str(POWERSHELL_HABITS);
+    out.push('\n');
     out.push_str(
         "- Prefer built-in `which` over `where`, and `fetch` over `curl`/`Invoke-WebRequest` for plain HTTP GETs only (POST, custom headers, auth, and binary downloads still use `curl`).\n",
     );
@@ -871,7 +873,10 @@ fn render_rule_content(
     out.push_str(
         "- Built-ins (0ms spawn, 64 MB cached): `rg --counts -F -e pat1 -e pat2`, `fd -e py . | xargs wc -l | grep -v ' total$' | sort -rn | head -n 5`, `awk`, `jq`, `cut`, `tr`, `outline`, `slice a:1-80 b:20-90`, `diff`.\n",
     );
-    out.push_str(POWERSHELL_HABITS_LINE);
+    out.push_str(POWERSHELL_HABITS);
+    out.push_str(
+        " Whole PowerShell scripts (`Get-CimInstance`, `Get-Service`, registry) run as they are; do not mix them with Bash.\n",
+    );
     out.push_str(
         "- Web docs: `fetch <url>` then drill from 1h cache via `--query`, `--find`, `--section`, or `--lines A-B`.\n",
     );
