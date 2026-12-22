@@ -324,7 +324,11 @@ pub const AGENTS: &[AgentSpec] = &[
         id: "claude-desktop",
         display_name: "Claude Desktop",
         default_preset: Some("claude"),
-        client_matchers: &[ClientMatcher::Contains("claude")],
+        client_matchers: &[
+            ClientMatcher::Contains("claude"),
+            // The app names itself `local-agent-mode-<server>` in its agent sessions (Code tab).
+            ClientMatcher::Prefix("local-agent-mode-"),
+        ],
         runtime_env_rules: &[],
         config: AgentConfigSpec {
             label: "Claude Desktop",
@@ -1603,6 +1607,7 @@ mod tests {
         assert_eq!(normalize_client("Claude Code"), "claude-code");
         assert_eq!(normalize_client("claude_code_cli"), "claude-code");
         assert_eq!(normalize_client("Claude Desktop"), "claude-desktop");
+        assert_eq!(normalize_client("local-agent-mode-fastsh"), "claude-desktop");
         assert_eq!(normalize_client("agy"), "antigravity");
         assert_eq!(normalize_client("agy-cli"), "antigravity");
         assert_eq!(normalize_client("fastsh-cli"), "cli");
