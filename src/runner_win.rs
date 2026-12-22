@@ -18,7 +18,7 @@ use crate::shell::OutputTap;
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, SetHandleInformation, ERROR_INVALID_PARAMETER, ERROR_IO_PENDING,
-    ERROR_OPERATION_ABORTED, GENERIC_READ, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT,
+    ERROR_OPERATION_ABORTED, FILETIME, GENERIC_READ, GENERIC_WRITE, HANDLE, HANDLE_FLAG_INHERIT,
     INVALID_HANDLE_VALUE, STILL_ACTIVE,
 };
 use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
@@ -28,6 +28,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, OPEN_EXISTING,
     PIPE_ACCESS_INBOUND, PIPE_ACCESS_OUTBOUND,
+};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
 };
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
@@ -43,13 +46,13 @@ use windows_sys::Win32::System::Pipes::{
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, CreateProcessW, DeleteProcThreadAttributeList, GetCurrentThreadStackLimits,
-    GetExitCodeProcess,
+    GetExitCodeProcess, GetProcessTimes,
     InitializeProcThreadAttributeList, OpenProcess, QueryFullProcessImageNameW,
     RegisterWaitForSingleObject, ResetEvent, ResumeThread, SetEvent, TerminateProcess,
     UnregisterWaitEx, UpdateProcThreadAttribute, WaitForMultipleObjects, WaitForSingleObject,
     CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, EXTENDED_STARTUPINFO_PRESENT,
     INFINITE, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION,
-    PROCESS_SYNCHRONIZE, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW,
+    PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW,
     STARTUPINFOW, WT_EXECUTEONLYONCE,
 };
 use windows_sys::Win32::System::IO::{
@@ -3999,6 +4002,8 @@ impl ManagedChild {
         }
 
         if timed_out || orphan_pipes_abandoned {
+            // Looked up before the job ends, while the parents that link them are still listed.
+            let escaped = escaped_descendants(self.pid, &self.process, &self.job);
             if timed_out {
                 if !reaped_done {
                     reaped_helpers = count_non_console_helpers(&helper_pids);
@@ -4006,6 +4011,11 @@ impl ManagedChild {
                 unsafe {
                     TerminateJobObject(self.job.raw(), 124);
                     TerminateProcess(self.process.raw(), 124);
+                }
+            }
+            for process in &escaped {
+                if unsafe { TerminateProcess(process.raw(), 124) } != 0 {
+                    reaped_helpers += 1;
                 }
             }
             stdout_slot.cancel_io();
@@ -4119,6 +4129,54 @@ fn open_job_member(pid: u32, job: &OwnedHandle) -> Option<OwnedHandle> {
     let mut member = 0;
     let ok = unsafe { IsProcessInJob(handle.raw(), job.raw(), &mut member) };
     (ok != 0 && member != 0).then_some(handle)
+}
+
+fn process_created_at(process: &OwnedHandle) -> Option<u64> {
+    let [mut created, mut exit, mut kernel, mut user]: [FILETIME; 4] = unsafe { std::mem::zeroed() };
+    let ok =
+        unsafe { GetProcessTimes(process.raw(), &mut created, &mut exit, &mut kernel, &mut user) };
+    (ok != 0)
+        .then(|| (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+}
+
+/// Live descendants of `root` outside `job`. Windows starts the children of a packaged program
+/// (Store Python, `pwsh`) outside the job, so ending the job alone would leave them running.
+fn escaped_descendants(root_pid: u32, root: &OwnedHandle, job: &OwnedHandle) -> Vec<OwnedHandle> {
+    let mut escaped = Vec::new();
+    let Some(root_created) = process_created_at(root) else {
+        return escaped;
+    };
+    let snapshot = OwnedHandle(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) });
+    if !snapshot.is_valid() {
+        return escaped;
+    }
+    let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    let mut more = unsafe { Process32FirstW(snapshot.raw(), &mut entry) };
+    while more != 0 {
+        children.entry(entry.th32ParentProcessID).or_default().push(entry.th32ProcessID);
+        more = unsafe { Process32NextW(snapshot.raw(), &mut entry) };
+    }
+    let mut parents = vec![(root_pid, root_created)];
+    while let Some((parent, parent_created)) = parents.pop() {
+        // Removing the list also ends the walk if reused process IDs form a loop.
+        for pid in children.remove(&parent).unwrap_or_default() {
+            let access = PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION;
+            let process = OwnedHandle(unsafe { OpenProcess(access, 0, pid) });
+            // A "child" older than its parent belongs to an earlier process with the same ID.
+            let Some(created) = process_created_at(&process).filter(|&c| c >= parent_created) else {
+                continue;
+            };
+            parents.push((pid, created));
+            let mut member = 0;
+            let known = unsafe { IsProcessInJob(process.raw(), job.raw(), &mut member) } != 0;
+            if known && member == 0 && !is_ignored_or_exited_helper_pid(pid) {
+                escaped.push(process);
+            }
+        }
+    }
+    escaped
 }
 
 /// Number of live processes in `job`, or `None` if Windows cannot tell.
@@ -5094,6 +5152,31 @@ mod tests {
         empty.push(b"all");
         assert!(empty.take_bytes().is_empty());
         assert_eq!(empty.dropped_bytes(), 3);
+    }
+
+    #[test]
+    fn escaped_descendants_finds_only_live_processes_outside_the_job_issue204() {
+        let mut parent = std::process::Command::new(resolve_comspec(&cached_process_env()))
+            .args(["/d", "/c", "ping -n 30 127.0.0.1 >nul"])
+            .spawn()
+            .unwrap();
+        let open = |pid| {
+            OwnedHandle(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })
+        };
+        let root = open(parent.id());
+        let job = OwnedHandle(unsafe { CreateJobObjectW(null(), null()) });
+        let give_up = Instant::now() + Duration::from_secs(10);
+        let escaped = loop {
+            let found = escaped_descendants(parent.id(), &root, &job);
+            if !found.is_empty() || Instant::now() >= give_up {
+                break found;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert_eq!(escaped.len(), 1, "only `ping`, never the command itself");
+        assert_ne!(unsafe { TerminateProcess(escaped[0].raw(), 7) }, 0);
+        assert_eq!(parent.wait().unwrap().code(), Some(7));
+        assert!(escaped_descendants(parent.id(), &root, &job).is_empty());
     }
 
     #[test]
