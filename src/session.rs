@@ -2749,14 +2749,12 @@ impl Drop for DoctorTempFixture {
     }
 }
 
-/// Runs a ~1-second latency profiler + Windows 11 Dev Drive & tool check.
-#[allow(dead_code)]
-pub async fn run_doctor() -> String {
-    run_doctor_report(false).await
-}
-
-/// Runs `run_doctor` and formats output as human-readable text or privacy-safe JSON (`--json`).
-pub async fn run_doctor_report(json: bool) -> String {
+/// Runs a ~1-second latency profiler + Windows 11 Dev Drive & tool check. `json` reports the
+/// same as JSON without personal paths.
+pub async fn run_doctor(json: bool) -> String {
+    fn passed<E>(res: &Result<shell::RunOutput, E>) -> bool {
+        matches!(res, Ok(o) if o.exit_code == 0)
+    }
     let total_start = Instant::now();
     let cpus = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -2800,9 +2798,10 @@ pub async fn run_doctor_report(json: bool) -> String {
 
     // 1. Built-in latency (5 runs)
     let mut builtin_samples = Vec::with_capacity(5);
+    let mut builtin_ok = true;
     for _ in 0..5 {
         let t = Instant::now();
-        let _ = shell::run_command("echo ok", probe_cwd_ref, None).await;
+        builtin_ok &= passed(&shell::run_command("echo ok", probe_cwd_ref, None).await);
         builtin_samples.push(t.elapsed().as_secs_f64() * 1000.0);
     }
     builtin_samples.sort_by(|a, b| a.total_cmp(b));
@@ -2846,9 +2845,10 @@ pub async fn run_doctor_report(json: bool) -> String {
 
     // 3. External native spawn latency (5 runs — run in temp_dir so child CWD handles never lock `fixture`)
     let mut ext_samples = Vec::with_capacity(5);
+    let mut ext_ok = true;
     for _ in 0..5 {
         let t = Instant::now();
-        let _ = shell::run_command("cmd /c exit 0", temp_cwd_ref, None).await;
+        ext_ok &= passed(&shell::run_command("cmd /c exit 0", temp_cwd_ref, None).await);
         ext_samples.push(t.elapsed().as_secs_f64() * 1000.0);
     }
     ext_samples.sort_by(|a, b| a.total_cmp(b));
@@ -2863,7 +2863,7 @@ pub async fn run_doctor_report(json: bool) -> String {
     )
     .await;
     let ps_ms = ps_t.elapsed().as_secs_f64() * 1000.0;
-    let ps_ok = matches!(ps_res, Ok(o) if o.exit_code == 0);
+    let ps_ok = passed(&ps_res);
     let ps_note = if ps_ok {
         let ratio = ps_ms / builtin_med.max(0.05);
         format!("{ps_ms:.1} ms ({ratio:.0}x slower than fastsh built-in)")
@@ -2896,12 +2896,12 @@ pub async fn run_doctor_report(json: bool) -> String {
             "total_ms": total_ms,
             "storage": storage_json,
             "checks": {
-                "builtin_echo": { "ok": true, "median_ms": (builtin_med * 100.0).round() / 100.0 },
-                "builtin_parallel_burst": { "ok": true, "elapsed_ms": burst_out.total_elapsed_ms },
-                "rg_parallel_cold": { "ok": true, "elapsed_ms": rg_cold.total_elapsed_ms },
-                "rg_parallel_warm": { "ok": true, "elapsed_ms": rg_warm.total_elapsed_ms },
+                "builtin_echo": { "ok": builtin_ok, "median_ms": (builtin_med * 100.0).round() / 100.0 },
+                "builtin_parallel_burst": { "ok": burst_out.results.iter().all(passed), "elapsed_ms": burst_out.total_elapsed_ms },
+                "rg_parallel_cold": { "ok": rg_cold.results.iter().all(passed), "elapsed_ms": rg_cold.total_elapsed_ms },
+                "rg_parallel_warm": { "ok": rg_warm.results.iter().all(passed), "elapsed_ms": rg_warm.total_elapsed_ms },
                 "piped_rg": { "ok": pipe_ok },
-                "external_cmd": { "ok": true, "median_ms": (ext_med * 100.0).round() / 100.0 },
+                "external_cmd": { "ok": ext_ok, "median_ms": (ext_med * 100.0).round() / 100.0 },
                 "powershell_5_1": {
                     "ok": ps_ok,
                     "elapsed_ms": if ps_ok { Some((ps_ms * 10.0).round() / 10.0) } else { None },
@@ -3727,7 +3727,13 @@ mod tests {
 
     #[tokio::test]
     async fn doctor_is_isolated_from_cwd_and_excludes_domain_tools() {
-        let report = run_doctor().await;
+        let json: serde_json::Value = serde_json::from_str(&run_doctor(true).await).unwrap();
+        for (name, check) in json["checks"].as_object().unwrap() {
+            assert_eq!(check["ok"], name != "powershell_5_1" || check["elapsed_ms"].is_number(), "{name}: {json}");
+        }
+        assert!(!json.to_string().contains('\\'), "no paths: {json}");
+
+        let report = run_doctor(false).await;
         assert!(report.contains("fastsh doctor"), "got: {report}");
         assert!(
             report.contains("piped `| rg` self-test:") && report.contains("PASS"),

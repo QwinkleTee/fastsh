@@ -1501,7 +1501,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             }
         }
         Commands::Doctor { json } => {
-            println!("{}", session::run_doctor_report(json).await);
+            println!("{}", session::run_doctor(json).await);
         }
         Commands::Install {
             dry_run,
