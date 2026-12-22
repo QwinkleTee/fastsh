@@ -15303,6 +15303,126 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_cmd_subst_input_redir() {
+        let base = std::env::temp_dir().join(format!("fastsh_cmd_subst_redir_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root_dir = base.join("root");
+        std::fs::create_dir_all(&root_dir).unwrap();
+        let cwd = root_dir.to_string_lossy().into_owned();
+
+        let outside = base.join("outside.txt");
+        std::fs::write(&outside, "secret\n").unwrap();
+        std::fs::write(root_dir.join("v.txt"), "1.2.3\n").unwrap();
+        std::fs::write(root_dir.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        std::fs::write(root_dir.join("base.txt"), "C:/work/app\n").unwrap();
+
+        let r_ver = run_command(r#"v=$(<v.txt); echo "version=[$v]""#, Some(&cwd), Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(r_ver.exit_code, 0, "stderr={}", r_ver.stderr);
+        assert_eq!(r_ver.stdout.trim(), "version=[1.2.3]");
+
+        for cmd in [
+            r#"x=$(<a.txt); echo "[$x]""#,
+            r#"x=$(< a.txt); echo "[$x]""#,
+            r#"x=`<a.txt`; echo "[$x]""#,
+            r#"x=$(<a.txt cat); echo "[$x]""#,
+        ] {
+            let r = run_command(cmd, Some(&cwd), Some(5_000)).await.unwrap();
+            assert_eq!(r.exit_code, 0, "cmd={cmd} stderr={}", r.stderr);
+            assert_eq!(r.stdout.trim_end(), "[one\ntwo\nthree]", "cmd={cmd}");
+        }
+
+        let r_for = run_command(
+            r#"for i in $(<a.txt); do echo "$i"; done"#,
+            Some(&cwd),
+            Some(5_000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_for.exit_code, 0, "stderr={}", r_for.stderr);
+        assert_eq!(r_for.stdout.replace("\r\n", "\n"), "one\ntwo\nthree\n");
+
+        let r_arr = run_command(
+            r#"arr=($(<a.txt)); echo ${#arr[@]}"#,
+            Some(&cwd),
+            Some(5_000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_arr.exit_code, 0, "stderr={}", r_arr.stderr);
+        assert_eq!(r_arr.stdout.trim(), "3");
+
+        let r_cmp = run_command(
+            r#"if [ "$(<a.txt)" = "$(cat a.txt)" ]; then echo same; else echo differ; fi"#,
+            Some(&cwd),
+            Some(5_000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_cmp.exit_code, 0, "stderr={}", r_cmp.stderr);
+        assert_eq!(r_cmp.stdout.trim(), "same");
+
+        let r_path = run_command(
+            r#"echo rm -rf "$(<base.txt)/build""#,
+            Some(&cwd),
+            Some(5_000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_path.exit_code, 0, "stderr={}", r_path.stderr);
+        assert_eq!(r_path.stdout.trim(), "rm -rf C:/work/app/build");
+
+        let r_null = run_command(r#"x=$(</dev/null); echo "[$x]""#, Some(&cwd), Some(5_000))
+            .await
+            .unwrap();
+        assert_eq!(r_null.exit_code, 0, "stderr={}", r_null.stderr);
+        assert_eq!(r_null.stdout.trim(), "[]");
+
+        let r_miss = run_command(
+            r#"v=$(<missing.txt); echo "$?:[$v]""#,
+            Some(&cwd),
+            Some(5_000),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_miss.stdout.trim(), "1:[]");
+        assert!(
+            r_miss.stderr.contains("missing.txt"),
+            "stderr={}",
+            r_miss.stderr
+        );
+
+        let r_root_ok = crate::shell::run_command_with_root(
+            r#"echo "$(<v.txt)""#,
+            Some(&cwd),
+            Some(5_000),
+            Some(root_dir.as_path()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_root_ok.exit_code, 0, "stderr={}", r_root_ok.stderr);
+        assert_eq!(r_root_ok.stdout.trim(), "1.2.3");
+
+        let r_root_esc = crate::shell::run_command_with_root(
+            r#"echo "$(<../outside.txt)""#,
+            Some(&cwd),
+            Some(5_000),
+            Some(root_dir.as_path()),
+        )
+        .await
+        .unwrap();
+        assert_ne!(r_root_esc.exit_code, 0, "$(<../outside.txt) must be blocked by --root");
+        assert!(
+            r_root_esc.stderr.contains("blocked by --root"),
+            "stderr={}",
+            r_root_esc.stderr
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
     async fn qa_r6_ws_split_nested_dispatch_subst_stderr_and_redir_globs() {
         let base = std::env::temp_dir().join(format!("fastsh_v2_qa_r6_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -16106,126 +16226,6 @@ mod tests {
             assert_eq!(r.exit_code, 0, "cmd={cmd:?} stderr={}", r.stderr);
             assert_eq!(std::fs::read(&orig).unwrap(), b"z\n", "cmd={cmd:?}");
         }
-
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[tokio::test]
-    async fn test_cmd_subst_input_redir() {
-        let base = std::env::temp_dir().join(format!("fastsh_cmd_subst_redir_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let root_dir = base.join("root");
-        std::fs::create_dir_all(&root_dir).unwrap();
-        let cwd = root_dir.to_string_lossy().into_owned();
-
-        let outside = base.join("outside.txt");
-        std::fs::write(&outside, "secret\n").unwrap();
-        std::fs::write(root_dir.join("v.txt"), "1.2.3\n").unwrap();
-        std::fs::write(root_dir.join("a.txt"), "one\ntwo\nthree\n").unwrap();
-        std::fs::write(root_dir.join("base.txt"), "C:/work/app\n").unwrap();
-
-        let r_ver = run_command(r#"v=$(<v.txt); echo "version=[$v]""#, Some(&cwd), Some(5_000))
-            .await
-            .unwrap();
-        assert_eq!(r_ver.exit_code, 0, "stderr={}", r_ver.stderr);
-        assert_eq!(r_ver.stdout.trim(), "version=[1.2.3]");
-
-        for cmd in [
-            r#"x=$(<a.txt); echo "[$x]""#,
-            r#"x=$(< a.txt); echo "[$x]""#,
-            r#"x=`<a.txt`; echo "[$x]""#,
-            r#"x=$(<a.txt cat); echo "[$x]""#,
-        ] {
-            let r = run_command(cmd, Some(&cwd), Some(5_000)).await.unwrap();
-            assert_eq!(r.exit_code, 0, "cmd={cmd} stderr={}", r.stderr);
-            assert_eq!(r.stdout.trim_end(), "[one\ntwo\nthree]", "cmd={cmd}");
-        }
-
-        let r_for = run_command(
-            r#"for i in $(<a.txt); do echo "$i"; done"#,
-            Some(&cwd),
-            Some(5_000),
-        )
-        .await
-        .unwrap();
-        assert_eq!(r_for.exit_code, 0, "stderr={}", r_for.stderr);
-        assert_eq!(r_for.stdout.replace("\r\n", "\n"), "one\ntwo\nthree\n");
-
-        let r_arr = run_command(
-            r#"arr=($(<a.txt)); echo ${#arr[@]}"#,
-            Some(&cwd),
-            Some(5_000),
-        )
-        .await
-        .unwrap();
-        assert_eq!(r_arr.exit_code, 0, "stderr={}", r_arr.stderr);
-        assert_eq!(r_arr.stdout.trim(), "3");
-
-        let r_cmp = run_command(
-            r#"if [ "$(<a.txt)" = "$(cat a.txt)" ]; then echo same; else echo differ; fi"#,
-            Some(&cwd),
-            Some(5_000),
-        )
-        .await
-        .unwrap();
-        assert_eq!(r_cmp.exit_code, 0, "stderr={}", r_cmp.stderr);
-        assert_eq!(r_cmp.stdout.trim(), "same");
-
-        let r_path = run_command(
-            r#"echo rm -rf "$(<base.txt)/build""#,
-            Some(&cwd),
-            Some(5_000),
-        )
-        .await
-        .unwrap();
-        assert_eq!(r_path.exit_code, 0, "stderr={}", r_path.stderr);
-        assert_eq!(r_path.stdout.trim(), "rm -rf C:/work/app/build");
-
-        let r_null = run_command(r#"x=$(</dev/null); echo "[$x]""#, Some(&cwd), Some(5_000))
-            .await
-            .unwrap();
-        assert_eq!(r_null.exit_code, 0, "stderr={}", r_null.stderr);
-        assert_eq!(r_null.stdout.trim(), "[]");
-
-        let r_miss = run_command(
-            r#"v=$(<missing.txt); echo "$?:[$v]""#,
-            Some(&cwd),
-            Some(5_000),
-        )
-        .await
-        .unwrap();
-        assert_eq!(r_miss.stdout.trim(), "1:[]");
-        assert!(
-            r_miss.stderr.contains("missing.txt"),
-            "stderr={}",
-            r_miss.stderr
-        );
-
-        let r_root_ok = crate::shell::run_command_with_root(
-            r#"echo "$(<v.txt)""#,
-            Some(&cwd),
-            Some(5_000),
-            Some(root_dir.as_path()),
-        )
-        .await
-        .unwrap();
-        assert_eq!(r_root_ok.exit_code, 0, "stderr={}", r_root_ok.stderr);
-        assert_eq!(r_root_ok.stdout.trim(), "1.2.3");
-
-        let r_root_esc = crate::shell::run_command_with_root(
-            r#"echo "$(<../outside.txt)""#,
-            Some(&cwd),
-            Some(5_000),
-            Some(root_dir.as_path()),
-        )
-        .await
-        .unwrap();
-        assert_ne!(r_root_esc.exit_code, 0, "$(<../outside.txt) must be blocked by --root");
-        assert!(
-            r_root_esc.stderr.contains("blocked by --root"),
-            "stderr={}",
-            r_root_esc.stderr
-        );
 
         let _ = std::fs::remove_dir_all(&base);
     }
