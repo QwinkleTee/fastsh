@@ -10140,7 +10140,8 @@ fn hidden_failure(stage: &Stmt, status: i32) -> Option<String> {
     let expected = match (name.as_deref(), status) {
         (_, 0 | 141) => true,
         (Some(n), 1) => !FAILS_WITH_1.contains(&n),
-        (None, 1) | (Some("robocopy"), 2..8) => true,
+        // `xargs` turns the 1 of a search without a match into 123.
+        (None, 1) | (Some("xargs"), 123) | (Some("robocopy"), 2..8) => true,
         _ => false,
     };
     if expected || errors_discarded(stage) {
@@ -13681,6 +13682,8 @@ mod tests {
             (r"C:\\tools\\NPM.cmd test", 1, true),
             ("git grep x", 1, false),
             ("git grep x", 128, true),
+            ("xargs rg x", 123, false),
+            ("xargs nope", 127, true),
             ("robocopy a b", 3, false),
             ("robocopy a b", 8, true),
             ("pytest 2>/dev/null", 1, false),
