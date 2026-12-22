@@ -8434,6 +8434,12 @@ fn eval_stmt(
             } else {
                 statuses.last().copied().unwrap_or(0)
             };
+            if code == 0 && !*negated {
+                let hidden = stages.iter().zip(&statuses);
+                if let Some(note) = hidden.filter_map(|(s, &st)| hidden_failure(s, st)).next() {
+                    frame.stats.meta.lock().hidden_failure.get_or_insert(note);
+                }
+            }
             if *negated {
                 code = i32::from(code == 0);
                 frame.state.failure_exempt = true;
@@ -10117,6 +10123,42 @@ fn eval_simple_expanded(
 
 /// Adds what a concurrently running part of a script recorded in its own stats (it needs its
 /// own abort flag) to the script's stats, so footers and metrics match a sequential run.
+/// The footer note for a pipeline step that failed although the pipeline succeeded. Status 141 is
+/// a reader that stopped early (`| head`), and 1 is how search and compare tools say "no match".
+fn hidden_failure(stage: &Stmt, status: i32) -> Option<String> {
+    let name = stage_program(stage);
+    let only_no_match = status == 1
+        && name.as_deref().is_none_or(|n| {
+            matches!(
+                n,
+                "rg" | "grep" | "egrep" | "fgrep" | "findstr" | "diff" | "cmp" | "test" | "["
+            )
+        });
+    if matches!(status, 0 | 141) || only_no_match {
+        return None;
+    }
+    let who = name.map_or_else(|| "a step".to_string(), |n| format!("`{n}`"));
+    Some(format!("{who} before the pipe failed: exit {status}"))
+}
+
+/// The program a pipeline step runs, when its text names it.
+fn stage_program(stage: &Stmt) -> Option<String> {
+    match stage {
+        Stmt::Redirected { stmt, .. } => stage_program(stmt),
+        Stmt::Simple(cmd) => {
+            let word = cmd.items.iter().find_map(|item| match item {
+                SimpleItem::Word(w) if !w.contains('=') => Some(w.trim_matches(['"', '\''])),
+                _ => None, // `NAME=value` before the program
+            })?;
+            let base = word.rsplit(['/', '\\']).next()?;
+            let plain = |c: char| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '[' | '+');
+            let name = base.strip_suffix(".exe").unwrap_or(base);
+            (!name.is_empty() && name.chars().all(plain)).then(|| name.to_string())
+        }
+        _ => None,
+    }
+}
+
 fn absorb_child_stats(parent: &ExecStats, child: &ExecStats) {
     for (total, part) in [
         (&parent.used_builtin, &child.used_builtin),
@@ -10134,15 +10176,17 @@ fn absorb_child_stats(parent: &ExecStats, child: &ExecStats) {
     ] {
         total.fetch_add(part.load(Ordering::Relaxed), Ordering::Relaxed);
     }
-    let (web_tag, hint, source_ref) = {
+    let (web_tag, hint, source_ref, hidden_failure) = {
         let mut meta = child.meta.lock();
         (
             meta.web_tag.take(),
             meta.hint.take(),
             meta.source_ref.take(),
+            meta.hidden_failure.take(),
         )
     };
     let mut meta = parent.meta.lock();
+    meta.hidden_failure = meta.hidden_failure.take().or(hidden_failure);
     meta.web_tag = meta.web_tag.take().or(web_tag);
     meta.source_ref = meta.source_ref.take().or(source_ref);
     meta.hint = match (meta.hint.take(), hint) {
@@ -12573,9 +12617,11 @@ pub(crate) fn run_compound_plan_sync(
     );
     let (web_tag, hint, source_ref) = {
         let meta = stats.meta.lock();
+        let hidden = meta.hidden_failure.clone().filter(|_| exit_code == 0);
+        let notes: Vec<String> = meta.hint.iter().cloned().chain(hidden).collect();
         (
             meta.web_tag.clone(),
-            meta.hint.clone(),
+            (!notes.is_empty()).then(|| notes.join(" · ")),
             meta.source_ref.clone(),
         )
     };
@@ -13571,6 +13617,37 @@ mod tests {
         assert_eq!(plan_budget("unknown", ToolKind::Batch, true, None, None), 8_800);
         assert_eq!(plan_budget("claude-code", ToolKind::Run, true, Some(0), None), 0);
         assert_eq!(plan_budget("claude-code", ToolKind::Run, true, None, Some(5_000)), 5_000);
+    }
+
+    #[tokio::test]
+    async fn footer_names_a_failure_that_the_end_of_a_pipeline_hides_issue226() {
+        let dir = std::env::temp_dir().join(format!("fastsh_hidden_fail_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+        for (cmd, note) in [
+            ("ls nope 2>&1 | cat", Some("`ls` before the pipe failed: exit 2")),
+            ("cmd /c exit 3 | wc -l", Some("`cmd` before the pipe failed: exit 3")),
+            ("X=1 cmd.exe /c exit 3 | cat | cat", Some("`cmd` before the pipe failed: exit 3")),
+            ("cat a.txt && ls nope | tail -n 1", Some("`ls` before the pipe failed: exit 2")),
+            ("n=$(ls nope | wc -l); echo $n", Some("`ls` before the pipe failed: exit 2")),
+            ("(cd . && cmd /c exit 4) | cat", Some("a step before the pipe failed: exit 4")),
+            ("cat a.txt | wc -l", None),
+            ("rg nothing a.txt | head -n 1", None),
+            ("seq 1 200000 | head -n 1", None),
+            ("! ls nope | false", None),
+        ] {
+            let r = run_command(cmd, Some(&cwd), Some(10_000)).await.unwrap();
+            assert_eq!(r.exit_code, 0, "{cmd}: {}", r.stderr);
+            assert_eq!(r.hint.as_deref(), note, "{cmd}");
+        }
+        // The exit code already tells these two.
+        for cmd in ["set -o pipefail; ls nope | cat", "ls nope | cat; false"] {
+            let r = run_command(cmd, Some(&cwd), Some(10_000)).await.unwrap();
+            assert_ne!(r.exit_code, 0, "{cmd}");
+            assert_eq!(r.hint, None, "{cmd}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
