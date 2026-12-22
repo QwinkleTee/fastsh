@@ -6310,27 +6310,7 @@ async fn run_script(
     late_stdin: bool,
     start: Instant,
 ) -> anyhow::Result<RunOutput> {
-    let mut env_vars = runner_win::cached_process_env();
-    if std::env::var_os("FASTSH_NO_BUILTIN").is_some() {
-        sync_live_env_var(&mut env_vars, "FASTSH_NO_BUILTIN");
-    }
-    sync_live_env_var(&mut env_vars, "FASTSH_FALLBACK_ENCODING");
-    if let Some(extra) = extra_env {
-        for (k, v) in extra {
-            let stale_key = env_vars
-                .keys()
-                .find(|existing| {
-                    existing
-                        .to_string_lossy()
-                        .eq_ignore_ascii_case(&k.to_string_lossy())
-                })
-                .cloned();
-            if let Some(sk) = stale_key {
-                env_vars.remove(&sk);
-            }
-            env_vars.insert(k.clone(), v.clone());
-        }
-    }
+    let env_vars = shell_environment(cancel.as_ref(), extra_env);
     let stats = Arc::new(ExecStats::for_request(cancel.as_ref()));
     let abort_event = runner_win::create_manual_reset_event().ok().map(Arc::new);
     let cancel_bridge = cancel.as_ref().map(|c| {
@@ -6446,6 +6426,26 @@ async fn run_command_core(
     late_stdin: bool,
 ) -> anyhow::Result<RunOutput> {
     let script = cmd;
+    // Apply overrides once, before shell expansion. Local assignments and
+    // unset must still take precedence when a script launches a child.
+    let mut cancel = cancel;
+    let merged_env;
+    let extra_env = if let Some(opts) = cancel
+        .as_mut()
+        .and_then(|c| c.runtime_opts.as_mut())
+        .filter(|o| !o.extra_env.is_empty())
+    {
+        let mut values = extra_env.cloned().unwrap_or_default();
+        values.extend(std::mem::take(&mut Arc::make_mut(opts).extra_env));
+        merged_env = values;
+        Some(&merged_env)
+    } else {
+        extra_env
+    };
+    let opts = cancel.as_ref().and_then(|c| c.runtime_opts.as_deref());
+    let filter_env = opts.map_or_else(crate::redact::env_scrub_enabled, |o| {
+        o.env_scrub || !o.env_strip.is_empty()
+    });
     let lowered = super::plan::lower_dollar_quotes(cmd);
     let cmd = &*lowered;
     let timeout_ms = timeout_ms.map(|ms| ms.min(MAX_TIMEOUT_MS));
@@ -6566,7 +6566,7 @@ async fn run_command_core(
     let may_need_other_shell = !has_background_job
         && literal_simple_command(&list)
             .is_some_and(|(name, args)| super::plan::lacks_command(&name, &args, &resolved_cwd));
-    if !may_need_other_shell && extra_env.is_none_or(|env| env.is_empty()) {
+    if !may_need_other_shell && !filter_env && extra_env.is_none_or(|env| env.is_empty()) {
         if let Some(out) = try_direct_builtin(
             &list,
             &resolved_cwd,
@@ -6639,27 +6639,7 @@ async fn run_command_core(
 
     let abort_event = runner_win::create_manual_reset_event().ok().map(Arc::new);
 
-    let mut env_vars = runner_win::cached_process_env();
-    if std::env::var_os("FASTSH_NO_BUILTIN").is_some() {
-        sync_live_env_var(&mut env_vars, "FASTSH_NO_BUILTIN");
-    }
-    sync_live_env_var(&mut env_vars, "FASTSH_FALLBACK_ENCODING");
-    if let Some(extra) = extra_env {
-        for (k, v) in extra {
-            let stale_key = env_vars
-                .keys()
-                .find(|existing| {
-                    existing
-                        .to_string_lossy()
-                        .eq_ignore_ascii_case(&k.to_string_lossy())
-                })
-                .cloned();
-            if let Some(sk) = stale_key {
-                env_vars.remove(&sk);
-            }
-            env_vars.insert(k.clone(), v.clone());
-        }
-    }
+    let env_vars = shell_environment(cancel.as_ref(), extra_env);
     let handle = tokio::runtime::Handle::current();
     let stats_for_thread = stats.clone();
     let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
@@ -7052,6 +7032,29 @@ async fn run_command_core(
         web_hits: stats.web_hits.load(Ordering::Relaxed),
         web_cached_hits: stats.web_cached_hits.load(Ordering::Relaxed),
     })
+}
+
+fn shell_environment(
+    cancel: Option<&CancelHandle>,
+    extra: Option<&HashMap<OsString, OsString>>,
+) -> HashMap<OsString, OsString> {
+    let mut vars = runner_win::cached_process_env();
+    if std::env::var_os("FASTSH_NO_BUILTIN").is_some() {
+        sync_live_env_var(&mut vars, "FASTSH_NO_BUILTIN");
+    }
+    sync_live_env_var(&mut vars, "FASTSH_FALLBACK_ENCODING");
+    if let Some(extra) = extra {
+        for (key, value) in extra {
+            vars.retain(|k, _| !k.eq_ignore_ascii_case(key));
+            vars.insert(key.clone(), value.clone());
+        }
+    }
+    if let Some(opts) = cancel.and_then(|c| c.runtime_opts.as_deref()) {
+        crate::redact::scrub_env(&mut vars, opts.env_scrub, &opts.env_strip);
+    } else if crate::redact::env_scrub_enabled() {
+        crate::redact::scrub_env(&mut vars, true, &[]);
+    }
+    vars
 }
 
 fn sync_live_env_var(env_vars: &mut HashMap<OsString, OsString>, name: &str) {

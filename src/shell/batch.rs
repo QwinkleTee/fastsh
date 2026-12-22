@@ -284,6 +284,7 @@ async fn run_one(
     };
     let job = handover::Job {
         cmd: job.cmd,
+        redact: crate::redact::env_redact_enabled(),
         cwd: job.cwd,
         timeout_ms: job.timeout_ms,
         root: root.map(Path::to_path_buf),

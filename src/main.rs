@@ -840,6 +840,12 @@ impl FastshMcp {
         }
         if let Some(extra) = args.env {
             for (k, v) in extra {
+                if k.is_empty() || k.contains(['=', '\0']) || v.contains('\0') {
+                    let msg = "invalid environment variable name or value\n[0ms · error]";
+                    return Ok(CallToolResult::error(vec![ContentBlock::text(
+                        output::cap_strict_envelope(msg.into(), cap),
+                    )]));
+                }
                 rt_opts
                     .extra_env
                     .insert(std::ffi::OsString::from(k), std::ffi::OsString::from(v));
@@ -862,6 +868,7 @@ impl FastshMcp {
                 Some(host) => {
                     let job = handover::Job {
                         cmd: args.cmd.clone(),
+                        redact: args.redact.unwrap_or_else(redact::env_redact_enabled),
                         cwd: args.cwd.clone(),
                         timeout_ms: args.timeout_ms,
                         root: self.root.clone(),
@@ -883,22 +890,21 @@ impl FastshMcp {
                 }
             }
         };
+        let redact_flag = args.redact;
+        let redact_output = redact_flag.unwrap_or_else(redact::env_redact_enabled);
         match res {
             Ok(mut out) => {
-                let redact_flag = args.redact;
-                if redact_flag.unwrap_or_else(redact::env_redact_enabled) {
-                    if let std::borrow::Cow::Owned(s) = redact::redact_secrets(&out.stdout) {
-                        out.stdout = s;
-                    }
-                    if let std::borrow::Cow::Owned(s) = redact::redact_secrets(&out.stderr) {
-                        out.stderr = s;
-                    }
-                }
                 let session = handover::session_of(&out).map(str::to_string);
                 if ctx.ct.is_cancelled() {
                     self.end_unannounced(session.iter().cloned().collect()).await;
                 }
                 metrics::attach_replaceable_hint(&mut out, &args.cmd);
+                let display_cmd = if redact_output {
+                    redact::scrub_run(&mut out);
+                    redact::redact_secrets(&args.cmd)
+                } else {
+                    std::borrow::Cow::Borrowed(args.cmd.as_str())
+                };
                 let still_running = session.as_deref().map(|id| {
                     let whose = format!(
                         "still running as session {id} after {:.1} s",
@@ -915,7 +921,12 @@ impl FastshMcp {
                 }));
                 let measured = output::with_redaction(redact_flag, || {
                     render_with_notice(cap, notice.as_deref(), |b| {
-                        output::format_capped_run_measured_for_cmd(&out, Some(&args.cmd), b, compact)
+                        output::format_capped_run_measured_for_cmd(
+                            &out,
+                            Some(&display_cmd),
+                            b,
+                            compact,
+                        )
                     })
                 });
                 let mut ev = metrics::build_run_event(
@@ -938,7 +949,10 @@ impl FastshMcp {
             }
             Err(e) => {
                 let elapsed = t0.elapsed();
-                let raw_msg = format!("{e}\n[{}ms · error]", elapsed.as_millis());
+                let mut raw_msg = format!("{e}\n[{}ms · error]", elapsed.as_millis());
+                if redact_output {
+                    redact::scrub_text(&mut raw_msg);
+                }
                 let msg = output::cap_strict_envelope(raw_msg, cap);
                 let err_out = shell::RunOutput {
                     stdout: String::new(),
@@ -1051,6 +1065,9 @@ impl FastshMcp {
             self.end_unannounced(ids.collect()).await;
         }
         metrics::attach_replaceable_hints(&mut batch_out, &jobs);
+        if redact::env_redact_enabled() {
+            redact::scrub_batch(&mut batch_out, &mut jobs);
+        }
         let measured = render_with_notice(budget, notice.as_deref(), |b| {
             output::format_budgeted_batch_measured(&batch_out, &jobs, b, compact)
         });
@@ -1197,7 +1214,10 @@ impl FastshMcp {
         let was_cancelled = ctx.ct.is_cancelled()
             || cancel_flag.load(std::sync::atomic::Ordering::Relaxed);
         match res {
-            Ok(Ok(text)) => {
+            Ok(Ok(mut text)) => {
+                if redact::env_redact_enabled() {
+                    redact::scrub_text(&mut text);
+                }
                 let text = output::cap_strict_envelope(text, session_cap);
                 let mut ev = metrics::build_session_event(
                     &client,
@@ -1213,7 +1233,10 @@ impl FastshMcp {
                 self.metrics_writer.record(ev);
                 Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
             }
-            Ok(Err(err)) => {
+            Ok(Err(mut err)) => {
+                if redact::env_redact_enabled() {
+                    redact::scrub_text(&mut err);
+                }
                 let msg = output::cap_strict_envelope(
                     format!("{err}\n[{elapsed_ms}ms · error]"),
                     session_cap,
@@ -1460,6 +1483,13 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         return Ok(());
     };
 
+    // Reject an invalid sandbox setting before a launch can silently use the default.
+    if matches!(
+        &cmd,
+        Commands::Run { sandbox: None, .. } | Commands::Batch { .. } | Commands::Mcp { .. }
+    ) {
+        sandbox_win::SandboxMode::from_env().map_err(anyhow::Error::msg)?;
+    }
     match cmd {
         Commands::Run {
             cmd,
@@ -1523,12 +1553,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             .await?;
             let do_redact = redact || redact::env_redact_enabled();
             if do_redact {
-                if let std::borrow::Cow::Owned(s) = redact::redact_secrets(&out.stdout) {
-                    out.stdout = s;
-                }
-                if let std::borrow::Cow::Owned(s) = redact::redact_secrets(&out.stderr) {
-                    out.stderr = s;
-                }
+                redact::scrub_run(&mut out);
             }
             let raw_bytes = apply_cli_fetch_digest(&mut out);
             metrics::attach_replaceable_hint(&mut out, &cmd);
@@ -1657,7 +1682,12 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                     );
                 }
             }
-            let batch_out = shell::run_batch_with_root(jobs.clone(), max_concurrency, resolved_root.as_deref()).await;
+            let mut batch_out =
+                shell::run_batch_with_root(jobs.clone(), max_concurrency, resolved_root.as_deref())
+                    .await;
+            if redact::env_redact_enabled() {
+                redact::scrub_batch(&mut batch_out, &mut jobs);
+            }
             let formatted_text = batch_out.format_output(&jobs);
             let measured = output::FormattedOutput {
                 text: formatted_text.clone(),

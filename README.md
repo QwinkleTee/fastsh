@@ -109,7 +109,24 @@ cargo build --release --locked
 
 ---
 
+## Headless commands and session replay
+
+Use `--json` for machine-readable results. The CLI still returns the command's exit code. For example, the following PowerShell commands run the tests with an idle timeout and collect two version checks in parallel.
+
+```powershell
+fastsh run --json --idle-timeout-ms 120000 --redact "cargo test --locked"
+fastsh batch --json "cargo --version" "rustc --version"
+```
+
+- **Process limits.** For external programs, `run` accepts `--max-mem-mb`, `--max-procs`, and `--cpu-rate` (1–100). `--idle-timeout-ms` measures silence on stdout and stderr. A quiet compiler may need a longer interval. Use `--timeout-ms` for a total time limit.
+- **Environment.** MCP `run` accepts an `env` object and an optional `stdin` string. Variables apply only to that command. Use `--env-scrub` or `FASTSH_ENV_SCRUB=1` to filter recognized credential variables. The CLI also accepts `--env-strip NAME1,NAME2`.
+- **Output.** `FASTSH_REDACT=1` enables best-effort filtering for runs, batches and sessions. It recognizes common key assignments, tokens, auth headers and private key blocks. Keep secrets out of command lines and output. Unrecognized formats or values split across reads can still appear.
+- **Session replay.** Start a session with a `label` to reuse it while it runs. Use the session ID for a specific run or the label for its latest run. Reading with `offset: 0` leaves the ordinary read queue intact. Pass the returned `next_offset` to fetch the next page. `dropped_before` marks a gap in retained history. Replay keeps the latest 1 MiB in memory and can retain the first 16 MiB on disk until session cleanup. Redacted sessions skip disk history.
+- **Terminal mode.** For interactive console programs, set `pty: true` with optional `cols` and `rows`. ConPTY requires a direct command or cmd.exe session and does not support sandbox mode.
+
 ## Security Boundaries & Opt-Outs
+
+- **Optional process isolation.** `fastsh run --sandbox low-il` uses a low-integrity token. `--sandbox appcontainer` creates or reuses a profile and grants it access to the selected root or working directory. This changes the directory permissions. Use a dedicated directory. Add `--allow-network` to request internet access. The default is `none`. These settings apply to external processes.
 
 - **`--root` / `FASTSH_ROOT` scope (built-in FS fence + `cwd`, not an OS sandbox):** `--root` restricts `fastsh` built-in file reads, writes, unlinks, redirects, globs, recursive `cp`/`rm`, `fetch -o`, and `cwd` inside the target directory (with eager symlink and NTFS junction canonicalization). It is **not** an OS process or network sandbox — external binaries (`git`, `cargo`, `node`, `python`, `powershell`, etc.) run under your normal Windows user token. Use a VM, container, or Windows Sandbox for untrusted code.
 - **`fetch` SSRF & proxy policy (`LoopbackOnly` vs `Strict`):** Direct `fetch` honors `HTTPS_PROXY`/`HTTP_PROXY`/`NO_PROXY` and the Windows WinINET system proxy, permits `LoopbackOnly` targets (`127.0.0.1`, `localhost`, `[::1]`) plus explicit `FASTSH_SSRF_ALLOW_CIDRS` entries for corporate intranets while blocking cloud IMDS (`169.254.169.254`), RFC1918 private ranges, CGNAT, link-local, `.local`/`.internal`, reserved IPv4/IPv6 ranges, and fail-closed DNS errors. Any cross-origin redirect and all `websearch --fetch` calls enforce `Strict` mode, which blocks loopback targets as well.

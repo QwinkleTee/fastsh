@@ -26,6 +26,7 @@ pub(crate) struct HostDeadline {
 
 pub(crate) struct Job {
     pub cmd: String,
+    pub redact: bool,
     pub cwd: Option<String>,
     pub timeout_ms: Option<u64>,
     pub root: Option<PathBuf>,
@@ -64,8 +65,8 @@ pub(crate) async fn run(
     let (_, host_decides) = crate::timeout_before(Some(host.at), job.timeout_ms);
     let label = (job.cmd.clone(), job.cwd.clone());
     let twin = host.sessions.still_running(&label);
-    let output = RunningOutput::new();
-    let cancel = CancelHandle::with_tap(output.tap());
+    let output = RunningOutput::new(job.redact);
+    let cancel = CancelHandle::with_tap(output.tap(), request);
     let mut unowned = CancelOnDrop(Some(cancel.clone()));
     let own = cancel.clone();
     let mut task = tokio::spawn(async move {
@@ -181,6 +182,7 @@ mod tests {
     fn job(cmd: &str, timeout_ms: Option<u64>) -> Job {
         Job {
             cmd: cmd.to_string(),
+            redact: false,
             cwd: None,
             timeout_ms,
             root: None,
@@ -195,6 +197,31 @@ mod tests {
             at: Instant::now() + Duration::from_millis(ms),
             sessions: sessions.clone(),
         }
+    }
+
+    #[tokio::test]
+    async fn deadline_path_preserves_request_options_for_shell_and_child() {
+        let sessions = Arc::new(SessionManager::new());
+        let mut opts = crate::runner_win::ExternalRuntimeOpts::default();
+        opts.extra_env
+            .insert("FASTSH_JOB_TEST".into(), "passed".into());
+        opts.extra_env
+            .insert("FASTSH_JOB_HIDE".into(), "remove-me".into());
+        opts.env_strip.push("fastsh_job_hide".into());
+        let request = CancelHandle::new().with_runtime_opts(Arc::new(opts));
+        for cmd in ["echo $FASTSH_JOB_TEST", "cmd.exe /d /c set FASTSH_JOB_TEST"] {
+            let out = run(job(cmd, None), Some(&request), &host(&sessions, 10_000))
+                .await
+                .unwrap();
+            assert_eq!(out.exit_code, 0, "{}", out.stderr);
+            assert!(out.stdout.contains("passed"), "{}", out.stdout);
+            assert!(!request.is_cancelled());
+        }
+        let cmd = "echo start-$FASTSH_JOB_HIDE-end";
+        let out = run(job(cmd, None), Some(&request), &host(&sessions, 10_000))
+            .await
+            .unwrap();
+        assert_eq!(out.stdout.trim(), "start--end");
     }
 
     /// Reads until the session is over. Returns everything it delivered.

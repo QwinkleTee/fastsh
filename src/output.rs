@@ -294,10 +294,14 @@ pub(crate) fn with_redaction<R>(enabled: Option<bool>, f: impl FnOnce() -> R) ->
     let Some(flag) = enabled else {
         return f();
     };
-    let prev = REDACT_SCOPED.with(|c| c.replace(Some(flag)));
-    let res = f();
-    REDACT_SCOPED.with(|c| c.replace(prev));
-    res
+    struct Restore(Option<bool>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            REDACT_SCOPED.with(|c| c.replace(self.0));
+        }
+    }
+    let _restore = Restore(REDACT_SCOPED.with(|c| c.replace(Some(flag))));
+    f()
 }
 
 /// Runs every render pass of ONE tool result (budget retries included) so that they all point at

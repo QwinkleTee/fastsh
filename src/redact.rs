@@ -251,54 +251,100 @@ fn redact_kv_assignments(input: &str) -> Cow<'_, str> {
 }
 
 fn redact_kv_line(line: &str) -> Option<String> {
-    let sep_pos = line.find('=').or_else(|| {
-        // Also handle simple `KEY: value` lines (YAML/headers) when the key looks sensitive.
-        line.find(':').filter(|&p| line.as_bytes().get(p + 1) == Some(&b' '))
-    })?;
-    let key_part = line[..sep_pos].trim_end();
-    // Extract the trailing identifier token on the left side (handles `export FOO_TOKEN=...`, JSON `"token":`).
-    let key_token = key_part
-        .trim_end_matches(['"', '\''])
-        .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
-        .next()?;
-    if key_token.is_empty() || !is_sensitive_key_name(key_token) {
+    let mut out = String::new();
+    let mut copied = 0;
+    for (sep, _) in line.match_indices(['=', ':']) {
+        if sep < copied {
+            continue;
+        }
+        let left = line[..sep].trim_end().trim_end_matches(['"', '\'']);
+        let key = left
+            .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+            .next()
+            .unwrap_or_default();
+        if key.is_empty() || !is_sensitive_key_name(key) {
+            continue;
+        }
+        let value = line[sep + 1..].trim_start_matches([' ', '\t']);
+        let mut start = line.len() - value.len();
+        let len = match value.as_bytes().first() {
+            Some(&q @ (b'"' | b'\'')) => {
+                start += 1;
+                let mut escaped = false;
+                value[1..]
+                    .bytes()
+                    .position(|b| {
+                        let end = b == q && !escaped;
+                        escaped = b == b'\\' && !escaped;
+                        end
+                    })
+                    .unwrap_or(value.len() - 1)
+            }
+            _ => value
+                .bytes()
+                .take_while(|b| {
+                    !matches!(b, b' ' | b'\t' | b',' | b';' | b')' | b']' | b'}' | b'&')
+                })
+                .count(),
+        };
+        let val = &line[start..start + len];
+        if len < 8
+            || value.starts_with(REDACTED)
+            || val == REDACTED
+            || val.starts_with('$')
+            || val.starts_with("env:")
+        {
+            continue;
+        }
+        out.push_str(&line[copied..start]);
+        out.push_str(REDACTED);
+        copied = start + len;
+    }
+    if copied == 0 {
         return None;
     }
-    let after_sep = &line[sep_pos + 1..];
-    let ws_len = after_sep
-        .bytes()
-        .take_while(|b| matches!(b, b' ' | b'\t'))
-        .count();
-    let val_raw = &after_sep[ws_len..];
-    let (quote, rest) = match val_raw.as_bytes().first().copied() {
-        Some(q @ (b'"' | b'\'')) => (Some(q), &val_raw[1..]),
-        _ => (None, val_raw),
-    };
-    let val_len = match quote {
-        Some(q) => rest.find(q as char)?,
-        None => rest
-            .bytes()
-            .take_while(|&b| !matches!(b, b' ' | b'\t' | b',' | b';' | b')' | b']' | b'}'))
-            .count(),
-    };
-    let val = &rest[..val_len];
-    // Skip short placeholders and already-redacted values.
-    if val.len() < 8
-        || val == REDACTED
-        || val.starts_with('$')
-        || val.starts_with("env:")
-        || val.eq_ignore_ascii_case("true")
-        || val.eq_ignore_ascii_case("false")
-    {
-        return None;
+    out.push_str(&line[copied..]);
+    Some(out)
+}
+
+/// Apply only to results, after all dependent batch jobs have consumed the original data.
+pub fn scrub_text(text: &mut String) {
+    if let Cow::Owned(clean) = redact_secrets(text) {
+        *text = clean;
     }
-    let val_start_abs = sep_pos + 1 + ws_len + usize::from(quote.is_some());
-    let val_end_abs = val_start_abs + val_len;
-    let mut replaced = String::with_capacity(line.len());
-    replaced.push_str(&line[..val_start_abs]);
-    replaced.push_str(REDACTED);
-    replaced.push_str(&line[val_end_abs..]);
-    Some(replaced)
+}
+
+pub fn scrub_run(out: &mut crate::shell::RunOutput) {
+    if let Cow::Owned(clean) = redact_secrets(&out.stdout) {
+        out.stdout = clean;
+        // Redirected CLI output normally prefers the original bytes.
+        out.raw_stdout_bytes = None;
+    }
+    scrub_text(&mut out.stderr);
+    for field in [&mut out.web_tag, &mut out.hint].into_iter().flatten() {
+        scrub_text(field);
+    }
+    if let Some(src) = &mut out.source_ref {
+        scrub_text(&mut src.url);
+        if let Some(query) = &mut src.query {
+            scrub_text(query);
+        }
+    }
+}
+
+pub fn scrub_batch(batch: &mut crate::shell::BatchOutput, jobs: &mut [crate::shell::BatchJob]) {
+    for job in jobs {
+        scrub_text(&mut job.cmd);
+        if let Some(id) = &mut job.id {
+            scrub_text(id);
+        }
+    }
+    for result in &mut batch.results {
+        match result {
+            Ok(out) => scrub_run(out),
+            Err(message) => scrub_text(message),
+        }
+    }
 }
 
 /// `(prefix, minimum_total_length)` pairs for high-confidence provider secret formats.
@@ -467,6 +513,20 @@ mod tests {
         assert!(!out.contains("not-a-real-key-99999"), "{out}");
         assert!(out.contains("API_KEY=$MY_VAR"), "{out}");
         assert!(!out.contains("MIIEowIBAAKCAQEA"), "{out}");
+    }
+
+    #[test]
+    fn redacts_multiple_fields_and_preserves_syntax() {
+        let input = concat!(
+            "mode=test API_KEY=sample_value PASSWORD='other value'\r\n",
+            r#"{"user":"test","client_secret":"demo\"quoted-text","auth_token":"abcdefgh"}"#,
+        );
+        let expected = concat!(
+            "mode=test API_KEY=[REDACTED] PASSWORD='[REDACTED]'\r\n",
+            r#"{"user":"test","client_secret":"[REDACTED]","auth_token":"[REDACTED]"}"#,
+        );
+        assert_eq!(redact_secrets(input), expected);
+        assert_eq!(redact_secrets(expected), expected);
     }
 
     #[test]

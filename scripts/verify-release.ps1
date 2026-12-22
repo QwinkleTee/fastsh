@@ -435,6 +435,22 @@ if ($docRes.Stdout -notmatch 'fastsh doctor' -or $docRes.Stdout -notmatch 'piped
 }
 Write-Host "[OK] fastsh doctor passed"
 
+# Check both the command descriptions and captured text returned in JSON.
+foreach ($verb in 'run', 'batch') {
+    $jsonRes = Invoke-ProcessWithTimeout -FilePath $resolvedExe `
+        -Arguments ($verb + ' --json "echo API_KEY=sample_value_only"') `
+        -TimeoutMs $TimeoutMs -EnvOverrides @{ FASTSH_NO_METRICS = '1'; FASTSH_REDACT = '1' }
+    if ($jsonRes.ExitCode -ne 0 -or $jsonRes.Stdout.Contains('sample_value_only')) {
+        throw "$verb --json failed or returned an unredacted sample"
+    }
+    $report = $jsonRes.Stdout | ConvertFrom-Json
+    $result = if ($verb -eq 'batch') { $report.jobs[0] } else { $report }
+    if ($result.exit_code -ne 0 -or $result.stdout.Trim() -ne 'API_KEY=[REDACTED]') {
+        throw "Unexpected result from $verb --json with redaction enabled"
+    }
+}
+Write-Host "[OK] CLI run and batch JSON redaction verified"
+
 # 5. Verify live MCP tools/list & tools/call (run + run_batch) with drained stderr and timeouts
 $psi = New-Object System.Diagnostics.ProcessStartInfo
 $psi.FileName = $resolvedExe
@@ -504,6 +520,28 @@ try {
         throw "MCP tools/call run_batch output missing expected markers: $batchText"
     }
 
+    $probe = '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"run","arguments":{"cmd":"echo $FASTSH_VERIFY_ENV","env":{"FASTSH_VERIFY_ENV":"mcp_env_ok"}}}}'
+    $proc.StandardInput.WriteLine($probe)
+    $proc.StandardInput.Flush()
+    $probeLine = Read-LineWithTimeout -Reader $proc.StandardOutput -TimeoutMs $TimeoutMs -Label 'run env'
+    $probeJson = $probeLine | ConvertFrom-Json
+    if ($probeJson.id -ne 5 -or $probeJson.result.content[0].text -notmatch 'mcp_env_ok') {
+        throw "MCP run did not expand the per-call environment"
+    }
+
+    $startReq = '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"session","arguments":{"action":"start","label":"verify-replay","cmd":"cmd.exe /d /c echo mcp_replay_ok","wait_for":"@exit","timeout_ms":5000}}}'
+    $readReq = '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"session","arguments":{"action":"read","id":"verify-replay","offset":0}}}'
+    foreach ($request in $startReq, $readReq) {
+        $proc.StandardInput.WriteLine($request)
+        $proc.StandardInput.Flush()
+        $line = Read-LineWithTimeout -Reader $proc.StandardOutput -TimeoutMs $TimeoutMs -Label 'session replay'
+        $reply = $line | ConvertFrom-Json
+        $body = $reply.result.content[0].text
+        if ($reply.id -ne ($request | ConvertFrom-Json).id -or $body -notmatch 'mcp_replay_ok' -or
+            ($reply.id -eq 7 -and $body -notmatch 'next_offset [1-9]')) {
+            throw "MCP session output or replay cursor missing"
+        }
+    }
     $proc.StandardInput.Close()
     if (-not $proc.WaitForExit(5000)) {
         $proc.Kill()
@@ -513,7 +551,7 @@ try {
     if ($proc.ExitCode -ne 0) {
         throw "MCP server exited with code $($proc.ExitCode): $($stderrTask.Result)"
     }
-    Write-Host "[OK] Live MCP verified (tools/list: $($toolNames -join ', '); 0 anyOf/oneOf; tools/call run + run_batch OK)"
+    Write-Host "[OK] Live MCP verified (tools/list: $($toolNames -join ', '); 0 anyOf/oneOf; run, run_batch and session replay OK)"
 } finally {
     if (-not $proc.HasExited) {
         try { $proc.Kill() } catch {}

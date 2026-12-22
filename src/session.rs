@@ -150,7 +150,7 @@ impl SessionSpool {
         let seq = SESSION_SPOOL_SEQ.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!("fastsh-session-{pid}-{seq}.log"));
         let file = std::fs::OpenOptions::new()
-            .create(true)
+            .create_new(true)
             .read(true)
             .append(true)
             .open(&path)
@@ -183,6 +183,7 @@ impl Drop for SessionSpool {
 #[derive(Default)]
 struct SessionOutputState {
     buf: VecDeque<u8>,
+    redact: bool,
     /// Non-destructive replay ring buffer retaining the latest `MAX_SESSION_BUF_BYTES`.
     history: VecDeque<u8>,
     history_base: u64,
@@ -350,7 +351,9 @@ impl SessionOutputState {
         self.history_total = self.history_total.saturating_add(data.len() as u64);
         if self.history.len() + data.len() > MAX_SESSION_BUF_BYTES {
             let overflow = (self.history.len() + data.len()) - MAX_SESSION_BUF_BYTES;
-            if self.spool.is_none() {
+            // A spool is a prefix starting at byte zero. Never persist the
+            // original session stream when output redaction is enabled.
+            if self.spool.is_none() && self.history_base == 0 && !self.redact {
                 if let Some(mut sp) = SessionSpool::create() {
                     let (a, b) = self.history.as_slices();
                     sp.append(a);
@@ -381,44 +384,47 @@ impl SessionOutputState {
         }
     }
 
-    fn read_from_offset(&self, offset: u64, max_bytes: usize) -> (String, u64, u64) {
+    // The spool and ring overlap until the disk limit is reached, then a gap can open up.
+    fn read_from_offset(&self, offset: u64, max_bytes: usize) -> (Vec<u8>, u64) {
         let cap = if max_bytes == 0 {
             MAX_SESSION_BUF_BYTES
         } else {
             max_bytes.min(MAX_SESSION_BUF_BYTES)
         };
-        let end = self.history_total;
-        let dropped_before = if self.spool.is_some() { 0 } else { self.history_base };
-        if offset >= end {
-            return (String::new(), end, dropped_before);
-        }
+        let mut start = offset.min(self.history_total);
         let mut bytes = Vec::new();
-        if offset < self.history_base {
-            if let Some(ref sp) = self.spool {
-                use std::io::{Read as _, Seek as _, SeekFrom};
-                if let Ok(mut f) = std::fs::File::open(&sp.path) {
-                    if offset < sp.bytes_written && f.seek(SeekFrom::Start(offset)).is_ok() {
-                        let want = (sp.bytes_written - offset).min(cap as u64) as usize;
-                        bytes.resize(want, 0);
-                        let n = f.read(&mut bytes).unwrap_or(0);
-                        bytes.truncate(n);
+        if start < self.history_base {
+            if let Some(sp) = &self.spool {
+                use std::io::{Read, Seek, SeekFrom};
+                let disk_end = sp.bytes_written.min(self.history_base);
+                let want = disk_end.saturating_sub(start).min(cap as u64) as usize;
+                if want > 0 {
+                    bytes.resize(want, 0);
+                    let read = std::fs::File::open(&sp.path).and_then(|mut file| {
+                        file.seek(SeekFrom::Start(start))?;
+                        file.read_exact(&mut bytes)
+                    });
+                    if read.is_err() {
+                        bytes.clear();
                     }
                 }
             }
-        }
-        if bytes.len() < cap {
-            let mem_start = offset.max(self.history_base);
-            if mem_start < end && mem_start >= self.history_base {
-                let rel = (mem_start - self.history_base) as usize;
-                if rel < self.history.len() {
-                    let take = (self.history.len() - rel).min(cap - bytes.len());
-                    bytes.extend(self.history.iter().skip(rel).take(take).copied());
-                }
+            if bytes.is_empty() {
+                start = self.history_base;
+            } else if start + bytes.len() as u64 != self.history_base {
+                // Report a gap on the following read, never concatenate across it.
+                return (bytes, start);
             }
         }
-        let next_offset = offset.max(dropped_before).saturating_add(bytes.len() as u64);
-        let text = String::from_utf8_lossy(&bytes).into_owned();
-        (text, next_offset, dropped_before)
+        let rel = start.saturating_sub(self.history_base) as usize;
+        bytes.extend(
+            self.history
+                .iter()
+                .skip(rel)
+                .take(cap - bytes.len())
+                .copied(),
+        );
+        (bytes, start)
     }
 
     fn push_bytes_with_cap(&mut self, data: &[u8], cap: usize) {
@@ -626,7 +632,11 @@ impl SessionOutputState {
         }
         let bytes: Vec<u8> = self.buf.drain(..drain_len).collect();
         self.base_offset = self.base_offset.saturating_add(drain_len as u64);
-        crate::encoding::decode_vec_smart(bytes, pref, true).text
+        let mut text = crate::encoding::decode_vec_smart(bytes, pref, true).text;
+        if self.redact {
+            crate::redact::scrub_text(&mut text);
+        }
+        text
     }
 }
 
@@ -717,8 +727,12 @@ type CommandLabel = (String, Option<String>);
 pub(crate) struct RunningOutput(Arc<(Mutex<SessionOutputState>, Condvar)>);
 
 impl RunningOutput {
-    pub(crate) fn new() -> Self {
-        Self(Arc::default())
+    pub(crate) fn new(redact: bool) -> Self {
+        let state = SessionOutputState {
+            redact,
+            ..Default::default()
+        };
+        Self(Arc::new((Mutex::new(state), Condvar::new())))
     }
 
     pub(crate) fn tap(&self) -> OutputTap {
@@ -797,6 +811,7 @@ type SessionListRow = (u64, String, u32, Option<String>, bool, String, usize);
 /// Manages long-running background sessions separately from one-shot `run` / `run_batch`.
 pub struct SessionManager {
     sessions: Mutex<HashMap<String, Session>>,
+    label_start: Mutex<()>,
     next_id: AtomicU64,
     max_sessions: usize,
     /// Bounded cache of compiled `wait_for` regexes (never `port:` specs).
@@ -1027,6 +1042,7 @@ impl SessionManager {
     pub fn new() -> Self {
         Self {
             sessions: Mutex::new(HashMap::new()),
+            label_start: Mutex::new(()),
             next_id: AtomicU64::new(1),
             max_sessions: MAX_SESSIONS,
             wait_for_cache: Mutex::new(HashMap::new()),
@@ -1043,13 +1059,9 @@ impl SessionManager {
 
     #[cfg(test)]
     pub(crate) fn with_max_sessions(max_sessions: usize) -> Self {
-        Self {
-            sessions: Mutex::new(HashMap::new()),
-            next_id: AtomicU64::new(1),
-            max_sessions: max_sessions.max(1),
-            wait_for_cache: Mutex::new(HashMap::new()),
-            unread_limit: UNREAD_LIMIT,
-        }
+        let mut manager = Self::new();
+        manager.max_sessions = max_sessions.max(1);
+        manager
     }
 
     /// `parse_wait_for` with a bounded per-manager cache of compiled regexes, so REPL loops that
@@ -1207,15 +1219,14 @@ impl SessionManager {
         if guard.contains_key(id_or_label) {
             return Some(id_or_label.to_string());
         }
-        guard.iter().find_map(|(id, sess)| {
-            let matches_label = sess.label.as_deref() == Some(id_or_label);
-            let live = !lock_unpoisoned(&sess.shared.0).exited;
-            (matches_label && live).then(|| id.clone())
-        }).or_else(|| {
-            guard.iter().find_map(|(id, sess)| {
-                (sess.label.as_deref() == Some(id_or_label)).then(|| id.clone())
+        guard
+            .iter()
+            .filter(|(_, sess)| sess.label.as_deref() == Some(id_or_label))
+            .max_by_key(|(id, sess)| {
+                let live = !lock_unpoisoned(&sess.shared.0).exited;
+                (live, id[1..].parse::<u64>().unwrap_or_default())
             })
-        })
+            .map(|(id, _)| id.clone())
     }
 
     fn find_live_by_label(&self, label: &str) -> Option<(String, u32, bool)> {
@@ -1349,13 +1360,27 @@ impl SessionManager {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
+        // Serialize the lookup through registration, but never hold this across wait_for.
+        let label_guard = clean_label
+            .as_ref()
+            .map(|_| lock_unpoisoned(&self.label_start));
         if let Some(ref lbl) = clean_label {
+            if lbl.chars().any(char::is_control)
+                || lbl
+                    .strip_prefix('s')
+                    .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+            {
+                return Err(
+                    "session label cannot contain control characters or resemble a session ID"
+                        .into(),
+                );
+            }
             if let Some((existing_id, existing_pid, existing_pty)) = self.find_live_by_label(lbl) {
                 let pty_note = if existing_pty { " · pty" } else { "" };
                 let ms = t0.elapsed().as_millis();
-                return Ok(format!(
+                return Ok(output::cap_strict_envelope(format!(
                     "session {existing_id} (label '{lbl}'{pty_note}) already running (pid {existing_pid})\n[{ms}ms · session {existing_id} · reused]"
-                ));
+                ), resolve_session_cap(max_output_bytes)));
             }
         }
         let resolved_cwd = match (root, cwd) {
@@ -1393,7 +1418,13 @@ impl SessionManager {
 
         self.ensure_capacity_before_spawn()?;
 
-        let env = runner_win::cached_process_env();
+        if opts.pty && crate::sandbox_win::SandboxMode::from_env()?.is_active() {
+            return Err("ConPTY does not support FASTSH_SANDBOX. Use a non-PTY session.".into());
+        }
+        let mut env = runner_win::cached_process_env();
+        if crate::redact::env_scrub_enabled() {
+            crate::redact::scrub_env(&mut env, true, &[]);
+        }
         let launch = resolve_session_command(cmd, &resolved_cwd, &env)?;
 
         let abort_flag = Arc::new(AtomicBool::new(false));
@@ -1402,6 +1433,7 @@ impl SessionManager {
         let shared = Arc::new((
             Mutex::new(SessionOutputState {
                 buf: VecDeque::with_capacity(4096),
+                redact: crate::redact::env_redact_enabled(),
                 ..Default::default()
             }),
             Condvar::new(),
@@ -1653,6 +1685,7 @@ impl SessionManager {
                 None
             }
         };
+        drop(label_guard);
         for old_sess in reaped_for_cap {
             shutdown_session(old_sess, CloseReason::Reaped);
         }
@@ -2024,21 +2057,27 @@ impl SessionManager {
             sess.shared.clone()
         };
         let cap = resolve_session_cap(max_output_bytes);
-        let (text, next_offset, dropped_before, exited, exit_code) = {
+        let (bytes, start, exited, exit_code, at_end, redact) = {
             let mut st = lock_unpoisoned(&shared.0);
             st.last_read = Some(Instant::now());
-            let (text, next_offset, dropped_before) = st.read_from_offset(offset, cap);
-            (text, next_offset, dropped_before, st.exited, st.exit_code)
+            let (bytes, start) = st.read_from_offset(offset, cap);
+            let end = start + bytes.len() as u64;
+            let eof = (st.exited && end == st.history_total)
+                || (end < st.history_base
+                    && st.spool.as_ref().is_some_and(|s| end == s.bytes_written));
+            (bytes, start, st.exited, st.exit_code, eof, st.redact)
         };
         let ms = t0.elapsed().as_millis();
         let status = format_session_status(&id, None, exited, exit_code, false, &shared);
-        let drop_note = if dropped_before > offset {
-            format!(" · dropped_before {dropped_before}")
+        let drop_note = if start > offset {
+            format!(" · dropped_before {start}")
         } else {
             String::new()
         };
-        let footer = format!("[{ms}ms · session {id} · {status} · next_offset {next_offset}{drop_note}]");
-        Ok(assemble_capped_session_output("", text, &footer, max_output_bytes))
+        let prefix = format!("[{ms}ms · session {id} · {status} · next_offset ");
+        Ok(render_replay(
+            &bytes, start, at_end, &prefix, &drop_note, cap, redact,
+        ))
     }
 
     pub fn kill(&self, id: &str) -> Result<String, String> {
@@ -2088,6 +2127,52 @@ impl SessionManager {
 fn resolve_session_cap(max_output_bytes: Option<usize>) -> usize {
     max_output_bytes
         .unwrap_or_else(|| output::configured_max_output_bytes(output::DEFAULT_RUN_MAX_OUTPUT_BYTES))
+}
+
+// Replay is paginated. Reserve space for the cursor before selecting the raw
+// prefix, so a generic head/tail truncation never skips unread bytes.
+fn render_replay(
+    bytes: &[u8],
+    start: u64,
+    eof: bool,
+    prefix: &str,
+    note: &str,
+    cap: usize,
+    redact: bool,
+) -> String {
+    let mut take = bytes.len();
+    let wire = output::antigravity_wire_cap(cap);
+    loop {
+        if !eof || take < bytes.len() {
+            let tail = &bytes[take.saturating_sub(3)..take];
+            if let Some(i) = tail.iter().rposition(|b| b & 0xc0 != 0x80) {
+                if std::str::from_utf8(&tail[i..]).is_err_and(|e| e.error_len().is_none()) {
+                    take -= tail.len() - i;
+                }
+            }
+        }
+        let mut body =
+            output::cap_strict_envelope(String::from_utf8_lossy(&bytes[..take]).into_owned(), 0);
+        if redact {
+            crate::redact::scrub_text(&mut body);
+        }
+        if !body.is_empty() && !body.ends_with('\n') {
+            body.push('\n');
+        }
+        let next = start + take as u64;
+        body.push_str(&format!("{prefix}{next}{note}]"));
+        if cap == 0 || take == 0 {
+            return output::cap_strict_envelope(body, cap);
+        }
+        let excess = body.len().saturating_sub(cap);
+        let wire_excess = wire.map_or(0, |limit| {
+            output::json_escaped_len(&body).saturating_sub(limit)
+        });
+        if excess == 0 && wire_excess == 0 {
+            return body;
+        }
+        take = take.saturating_sub(excess.max(wire_excess.div_ceil(6)).min(take.div_ceil(2)));
+    }
 }
 
 fn assemble_capped_session_output(
@@ -6104,6 +6189,68 @@ mod tests {
         guard.push_stream(Stream::Stderr, b"done\n", MAX_SESSION_BUF_BYTES);
         guard.end_stream(Stream::Stdout);
         assert_eq!(guard.drain_string(), "50 %done\n");
+    }
+
+    #[test]
+    fn replay_crosses_disk_boundary_once_and_reports_missing_ranges() {
+        let mut spool = SessionSpool::create().unwrap();
+        spool.append(b"abcdefgh");
+        let mut state = SessionOutputState {
+            history: VecDeque::from(b"efghij".to_vec()),
+            history_base: 4,
+            history_total: 10,
+            spool: Some(spool),
+            ..Default::default()
+        };
+        assert_eq!(state.read_from_offset(2, 7), (b"cdefghi".to_vec(), 2));
+        assert_eq!(state.read_from_offset(0, 0), (b"abcdefghij".to_vec(), 0));
+        state.history_base = 12;
+        state.history_total = 18;
+        assert_eq!(state.read_from_offset(6, 8), (b"gh".to_vec(), 6));
+        assert_eq!(state.read_from_offset(8, 3), (b"efg".to_vec(), 12));
+        assert_eq!(state.read_from_offset(40, 8), (Vec::new(), 18));
+    }
+
+    #[test]
+    fn replay_cursor_tracks_visible_bytes_with_small_and_escaped_budgets() {
+        for (input, cap) in [("A🙂界".repeat(70), 83), ("\t\"\\".repeat(3000), 8800)] {
+            let mut pos = 0;
+            while pos < input.len() {
+                let raw = &input.as_bytes()[pos..input.len().min(pos + cap)];
+                let page = render_replay(
+                    raw,
+                    pos as u64,
+                    pos + raw.len() == input.len(),
+                    "[session s1 · next_offset ",
+                    "",
+                    cap,
+                    false,
+                );
+                assert!(page.len() <= cap && output::json_escaped_len(&page) <= 9200);
+                let (body, next) = page.rsplit_once("\n[session s1 · next_offset ").unwrap();
+                let next: usize = next.strip_suffix(']').unwrap().parse().unwrap();
+                assert!(next > pos);
+                assert_eq!(body, &input[pos..next]);
+                pos = next;
+            }
+        }
+        assert_eq!(
+            render_replay(b"ab\xe2\x82", 0, false, "[next_offset ", "", 80, false),
+            "ab\n[next_offset 2]"
+        );
+    }
+
+    #[test]
+    fn replay_respects_per_call_redaction_and_avoids_plaintext_spool() {
+        let output = RunningOutput::new(true);
+        output.tap().send(Stream::Stdout, b"API_KEY=demo_value\n");
+        assert_eq!(output.take_text().0, "API_KEY=[REDACTED]\n");
+        let mut state = lock_unpoisoned(&output.0 .0);
+        let (raw, start) = state.read_from_offset(0, 100);
+        let page = render_replay(&raw, start, true, "[next_offset ", "", 100, state.redact);
+        assert_eq!(page, "API_KEY=[REDACTED]\n[next_offset 19]");
+        state.record_history(&vec![b'a'; MAX_SESSION_BUF_BYTES]);
+        assert!(state.spool.is_none());
     }
 
     #[test]

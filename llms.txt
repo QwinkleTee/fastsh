@@ -12,6 +12,8 @@
 
 ## CLI Subcommands
 
+Both `run` and `batch` accept `--json`. For external programs, `run` also supports `--idle-timeout-ms`, `--max-mem-mb`, `--max-procs`, `--cpu-rate`, `--sandbox`, `--allow-network`, `--env-scrub`, `--env-strip` and `--redact`. See README.md for scope and limitations.
+
 - `fastsh run <cmd> [--cwd <dir>] [--timeout-ms <ms>] [--stdin | --no-stdin]`: Run a single command in-process or externally (auto-forwards piped/file stdin; supports heredocs `<<`/`<<-` and herestrings `<<<`)
 - `fastsh batch [cmds...] [--cwd <dir>] [--max-concurrency <n>] [--timeout-ms <ms>] [--stdin]`: Run parallel commands
 - `fastsh doctor`: Benchmark built-ins, PS 5.1 baseline, `rg` cache, filesystem, and search config
@@ -27,7 +29,8 @@
 
 - `run(cmd, cwd?, timeout_ms?, compact?, max_output_bytes?)`: Single command (`16,384 B` default cap; spills to `%TEMP%\fastsh-out-*.txt`)
 - `run_batch(cmds? | jobs?, cwd?, timeout_ms?, max_concurrency?, max_output_bytes?, compact?, fail_fast?)`: Parallel or DAG batch (`8,800 B` proportional cap; optional per-job `reserve_output_bytes`)
-- `session(action: start|read|write|kill|list, id?, cmd?, cwd?, input?, wait_ms?, wait_for?, timeout_ms?)`: Persistent servers/REPLs
+- `session(action: start|read|write|kill|list, id?, cmd?, cwd?, input?, wait_ms?, wait_for?, timeout_ms?, max_output_bytes?, label?, offset?, pty?, cols?, rows?)` supports label reuse, ConPTY and non-destructive replay from a byte offset.
+- MCP `run` also accepts `env`, `stdin`, `idle_timeout_ms`, `max_mem_mb`, `max_procs`, `cpu_rate`, `sandbox`, `allow_network`, `redact` and `env_scrub`.
 - `run` and `run_batch` send `notifications/progress` every 15 s while running when the request carries a `progressToken`
 
 ## Built-Ins & Env Vars

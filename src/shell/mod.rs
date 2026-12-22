@@ -87,9 +87,11 @@ impl CancelHandle {
         Self::default()
     }
 
-    pub(crate) fn with_tap(tap: OutputTap) -> Self {
+    pub(crate) fn with_tap(tap: OutputTap, request: Option<&Self>) -> Self {
         Self {
             tap: Some(tap),
+            // A handed-over job needs independent cancellation but the same execution options.
+            runtime_opts: request.and_then(|r| r.runtime_opts.clone()),
             ..Self::default()
         }
     }
