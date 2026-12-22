@@ -3199,6 +3199,20 @@ mod tests {
         assert!(!exec::is_readonly_external("cmd.exe", &os(&["/c", "dir"])));
     }
 
+    /// Runs `cmd` until `file` is in the global cache. The cache keeps only a few watched roots
+    /// and tests running in parallel arm their own, so one run can lose its watcher, and with it
+    /// the cached file, before the caller looks.
+    async fn prime_global_cache(cmd: &str, cwd: &str, file: &std::path::Path) {
+        for _ in 0..50 {
+            let prime = run_command(cmd, Some(cwd), None).await.unwrap();
+            assert_eq!(prime.exit_code, 0, "stderr: {}", prime.stderr);
+            if workspace_cache::global().get_cached_bytes(file).is_some() {
+                return;
+            }
+        }
+        panic!("expected {} to be cached after `{cmd}`", file.display());
+    }
+
     #[tokio::test]
     async fn unrooted_cd_redirect_invalidates_cached_file_immediately() {
         let base = std::env::temp_dir().join(format!("fastsh_m8_cd_redir_{}", std::process::id()));
@@ -3212,12 +3226,7 @@ mod tests {
         let cwd_s = base_clean.to_string_lossy().into_owned();
 
         // Prime cache and arm watcher via rg
-        let prime = run_command("rg initial_old .", Some(&cwd_s), None).await.unwrap();
-        assert_eq!(prime.exit_code, 0, "stderr: {}", prime.stderr);
-        assert!(
-            workspace_cache::global().get_cached_bytes(&data_clean).is_some(),
-            "expected sub/data.txt to be cached after initial rg"
-        );
+        prime_global_cache("rg initial_old .", &cwd_s, &data_clean).await;
 
         // Unrooted `cd sub && echo updated > data.txt` must track sim_cwd and evict sub/data.txt immediately
         let mut_res = run_command("cd sub && echo updated > data.txt", Some(&cwd_s), None)
@@ -3249,12 +3258,7 @@ mod tests {
         let cwd_s = base_clean.to_string_lossy().into_owned();
 
         // Prime cache and arm watcher via rg
-        let prime = run_command("rg ext_old .", Some(&cwd_s), None).await.unwrap();
-        assert_eq!(prime.exit_code, 0, "stderr: {}", prime.stderr);
-        assert!(
-            workspace_cache::global().get_cached_bytes(&data_clean).is_some(),
-            "expected data.txt to be cached after initial rg"
-        );
+        prime_global_cache("rg ext_old .", &cwd_s, &data_clean).await;
 
         // External non-readonly command modifies data.txt -> must invalidate cache immediately
         let ext = run_command(r#"cmd /c "echo ext_new > data.txt""#, Some(&cwd_s), None)

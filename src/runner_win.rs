@@ -778,6 +778,8 @@ mod git_bash {
 
             // A program that later appears on PATH wins over the warm entry.
             let own = bin.join("base64.cmd");
+            // The warm entry is checked by the directory's modified time, which moves in ticks.
+            std::thread::sleep(std::time::Duration::from_millis(20));
             fs::write(&own, []).unwrap();
             assert_eq!(find("base64").unwrap(), own);
             fs::remove_dir_all(base).unwrap();
