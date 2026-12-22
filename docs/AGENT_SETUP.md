@@ -42,8 +42,9 @@ Paste into rules/instructions for Cursor, Windsurf, Codex CLI, Claude Desktop, o
 
 - Default to `fastsh` MCP (`run`, `run_batch`, `session`) over PowerShell/Bash for searches, file counts, log/JSON inspection, multi-step checks, and web docs.
 - Batch independent commands in `run_batch` with top-level `cwd` + `cmds: [...]` (or `jobs: [{id, cmd, after: ["prev"]}]` via `$OUT_prev` / `$FILE_prev`). Keep the default `8,800 B` cap unless you need more.
-- Use zero-spawn built-ins instead of `python -c`: `rg` (`--counts`, `-N -I`), `fd -H --no-ignore -t f`, `fd ... | xargs wc -l | grep -v ' total$' | sort -rn`, `outline`, `slice a:1-80 b:20-90`, `awk`, `jq`, `sed`, `diff`, `stat`, `du`, `compact`.
-- Keep payloads under context budgets: pass `compact: true` for builds/tests/logs/diffs, set explicit `max_output_bytes` (e.g. `4000`–`8000`) on large reads, and narrow reads with `outline --match`, `slice file:a-b`, or `rg --counts`.
+- Use zero-spawn built-ins instead of `python -c` or wrapped `powershell.exe` calls: `rg` (`--counts`, `-N -I`), `fd -H --no-ignore -t f`, `fd ... | xargs wc -l | grep -v ' total$' | sort -rn`, `outline`, `slice a:1-80 b:20-90`, `awk`, `jq`, `sed`, `diff`, `stat`, `du`, `which`, `compact`.
+- **Never wrap built-in equivalents in `powershell.exe -Command`:** `Get-Content`/`gc`/`type` → `cat` (or `slice`/`head`/`tail`), `Get-ChildItem`/`gci`/`dir` → `fd`/`ls`, `Select-String`/`sls` → `rg`, `ConvertFrom-Json`/`Sort-Object`/`Measure-Object` → `jq`/`sort`/`wc`, `Get-Command`/`where.exe` → `which`, GET `Invoke-WebRequest`/`Invoke-RestMethod` → `fetch`. Use `powershell.exe -NoProfile -Command '...'` only for Windows-specific APIs with no built-in (registry, services, WMI/CIM, ACLs, COM, `.NET`).
+- Keep payloads under context budgets: pass `compact: true` for builds/tests/logs/diffs, set explicit `max_output_bytes` (e.g. `4000`–`8000`) on broad `fd`/`rg` and large reads, prefer quiet flags (`git status -s`, `git diff --stat`, `pytest -q --tb=short`), filter inside fastsh (`jq`/`awk`/`cut`/`head`/`tail`/`wc`), and narrow reads with `rg --counts` → `outline --match` → `slice file:a-b` before full `cat`.
 - Read web pages in 2 steps: `fetch <url>` for the `L...` map (1-hour cache), then `--query`, `--section`, `--find`, or `--lines A-B` (< 10 ms; `--fresh` bypasses cache).
 - Write normal Bash, multi-line if needed (loops, functions, `[[ ]]`, heredocs). What fastsh cannot run itself goes whole to Git Bash, PowerShell (`Get-ChildItem ...`) or cmd before anything executes, or is refused with `shell parse error`. Built-in `ls` omits `total` header lines.
 - `rg` numbers lines for you, but prints them plain into a pipe, a variable or a file, so `rg -o x | sort | uniq -c` counts correctly. Add `-n` to keep the numbers.
@@ -263,3 +264,9 @@ DSH (`~/.dsh/profiles/web/cordis.patch.yml`) & Strata (`%STRATA_HOME%\data\agent
    - Shell variables hold text: bytes that are not UTF-8 are replaced, with a warning.
    - `printf` starts with text such as `---` where Bash asks for `--` first. `%a`, `%n` and `%(...)T` need the real Bash.
    - A file that another program rewrites in place at the same size, and still holds open, can be read from the cache until that program flushes or closes it. Appended logs are always read fresh.
+
+---
+
+## 6. Windows Performance Tip (Optional Defender Exclusions)
+
+On Windows 10/11, Microsoft Defender real-time scanning can add latency when spawning external compilers, test runners, or `fastsh` itself. If you trust your workspace, adding exclusions for `%LOCALAPPDATA%\fastsh` and active project/package-cache folders (such as `node_modules`, `.cargo`, or `.venv`) typically reduces build and spawn overhead noticeably. Only exclude directories you explicitly trust.
