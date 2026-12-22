@@ -2489,14 +2489,16 @@ fn powershell_replacement(args: &[String]) -> Option<&'static str> {
     if script.contains(['>', '{', '}', '(', ')', '$', '@', '`']) {
         return None;
     }
-    let (mut search, mut json, mut list, mut read, mut test) = (false, false, false, false, false);
+    let (mut search, mut json, mut list, mut read, mut test, mut which, mut fetch) =
+        (false, false, false, false, false, false, false);
     // `&&` / `||` (PowerShell 7), `&` calls and newlines start new statements just like `|` and `;`.
     for stage in script.split(['|', ';', '&', '\n', '\r']) {
         let mut words = stage.split_whitespace();
         let Some(first) = words.next() else {
             continue;
         };
-        if words.any(is_unsupported_powershell_arg) {
+        let rest: Vec<&str> = words.collect();
+        if rest.iter().copied().any(is_unsupported_powershell_arg) {
             return None;
         }
         match first.to_ascii_lowercase().as_str() {
@@ -2505,6 +2507,13 @@ fn powershell_replacement(args: &[String]) -> Option<&'static str> {
             "get-childitem" | "gci" | "ls" | "dir" => list = true,
             "get-content" | "gc" | "cat" | "type" => read = true,
             "test-path" => test = true,
+            "get-command" | "gcm" => which = true,
+            "invoke-webrequest" | "iwr" | "invoke-restmethod" | "irm" => {
+                if !is_plain_ps_get_args(&rest) {
+                    return None;
+                }
+                fetch = true;
+            }
             "select-object" | "select" | "where-object" | "where" | "?" | "sort-object" | "sort"
             | "measure-object" | "measure" | "out-string" | "format-table" | "ft" | "format-list"
             | "fl" => {}
@@ -2521,17 +2530,66 @@ fn powershell_replacement(args: &[String]) -> Option<&'static str> {
         Some("cat")
     } else if test {
         Some("test")
+    } else if which {
+        Some("which")
+    } else if fetch {
+        Some("fetch")
     } else {
         None
     }
 }
 
+/// Returns true only when `Invoke-WebRequest` / `Invoke-RestMethod` arguments look like a plain
+/// HTTP(S) GET (no `-Method` other than GET, no body, headers, auth, session, or file output).
+fn is_plain_ps_get_args(args: &[&str]) -> bool {
+    let mut i = 0;
+    let mut has_url = false;
+    while i < args.len() {
+        let low = args[i].to_ascii_lowercase();
+        match low.as_str() {
+            "-method" | "-m" => {
+                let Some(m) = args.get(i + 1) else {
+                    return false;
+                };
+                if !m.eq_ignore_ascii_case("get") {
+                    return false;
+                }
+                i += 2;
+            }
+            "-uri" => {
+                let Some(u) = args.get(i + 1) else {
+                    return false;
+                };
+                let ul = u.to_ascii_lowercase();
+                if !ul.starts_with("http://") && !ul.starts_with("https://") {
+                    return false;
+                }
+                has_url = true;
+                i += 2;
+            }
+            "-usebasicparsing" => i += 1,
+            _ if low.starts_with('-') => return false,
+            _ if low.starts_with("http://") || low.starts_with("https://") => {
+                has_url = true;
+                i += 1;
+            }
+            _ => return false,
+        }
+    }
+    has_url
+}
+
 /// PowerShell arguments a file built-in cannot mirror: `-Wait` (any `-W...` abbreviation, follows
 /// the file forever) and non-filesystem provider paths (`HKLM:\...`, `Env:PATH`, `Cert:\...`).
-/// Any colon preceded by two or more letters counts, which also rejects `-Param:value` forms.
+/// Any colon preceded by two or more letters counts (except `http://` / `https://` URLs), which
+/// also rejects `-Param:value` forms.
 fn is_unsupported_powershell_arg(word: &str) -> bool {
     if word.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("-w")) {
         return true;
+    }
+    let low = word.to_ascii_lowercase();
+    if low.starts_with("http://") || low.starts_with("https://") {
+        return false;
     }
     let bytes = word.as_bytes();
     bytes.iter().enumerate().any(|(i, &b)| {
@@ -6339,6 +6397,11 @@ mod tests {
         };
         // curl / wget plain GETs -> fetch
         one("curl -fsSL https://example.com/install.txt", "curl:fetch");
+        one("powershell -Command \"Get-Command git\"", "powershell:which");
+        one("pwsh -NoProfile -Command \"gcm python\"", "pwsh:which");
+        one("powershell -Command \"Invoke-WebRequest https://example.com\"", "powershell:fetch");
+        one("powershell -Command \"iwr -Uri https://example.com -UseBasicParsing\"", "powershell:fetch");
+        one("pwsh -Command \"irm -Method GET https://api.example.com/data\"", "pwsh:fetch");
         one("curl -s -o out.json https://api.example.com/v1/items", "curl:fetch");
         one("curl --max-time 10 --retry=2 https://example.com", "curl:fetch");
         one("curl -s https://example.com/data.json | jq .name", "curl:fetch");
@@ -6444,6 +6507,10 @@ mod tests {
             "powershell -Command \"Get-Content Env:PATH\"",
             "powershell -Command \"Get-Content a.log -Wait\"",
             "powershell -Command \"Get-Content a.log -Wa\"",
+            "powershell -Command \"Invoke-WebRequest -Method POST https://example.com\"",
+            "powershell -Command \"iwr https://example.com -OutFile out.html\"",
+            "powershell -Command \"irm https://example.com -Headers foo\"",
+            "powershell -Command \"iwr file:///C:/secret.txt\"",
             "python script.py",
             "python -c \"import requests; print(requests.get('x'))\"",
             "python -c \"import json; json.dump({}, open('a','w'))\"",
