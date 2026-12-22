@@ -13452,6 +13452,89 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[test]
+    fn test_proc_sub_native_windows_consumer_refused() {
+        let base = std::env::temp_dir().join(format!(
+            "fastsh_proc_sub_native_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let bash_bin = base.join("bin");
+        let usr_bin = base.join("usr").join("bin");
+        let native_bin = base.join("native");
+        std::fs::create_dir_all(&bash_bin).unwrap();
+        std::fs::create_dir_all(&usr_bin).unwrap();
+        std::fs::create_dir_all(&native_bin).unwrap();
+
+        let bash_exe = bash_bin.join("bash.exe");
+        std::fs::write(&bash_exe, b"").unwrap();
+        std::fs::write(usr_bin.join("comm.exe"), b"").unwrap();
+        std::fs::write(native_bin.join("native_tool.exe"), b"").unwrap();
+
+        let mut env = crate::runner_win::cached_process_env();
+        env.retain(|k, _| !k.to_string_lossy().eq_ignore_ascii_case("PATH"));
+        env.insert(
+            std::ffi::OsString::from("PATH"),
+            native_bin.as_os_str().to_os_string(),
+        );
+
+        let route_kind = |r: &super::Route| match r {
+            super::Route::Native(_) => "Native",
+            super::Route::GitBash(_) => "GitBash",
+            super::Route::Windows(_) => "Windows",
+            super::Route::Refuse(_) => "Refuse",
+        };
+
+        let r_native = super::decide_route(
+            r#"native_tool --check <(echo "const x = 1;")"#,
+            &env,
+            &base,
+            None,
+            false,
+            || Some(bash_exe.clone()),
+        );
+        match r_native {
+            super::Route::Refuse(msg) => {
+                assert!(msg.contains("native_tool"), "msg={msg}");
+                assert!(msg.contains("/proc/.../fd/N"), "msg={msg}");
+            }
+            ref other => panic!(
+                "expected Refuse for native executable, got {}",
+                route_kind(other)
+            ),
+        }
+
+        let r_msys = super::decide_route(
+            "comm <(echo a) <(echo b)",
+            &env,
+            &base,
+            None,
+            false,
+            || Some(bash_exe.clone()),
+        );
+        assert!(
+            matches!(r_msys, super::Route::GitBash(_)),
+            "expected GitBash for MSYS tool comm, got {}",
+            route_kind(&r_msys)
+        );
+
+        let r_diff = super::decide_route(
+            "diff -u <(echo a) <(echo b)",
+            &env,
+            &base,
+            None,
+            false,
+            || Some(bash_exe.clone()),
+        );
+        assert!(
+            matches!(r_diff, super::Route::Native(_)),
+            "expected Native for diff <(...), got {}",
+            route_kind(&r_diff)
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[tokio::test]
     async fn git_bash_takes_over_a_whole_script() {
         if super::git_bash(&crate::runner_win::cached_process_env()).is_none() {
@@ -16025,89 +16108,6 @@ mod tests {
             assert_eq!(r.exit_code, 0, "cmd={cmd:?} stderr={}", r.stderr);
             assert_eq!(std::fs::read(&orig).unwrap(), b"z\n", "cmd={cmd:?}");
         }
-
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn test_proc_sub_native_windows_consumer_refused() {
-        let base = std::env::temp_dir().join(format!(
-            "fastsh_proc_sub_native_{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&base);
-        let bash_bin = base.join("bin");
-        let usr_bin = base.join("usr").join("bin");
-        let native_bin = base.join("native");
-        std::fs::create_dir_all(&bash_bin).unwrap();
-        std::fs::create_dir_all(&usr_bin).unwrap();
-        std::fs::create_dir_all(&native_bin).unwrap();
-
-        let bash_exe = bash_bin.join("bash.exe");
-        std::fs::write(&bash_exe, b"").unwrap();
-        std::fs::write(usr_bin.join("comm.exe"), b"").unwrap();
-        std::fs::write(native_bin.join("native_tool.exe"), b"").unwrap();
-
-        let mut env = crate::runner_win::cached_process_env();
-        env.retain(|k, _| !k.to_string_lossy().eq_ignore_ascii_case("PATH"));
-        env.insert(
-            std::ffi::OsString::from("PATH"),
-            native_bin.as_os_str().to_os_string(),
-        );
-
-        let route_kind = |r: &super::Route| match r {
-            super::Route::Native(_) => "Native",
-            super::Route::GitBash(_) => "GitBash",
-            super::Route::Windows(_) => "Windows",
-            super::Route::Refuse(_) => "Refuse",
-        };
-
-        let r_native = super::decide_route(
-            r#"native_tool --check <(echo "const x = 1;")"#,
-            &env,
-            &base,
-            None,
-            false,
-            || Some(bash_exe.clone()),
-        );
-        match r_native {
-            super::Route::Refuse(msg) => {
-                assert!(msg.contains("native_tool"), "msg={msg}");
-                assert!(msg.contains("/proc/.../fd/N"), "msg={msg}");
-            }
-            ref other => panic!(
-                "expected Refuse for native executable, got {}",
-                route_kind(other)
-            ),
-        }
-
-        let r_msys = super::decide_route(
-            "comm <(echo a) <(echo b)",
-            &env,
-            &base,
-            None,
-            false,
-            || Some(bash_exe.clone()),
-        );
-        assert!(
-            matches!(r_msys, super::Route::GitBash(_)),
-            "expected GitBash for MSYS tool comm, got {}",
-            route_kind(&r_msys)
-        );
-
-        let r_diff = super::decide_route(
-            "diff -u <(echo a) <(echo b)",
-            &env,
-            &base,
-            None,
-            false,
-            || Some(bash_exe.clone()),
-        );
-        assert!(
-            matches!(r_diff, super::Route::Native(_)),
-            "expected Native for diff <(...), got {}",
-            route_kind(&r_diff)
-        );
 
         let _ = std::fs::remove_dir_all(&base);
     }
