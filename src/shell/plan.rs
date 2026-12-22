@@ -2702,7 +2702,7 @@ fn decide_route(
                     !is_shell_builtin(name)
                         && !ships_with_git_bash(&bash, name)
                         && runner_win::resolve_executable(OsStr::new(name.as_str()), cwd, env)
-                            .is_ok()
+                            .is_ok_and(|path| is_windows_program(&path))
                 }) {
                     return Route::Refuse(format!(
                         "not supported by fastsh: `<(...)` with native Windows executable `{name}` (Git Bash passes MSYS2 `/proc/.../fd/N` paths that native Windows programs cannot open; use a pipe or a temporary file; nothing was run)"
@@ -2827,6 +2827,14 @@ fn git_bash_tools(bash: &Path) -> PathBuf {
         return dir.to_path_buf();
     }
     dir.with_file_name("usr").join("bin")
+}
+
+/// Whether Windows runs this file itself. A script without such an extension runs in Git Bash,
+/// where `<(...)` works.
+fn is_windows_program(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| {
+        ["exe", "com", "cmd", "bat"].iter().any(|known| ext.eq_ignore_ascii_case(known))
+    })
 }
 
 fn ships_with_git_bash(bash: &Path, name: &str) -> bool {
@@ -13516,6 +13524,22 @@ mod tests {
             matches!(r_msys, super::Route::GitBash(_)),
             "expected GitBash for MSYS tool comm, got {}",
             route_kind(&r_msys)
+        );
+
+        // A shell script without an extension runs in Git Bash, which gives it a working path.
+        std::fs::write(base.join("script"), b"#!/bin/sh\ncat \"$1\"\n").unwrap();
+        let r_script = super::decide_route(
+            "./script <(echo a)",
+            &env,
+            &base,
+            None,
+            false,
+            || Some(bash_exe.clone()),
+        );
+        assert!(
+            matches!(r_script, super::Route::GitBash(_)),
+            "expected GitBash for a shell script, got {}",
+            route_kind(&r_script)
         );
 
         let r_diff = super::decide_route(
