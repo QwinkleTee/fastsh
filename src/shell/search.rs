@@ -7110,6 +7110,151 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn rg_multiline_and_dotall_work_across_files_and_stdin() {
+        let dir = temp_dir("rg_multiline");
+        let jsx = "<div>\n  <Button id=\"save\">\n    <Icon name=\"check\" />\n  </Button>\n</div>\n";
+        std::fs::write(dir.join("app.tsx"), jsx).unwrap();
+        std::fs::write(dir.join("crlf.tsx"), jsx.replace('\n', "\r\n")).unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+
+        // Cross-line regex with -U / --multiline on LF and CRLF files.
+        let r = run_command(
+            r#"rg -n -U '<Button[^>]*>[\s\S]{0,120}<Icon\b' app.tsx"#,
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
+        assert_eq!(
+            r.stdout,
+            "2:  <Button id=\"save\">\n3:    <Icon name=\"check\" />\n"
+        );
+
+        let r_crlf = run_command(
+            r#"rg -n --multiline '<Button[^>]*>[\s\S]{0,120}<Icon\b' crlf.tsx"#,
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_crlf.exit_code, 0, "stderr: {}", r_crlf.stderr);
+        assert_eq!(
+            r_crlf.stdout,
+            "2:  <Button id=\"save\">\n3:    <Icon name=\"check\" />\n"
+        );
+
+        // Directory walk finds both files with per-line filename + line-number prefixes.
+        let r_dir = run_command(
+            r#"rg -n -U '<Button[^>]*>[\s\S]{0,120}<Icon\b' ."#,
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_dir.exit_code, 0, "stderr: {}", r_dir.stderr);
+        assert!(r_dir.stdout.contains("app.tsx:2:  <Button id=\"save\">\n"));
+        assert!(r_dir.stdout.contains("app.tsx:3:    <Icon name=\"check\" />\n"));
+        assert!(r_dir.stdout.contains("crlf.tsx:2:  <Button id=\"save\">\n"));
+        assert!(r_dir.stdout.contains("crlf.tsx:3:    <Icon name=\"check\" />\n"));
+
+        // Without --multiline-dotall, `.` does not match `\n`.
+        let r_no_dotall = run_command("rg -U 'Button.*Icon' app.tsx", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_no_dotall.exit_code, 1, "stdout: {}", r_no_dotall.stdout);
+
+        // With --multiline-dotall, `.` matches across `\n`.
+        let r_dotall = run_command(
+            "rg -n -U --multiline-dotall 'Button.*Icon' app.tsx",
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_dotall.exit_code, 0, "stderr: {}", r_dotall.stderr);
+        assert_eq!(
+            r_dotall.stdout,
+            "2:  <Button id=\"save\">\n3:    <Icon name=\"check\" />\n"
+        );
+
+        // --no-multiline and --no-multiline-dotall override earlier flags.
+        let r_override = run_command(
+            "rg -U --multiline-dotall --no-multiline-dotall 'Button.*Icon' app.tsx",
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_override.exit_code, 1);
+
+        let r_off = run_command(
+            r#"rg -U --no-multiline 'Button[^>]*>\n' app.tsx"#,
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_off.exit_code, 2);
+
+        // -c counts matches when they can span lines, -o prints each matched sub-line with its line number.
+        let r_count = run_command(
+            r#"rg -U -c '<Button[^>]*>[\s\S]{0,120}<Icon\b' app.tsx"#,
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_count.exit_code, 0, "stderr: {}", r_count.stderr);
+        assert_eq!(r_count.stdout, "1\n");
+
+        // Matches on neighbouring lines share one block and still count one by one.
+        std::fs::write(dir.join("pairs.txt"), "a\nb\na\nb\n").unwrap();
+        let r_pairs = run_command(r"rg -U -c 'a\nb' pairs.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_pairs.stdout, "2\n", "stderr: {}", r_pairs.stderr);
+
+        // A match that ends in the line's newline is still printed by -o.
+        let r_eol = run_command(r"rg -U -n -o 'b\n' pairs.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_eol.stdout, "2:b\n4:b\n", "stderr: {}", r_eol.stderr);
+
+        // --replace also works when the match includes that newline.
+        let r_replace = run_command(r"rg -U -n --replace=X 'a\nb\n' pairs.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_replace.stdout, "1:XX\n", "stderr: {}", r_replace.stderr);
+
+        let r_only = run_command(
+            r#"rg -U -n -o 'Button[^>]*>\n    <Icon' app.tsx"#,
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_only.exit_code, 0, "stderr: {}", r_only.stderr);
+        assert_eq!(r_only.stdout, "2:Button id=\"save\">\n3:    <Icon\n");
+
+        // Stdin pipeline with -U.
+        let r_stdin = run_command(
+            r#"cat app.tsx | rg -n -U '<Button[^>]*>[\s\S]{0,120}<Icon\b'"#,
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(r_stdin.exit_code, 0, "stderr: {}", r_stdin.stderr);
+        assert_eq!(
+            r_stdin.stdout,
+            "2:  <Button id=\"save\">\n3:    <Icon name=\"check\" />\n"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn rg_max_columns_replaces_long_lines_and_matches_with_a_notice() {
         let dir = canonical_temp_dir("max_columns");
@@ -7805,151 +7950,6 @@ mod tests {
             "{:?}",
             globbed.hint
         );
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn rg_multiline_and_dotall_work_across_files_and_stdin() {
-        let dir = temp_dir("rg_multiline");
-        let jsx = "<div>\n  <Button id=\"save\">\n    <Icon name=\"check\" />\n  </Button>\n</div>\n";
-        std::fs::write(dir.join("app.tsx"), jsx).unwrap();
-        std::fs::write(dir.join("crlf.tsx"), jsx.replace('\n', "\r\n")).unwrap();
-        let cwd = dir.to_string_lossy().into_owned();
-
-        // Cross-line regex with -U / --multiline on LF and CRLF files.
-        let r = run_command(
-            r#"rg -n -U '<Button[^>]*>[\s\S]{0,120}<Icon\b' app.tsx"#,
-            Some(&cwd),
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(r.exit_code, 0, "stderr: {}", r.stderr);
-        assert_eq!(
-            r.stdout,
-            "2:  <Button id=\"save\">\n3:    <Icon name=\"check\" />\n"
-        );
-
-        let r_crlf = run_command(
-            r#"rg -n --multiline '<Button[^>]*>[\s\S]{0,120}<Icon\b' crlf.tsx"#,
-            Some(&cwd),
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(r_crlf.exit_code, 0, "stderr: {}", r_crlf.stderr);
-        assert_eq!(
-            r_crlf.stdout,
-            "2:  <Button id=\"save\">\n3:    <Icon name=\"check\" />\n"
-        );
-
-        // Directory walk finds both files with per-line filename + line-number prefixes.
-        let r_dir = run_command(
-            r#"rg -n -U '<Button[^>]*>[\s\S]{0,120}<Icon\b' ."#,
-            Some(&cwd),
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(r_dir.exit_code, 0, "stderr: {}", r_dir.stderr);
-        assert!(r_dir.stdout.contains("app.tsx:2:  <Button id=\"save\">\n"));
-        assert!(r_dir.stdout.contains("app.tsx:3:    <Icon name=\"check\" />\n"));
-        assert!(r_dir.stdout.contains("crlf.tsx:2:  <Button id=\"save\">\n"));
-        assert!(r_dir.stdout.contains("crlf.tsx:3:    <Icon name=\"check\" />\n"));
-
-        // Without --multiline-dotall, `.` does not match `\n`.
-        let r_no_dotall = run_command("rg -U 'Button.*Icon' app.tsx", Some(&cwd), None)
-            .await
-            .unwrap();
-        assert_eq!(r_no_dotall.exit_code, 1, "stdout: {}", r_no_dotall.stdout);
-
-        // With --multiline-dotall, `.` matches across `\n`.
-        let r_dotall = run_command(
-            "rg -n -U --multiline-dotall 'Button.*Icon' app.tsx",
-            Some(&cwd),
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(r_dotall.exit_code, 0, "stderr: {}", r_dotall.stderr);
-        assert_eq!(
-            r_dotall.stdout,
-            "2:  <Button id=\"save\">\n3:    <Icon name=\"check\" />\n"
-        );
-
-        // --no-multiline and --no-multiline-dotall override earlier flags.
-        let r_override = run_command(
-            "rg -U --multiline-dotall --no-multiline-dotall 'Button.*Icon' app.tsx",
-            Some(&cwd),
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(r_override.exit_code, 1);
-
-        let r_off = run_command(
-            r#"rg -U --no-multiline 'Button[^>]*>\n' app.tsx"#,
-            Some(&cwd),
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(r_off.exit_code, 2);
-
-        // -c counts matches when they can span lines, -o prints each matched sub-line with its line number.
-        let r_count = run_command(
-            r#"rg -U -c '<Button[^>]*>[\s\S]{0,120}<Icon\b' app.tsx"#,
-            Some(&cwd),
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(r_count.exit_code, 0, "stderr: {}", r_count.stderr);
-        assert_eq!(r_count.stdout, "1\n");
-
-        // Matches on neighbouring lines share one block and still count one by one.
-        std::fs::write(dir.join("pairs.txt"), "a\nb\na\nb\n").unwrap();
-        let r_pairs = run_command(r"rg -U -c 'a\nb' pairs.txt", Some(&cwd), None)
-            .await
-            .unwrap();
-        assert_eq!(r_pairs.stdout, "2\n", "stderr: {}", r_pairs.stderr);
-
-        // A match that ends in the line's newline is still printed by -o.
-        let r_eol = run_command(r"rg -U -n -o 'b\n' pairs.txt", Some(&cwd), None)
-            .await
-            .unwrap();
-        assert_eq!(r_eol.stdout, "2:b\n4:b\n", "stderr: {}", r_eol.stderr);
-
-        // --replace also works when the match includes that newline.
-        let r_replace = run_command(r"rg -U -n --replace=X 'a\nb\n' pairs.txt", Some(&cwd), None)
-            .await
-            .unwrap();
-        assert_eq!(r_replace.stdout, "1:XX\n", "stderr: {}", r_replace.stderr);
-
-        let r_only = run_command(
-            r#"rg -U -n -o 'Button[^>]*>\n    <Icon' app.tsx"#,
-            Some(&cwd),
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(r_only.exit_code, 0, "stderr: {}", r_only.stderr);
-        assert_eq!(r_only.stdout, "2:Button id=\"save\">\n3:    <Icon\n");
-
-        // Stdin pipeline with -U.
-        let r_stdin = run_command(
-            r#"cat app.tsx | rg -n -U '<Button[^>]*>[\s\S]{0,120}<Icon\b'"#,
-            Some(&cwd),
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(r_stdin.exit_code, 0, "stderr: {}", r_stdin.stderr);
-        assert_eq!(
-            r_stdin.stdout,
-            "2:  <Button id=\"save\">\n3:    <Icon name=\"check\" />\n"
-        );
-
         let _ = fs::remove_dir_all(&dir);
     }
 }
