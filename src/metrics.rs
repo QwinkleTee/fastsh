@@ -2507,7 +2507,12 @@ fn powershell_replacement(args: &[String]) -> Option<&'static str> {
             "get-childitem" | "gci" | "ls" | "dir" => list = true,
             "get-content" | "gc" | "cat" | "type" => read = true,
             "test-path" => test = true,
-            "get-command" | "gcm" => which = true,
+            "get-command" | "gcm" => {
+                if !names_one_program(&rest) {
+                    return None;
+                }
+                which = true;
+            }
             "invoke-webrequest" | "iwr" | "invoke-restmethod" | "irm" => {
                 if !is_plain_ps_get_args(&rest) {
                     return None;
@@ -2539,8 +2544,20 @@ fn powershell_replacement(args: &[String]) -> Option<&'static str> {
     }
 }
 
+/// Whether `Get-Command` arguments ask for one program, which `which` can find. It also lists
+/// commands and finds cmdlets such as `Get-Item`; those have no counterpart.
+fn names_one_program(args: &[&str]) -> bool {
+    let name = match args {
+        [name] => name,
+        [flag, name] if flag.eq_ignore_ascii_case("-name") => name,
+        [name, flag, _] if ["-erroraction", "-ea"].iter().any(|f| flag.eq_ignore_ascii_case(f)) => name,
+        _ => return false,
+    };
+    !name.contains(['-', '*', '?', '[', ','])
+}
+
 /// Returns true only when `Invoke-WebRequest` / `Invoke-RestMethod` arguments look like a plain
-/// HTTP(S) GET (no `-Method` other than GET, no body, headers, auth, session, or file output).
+/// GET of a URL that `fetch` accepts (no `-Method` other than GET, no body, headers, auth, session, or file output).
 fn is_plain_ps_get_args(args: &[&str]) -> bool {
     let mut i = 0;
     let mut has_url = false;
@@ -2560,8 +2577,7 @@ fn is_plain_ps_get_args(args: &[&str]) -> bool {
                 let Some(u) = args.get(i + 1) else {
                     return false;
                 };
-                let ul = u.to_ascii_lowercase();
-                if !ul.starts_with("http://") && !ul.starts_with("https://") {
+                if !is_fetchable_url(u) {
                     return false;
                 }
                 has_url = true;
@@ -2569,7 +2585,7 @@ fn is_plain_ps_get_args(args: &[&str]) -> bool {
             }
             "-usebasicparsing" => i += 1,
             _ if low.starts_with('-') => return false,
-            _ if low.starts_with("http://") || low.starts_with("https://") => {
+            _ if is_fetchable_url(args[i]) => {
                 has_url = true;
                 i += 1;
             }
@@ -6399,6 +6415,8 @@ mod tests {
         one("curl -fsSL https://example.com/install.txt", "curl:fetch");
         one("powershell -Command \"Get-Command git\"", "powershell:which");
         one("pwsh -NoProfile -Command \"gcm python\"", "pwsh:which");
+        one("pwsh -Command \"gcm -Name node.exe | Select-Object Source\"", "pwsh:which");
+        one("pwsh -Command \"Get-Command git -ErrorAction SilentlyContinue\"", "pwsh:which");
         one("powershell -Command \"Invoke-WebRequest https://example.com\"", "powershell:fetch");
         one("powershell -Command \"iwr -Uri https://example.com -UseBasicParsing\"", "powershell:fetch");
         one("pwsh -Command \"irm -Method GET https://api.example.com/data\"", "pwsh:fetch");
@@ -6507,10 +6525,16 @@ mod tests {
             "powershell -Command \"Get-Content Env:PATH\"",
             "powershell -Command \"Get-Content a.log -Wait\"",
             "powershell -Command \"Get-Content a.log -Wa\"",
+            "powershell -Command \"Get-Command\"",
+            "powershell -Command \"Get-Command Get-ChildItem\"",
+            "powershell -Command \"Get-Command -Module Storage\"",
+            "powershell -Command \"Get-Command git*\"",
             "powershell -Command \"Invoke-WebRequest -Method POST https://example.com\"",
             "powershell -Command \"iwr https://example.com -OutFile out.html\"",
             "powershell -Command \"irm https://example.com -Headers foo\"",
             "powershell -Command \"iwr file:///C:/secret.txt\"",
+            "powershell -Command \"iwr http://192.168.1.5/status\"",
+            "powershell -Command \"irm -Uri http://intranet/api\"",
             "python script.py",
             "python -c \"import requests; print(requests.get('x'))\"",
             "python -c \"import json; json.dump({}, open('a','w'))\"",
