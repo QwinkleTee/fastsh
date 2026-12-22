@@ -267,6 +267,6 @@ DSH (`~/.dsh/profiles/web/cordis.patch.yml`) & Strata (`%STRATA_HOME%\data\agent
 
 ---
 
-## 6. Windows Performance Tip (Optional Defender Exclusions)
+## 6. Windows Performance Tip
 
-On Windows 10/11, Microsoft Defender real-time scanning can add latency when spawning external compilers, test runners, or `fastsh` itself. If you trust your workspace, adding exclusions for `%LOCALAPPDATA%\fastsh` and active project/package-cache folders (such as `node_modules`, `.cargo`, or `.venv`) typically reduces build and spawn overhead noticeably. Only exclude directories you explicitly trust.
+Microsoft Defender's real-time scan can slow down starting programs and builds. A Windows 11 [Dev Drive](https://learn.microsoft.com/windows/dev-drive/) for your projects reduces that and keeps the scan on. A Defender exclusion is faster still, but nothing in that folder is scanned any more, so use one only for code you trust. Folders of downloaded packages, such as `node_modules`, are the wrong place for it.
