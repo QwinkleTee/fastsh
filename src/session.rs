@@ -2750,7 +2750,13 @@ impl Drop for DoctorTempFixture {
 }
 
 /// Runs a ~1-second latency profiler + Windows 11 Dev Drive & tool check.
+#[allow(dead_code)]
 pub async fn run_doctor() -> String {
+    run_doctor_report(false).await
+}
+
+/// Runs `run_doctor` and formats output as human-readable text or privacy-safe JSON (`--json`).
+pub async fn run_doctor_report(json: bool) -> String {
     let total_start = Instant::now();
     let cpus = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -2857,16 +2863,62 @@ pub async fn run_doctor() -> String {
     )
     .await;
     let ps_ms = ps_t.elapsed().as_secs_f64() * 1000.0;
-    let ps_note = match ps_res {
-        Ok(o) if o.exit_code == 0 => {
-            let ratio = ps_ms / builtin_med.max(0.05);
-            format!("{ps_ms:.1} ms ({ratio:.0}x slower than fastsh built-in)")
-        }
-        _ => "unavailable".to_string(),
+    let ps_ok = matches!(ps_res, Ok(o) if o.exit_code == 0);
+    let ps_note = if ps_ok {
+        let ratio = ps_ms / builtin_med.max(0.05);
+        format!("{ps_ms:.1} ms ({ratio:.0}x slower than fastsh built-in)")
+    } else {
+        "unavailable".to_string()
     };
 
     let (tc, ec, lb, hits, misses) = workspace_cache::global().stats_summary();
     drop(fixture);
+
+    let storage_info = runner_win::inspect_volume(&cwd);
+    let tool_names = ["git", "python", "node", "cargo"];
+    let total_ms = total_start.elapsed().as_millis();
+
+    if json {
+        let mut tools = serde_json::Map::new();
+        for tool in tool_names {
+            tools.insert(tool.to_string(), serde_json::Value::Bool(which::which(tool).is_ok()));
+        }
+        let storage_json = storage_info.map(|(_, fs_name, is_refs)| {
+            serde_json::json!({
+                "filesystem": fs_name,
+                "is_dev_drive": is_refs,
+            })
+        });
+        let payload = serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "os": "windows",
+            "logical_threads": cpus,
+            "total_ms": total_ms,
+            "storage": storage_json,
+            "checks": {
+                "builtin_echo": { "ok": true, "median_ms": (builtin_med * 100.0).round() / 100.0 },
+                "builtin_parallel_burst": { "ok": true, "elapsed_ms": burst_out.total_elapsed_ms },
+                "rg_parallel_cold": { "ok": true, "elapsed_ms": rg_cold.total_elapsed_ms },
+                "rg_parallel_warm": { "ok": true, "elapsed_ms": rg_warm.total_elapsed_ms },
+                "piped_rg": { "ok": pipe_ok },
+                "external_cmd": { "ok": true, "median_ms": (ext_med * 100.0).round() / 100.0 },
+                "powershell_5_1": {
+                    "ok": ps_ok,
+                    "elapsed_ms": if ps_ok { Some((ps_ms * 10.0).round() / 10.0) } else { None },
+                },
+            },
+            "workspace_cache": {
+                "enabled": workspace_cache::global().is_enabled(),
+                "trees": tc,
+                "entries": ec,
+                "lru_kb": lb / 1024,
+                "hits": hits,
+                "misses": misses,
+            },
+            "tools": tools,
+        });
+        return serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string());
+    }
 
     report.push_str("\nLatency check:\n");
     report.push_str(&format!("  built-in (echo ok, median of 5): {builtin_med:.2} ms\n"));
@@ -2895,14 +2947,13 @@ pub async fn run_doctor() -> String {
     ));
 
     report.push_str("\nTools on PATH:\n");
-    for tool in ["git", "python", "node", "cargo"] {
+    for tool in tool_names {
         match which::which(tool) {
             Ok(p) => report.push_str(&format!("  {tool:<7} -> {}\n", p.display())),
             Err(_) => report.push_str(&format!("  {tool:<7} -> not found\n")),
         }
     }
 
-    let total_ms = total_start.elapsed().as_millis();
     report.push_str(&format!("\n[{total_ms}ms · doctor]"));
     report
 }
