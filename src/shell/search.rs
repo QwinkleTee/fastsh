@@ -5050,11 +5050,15 @@ impl ShellCommand for FindCommand {
 /// would read differently from GNU find.
 ///
 /// The built-in is more lenient than GNU find in a few places. That is kept for plain
-/// expressions, but these ones may hand their matches to a command such as `rm`, so anything
-/// that could select other files belongs to the real `find`.
-fn grouped_find(expr: &[String]) -> Result<bool, String> {
+/// expressions, but anything that could select other files here belongs to the real `find`, and
+/// so does every `-exec`: the command may be `rm`.
+fn grouped_find(starts: &[String], expr: &[String]) -> Result<bool, String> {
     let mut grouped = false;
-    let mut mismatch = None;
+    // GNU find prints and matches such a start point with its slash.
+    let mut mismatch = starts
+        .iter()
+        .find(|start| start.ends_with(['/', '\\']))
+        .map(|start| format!("unsupported start point '{start}' together with '-o' or parentheses"));
     let mut i = 0;
     while i < expr.len() {
         let test = expr[i].as_str();
@@ -5076,15 +5080,8 @@ fn grouped_find(expr: &[String]) -> Result<bool, String> {
             "-maxdepth" | "-mindepth" | "-type" | "-size" => true,
             "-exec" => {
                 let command = &expr[i + 1..];
-                let len = command
-                    .iter()
-                    .position(|word| word == ";" || word == "+")
-                    .unwrap_or(command.len());
-                i += len;
-                // `+` only ends a command after a `{}` of its own, the only one there is.
-                command.get(len).is_none_or(|end| end == ";")
-                    || (command[..len].last().is_some_and(|word| word == "{}")
-                        && command[..len].iter().filter(|w| w.contains("{}")).count() == 1)
+                i += command.iter().take_while(|word| *word != ";" && *word != "+").count();
+                false
             }
             _ => {
                 i += 1;
@@ -5135,7 +5132,7 @@ pub(super) fn check_find_unsupported_expr(args: &[String]) -> Option<String> {
         }
         i += 1;
     }
-    if let Err(why) = grouped_find(&args[i..]) {
+    if let Err(why) = grouped_find(&args[..i], &args[i..]) {
         return Some(format!("find: {why}"));
     }
     while i < args.len() {
@@ -5388,7 +5385,8 @@ impl<'a> FindParser<'a> {
         if self.pos >= self.args.len() {
             return Ok(FindExpr::True);
         }
-        self.grouped = grouped_find(&self.args[self.pos..])?;
+        let (starts, expr) = self.args.split_at(self.pos);
+        self.grouped = grouped_find(starts, expr)?;
         let expr = self.parse_or()?;
         if let Some(extra) = self.peek() {
             if self.has_action() {
@@ -5780,7 +5778,6 @@ pub(super) fn run_find_raw_sync(
     let min_depth = parser.min_depth;
     let exec_cmd = parser.exec_cmd;
     let null_sep = parser.null_sep;
-    let grouped = parser.grouped;
 
     let out_paths = Arc::new(Mutex::new(Vec::<String>::new()));
     let walk_errors = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -5922,13 +5919,7 @@ pub(super) fn run_find_raw_sync(
                 "find", &prog, full_args, cwd, env, ctx, None,
             );
             if out.exit_code != 0 {
-                // GNU find: a failing `-exec ... ;` is only a false test, `+` makes the run fail.
-                let gnu_code = grouped && !stats.abort_flag.load(Ordering::Relaxed);
-                found.code = if gnu_code {
-                    i32::from(batch_plus)
-                } else {
-                    out.exit_code
-                };
+                found.code = out.exit_code;
             }
             found.external |= out.external;
             found.stdout.extend_from_slice(&out.stdout);
@@ -7185,14 +7176,6 @@ mod tests {
         ] {
             assert_eq!(run(expr), (0, expected.to_string()), "{expr}");
         }
-        // A failing command is a false test with `;`, and makes the whole run fail with `+`.
-        for (expr, code) in [
-            (". ( -name a.txt -o -name b.txt ) -exec grep -q foo {} ;", 0),
-            (". ( -name a.txt -o -name b.txt ) -exec grep -q foo {} +", 1),
-        ] {
-            assert_eq!(run(expr).0, code, "{expr}");
-        }
-
         // What the built-in reads differently goes to the real `find`, and never runs here.
         for test in [
             "-name [^a]*.txt",
@@ -7207,10 +7190,14 @@ mod tests {
             assert!(check_find_unsupported_expr(&grouped).is_some(), "{test}");
             assert!(run_find_sync(&grouped, &dir, &HashMap::new(), &test_ctx()).is_err());
         }
-        for command in ["echo backup/{} +", "echo {} x +", "echo {} {} +", "echo +"] {
-            let expr = format!(". ( -name a.txt ) -exec {command}");
+        for expr in [
+            ". ( -name a.txt ) -exec echo {} ;",
+            ". ( -name a.txt ) -exec echo {} +",
+            "sub/ ( -name a.txt )",
+        ] {
             let args = argv(&expr.split(' ').collect::<Vec<_>>());
-            assert!(check_find_unsupported_expr(&args).is_some(), "{command}");
+            assert!(check_find_unsupported_expr(&args).is_some(), "{expr}");
+            assert!(run_find_sync(&args, &dir, &HashMap::new(), &test_ctx()).is_err());
         }
         // Parentheses and `-o` that belong to a command or a value do not count.
         for expr in [
