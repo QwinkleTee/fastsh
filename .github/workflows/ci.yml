@@ -6,6 +6,10 @@ on:
       - main
   pull_request:
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions:
   contents: read
 
@@ -34,6 +38,11 @@ jobs:
           toolchain: "1.100.1"
           targets: ${{ matrix.target }}
           components: clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-ci-${{ matrix.target }}
 
       - name: Run unit & integration tests
         run: cargo test --locked
