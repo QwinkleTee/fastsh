@@ -753,6 +753,9 @@ pub struct DashboardSnapshot {
     pub by_client: Vec<ClientRow>,
     pub by_project: Vec<ProjectRow>,
     pub by_op: Vec<OpRow>,
+    /// Every operation by total time, for [`top_commands`].
+    #[serde(skip)]
+    pub all_ops: Vec<OpRow>,
     pub long_calls: LongCalls,
     pub activity: ActivityLanes,
     /// Oldest record inside the window (0 when empty).
@@ -3596,7 +3599,8 @@ fn aggregate_inner(
     };
     calling_clients.sort();
 
-    let by_op = build_op_rows(&filtered);
+    let all_ops = build_op_rows(&filtered);
+    let by_op = keep_leading_ops(all_ops.clone());
     let loop_sigs = failure_loop_sigs(&alert_filtered);
     let activity = build_activity_lanes(&filtered, &buckets, &loop_sigs, alerts_since_ms);
 
@@ -3645,6 +3649,7 @@ fn aggregate_inner(
         by_client,
         by_project,
         by_op,
+        all_ops,
         long_calls,
         activity,
         oldest_ts: if oldest_ts == u64::MAX { 0 } else { oldest_ts },
@@ -3964,8 +3969,7 @@ fn top_key<'a>(totals: &HashMap<&'a str, u64>) -> &'a str {
         .map_or("", |(key, _)| *key)
 }
 
-/// Groups calls by the slowest command in each call. Keeps the top [`MAX_OP_ROWS`] by total time,
-/// by failed calls and by shortened output, so every ranking the dashboard offers is complete.
+/// Groups calls by the slowest command in each call, ordered by total time.
 fn build_op_rows(events: &[&MetricEvent]) -> Vec<OpRow> {
     #[derive(Default)]
     struct Acc<'a> {
@@ -4006,15 +4010,26 @@ fn build_op_rows(events: &[&MetricEvent]) -> Vec<OpRow> {
             }
         })
         .collect();
+    sort_ops(&mut rows, |r| r.total_ms);
+    rows
+}
+
+fn sort_ops(rows: &mut [OpRow], rank: fn(&OpRow) -> u64) {
+    rows.sort_by(|a, b| {
+        rank(b)
+            .cmp(&rank(a))
+            .then_with(|| b.calls.cmp(&a.calls))
+            .then_with(|| a.op.cmp(&b.op))
+    });
+}
+
+/// Keeps the top [`MAX_OP_ROWS`] by total time,
+/// by failed calls and by shortened output, so every ranking the dashboard offers is complete.
+fn keep_leading_ops(mut rows: Vec<OpRow>) -> Vec<OpRow> {
     let mut keep: HashSet<String> = HashSet::new();
     let rankings: [fn(&OpRow) -> u64; 3] = [|r| r.failed, |r| r.output_cut, |r| r.total_ms];
     for rank in rankings {
-        rows.sort_by(|a, b| {
-            rank(b)
-                .cmp(&rank(a))
-                .then_with(|| b.calls.cmp(&a.calls))
-                .then_with(|| a.op.cmp(&b.op))
-        });
+        sort_ops(&mut rows, rank);
         keep.extend(
             rows.iter()
                 .take(MAX_OP_ROWS)
@@ -4638,6 +4653,64 @@ fn build_host_spill_alert(
             params,
         }
     }
+}
+
+/// One command in `fastsh stats --top`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TopCommand {
+    pub op: String,
+    pub calls: u64,
+    pub total_ms: u64,
+    pub avg_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TopCommands {
+    pub by_time: Vec<TopCommand>,
+    pub by_calls: Vec<TopCommand>,
+}
+
+/// The `n` commands that took the most time and the `n` with the most calls.
+pub fn top_commands(snap: &DashboardSnapshot, n: usize) -> TopCommands {
+    let first = |rows: &[OpRow]| {
+        let row = |r: &OpRow| TopCommand {
+            op: r.op.clone(),
+            calls: r.calls,
+            total_ms: r.total_ms,
+            avg_ms: r.total_ms / r.calls.max(1),
+        };
+        rows.iter().take(n).map(row).collect()
+    };
+    let by_time = first(&snap.all_ops);
+    let mut rows = snap.all_ops.clone();
+    rows.sort_by_key(|r| std::cmp::Reverse(r.calls)); // Stable: more time wins a tie.
+    TopCommands {
+        by_time,
+        by_calls: first(&rows),
+    }
+}
+
+pub fn format_top_commands(top: &TopCommands) -> String {
+    let mut out = String::new();
+    for (title, rows) in [
+        ("Most Time (a call counts for its slowest command)", &top.by_time),
+        ("Most Calls", &top.by_calls),
+    ] {
+        if rows.is_empty() {
+            continue;
+        }
+        out.push_str(&format!("\n{title}:\n"));
+        for r in rows {
+            out.push_str(&format!(
+                "  {:<22} {:>5} calls · {:>8.1}s total · {}ms avg\n",
+                r.op,
+                r.calls,
+                r.total_ms as f64 / 1000.0,
+                r.avg_ms
+            ));
+        }
+    }
+    out
 }
 
 pub fn format_stats_cli(snap: &DashboardSnapshot) -> String {
@@ -7267,6 +7340,25 @@ mod tests {
     }
 
     #[test]
+    fn top_commands_reach_past_the_rows_of_the_dashboard_issue261() {
+        let now = 1_800_000_000_000u64;
+        let mut events = Vec::new();
+        for i in 0..40u64 {
+            events.push(timed_event("codex", &format!("slow{i}"), now, 1_000 + i));
+        }
+        for _ in 0..5 {
+            events.push(timed_event("codex", "quick", now, 1));
+        }
+        let snap = snapshot_of(&events, now, 0);
+        assert!(!snap.by_op.iter().any(|r| r.op == "quick"));
+        let top = top_commands(&snap, 30);
+        assert_eq!((top.by_time.len(), top.by_calls.len()), (30, 30));
+        assert_eq!(top.by_time[0].op, "slow39");
+        assert_eq!((top.by_calls[0].op.as_str(), top.by_calls[0].calls), ("quick", 5));
+        assert!(!serde_json::to_string(&snap).unwrap().contains("all_ops"));
+    }
+
+    #[test]
     fn operations_long_calls_and_lanes_account_for_every_call() {
         let now = 1_800_000_000_000u64;
         let hour = 3_600_000u64;
@@ -7326,8 +7418,16 @@ mod tests {
             "the repeated failure is marked on the timeline"
         );
 
+        let top = top_commands(&snap, 2);
+        let names = |rows: &[TopCommand]| rows.iter().map(|r| r.op.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&top.by_time), ["python", "fd"]);
+        assert_eq!(names(&top.by_calls), ["python", "node"]);
+        assert_eq!((top.by_time[0].total_ms, top.by_time[0].avg_ms), (40_040, 13_346));
+        assert!(format_top_commands(&top).contains("python                     3 calls ·     40.0s total · 13346ms avg"));
+
         let empty = snapshot_of(&[], now, 0);
         assert!(empty.by_op.is_empty());
+        assert_eq!(format_top_commands(&top_commands(&empty, 10)), "");
         assert_eq!(empty.oldest_ts, 0);
         assert!(empty.activity.lanes.is_empty());
     }
