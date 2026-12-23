@@ -156,6 +156,15 @@ enum Commands {
         /// Filter events up to this local date (YYYY-MM-DD, inclusive)
         #[arg(long, value_name = "YYYY-MM-DD")]
         to: Option<String>,
+        /// Also list the N commands with the most time and the most calls (10 without N)
+        #[arg(
+            long,
+            value_name = "N",
+            num_args = 0..=1,
+            default_missing_value = "10",
+            value_parser = clap::value_parser!(u16).range(1..)
+        )]
+        top: Option<u16>,
         /// Output machine-readable JSON snapshot
         #[arg(long)]
         json: bool,
@@ -1568,6 +1577,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             window,
             from,
             to,
+            top,
             json,
         } => {
             let date_range = metrics::DateRange::parse(from.as_deref(), to.as_deref())
@@ -1585,10 +1595,20 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 metrics::now_unix_ms(),
                 alerts_since_ms,
             );
-            if json {
-                println!("{}", serde_json::to_string_pretty(&snap)?);
-            } else {
-                print!("{}", metrics::format_stats_cli(&snap));
+            let top = top.map(|n| metrics::top_commands(&snap, usize::from(n)));
+            match (json, top) {
+                (true, None) => println!("{}", serde_json::to_string_pretty(&snap)?),
+                (true, Some(top)) => {
+                    let mut value = serde_json::to_value(&snap)?;
+                    value["top"] = serde_json::to_value(top)?;
+                    println!("{}", serde_json::to_string_pretty(&value)?);
+                }
+                (false, top) => {
+                    print!("{}", metrics::format_stats_cli(&snap));
+                    if let Some(top) = top {
+                        print!("{}", metrics::format_top_commands(&top));
+                    }
+                }
             }
         }
         Commands::Ui {
