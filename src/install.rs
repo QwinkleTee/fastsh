@@ -4719,7 +4719,7 @@ fn json_servers_has_fastsh(raw: &str, path: &[&str], shape: JsonServerShape) -> 
         return false;
     };
     match shape {
-        JsonServerShape::Standard | JsonServerShape::CopilotLocal => true,
+        JsonServerShape::Standard | JsonServerShape::CopilotLocal | JsonServerShape::Trae => true,
         JsonServerShape::AtomCode => {
             matches!(entry.get("disabled"), None | Some(Value::Bool(false)))
                 && entry
@@ -4890,11 +4890,12 @@ fn upsert_json_servers(
         .cloned()
         .unwrap_or_default();
     match shape {
-        JsonServerShape::Standard | JsonServerShape::AtomCode => {
-            entry.insert(
-                "command".to_string(),
-                Value::String(command.to_string_lossy().into_owned()),
-            );
+        JsonServerShape::Standard | JsonServerShape::AtomCode | JsonServerShape::Trae => {
+            let mut command = command.to_string_lossy().into_owned();
+            if shape == JsonServerShape::Trae && command.contains(' ') {
+                command = format!("\"{command}\"");
+            }
+            entry.insert("command".to_string(), Value::String(command));
             entry.insert(
                 "args".to_string(),
                 Value::Array(args.iter().cloned().map(Value::String).collect()),
@@ -9366,6 +9367,74 @@ model:
         let after: Value = serde_json::from_str(&fs::read_to_string(&devin_cfg).unwrap()).unwrap();
         assert!(after["mcpServers"].get("fastsh").is_none());
         assert_eq!(after["mcpServers"]["rea"]["command"], "node.exe");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn trae_and_trae_cn_are_separate_and_get_a_path_with_a_space_in_quotes_issue131() {
+        let (base, homes) = temp_homes("trae");
+        let test_exe = std::env::current_exe().unwrap();
+        let spaced = base.join("First Last").join("fastsh.exe");
+        fs::create_dir_all(spaced.parent().unwrap()).unwrap();
+        fs::copy(&test_exe, &spaced).unwrap();
+        let orig = r#"{
+  // mine
+  "mcpServers": { "other": { "command": "node.exe", "args": ["a.mjs"], "env": { "K": "V" } } }
+}
+"#;
+        let install = |id: &str, exe: &Path, dry_run: bool| {
+            let only = [id.to_string()];
+            run_install_request(
+                &homes,
+                exe,
+                &InstallRequest {
+                    dry_run,
+                    root: None,
+                    with_rules: false,
+                    no_hooks: false,
+                    only: Some(&only),
+                    binary_mode: InstallBinaryMode::Explicit(exe.to_path_buf()),
+                    no_mcp: false,
+                },
+            )
+            .unwrap_or_else(|e| e)
+        };
+        for (id, folder) in [("trae", "Trae"), ("trae-cn", "Trae CN")] {
+            let dir = homes.appdata.join(folder).join("User");
+            let out = install(id, &spaced, false);
+            assert!(out.contains("not detected") && !dir.exists(), "{out}");
+
+            fs::create_dir_all(&dir).unwrap();
+            let cfg = dir.join("mcp.json");
+            fs::write(&cfg, orig).unwrap();
+            let read = || fs::read_to_string(&cfg).unwrap();
+            let entry = || parse_json_str(&read()).unwrap()["mcpServers"]["fastsh"].clone();
+
+            let out = install(id, &spaced, true);
+            assert!(out.contains("would update"), "{out}");
+            assert_eq!(read(), orig);
+
+            install(id, &spaced, false);
+            let quoted = format!("\"{}\"", spaced.display());
+            assert_eq!(entry(), json!({ "command": quoted, "args": ["mcp"] }));
+            assert!(read().contains("// mine") && read().contains(r#""env": { "K": "V" }"#));
+            let first = read();
+            install(id, &spaced, false);
+            assert_eq!(read(), first);
+            assert!(detect_targets(&homes)
+                .iter()
+                .any(|t| t.id == id && t.detected && is_target_configured(t)));
+
+            let plain = Path::new(r"C:\fastsh\fastsh.exe");
+            upsert_json_servers(&cfg, &["mcpServers"], JsonServerShape::Trae, None, plain, &[]).unwrap();
+            assert_eq!(entry()["command"], r"C:\fastsh\fastsh.exe");
+        }
+        run_uninstall_with_paths(&homes, false).unwrap();
+        for folder in ["Trae", "Trae CN"] {
+            let cfg = homes.appdata.join(folder).join("User").join("mcp.json");
+            let after = parse_json_str(&fs::read_to_string(cfg).unwrap()).unwrap();
+            assert_eq!(after, parse_json_str(orig).unwrap());
+        }
         let _ = fs::remove_dir_all(&base);
     }
 
