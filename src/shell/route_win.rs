@@ -1553,8 +1553,9 @@ mod tests {
             let text = unit.repeat(1_000_000 / unit.len());
             let started = Instant::now();
             let _ = classify(&text);
+            // About 1 s alone and over 4 s next to all other tests; quadratic work takes minutes.
             assert!(
-                started.elapsed() < Duration::from_secs(4),
+                started.elapsed() < Duration::from_secs(20),
                 "{unit:?} took {:?}",
                 started.elapsed()
             );
