@@ -33,8 +33,8 @@ use super::fence::{
 };
 use super::fs_ops::{CAT_FLAGS, HEAD_TAIL_FLAGS, WC_FLAGS};
 use super::preprocess::{
-    check_output_redirect_target_safe, eval_arith_with_assignments, find_backtick_close,
-    to_native_program_arg, unescape_backtick_body, WordRoles,
+    check_output_redirect_target_safe, eval_arith_in, find_backtick_close, ArithScope,
+    to_native_env_value, to_native_program_arg, unescape_backtick_body, WordRoles,
 };
 use super::route_win::{self, Dialect};
 use super::search::{GREP_FLAGS, RG_FLAGS};
@@ -47,6 +47,7 @@ use crate::session::Stream;
 
 const MAX_CALL_DEPTH: usize = 32;
 const MAX_PARSE_DEPTH: usize = 32;
+const MAX_WORD_CHARS: usize = 32_000_000;
 const MAX_LOOP_ITERS: usize = 100_000;
 const MAX_PROC_SUB_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ARITH_DEPTH: usize = 64;
@@ -1332,6 +1333,17 @@ fn scan_word(src: &str, idx: &mut usize, allow_io_number: bool) -> Result<String
                 i += 1;
             }
             break;
+        }
+        // `grid[r * cols + c]=5`, and `[two words]=5` in an array literal
+        let is_key = i == start && !matches!(bytes.get(i + 1), None | Some(b' ' | b'\t' | b'['));
+        if b == b'[' && (is_key || is_valid_ident(&src[start..i])) {
+            let end = subscript_end(src, i + 1).filter(|&end| !src[i..end].contains('\n'));
+            if let Some(end) = end.filter(|&end| src[end..].starts_with(['=', '+'])) {
+                if src[end..].trim_start_matches('+').starts_with('=') {
+                    i = end;
+                    continue;
+                }
+            }
         }
         if matches!(
             b,
@@ -2696,7 +2708,21 @@ fn decide_route(
         Some(_) => None,
     };
     match (parsed, reason, bash) {
-        (_, Some(_), Some(bash)) => Route::GitBash(bash),
+        (_, Some(_), Some(bash)) => {
+            if git_bash_tools(&bash).is_dir() {
+                if let Some(name) = check.proc_sub_consumers.iter().find(|name| {
+                    !is_shell_builtin(name)
+                        && !ships_with_git_bash(&bash, name)
+                        && runner_win::resolve_executable(OsStr::new(name.as_str()), cwd, env)
+                            .is_ok_and(|path| is_windows_program(&path))
+                }) {
+                    return Route::Refuse(format!(
+                        "not supported by fastsh: `<(...)` with native Windows executable `{name}` (Git Bash passes MSYS2 `/proc/.../fd/N` paths that native Windows programs cannot open; use a pipe or a temporary file; nothing was run)"
+                    ));
+                }
+            }
+            Route::GitBash(bash)
+        }
         (_, Some(reason), None) => {
             let why = blocker.unwrap_or_else(|| "Git Bash was not found".to_string());
             Route::Refuse(format!("{reason} ({why}; nothing was run)"))
@@ -2815,6 +2841,14 @@ fn git_bash_tools(bash: &Path) -> PathBuf {
     dir.with_file_name("usr").join("bin")
 }
 
+/// Whether Windows runs this file itself. A script without such an extension runs in Git Bash,
+/// where `<(...)` works.
+fn is_windows_program(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| {
+        ["exe", "com", "cmd", "bat"].iter().any(|known| ext.eq_ignore_ascii_case(known))
+    })
+}
+
 fn ships_with_git_bash(bash: &Path, name: &str) -> bool {
     let tools = git_bash_tools(bash);
     tools.join(format!("{name}.exe")).is_file() || tools.join(name).is_file()
@@ -2913,6 +2947,8 @@ struct Preflight<'a> {
     only_here: Option<String>,
     /// Built-ins that Git Bash runs only when a program of that name is on PATH.
     not_in_bash: BTreeSet<String>,
+    /// Commands receiving positional `<(...)` arguments other than `diff`.
+    proc_sub_consumers: BTreeSet<String>,
     depth: usize,
 }
 
@@ -3203,6 +3239,7 @@ impl<'a> Preflight<'a> {
             gaps: Vec::new(),
             only_here: None,
             not_in_bash: BTreeSet::new(),
+            proc_sub_consumers: BTreeSet::new(),
             depth: 0,
         }
     }
@@ -3680,6 +3717,11 @@ impl<'a> Preflight<'a> {
         {
             self.report(format!("an assignment to the read-only variable `{name}`"));
         }
+        let changes_globs = |w: &&str| w.trim_start_matches("export ").starts_with("GLOBIGNORE=");
+        if cmd.items.iter().any(|item| matches!(item, SimpleItem::Word(w) if changes_globs(&w.as_str())))
+        {
+            self.report("the shell variable `GLOBIGNORE`");
+        }
         if words.is_empty() {
             self.assigned.extend(names);
         }
@@ -3689,6 +3731,11 @@ impl<'a> Preflight<'a> {
             .map(|w| unquote_static_literal(w).unwrap_or_else(|| format!("{w}{RUN_TIME_ARG}")))
             .collect();
         if has_proc_sub && args.first().is_none_or(|name| name != "diff") {
+            if let Some(name) = args.first() {
+                if !name.contains(RUN_TIME_ARG) && !self.functions.contains(name.as_str()) {
+                    self.proc_sub_consumers.insert(name.clone());
+                }
+            }
             self.report(
                 "`<(...)` with a command other than `diff`; use a pipe or a temporary file",
             );
@@ -3946,6 +3993,8 @@ impl<'a> Preflight<'a> {
     }
 
     fn sourced_file(&mut self, word: Option<&str>) {
+        // Bound planner pre-reads so sourcing a huge or unbounded file cannot exhaust memory.
+        const MAX_SOURCED_PLAN_BYTES: u64 = 1024 * 1024;
         let file = word.and_then(unquote_static_literal);
         let path = file.and_then(|f| {
             let known = super::fence::normalize_windows_path(&f).is_absolute();
@@ -3957,7 +4006,16 @@ impl<'a> Preflight<'a> {
                 return; // Blocked with its own message when the script gets there.
             }
         }
-        match path.and_then(|p| std::fs::read(p).ok()) {
+        let read_capped = |p: PathBuf| -> Option<Vec<u8>> {
+            use std::io::Read as _;
+            let f = std::fs::File::open(p).ok()?;
+            let mut bytes = Vec::new();
+            f.take(MAX_SOURCED_PLAN_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .ok()?;
+            (bytes.len() as u64 <= MAX_SOURCED_PLAN_BYTES).then_some(bytes)
+        };
+        match path.and_then(read_capped) {
             Some(bytes) => {
                 let text = String::from_utf8_lossy(&bytes).replace("\r\n", "\n");
                 self.moves |= changes_folder(&text);
@@ -3975,7 +4033,7 @@ impl<'a> Preflight<'a> {
 /// Whether a literal command is neither built in nor on PATH, or is a built-in used in a way
 /// that only the real program supports, or may be meant for cmd.exe.
 pub(super) fn lacks_command(name: &str, args: &[String], cwd: &Path) -> bool {
-    if is_cmd_form(name, args.iter().map(String::as_str)) {
+    if is_cmd_form(name, args.iter().map(String::as_str)) || matches!(name, "egrep" | "fgrep") {
         return true;
     }
     if is_builtin_name(name) {
@@ -4040,23 +4098,45 @@ fn run_in_git_bash(
 ) -> Result<i32, String> {
     use std::os::windows::fs::OpenOptionsExt as _;
     use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_DELETE_ON_CLOSE, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_FLAG_DELETE_ON_CLOSE, FILE_SHARE_DELETE, FILE_SHARE_READ,
     };
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let path = std::env::temp_dir().join(format!(
-        "fastsh-{}-{}.sh",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
     let failed = |e: std::io::Error| format!("cannot hand the script to Git Bash: {e}");
-    // Windows removes the file when this handle closes, even if fastsh is killed.
-    let mut file = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
-        .open(&path)
-        .map_err(failed)?;
+    let temp_dir = std::env::temp_dir();
+    let pid = std::process::id();
+    let (path, mut file) = {
+        let mut created = None;
+        for attempt in 0..16u32 {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos());
+            let candidate = temp_dir.join(format!(
+                "fastsh-{pid}-{}-{stamp:x}.sh",
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            // Windows removes the file when this handle closes, even if fastsh is killed.
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+                .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+                .open(&candidate)
+            {
+                Ok(f) => {
+                    created = Some((candidate, f));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 15 => continue,
+                Err(e) => return Err(failed(e)),
+            }
+        }
+        created.ok_or_else(|| {
+            failed(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "could not allocate unique temporary script path",
+            ))
+        })?
+    };
     file.write_all(script.replace("\r\n", "\n").as_bytes())
         .map_err(failed)?;
     let args = [OsString::from(path.to_string_lossy().replace('\\', "/"))];
@@ -4141,12 +4221,15 @@ struct ShellState {
     locals: Vec<Vec<(String, SavedVar)>>,
     exit_trap: Option<String>,
     err_trap: Option<String>,
+    /// `set -E`: functions and subshells keep the `ERR` trap.
+    errtrace: bool,
     nounset: bool,
     xtrace: bool,
     nullglob: bool,
     /// Above zero while running a command whose failure `set -e` ignores (conditions, `!`,
     /// and every part of an `&&`/`||` list except the last).
     errexit_ignored: usize,
+    in_subshell: bool,
     /// The last failure came from such an ignored part.
     failure_exempt: bool,
     pipe_status: Vec<i32>,
@@ -4158,6 +4241,8 @@ struct ShellState {
     aliases: BTreeMap<String, String>,
     /// Standard output goes to another program or a variable, not to the reader.
     output_is_data: bool,
+    /// Arithmetic expressions being evaluated inside each other.
+    arith_depth: usize,
     /// First unset variable read under `set -u` since the last check.
     unbound: std::cell::RefCell<Option<String>>,
 }
@@ -4399,7 +4484,7 @@ impl PlanFrame {
         for k in stale {
             env.remove(&k);
         }
-        env.insert(OsString::from(name), OsString::from(val));
+        env.insert(OsString::from(name), OsString::from(&*to_native_env_value(name, val)));
     }
 
     fn set_var(&mut self, name: &str, val: String) {
@@ -4494,15 +4579,28 @@ impl PlanFrame {
             for k in stale {
                 child_env.remove(&k);
             }
-            child_env.insert(OsString::from(lhs), OsString::from(v));
+            child_env.insert(OsString::from(lhs), OsString::from(&*to_native_env_value(lhs, v)));
         }
         shared
     }
 
     /// A subshell keeps variables and functions but not the traps of its parent.
     fn enter_subshell(&mut self) {
+        self.state.in_subshell = true;
         self.state.exit_trap = None;
-        self.state.err_trap = None;
+        if !self.state.errtrace {
+            self.state.err_trap = None;
+        }
+    }
+
+    /// A failed `$((...))` ends a subshell. The main script goes on with the next command.
+    fn after_failed_arithmetic(&mut self) -> Flow {
+        self.last_status = 1;
+        if self.state.in_subshell {
+            Flow::Exit(1)
+        } else {
+            Flow::Next
+        }
     }
 
     fn finish_with(&mut self, flow: &Flow) {
@@ -5294,7 +5392,7 @@ fn expand_unquoted_heredoc(
         }
         if bytes[i..].starts_with(b"$((") {
             let end = scan_arith_end(body, i + 3)?;
-            let val = eval_arith(&body[i + 3..end - 2], frame, sink, 0)?;
+            let val = eval_arith(&body[i + 3..end - 2], frame, sink)?;
             out.push_str(&val.to_string());
             i = end;
             continue;
@@ -5387,13 +5485,17 @@ const FATAL_EXPANSION_PREFIX: &str = "__FASTSH_FATAL_EXPANSION__:";
 
 fn check_unbound(frame: &PlanFrame) -> Result<(), String> {
     match frame.state.unbound.borrow_mut().take() {
-        Some(name) => Err(format!("{FATAL_EXPANSION_PREFIX}{name}: unbound variable")),
+        Some(name) => Err(unbound(&name)),
         None => Ok(()),
     }
 }
 
+fn unbound(name: &str) -> String {
+    format!("{FATAL_EXPANSION_PREFIX}{name}: unbound variable")
+}
+
 /// Index just past the `]` that closes a subscript whose text starts at `start`.
-fn subscript_end(s: &str, start: usize) -> Option<usize> {
+pub(super) fn subscript_end(s: &str, start: usize) -> Option<usize> {
     let bytes = s.as_bytes();
     let mut depth = 1usize;
     let mut i = start;
@@ -5617,7 +5719,7 @@ fn eval_slice_range(
         if raw.trim().is_empty() {
             return Ok(0);
         }
-        eval_arith(raw, frame, sink, 0)
+        eval_arith(raw, frame, sink)
     };
     let total_i = total as i64;
     let mut off = number(off_raw)?;
@@ -5813,7 +5915,8 @@ fn eval_param_outcome<'a>(
             if !missing {
                 return Ok(ParamOutcome::Scalar(val_opt.unwrap_or_default()));
             }
-            let v = expand_word_scalar(word, frame, sink)?;
+            let word = prepare_word(word, false, frame).into_owned();
+            let v = expand_word_scalar(&word, frame, sink)?;
             set_default(&v, frame, sink)?;
             return Ok(ParamOutcome::Scalar(v));
         }
@@ -5867,7 +5970,7 @@ fn array_key(
     if frame.state.assoc.contains_key(name) {
         return expand_word_scalar(raw, frame, sink);
     }
-    let idx = eval_arith(raw, frame, sink, 0)?;
+    let idx = eval_arith(raw, frame, sink)?;
     if idx >= 0 {
         return Ok(idx.to_string());
     }
@@ -5883,9 +5986,15 @@ fn lookup_array_elem(
     sink: &mut OutputBuf,
 ) -> Result<String, String> {
     let key = array_key(name, idx_expr, frame, sink)?;
+    Ok(array_element(name, &key, frame).unwrap_or_default())
+}
+
+fn array_element(name: &str, key: &str, frame: &PlanFrame) -> Option<String> {
+    if let (Some(arr), Ok(idx)) = (frame.arrays.get(name), key.parse::<usize>()) {
+        return arr.get(&idx).cloned();
+    }
     let elements = frame.array_elements(name);
-    let hit = elements.into_iter().find(|(k, _)| *k == key);
-    Ok(hit.map(|(_, v)| v).unwrap_or_default())
+    elements.into_iter().find(|(k, _)| k == key).map(|(_, v)| v)
 }
 
 /// Stores `name[raw_idx]=val`, or appends to that element.
@@ -5899,12 +6008,19 @@ fn set_element(
 ) -> Result<(), String> {
     let key = array_key(name, raw_idx, frame, sink)?;
     let val = if append {
-        let elements = frame.array_elements(name);
-        let old = elements.into_iter().find(|(k, _)| *k == key);
-        old.map(|(_, v)| v).unwrap_or_default() + &val
+        array_element(name, &key, frame).unwrap_or_default() + &val
     } else {
         val
     };
+    store_element(name, key, val, frame)
+}
+
+fn store_element(
+    name: &str,
+    key: String,
+    val: String,
+    frame: &mut PlanFrame,
+) -> Result<(), String> {
     if let Some(entries) = frame.state.assoc.get_mut(name) {
         match entries.iter_mut().find(|(k, _)| *k == key) {
             Some((_, slot)) => *slot = val,
@@ -5943,7 +6059,7 @@ fn assign_word(
         } else {
             val
         };
-        eval_arith_or_zero(&expr, frame, sink, 0)?.to_string()
+        eval_arith_or_zero(&expr, frame, sink)?.to_string()
     } else {
         old + &val
     };
@@ -6174,6 +6290,7 @@ fn expand_word_into_fields(
     };
 
     while i < len {
+        check_word_size(current)?;
         let b = bytes[i];
         if outer_dq {
             // Expanding the word operand of `"${var:-word}"` / `"${var:+word}"` inside outer
@@ -6204,7 +6321,7 @@ fn expand_word_into_fields(
             }
             if bytes[i..].starts_with(b"$((") {
                 let end = scan_arith_end(word, i + 3)?;
-                let val = eval_arith(&word[i + 3..end - 2], frame, sink, 0)?;
+                let val = eval_arith(&word[i + 3..end - 2], frame, sink)?;
                 push_chars(current, &val.to_string(), true);
                 i = end;
                 continue;
@@ -6323,7 +6440,7 @@ fn expand_word_into_fields(
             }
             if bytes[i..].starts_with(b"$((") {
                 let end = scan_arith_end(word, i + 3)?;
-                let val = eval_arith(&word[i + 3..end - 2], frame, sink, 0)?;
+                let val = eval_arith(&word[i + 3..end - 2], frame, sink)?;
                 push_chars(current, &val.to_string(), true);
                 dq_saw_other_content = true;
                 i = end;
@@ -6435,7 +6552,7 @@ fn expand_word_into_fields(
         }
         if bytes[i..].starts_with(b"$((") {
             let end = scan_arith_end(word, i + 3)?;
-            let val = eval_arith(&word[i + 3..end - 2], frame, sink, 0)?;
+            let val = eval_arith(&word[i + 3..end - 2], frame, sink)?;
             push_chars(current, &val.to_string(), false);
             i = end;
             continue;
@@ -6462,8 +6579,9 @@ fn expand_word_into_fields(
                 .ok_or_else(|| "shell parse error: unclosed `${`".to_string())?;
             match eval_param_outcome(&word[i + 2..end], frame, sink)? {
                 ParamOutcome::Word(sub_word) => {
+                    let sub_word = prepare_word(sub_word, false, frame).into_owned();
                     expand_word_into_fields(
-                        sub_word,
+                        &sub_word,
                         frame,
                         word_split,
                         word_split,
@@ -6566,6 +6684,14 @@ fn expand_word_into_fields(
             current.push((ch, false));
         }
         i += ch.len_utf8();
+    }
+    check_word_size(current)
+}
+
+/// `s=$s$s` in a loop would otherwise use up the memory of the whole fastsh process.
+fn check_word_size(word: &[(char, bool)]) -> Result<(), String> {
+    if word.len() > MAX_WORD_CHARS {
+        return Err("shell expansion error: a value has more than 32 million characters".into());
     }
     Ok(())
 }
@@ -7227,7 +7353,13 @@ fn eval_cmd_subst(
             "shell parse error: command substitution depth exceeded ({MAX_CALL_DEPTH})"
         ));
     }
-    let stmts = parse_script(inner)?;
+    let mut stmts = parse_script(inner)?;
+    // `$(<file)` is Bash's short form of `$(cat <file)`. Elsewhere a bare `<file` prints nothing.
+    if let [Stmt::Simple(cmd)] = stmts.as_mut_slice() {
+        if cmd.items.is_empty() && matches!(cmd.redirects[..], [PlanRedir::InFile(_)]) {
+            cmd.items = ["command", "cat"].map(|w| SimpleItem::Word(w.to_string())).into();
+        }
+    }
     let (stdout, status) = capture_with_status(&stmts, frame, parent_sink)?;
     frame.cmd_subst_count = frame.cmd_subst_count.saturating_add(1);
     frame.last_status = status;
@@ -7333,188 +7465,119 @@ fn arith_expr_is_dynamic(expr: &str) -> bool {
     false
 }
 
-/// Expands nested `$((...))`, `$(...)`, `${...}`, and `$var` inside an arithmetic expression,
-/// then delegates full POSIX arithmetic evaluation (bitwise, shifts, power, ternary, hex/octal,
-/// `i64::MIN` boundary) to `preprocess::eval_arith_expr`.
-fn eval_arith(
+/// The shell's variables, for the arithmetic parser.
+struct ShellVars<'a> {
+    frame: &'a mut PlanFrame,
+    sink: &'a mut OutputBuf,
+}
+
+impl ArithScope for ShellVars<'_> {
+    fn key(&mut self, name: &str, subscript: &str) -> Result<String, String> {
+        array_key(name, subscript, self.frame, self.sink)
+    }
+
+    fn read(&mut self, name: &str, key: Option<&str>) -> Result<Option<String>, String> {
+        let value = match key {
+            Some(key) => return Ok(array_element(name, key, self.frame)),
+            None => self.frame.get_var(name),
+        };
+        if value.is_none() && self.frame.state.nounset {
+            return Err(unbound(name));
+        }
+        Ok(value)
+    }
+
+    fn store(&mut self, name: &str, key: Option<&str>, val: i64) -> Result<(), String> {
+        match key {
+            Some(key) => store_element(name, key.to_string(), val.to_string(), self.frame)?,
+            None => self.frame.set_var(name, val.to_string()),
+        }
+        Ok(())
+    }
+}
+
+/// Expands `$((...))`, `$(...)`, `${...}` and `$var` in an arithmetic expression and evaluates it.
+/// A subscript is left as it is: it is expanded once, when its element is read.
+fn eval_arith(expr: &str, frame: &mut PlanFrame, sink: &mut OutputBuf) -> Result<i64, String> {
+    if frame.state.arith_depth >= MAX_ARITH_DEPTH {
+        return Err(format!(
+            "{RUNTIME_ARITH_ERR_PREFIX}arithmetic recursion limit exceeded"
+        ));
+    }
+    frame.state.arith_depth += 1;
+    let res = eval_arith_expanded(expr, frame, sink);
+    frame.state.arith_depth -= 1;
+    res
+}
+
+fn eval_arith_expanded(
     expr: &str,
     frame: &mut PlanFrame,
     sink: &mut OutputBuf,
-    depth: usize,
 ) -> Result<i64, String> {
-    if depth > MAX_ARITH_DEPTH {
-        return Err("shell parse error: arithmetic recursion limit exceeded".to_string());
-    }
     let is_dynamic = arith_expr_is_dynamic(expr);
-    if let Some(res) = eval_element_arith(expr, frame, sink, depth)? {
-        return Ok(res);
-    }
-    let expanded = if expr.contains('$') {
-        let bytes = expr.as_bytes();
-        let len = bytes.len();
-        let mut out = String::with_capacity(len);
-        let mut i = 0usize;
-        while i < len {
-            if bytes[i..].starts_with(b"$((") {
-                let end = scan_arith_end(expr, i + 3)?;
-                let val = eval_arith(&expr[i + 3..end - 2], frame, sink, depth + 1)?;
-                out.push_str(&val.to_string());
-                i = end;
-                continue;
-            }
-            if bytes[i..].starts_with(b"$(") {
-                let (inner, end) = scan_paren_body(expr, i + 2)?;
-                let sub = eval_cmd_subst(&inner, frame, sink)?;
-                out.push_str(sub.trim());
-                i = end;
-                continue;
-            }
-            if bytes[i..].starts_with(b"${") {
-                let end = find_brace_close(expr, i + 2)
-                    .ok_or_else(|| "shell parse error: unclosed `${` in arithmetic".to_string())?;
-                let vals = eval_param_expr(&expr[i + 2..end], frame, sink)?;
-                out.push_str(&vals.join(" "));
-                i = end + 1;
-                continue;
-            }
-            if bytes[i] == b'$' && i + 1 < len {
-                let (val, next_i) = eval_simple_dollar(expr, i + 1, frame);
-                let trimmed = val.trim();
-                out.push_str(if trimmed.is_empty() { "0" } else { trimmed });
-                i = next_i;
-                continue;
-            }
+    let bytes = expr.as_bytes();
+    let mut out = String::with_capacity(expr.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let rest = &bytes[i..];
+        if rest.starts_with(b"$((") {
+            let end = scan_arith_end(expr, i + 3)?;
+            let val = eval_arith(&expr[i + 3..end - 2], frame, sink)?;
+            out.push_str(&val.to_string());
+            i = end;
+        } else if rest.starts_with(b"$(") {
+            let (inner, end) = scan_paren_body(expr, i + 2)?;
+            let sub = eval_cmd_subst(&inner, frame, sink)?;
+            out.push_str(sub.trim());
+            i = end;
+        } else if let (b'`', Some(end)) = (rest[0], find_backtick_close(bytes, i)) {
+            let inner = unescape_backtick_body(&expr[i + 1..end], false);
+            out.push_str(eval_cmd_subst(&inner, frame, sink)?.trim());
+            i = end + 1;
+        } else if rest.starts_with(b"${") {
+            let end = find_brace_close(expr, i + 2)
+                .ok_or_else(|| "shell parse error: unclosed `${` in arithmetic".to_string())?;
+            let vals = eval_param_expr(&expr[i + 2..end], frame, sink)?;
+            out.push_str(&vals.join(" "));
+            i = end + 1;
+        } else if rest[0] == b'$' && rest.len() > 1 {
+            let (val, next_i) = eval_simple_dollar(expr, i + 1, frame);
+            let trimmed = val.trim();
+            out.push_str(if trimmed.is_empty() { "0" } else { trimmed });
+            i = next_i;
+        } else if rest[0] == b'"' {
+            i += 1;
+        } else if let (b'[', Some(end)) = (rest[0], subscript_end(expr, i + 1)) {
+            out.push_str(&expr[i..end]);
+            i = end;
+        } else {
             let ch = expr[i..].chars().next().unwrap();
             out.push(ch);
             i += ch.len_utf8();
         }
-        out
-    } else {
-        expr.to_string()
-    };
-
+    }
     check_unbound(frame)?;
-    let expanded = read_arith_elements(&expanded, frame, sink)?;
-    let res = eval_arith_with_assignments(&expanded, &|name| frame.get_var(name));
-    let (val, assigned) = res.map_err(|e| {
-        if is_dynamic {
+    eval_arith_in(&out, &mut ShellVars { frame, sink }).map_err(|e| {
+        if e.starts_with(RUNTIME_ARITH_ERR_PREFIX) || e.starts_with(FATAL_EXPANSION_PREFIX) {
+            e
+        } else if is_dynamic || super::preprocess::validate_arith_syntax(&out).is_ok() {
             format!("{RUNTIME_ARITH_ERR_PREFIX}{e}")
         } else {
             format!("shell parse error: {e}")
         }
-    })?;
-    for (name, v) in assigned {
-        frame.set_var(&name, v.to_string());
-    }
-    Ok(val)
-}
-
-/// Start and end of the first `name[subscript]` in an arithmetic expression.
-fn find_arith_element(expr: &str) -> Option<(usize, usize, usize)> {
-    let br = memchr::memchr(b'[', expr.as_bytes())?;
-    let name_len = expr[..br]
-        .bytes()
-        .rev()
-        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
-        .count();
-    let end = subscript_end(expr, br + 1)?;
-    is_valid_ident(&expr[br - name_len..br]).then_some((br - name_len, br, end))
-}
-
-/// Replaces `name[subscript]` reads in an arithmetic expression by their values.
-fn read_arith_elements(
-    expr: &str,
-    frame: &mut PlanFrame,
-    sink: &mut OutputBuf,
-) -> Result<String, String> {
-    let mut expr = expr.to_string();
-    for _ in 0..MAX_ARITH_DEPTH {
-        let Some((start, br, end)) = find_arith_element(&expr) else {
-            break;
-        };
-        let (name, idx) = (
-            expr[start..br].to_string(),
-            expr[br + 1..end - 1].to_string(),
-        );
-        let val = lookup_array_elem(&name, &idx, frame, sink)?;
-        let val = val.trim();
-        expr = format!(
-            "{}({}){}",
-            &expr[..start],
-            if val.is_empty() { "0" } else { val },
-            &expr[end..]
-        );
-    }
-    Ok(expr)
-}
-
-/// Handles an expression that assigns to one array element: `a[i]++`, `a[i] += 2`, `++a[i]`.
-fn eval_element_arith(
-    expr: &str,
-    frame: &mut PlanFrame,
-    sink: &mut OutputBuf,
-    depth: usize,
-) -> Result<Option<i64>, String> {
-    let trimmed = expr.trim();
-    let (prefix_step, target) = match trimmed.get(..2) {
-        Some("++") => (1, trimmed[2..].trim_start()),
-        Some("--") => (-1, trimmed[2..].trim_start()),
-        _ => (0, trimmed),
-    };
-    let Some((0, br, end)) = find_arith_element(target) else {
-        return Ok(None);
-    };
-    let (name, idx, rest) = (
-        &target[..br],
-        &target[br + 1..end - 1],
-        target[end..].trim(),
-    );
-    let postfix_step = match rest {
-        "++" => 1,
-        "--" => -1,
-        _ => 0,
-    };
-    let assign = rest
-        .find('=')
-        .map(|eq| (&rest[..eq], &rest[eq + 1..]))
-        .filter(|(op, rhs)| {
-            !rhs.starts_with('=')
-                && matches!(
-                    *op,
-                    "" | "+" | "-" | "*" | "/" | "%" | "<<" | ">>" | "&" | "|" | "^"
-                )
-        });
-    if prefix_step == 0 && postfix_step == 0 && assign.is_none() {
-        return Ok(None);
-    }
-    let current = lookup_array_elem(name, idx, frame, sink)?;
-    let current = eval_arith_or_zero(&current, frame, sink, depth)?;
-    let (result, stored) = match assign {
-        Some((op, rhs)) => {
-            let rhs = eval_arith(rhs, frame, sink, depth + 1)?;
-            let v = match op {
-                "" => rhs,
-                _ => eval_arith(&format!("({current}) {op} ({rhs})"), frame, sink, depth + 1)?,
-            };
-            (v, v)
-        }
-        None if prefix_step != 0 => (current + prefix_step, current + prefix_step),
-        None => (current, current + postfix_step),
-    };
-    set_element(name, idx, stored.to_string(), false, frame, sink)?;
-    Ok(Some(result))
+    })
 }
 
 fn eval_arith_or_zero(
     expr: &str,
     frame: &mut PlanFrame,
     sink: &mut OutputBuf,
-    depth: usize,
 ) -> Result<i64, String> {
     if expr.trim().is_empty() {
         return Ok(0);
     }
-    eval_arith(expr, frame, sink, depth + 1)
+    eval_arith(expr, frame, sink)
 }
 
 // ============================================================================
@@ -7675,9 +7738,9 @@ fn brace_sequence(body: &str) -> Option<Vec<String>> {
 /// paths, whose backslashes bash would drop (`C:\dir\file`, `.\tool.cmd`, `sub\file`).
 /// `is_path` is false for words that are patterns or program text.
 fn prepare_word<'a>(raw: &'a str, is_path: bool, frame: &PlanFrame) -> std::borrow::Cow<'a, str> {
-    if raw.starts_with('~') && matches!(raw.as_bytes().get(1), None | Some(b'/' | b'\\')) {
+    if starts_with_home(raw) {
         if let Some(home) = frame.get_var("HOME") {
-            let rest = raw[1..].replacen('\\', "/", usize::MAX);
+            let rest = raw[1..].replace('\\', "/");
             return format!("{}{rest}", shell_single_quote(&home)).into();
         }
     }
@@ -7717,6 +7780,35 @@ fn prepare_word<'a>(raw: &'a str, is_path: bool, frame: &PlanFrame) -> std::borr
         }
     }
     out.push_str(&word[literal_end..]);
+    out.into()
+}
+
+/// Whether a word starts with a `~` that means the home folder.
+fn starts_with_home(word: &str) -> bool {
+    word.starts_with('~') && matches!(word.as_bytes().get(1), None | Some(b'/' | b'\\' | b':'))
+}
+
+/// `PATH=$PATH:~/bin`: in a value, a `~` after an unquoted `:` is the home folder too.
+fn expand_later_tildes<'a>(raw: &'a str, frame: &PlanFrame) -> std::borrow::Cow<'a, str> {
+    let home = match raw.contains(":~") {
+        true => frame.get_var("HOME"),
+        false => None,
+    };
+    let Some(home) = home else {
+        return raw.into();
+    };
+    let (mut out, mut i, mut after_colon) = (String::new(), 0usize, false);
+    while i < raw.len() {
+        let opaque = skip_opaque(raw, i);
+        let end = opaque.unwrap_or_else(|| i + raw[i..].chars().next().map_or(1, char::len_utf8));
+        if after_colon && starts_with_home(&raw[i..]) {
+            out.push_str(&shell_single_quote(&home));
+        } else {
+            out.push_str(&raw[i..end]);
+        }
+        after_colon = opaque.is_none() && &raw[i..end] == ":";
+        i = end;
+    }
     out.into()
 }
 
@@ -7766,7 +7858,8 @@ fn expand_assign_value(
     frame: &mut PlanFrame,
     sink: &mut OutputBuf,
 ) -> Result<String, String> {
-    let word = prepare_word(raw, true, frame).into_owned();
+    let raw = expand_later_tildes(raw, frame);
+    let word = prepare_word(&raw, true, frame).into_owned();
     expand_word_scalar(&word, frame, sink)
 }
 
@@ -7794,9 +7887,12 @@ fn eval_cond(expr: &CondExpr, frame: &mut PlanFrame, sink: &mut OutputBuf) -> Re
         CondExpr::And(a, b) => Ok(eval_cond(a, frame, sink)? && eval_cond(b, frame, sink)?),
         CondExpr::Not(a) => Ok(!eval_cond(a, frame, sink)?),
         CondExpr::Unary(op, word) => {
-            if op == "-v" {
+            if matches!(op.as_str(), "-v" | "-o") {
                 let name = expand_word_scalar(word, frame, sink)?;
-                return Ok(variable_is_set(&name, frame));
+                return match op.as_str() {
+                    "-v" => variable_is_set(&name, frame, sink),
+                    _ => Ok(option_is_on(&name, frame)),
+                };
             }
             let is_path = !matches!(op.as_str(), "-n" | "-z");
             let word = prepare_word(word, is_path, frame).into_owned();
@@ -7836,8 +7932,8 @@ fn eval_cond(expr: &CondExpr, frame: &mut PlanFrame, sink: &mut OutputBuf) -> Re
                             test_binary(&left, op, &right, &frame.cwd, &frame.exec_ctx())
                         }
                         _ => {
-                            let l = eval_arith_or_zero(&left, frame, sink, 0)?;
-                            let r = eval_arith_or_zero(&right, frame, sink, 0)?;
+                            let l = eval_arith_or_zero(&left, frame, sink)?;
+                            let r = eval_arith_or_zero(&right, frame, sink)?;
                             Ok(match op.as_str() {
                                 "-eq" => l == r,
                                 "-ne" => l != r,
@@ -7854,11 +7950,63 @@ fn eval_cond(expr: &CondExpr, frame: &mut PlanFrame, sink: &mut OutputBuf) -> Re
     }
 }
 
-fn variable_is_set(name: &str, frame: &PlanFrame) -> bool {
-    match parse_indexed_lhs(name) {
-        Some((base, idx)) => frame.array_elements(base).iter().any(|(k, _)| k == idx),
-        None => frame.get_var(name).is_some(),
+fn variable_is_set(
+    name: &str,
+    frame: &mut PlanFrame,
+    sink: &mut OutputBuf,
+) -> Result<bool, String> {
+    let Some((base, idx)) = parse_indexed_lhs(name) else {
+        return Ok(frame.get_var(name).is_some());
+    };
+    let elements = frame.array_elements(base);
+    if matches!(idx, "@" | "*") && !frame.state.assoc.contains_key(base) {
+        return Ok(!elements.is_empty());
     }
+    // The key in `-v "m[$k]"` is already expanded. `-v 'm[$k]'` leaves that to the test.
+    if elements.iter().any(|(k, _)| k == idx) {
+        return Ok(true);
+    }
+    if frame.state.assoc.contains_key(base) && !idx.contains(['$', '"', '\'']) {
+        return Ok(false);
+    }
+    let key = array_key(base, idx, frame, sink)?;
+    Ok(array_element(base, &key, frame).is_some())
+}
+
+fn option_is_on(name: &str, frame: &PlanFrame) -> bool {
+    match name {
+        "pipefail" => frame.pipefail,
+        "errexit" => frame.errexit,
+        "nounset" => frame.state.nounset,
+        "xtrace" => frame.state.xtrace,
+        "errtrace" => frame.state.errtrace,
+        "braceexpand" | "hashall" => true,
+        _ => false,
+    }
+}
+
+/// Answers the tests of `[` that need the shell: `-v NAME` and `-o OPTION`. The result has
+/// `-n 1` or `-n ""` in their place.
+fn answer_shell_tests(
+    args: &[String],
+    frame: &mut PlanFrame,
+    sink: &mut OutputBuf,
+) -> Result<Option<Vec<String>>, String> {
+    let end = args.len() - usize::from(args[0] == "[");
+    let mut out = args.to_vec();
+    for i in 1..end.saturating_sub(1) {
+        let starts = i == 1 || matches!(args[i - 1].as_str(), "!" | "(" | "-a");
+        let compares = i + 2 < end && is_cond_binary_op(&args[i + 1]);
+        let on = match args[i].as_str() {
+            _ if !starts || compares => continue,
+            "-v" => variable_is_set(&args[i + 1], frame, sink)?,
+            "-o" => option_is_on(&args[i + 1], frame),
+            _ => continue,
+        };
+        out[i] = "-n".to_string();
+        out[i + 1] = if on { "1" } else { "" }.to_string();
+    }
+    Ok((out != args).then_some(out))
 }
 
 /// Converts an extended regular expression to the matcher's syntax. Quoted characters match
@@ -7923,29 +8071,46 @@ fn translate_regex(pat: &[(char, bool)]) -> String {
     out
 }
 
+const COND_REGEX_CACHE_CAP: usize = 64;
+
 fn match_regex(text: &str, pat: &[(char, bool)], frame: &mut PlanFrame) -> Result<bool, String> {
+    thread_local! {
+        static CACHE: std::cell::RefCell<std::collections::HashMap<String, grep_regex::RegexMatcher>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
     let source = translate_regex(pat);
-    let matcher = grep_regex::RegexMatcherBuilder::new()
-        .dot_matches_new_line(true)
-        .build(&source)
-        .map_err(|_| {
-            let shown: String = pat.iter().map(|p| p.0).collect();
-            format!("invalid regular expression `{shown}`")
-        })?;
-    let mut caps = matcher
-        .new_captures()
-        .map_err(|e| format!("regular expression: {e}"))?;
-    let hit = matcher
-        .captures(text.as_bytes(), &mut caps)
-        .map_err(|e| format!("regular expression: {e}"))?;
-    let groups = if hit { caps.len() } else { 0 };
-    let elems = (0..groups)
-        .map(|g| {
-            caps.get(g)
-                .map_or("", |m| &text[m.start()..m.end()])
-                .to_string()
-        })
-        .collect();
+    let (hit, elems) = CACHE.with(|cache| -> Result<(bool, Vec<String>), String> {
+        let mut map = cache.borrow_mut();
+        if !map.contains_key(&source) {
+            let compiled = grep_regex::RegexMatcherBuilder::new()
+                .dot_matches_new_line(true)
+                .build(&source)
+                .map_err(|_| {
+                    let shown: String = pat.iter().map(|p| p.0).collect();
+                    format!("invalid regular expression `{shown}`")
+                })?;
+            if map.len() >= COND_REGEX_CACHE_CAP {
+                map.clear();
+            }
+            map.insert(source.clone(), compiled);
+        }
+        let matcher = map.get(&source).expect("regex just inserted");
+        let mut caps = matcher
+            .new_captures()
+            .map_err(|e| format!("regular expression: {e}"))?;
+        let hit = matcher
+            .captures(text.as_bytes(), &mut caps)
+            .map_err(|e| format!("regular expression: {e}"))?;
+        let groups = if hit { caps.len() } else { 0 };
+        let elems = (0..groups)
+            .map(|g| {
+                caps.get(g)
+                    .map_or("", |m| &text[m.start()..m.end()])
+                    .to_string()
+            })
+            .collect();
+        Ok((hit, elems))
+    })?;
     frame.set_array("BASH_REMATCH", elems);
     Ok(hit)
 }
@@ -7980,6 +8145,7 @@ fn eval_stmt_list(
         let Flow::Next = flow else {
             return Ok(flow);
         };
+        settle_exemption(st, frame);
         let counts = frame.last_status != 0
             && frame.state.errexit_ignored == 0
             && !frame.state.failure_exempt;
@@ -8000,6 +8166,25 @@ fn eval_stmt_list(
         }
     }
     Ok(Flow::Next)
+}
+
+/// Says whether `set -e` and `trap ... ERR` still have to look at the status of `stmt`. A group,
+/// a loop or a condition has had its failures looked at inside. A function call, a subshell and
+/// a pipeline count as one command of their own.
+fn settle_exemption(stmt: &Stmt, frame: &mut PlanFrame) {
+    match stmt {
+        Stmt::Simple(_) | Stmt::Subshell(_) => frame.state.failure_exempt = false,
+        Stmt::BraceGroup(_)
+        | Stmt::For { .. }
+        | Stmt::ForArith { .. }
+        | Stmt::If { .. }
+        | Stmt::While { .. }
+        | Stmt::Case { .. } => frame.state.failure_exempt = true,
+        Stmt::Pipeline { negated: false, stages } if stages.len() == 1 => {
+            settle_exemption(&stages[0], frame);
+        }
+        _ => {}
+    }
 }
 
 /// Runs the `trap ... EXIT` command once, with `$?` set to the status the shell ends with.
@@ -8035,11 +8220,11 @@ fn eval_stmt(
         Stmt::Subshell(items) => {
             let mut child = frame.clone();
             child.enter_subshell();
+            child.loop_depth = 0;
             let flow = eval_stmt_list(items, &mut child, stdin, sink)?;
             child.finish_with(&flow);
             run_exit_trap(&mut child, sink)?;
             frame.last_status = child.last_status;
-            frame.state.failure_exempt = child.state.failure_exempt;
             Ok(Flow::Next)
         }
         Stmt::AndOr { first, rest } => {
@@ -8074,6 +8259,7 @@ fn eval_stmt(
                     if !matches!(f, Flow::Next) {
                         return Ok(f);
                     }
+                    settle_exemption(rhs, frame);
                     if !is_last {
                         frame.state.failure_exempt = true;
                     }
@@ -8187,6 +8373,7 @@ fn eval_stmt(
                     let stage = &stages[idx];
                     let mut stage_frame = frame.clone();
                     stage_frame.enter_subshell();
+                    stage_frame.loop_depth = 0;
                     let stage0_rest = &stage0_rest;
                     let all_stats = &stage_stats_vec;
                     let is_last = idx + 1 == n;
@@ -8434,6 +8621,12 @@ fn eval_stmt(
             } else {
                 statuses.last().copied().unwrap_or(0)
             };
+            if code == 0 && !*negated {
+                let hidden = stages.iter().zip(&statuses);
+                if let Some(note) = hidden.filter_map(|(s, &st)| hidden_failure(s, st)).next() {
+                    frame.stats.meta.lock().hidden_failure.get_or_insert(note);
+                }
+            }
             if *negated {
                 code = i32::from(code == 0);
                 frame.state.failure_exempt = true;
@@ -8457,7 +8650,9 @@ fn eval_stmt(
                 }
                 None => frame.positional.clone(),
             };
-            frame.last_status = 0;
+            if expanded.is_empty() {
+                frame.last_status = 0;
+            }
             for (iter, val) in expanded.into_iter().enumerate() {
                 if iter >= MAX_LOOP_ITERS {
                     return Err("for loop exceeded maximum iteration limit".to_string());
@@ -8493,11 +8688,11 @@ fn eval_stmt(
             branches,
             else_body,
         } => {
-            let saved_errexit = frame.errexit;
             for (cond, body) in branches {
-                frame.errexit = false;
-                let cf = eval_stmt_list(cond, frame, stdin.as_deref_mut(), sink)?;
-                frame.errexit = saved_errexit;
+                frame.state.errexit_ignored += 1;
+                let cf = eval_stmt_list(cond, frame, stdin.as_deref_mut(), sink);
+                frame.state.errexit_ignored -= 1;
+                let cf = cf?;
                 if !matches!(cf, Flow::Next) {
                     return Ok(cf);
                 }
@@ -8513,7 +8708,6 @@ fn eval_stmt(
             }
         }
         Stmt::While { until, cond, body } => {
-            let saved_errexit = frame.errexit;
             let mut last_body_status = 0;
             for iter in 0..MAX_LOOP_ITERS {
                 if iter == MAX_LOOP_ITERS - 1 {
@@ -8523,30 +8717,24 @@ fn eval_stmt(
                     frame.last_status = 124;
                     return Ok(Flow::Exit(124));
                 }
-                frame.errexit = false;
-                let cf = eval_stmt_list(cond, frame, stdin.as_deref_mut(), sink)?;
-                frame.errexit = saved_errexit;
-                if !matches!(cf, Flow::Next) {
-                    return Ok(cf);
+                frame.loop_depth += 1;
+                frame.state.errexit_ignored += 1;
+                let mut flow = eval_stmt_list(cond, frame, stdin.as_deref_mut(), sink);
+                frame.state.errexit_ignored -= 1;
+                let is_done = matches!(flow, Ok(Flow::Next)) && (frame.last_status == 0) == *until;
+                if matches!(flow, Ok(Flow::Next)) && !is_done {
+                    flow = eval_stmt_list(body, frame, stdin.as_deref_mut(), sink);
                 }
-                let proceed = if *until {
-                    frame.last_status != 0
-                } else {
-                    frame.last_status == 0
-                };
-                if !proceed {
+                frame.loop_depth -= 1;
+                if is_done {
                     frame.last_status = last_body_status;
                     return Ok(Flow::Next);
                 }
-                frame.loop_depth += 1;
-                let flow = eval_stmt_list(body, frame, stdin.as_deref_mut(), sink);
-                frame.loop_depth -= 1;
                 match flow? {
                     Flow::Next => {
                         last_body_status = frame.last_status;
                     }
                     Flow::Break(n) => {
-                        frame.last_status = last_body_status;
                         if n <= 1 {
                             return Ok(Flow::Next);
                         }
@@ -8587,8 +8775,12 @@ fn eval_stmt(
             Ok(Flow::Next)
         }
         Stmt::Redirected { stmt, redirects } => {
+            // A redirect that fails counts, whatever it belongs to.
+            frame.state.failure_exempt = false;
             eval_with_redirects(redirects, frame, stdin, sink, |f, eff_in, eff_sink| {
-                eval_stmt(stmt, f, eff_in, eff_sink)
+                let flow = eval_stmt(stmt, f, eff_in, eff_sink);
+                settle_exemption(stmt, f);
+                flow
             })
         }
         Stmt::FuncDef { name, body } => {
@@ -8616,6 +8808,17 @@ fn eval_stmt(
                     expand_list_word(el, frame, sink)
                 })?;
                 pairs.extend(vals.into_iter().map(|v| (None, v)));
+            }
+            if is_assoc && pairs.first().is_some_and(|(key, _)| key.is_none()) {
+                // `m=(k1 v1 k2 v2)`
+                let words: Vec<String> = pairs.into_iter().map(|(_, word)| word).collect();
+                pairs = words
+                    .chunks(2)
+                    .map(|kv| {
+                        let key = shell_single_quote(&kv[0]);
+                        (Some(key), kv.get(1).cloned().unwrap_or_default())
+                    })
+                    .collect();
             }
             if is_assoc {
                 if !append {
@@ -8676,6 +8879,7 @@ fn eval_stmt(
             step,
             body,
         } => {
+            let before = frame.last_status;
             if !init.is_empty() && eval_arith_command(init, frame, sink)?.is_none() {
                 return Ok(Flow::Next);
             }
@@ -8691,7 +8895,7 @@ fn eval_stmt(
                         Some(_) => {}
                     }
                 }
-                frame.last_status = status;
+                frame.last_status = if iter == 0 { before } else { status };
                 frame.loop_depth += 1;
                 let flow = eval_stmt_list(body, frame, stdin.as_deref_mut(), sink);
                 frame.loop_depth -= 1;
@@ -8727,7 +8931,7 @@ fn eval_arith_command(
     frame: &mut PlanFrame,
     sink: &mut OutputBuf,
 ) -> Result<Option<i64>, String> {
-    match eval_arith(expr, frame, sink, 0) {
+    match eval_arith(expr, frame, sink) {
         Ok(v) => {
             frame.last_status = i32::from(v == 0);
             Ok(Some(v))
@@ -9339,8 +9543,7 @@ fn eval_simple(
             Err(e) => {
                 if let Some(clean) = e.strip_prefix(RUNTIME_ARITH_ERR_PREFIX) {
                     sink.push_stderr(format!("arithmetic error: {clean}\n").as_bytes());
-                    frame.last_status = 1;
-                    return Ok(Flow::Next);
+                    return Ok(frame.after_failed_arithmetic());
                 }
                 if e.contains("[blocked by --root") {
                     sink.push_stderr(format!("{e}\n").as_bytes());
@@ -9379,8 +9582,7 @@ fn eval_simple(
                 Err(e) => {
                     if let Some(clean) = e.strip_prefix(RUNTIME_ARITH_ERR_PREFIX) {
                         sink.push_stderr(format!("arithmetic error: {clean}\n").as_bytes());
-                        frame.last_status = 1;
-                        return Ok(Flow::Next);
+                        return Ok(frame.after_failed_arithmetic());
                     }
                     if e.contains("[blocked by --root") {
                         sink.push_stderr(format!("{e}\n").as_bytes());
@@ -9406,8 +9608,7 @@ fn eval_simple(
                         "arithmetic error: "
                     };
                     sink.push_stderr(format!("{prefix}{clean}\n").as_bytes());
-                    frame.last_status = 1;
-                    return Ok(Flow::Next);
+                    return Ok(frame.after_failed_arithmetic());
                 }
                 return Err(e);
             }
@@ -9446,8 +9647,7 @@ fn eval_simple(
                     Err(e) => {
                         if let Some(clean) = e.strip_prefix(RUNTIME_ARITH_ERR_PREFIX) {
                             sink.push_stderr(format!("arithmetic error: {clean}\n").as_bytes());
-                            frame.last_status = 1;
-                            return Ok(Flow::Next);
+                            return Ok(frame.after_failed_arithmetic());
                         }
                         if e.contains("[blocked by --root") {
                             sink.push_stderr(format!("{e}\n").as_bytes());
@@ -9499,6 +9699,15 @@ fn eval_simple(
     })
 }
 
+/// The status that `return N` and `exit N` leave: one byte. The large codes of Windows programs
+/// stay as they are, and a failure never turns into 0.
+fn shell_status(code: i32) -> i32 {
+    match code & 255 {
+        byte if byte != 0 && (-255..=65535).contains(&code) => byte,
+        _ => code,
+    }
+}
+
 fn eval_simple_expanded(
     expanded_args: &[String],
     verbatim: &[bool],
@@ -9526,33 +9735,51 @@ fn eval_simple_expanded(
         sink.push_stderr(format!("+ {}\n", shown.join(" ")).as_bytes());
     }
 
+    if matches!(cmd_name, "[" | "test") && rest_args.iter().any(|a| a == "-v" || a == "-o") {
+        if let Some(args) = answer_shell_tests(expanded_args, frame, sink)? {
+            return eval_simple_expanded(&args, verbatim, expanded_locals, frame, stdin, sink);
+        }
+    }
+
     // Control-flow & stateful shell built-ins. A function of the same name comes first.
     let special = match frame.functions.contains_key(cmd_name) {
         true => "",
         false => cmd_name,
     };
     match special {
-        "break" => {
-            let n = rest_args
-                .first()
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(1)
-                .max(1);
-            return Ok(Flow::Break(n));
+        "egrep" | "fgrep" => {
+            let flag = if special == "egrep" { "-E" } else { "-F" };
+            let mut args = vec!["grep".to_string(), flag.to_string()];
+            args.extend_from_slice(rest_args);
+            let mut verbatim = verbatim.to_vec();
+            verbatim.insert(verbatim.len().min(1), false);
+            // They are programs, so a function named `grep` does not change them.
+            let hidden = frame.functions.remove("grep");
+            let flow = eval_simple_expanded(&args, &verbatim, expanded_locals, frame, stdin, sink);
+            frame.functions.extend(hidden.map(|body| ("grep".to_string(), body)));
+            return flow;
         }
-        "continue" => {
-            let n = rest_args
-                .first()
-                .and_then(|s| s.parse::<usize>().ok())
-                .unwrap_or(1)
-                .max(1);
-            return Ok(Flow::Continue(n));
+        "break" | "continue" => {
+            frame.last_status = 0;
+            if frame.loop_depth == 0 {
+                let msg = "only meaningful in a `for', `while', or `until' loop";
+                sink.push_stderr(format!("{special}: {msg}\n").as_bytes());
+                return Ok(Flow::Next);
+            }
+            let n = rest_args.first().and_then(|s| s.parse::<usize>().ok()).unwrap_or(1);
+            let n = n.clamp(1, frame.loop_depth);
+            return Ok(if special == "break" { Flow::Break(n) } else { Flow::Continue(n) });
+        }
+        "return" if frame.call_depth == 0 => {
+            sink.push_stderr(b"return: can only `return' from a function or sourced script\n");
+            frame.last_status = 2;
+            return Ok(Flow::Next);
         }
         "return" => {
             let code = rest_args
                 .first()
                 .and_then(|s| s.parse::<i32>().ok())
-                .unwrap_or(frame.last_status);
+                .map_or(frame.last_status, shell_status);
             frame.last_status = code;
             return Ok(Flow::Return(code));
         }
@@ -9560,7 +9787,7 @@ fn eval_simple_expanded(
             let code = rest_args
                 .first()
                 .and_then(|s| s.parse::<i32>().ok())
-                .unwrap_or(frame.last_status);
+                .map_or(frame.last_status, shell_status);
             frame.last_status = code;
             return Ok(Flow::Exit(code));
         }
@@ -9610,12 +9837,16 @@ fn eval_simple_expanded(
                     }
                     continue;
                 }
-                if a != "-v" && a != "-f" {
-                    if rest_args.first().map(String::as_str) == Some("-f") {
-                        frame.functions.remove(a);
-                    } else {
-                        frame.unset_var(a);
-                    }
+                if matches!(a.as_str(), "-v" | "-f" | "-n" | "--") {
+                    continue;
+                }
+                let flag = rest_args[0].as_str();
+                let is_function = flag == "-f"
+                    || flag != "-v" && frame.functions.contains_key(a) && frame.get_var(a).is_none();
+                if is_function {
+                    frame.functions.remove(a);
+                } else {
+                    frame.unset_var(a);
                 }
             }
             frame.last_status = 0;
@@ -9847,8 +10078,15 @@ fn eval_simple_expanded(
         }
         frame.state.locals.push(hidden);
         frame.call_depth += 1;
+        // `break` in a function does not reach the loop around the call.
+        let loop_depth = std::mem::take(&mut frame.loop_depth);
+        let hidden_trap = (!frame.state.errtrace).then(|| frame.state.err_trap.take());
         let flow = eval_stmt_list(&fn_body, frame, stdin, sink);
+        if let (Some(trap), None) = (hidden_trap, &frame.state.err_trap) {
+            frame.state.err_trap = trap;
+        }
         frame.call_depth -= 1;
+        frame.loop_depth = loop_depth;
         frame.positional = saved_pos;
         for (name, saved) in frame
             .state
@@ -9919,11 +10157,7 @@ fn eval_simple_expanded(
             Ok(p) => p,
             Err(msg) => {
                 sink.push_stderr(format!("{msg}\n").as_bytes());
-                frame.last_status = if msg.contains("command not found") {
-                    127
-                } else {
-                    1
-                };
+                frame.last_status = runner_win::unresolved_status(&msg);
                 return Ok(Flow::Next);
             }
         };
@@ -9942,6 +10176,15 @@ fn eval_simple_expanded(
                 _ => OsString::from(&*to_native_program_arg(a)),
             })
             .collect();
+        let launch = runner_win::with_interpreter(cmd_name, exe, os_args, &frame.cwd, &child_env);
+        let (exe, os_args) = match launch {
+            Ok(launch) => launch,
+            Err(msg) => {
+                sink.push_stderr(format!("{msg}\n").as_bytes());
+                frame.last_status = 126;
+                return Ok(Flow::Next);
+            }
+        };
         let mut shared = stdin;
         let stdin_file = match shared
             .as_deref_mut()
@@ -10068,6 +10311,14 @@ fn eval_simple_expanded(
     if cmd_name == "rg" && (frame.state.output_is_data || sink.stdout_file.is_some()) {
         leaf_args.to_mut().insert(1, "--no-line-number".to_string());
     }
+    // The `/` after a folder helps the reader too, but `for f in $(ls)` would take it for the name.
+    if cmd_name == "ls" && (frame.state.output_is_data || sink.stdout_file.is_some()) {
+        leaf_args.to_mut().insert(1, super::fs_ops::PLAIN_NAMES.to_string());
+    }
+    // `diff` shows the lines around a change to a reader. Scripts look for its `<` and `>`.
+    if cmd_name == "diff" && (frame.state.output_is_data || sink.stdout_file.is_some()) {
+        leaf_args.to_mut().insert(1, "--normal".to_string());
+    }
 
     let (code, (out_b, dropped_out), (err_b, dropped_err), unread) = run_leaf_for_plan(
         &leaf_args,
@@ -10115,6 +10366,71 @@ fn eval_simple_expanded(
     Ok(Flow::Next)
 }
 
+/// Programs whose exit code 1 means that a build, a test or a script failed. For most others,
+/// such as `git grep`, `which` or `comm`, it can be a normal answer.
+const FAILS_WITH_1: &[&str] = &[
+    "ansible-playbook", "biome", "black", "bun", "bunx", "bundle", "cargo", "clang", "clang++", "cmake",
+    "composer", "ctest", "deno", "docker", "dotnet", "eslint", "flake8", "g++", "gcc", "go", "gradle",
+    "gradlew", "java", "javac", "jest", "make", "msbuild", "mvn", "mvnw", "mypy", "ninja", "node", "npm",
+    "npx", "php", "pip", "playwright", "pnpm", "poetry", "prettier", "py", "pylint", "pyright", "pytest",
+    "python", "python3", "rake", "rspec", "ruby", "ruff", "rustc", "swift", "terraform", "tox", "tsc",
+    "tsx", "uv", "uvx", "vite", "vitest", "webpack", "yarn", "zig",
+];
+
+/// The footer note for a pipeline step that failed although the pipeline succeeded. Status 141 is
+/// a reader that stopped early (`| head`). A step whose errors go to `/dev/null` is meant to be
+/// quiet, and `robocopy` reports a successful copy as 1 to 7.
+fn hidden_failure(stage: &Stmt, status: i32) -> Option<String> {
+    let name = stage_program(stage);
+    let expected = match (name.as_deref(), status) {
+        (_, 0 | 141) => true,
+        (Some(n), 1) => !FAILS_WITH_1.contains(&n),
+        // `xargs` turns the 1 of a search without a match into 123.
+        (None, 1) | (Some("xargs"), 123) | (Some("robocopy"), 2..8) => true,
+        _ => false,
+    };
+    if expected || errors_discarded(stage) {
+        return None;
+    }
+    let who = name.map_or_else(|| "a step".to_string(), |n| format!("`{n}`"));
+    Some(format!("{who} before the pipe failed: exit {status}"))
+}
+
+/// Whether a pipeline step sends its error output to the null device.
+fn errors_discarded(stage: &Stmt) -> bool {
+    let Stmt::Simple(cmd) = stage else {
+        return false;
+    };
+    cmd.redirects.iter().any(|redirect| match redirect {
+        PlanRedir::ErrFile { target, .. } | PlanRedir::BothFile { target, .. } => {
+            is_null_device(target)
+        }
+        _ => false,
+    })
+}
+
+/// The program a pipeline step runs, in lower case and without its extension, when its text
+/// names it.
+fn stage_program(stage: &Stmt) -> Option<String> {
+    match stage {
+        Stmt::Redirected { stmt, .. } => stage_program(stmt),
+        Stmt::Simple(cmd) => {
+            let word = cmd.items.iter().find_map(|item| match item {
+                SimpleItem::Word(w) if !w.contains('=') => Some(w.trim_matches(['"', '\''])),
+                _ => None, // `NAME=value` before the program
+            })?;
+            let base = word.rsplit(['/', '\\']).next()?.to_ascii_lowercase();
+            let name = [".exe", ".cmd", ".bat"]
+                .iter()
+                .find_map(|ext| base.strip_suffix(ext))
+                .unwrap_or(&base);
+            let plain = |c: char| c.is_alphanumeric() || matches!(c, '.' | '_' | '-' | '[' | '+');
+            (!name.is_empty() && name.chars().all(plain)).then(|| name.to_string())
+        }
+        _ => None,
+    }
+}
+
 /// Adds what a concurrently running part of a script recorded in its own stats (it needs its
 /// own abort flag) to the script's stats, so footers and metrics match a sequential run.
 fn absorb_child_stats(parent: &ExecStats, child: &ExecStats) {
@@ -10134,15 +10450,17 @@ fn absorb_child_stats(parent: &ExecStats, child: &ExecStats) {
     ] {
         total.fetch_add(part.load(Ordering::Relaxed), Ordering::Relaxed);
     }
-    let (web_tag, hint, source_ref) = {
+    let (web_tag, hint, source_ref, hidden_failure) = {
         let mut meta = child.meta.lock();
         (
             meta.web_tag.take(),
             meta.hint.take(),
             meta.source_ref.take(),
+            meta.hidden_failure.take(),
         )
     };
     let mut meta = parent.meta.lock();
+    meta.hidden_failure = meta.hidden_failure.take().or(hidden_failure);
     meta.web_tag = meta.web_tag.take().or(web_tag);
     meta.source_ref = meta.source_ref.take().or(source_ref);
     meta.hint = match (meta.hint.take(), hint) {
@@ -10772,7 +11090,7 @@ fn eval_diff_proc_sub(
         return Ok(Flow::Next);
     }
 
-    let mut diff_args: Vec<DiffVirtualArg> = Vec::with_capacity(specs.len());
+    let mut diff_args: Vec<DiffVirtualArg> = Vec::with_capacity(specs.len() + 1);
     for sp in specs {
         match sp {
             DiffSpecItem::Arg(s) => diff_args.push(DiffVirtualArg::Arg(s)),
@@ -10785,6 +11103,9 @@ fn eval_diff_proc_sub(
 
     eval_with_redirects(redirects, frame, stdin, sink, |f, _eff_in, eff_sink| {
         let ctx = f.exec_ctx();
+        if f.state.output_is_data || eff_sink.stdout_file.is_some() {
+            diff_args.insert(0, DiffVirtualArg::Arg("--normal".to_string()));
+        }
         let (code, out_b, err_b) = run_diff_with_virtual_bytes(&diff_args, &f.cwd, &ctx);
         eff_sink.push_stdout(&out_b);
         eff_sink.push_stderr(&err_b);
@@ -11248,7 +11569,7 @@ fn run_mapfile(
         while limit == 0 || lines.len() < limit + skip {
             match sc.read_line(delim, || frame.is_aborted()) {
                 ReadLineRes::Line { mut text, hit_eof } => {
-                    if !hit_eof && !opts.flags.contains(&'t') {
+                    if !hit_eof && !opts.flags.contains(&'t') && delim != 0 {
                         text.push(delim as char);
                     }
                     lines.push(text);
@@ -11294,6 +11615,7 @@ fn run_set(args: &[String], frame: &mut PlanFrame, sink: &mut OutputBuf) -> i32 
                 'e' => frame.errexit = on,
                 'u' => frame.state.nounset = on,
                 'x' => frame.state.xtrace = on,
+                'E' => frame.state.errtrace = on,
                 'o' => {
                     let name = args.get(i).map_or("", String::as_str);
                     i += 1;
@@ -11302,7 +11624,8 @@ fn run_set(args: &[String], frame: &mut PlanFrame, sink: &mut OutputBuf) -> i32 
                         "errexit" => frame.errexit = on,
                         "nounset" => frame.state.nounset = on,
                         "xtrace" => frame.state.xtrace = on,
-                        "posix" | "errtrace" | "functrace" | "history" => {}
+                        "errtrace" => frame.state.errtrace = on,
+                        "posix" | "functrace" | "history" => {}
                         "braceexpand" if on => {}
                         _ => {
                             sink.push_stderr(
@@ -11313,7 +11636,7 @@ fn run_set(args: &[String], frame: &mut PlanFrame, sink: &mut OutputBuf) -> i32 
                     }
                 }
                 // No effect in a non-interactive script.
-                'E' | 'T' | 'h' | 'm' | 'H' => {}
+                'T' | 'h' | 'm' | 'H' => {}
                 'B' if on => {}
                 _ => {
                     let sign = if on { '-' } else { '+' };
@@ -11495,7 +11818,8 @@ fn run_nested_script(
     }
     let mut saved_positional = None;
     let text = if cmd_name == "eval" {
-        args.join(" ")
+        let skip = usize::from(args.first().is_some_and(|a| a == "--"));
+        args[skip..].join(" ")
     } else {
         let Some(file) = args.first() else {
             return fail(frame, "filename argument required".to_string());
@@ -12573,9 +12897,11 @@ pub(crate) fn run_compound_plan_sync(
     );
     let (web_tag, hint, source_ref) = {
         let meta = stats.meta.lock();
+        let hidden = meta.hidden_failure.clone().filter(|_| exit_code == 0);
+        let notes: Vec<String> = meta.hint.iter().cloned().chain(hidden).collect();
         (
             meta.web_tag.clone(),
-            meta.hint.clone(),
+            (!notes.is_empty()).then(|| notes.join(" · ")),
             meta.source_ref.clone(),
         )
     };
@@ -13430,6 +13756,105 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[test]
+    fn test_proc_sub_native_windows_consumer_refused() {
+        let base = std::env::temp_dir().join(format!(
+            "fastsh_proc_sub_native_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let bash_bin = base.join("bin");
+        let usr_bin = base.join("usr").join("bin");
+        let native_bin = base.join("native");
+        std::fs::create_dir_all(&bash_bin).unwrap();
+        std::fs::create_dir_all(&usr_bin).unwrap();
+        std::fs::create_dir_all(&native_bin).unwrap();
+
+        let bash_exe = bash_bin.join("bash.exe");
+        std::fs::write(&bash_exe, b"").unwrap();
+        std::fs::write(usr_bin.join("comm.exe"), b"").unwrap();
+        std::fs::write(native_bin.join("native_tool.exe"), b"").unwrap();
+
+        let mut env = crate::runner_win::cached_process_env();
+        env.retain(|k, _| !k.to_string_lossy().eq_ignore_ascii_case("PATH"));
+        env.insert(
+            std::ffi::OsString::from("PATH"),
+            native_bin.as_os_str().to_os_string(),
+        );
+
+        let route_kind = |r: &super::Route| match r {
+            super::Route::Native(_) => "Native",
+            super::Route::GitBash(_) => "GitBash",
+            super::Route::Windows(_) => "Windows",
+            super::Route::Refuse(_) => "Refuse",
+        };
+
+        let r_native = super::decide_route(
+            r#"native_tool --check <(echo "const x = 1;")"#,
+            &env,
+            &base,
+            None,
+            false,
+            || Some(bash_exe.clone()),
+        );
+        match r_native {
+            super::Route::Refuse(msg) => {
+                assert!(msg.contains("native_tool"), "msg={msg}");
+                assert!(msg.contains("/proc/.../fd/N"), "msg={msg}");
+            }
+            ref other => panic!(
+                "expected Refuse for native executable, got {}",
+                route_kind(other)
+            ),
+        }
+
+        let r_msys = super::decide_route(
+            "comm <(echo a) <(echo b)",
+            &env,
+            &base,
+            None,
+            false,
+            || Some(bash_exe.clone()),
+        );
+        assert!(
+            matches!(r_msys, super::Route::GitBash(_)),
+            "expected GitBash for MSYS tool comm, got {}",
+            route_kind(&r_msys)
+        );
+
+        // A shell script without an extension runs in Git Bash, which gives it a working path.
+        std::fs::write(base.join("script"), b"#!/bin/sh\ncat \"$1\"\n").unwrap();
+        let r_script = super::decide_route(
+            "./script <(echo a)",
+            &env,
+            &base,
+            None,
+            false,
+            || Some(bash_exe.clone()),
+        );
+        assert!(
+            matches!(r_script, super::Route::GitBash(_)),
+            "expected GitBash for a shell script, got {}",
+            route_kind(&r_script)
+        );
+
+        let r_diff = super::decide_route(
+            "diff -u <(echo a) <(echo b)",
+            &env,
+            &base,
+            None,
+            false,
+            || Some(bash_exe.clone()),
+        );
+        assert!(
+            matches!(r_diff, super::Route::Native(_)),
+            "expected Native for diff <(...), got {}",
+            route_kind(&r_diff)
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[tokio::test]
     async fn git_bash_takes_over_a_whole_script() {
         if super::git_bash(&crate::runner_win::cached_process_env()).is_none() {
@@ -13574,6 +13999,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn footer_names_a_failure_that_the_end_of_a_pipeline_hides_issue226() {
+        let dir = std::env::temp_dir().join(format!("fastsh_hidden_fail_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "one\ntwo\n").unwrap();
+        let cwd = dir.to_string_lossy().into_owned();
+        for (cmd, note) in [
+            ("ls nope 2>&1 | cat", Some("`ls` before the pipe failed: exit 2")),
+            ("cmd /c exit 3 | wc -l", Some("`cmd` before the pipe failed: exit 3")),
+            ("X=1 cmd.exe /c exit 3 | cat | cat", Some("`cmd` before the pipe failed: exit 3")),
+            ("cat a.txt && ls nope | tail -n 1", Some("`ls` before the pipe failed: exit 2")),
+            ("n=$(ls nope | wc -l); echo $n", Some("`ls` before the pipe failed: exit 2")),
+            ("(cd . && cmd /c exit 4) | cat", Some("a step before the pipe failed: exit 4")),
+            ("cat a.txt | wc -l", None),
+            ("rg nothing a.txt | head -n 1", None),
+            // 1 is a normal answer of most programs, but not of a build or test tool.
+            ("cmd /c exit 1 | cat", None),
+            ("which nothing-here | cat", None),
+            ("echo a.txt | xargs rg nothing | cat", None),
+            ("ls nope 2>/dev/null | wc -l", None),
+            ("cmd /c exit 3 >/dev/null 2>&1 | cat", Some("`cmd` before the pipe failed: exit 3")),
+            ("seq 1 200000 | head -n 1", None),
+            ("! ls nope | false", None),
+        ] {
+            let r = run_command(cmd, Some(&cwd), Some(10_000)).await.unwrap();
+            assert_eq!(r.exit_code, 0, "{cmd}: {}", r.stderr);
+            assert_eq!(r.hint.as_deref(), note, "{cmd}");
+        }
+        let step = |script: &str| super::parse_script(script).unwrap().remove(0);
+        for (script, status, noted) in [
+            ("cargo test", 1, true),
+            (r"C:\\tools\\NPM.cmd test", 1, true),
+            ("git grep x", 1, false),
+            ("git grep x", 128, true),
+            ("xargs rg x", 123, false),
+            ("xargs nope", 127, true),
+            ("robocopy a b", 3, false),
+            ("robocopy a b", 8, true),
+            ("pytest 2>/dev/null", 1, false),
+        ] {
+            let note = super::hidden_failure(&step(script), status);
+            assert_eq!(note.is_some(), noted, "{script}: {status}");
+        }
+        // The exit code already tells these two.
+        for cmd in ["set -o pipefail; ls nope | cat", "ls nope | cat; false"] {
+            let r = run_command(cmd, Some(&cwd), Some(10_000)).await.unwrap();
+            assert_ne!(r.exit_code, 0, "{cmd}");
+            assert_eq!(r.hint, None, "{cmd}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn v2_qa_regressions_redirects_cancel_pipefail_raw_diff_sparse_and_case() {
         use crate::shell::{run_command_with_root_cancel, CancelHandle};
 
@@ -13601,7 +14078,7 @@ mod tests {
         assert_eq!(r_one.exit_code, 1);
         let one_bytes = std::fs::read(base.join("one")).unwrap();
         assert_eq!(both_bytes, one_bytes);
-        assert!(both_bytes.len() > 40);
+        assert_eq!(both_bytes, b"1c1\n< x\n---\n> y\n");
 
         let r_miss = run_command(
             "diff <(echo x) <(echo x) 2> missing_dir/err",
@@ -14656,7 +15133,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_ne!(r_cs_err.exit_code, 0);
+        assert_eq!(r_cs_err.exit_code, 0, "the status of the outer echo, as in Bash");
         assert!(
             r_cs_err.stderr.contains("missing_r3_b") && r_cs_err.stderr.contains("division by zero"),
             "cmd-subst error path lost earlier stderr: {:?}",
@@ -15197,6 +15674,29 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn a_lone_input_redirect_in_a_substitution_reads_the_file() {
+        let dir = std::env::temp_dir().join(format!("fastsh_read_subst_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("v 1.txt"), "one\ntwo\n\n").unwrap();
+        for (script, stdout) in [
+            ("x=$(<'v 1.txt'); echo \"[$x]\"", "[one\ntwo]\n"),
+            ("f='v 1.txt'; echo \"[$( < \"$f\" )]\"", "[one\ntwo]\n"),
+            ("for w in $(<v*.txt); do echo \"$w\"; done", "one\ntwo\n"),
+            ("a=($(<'v 1.txt')); echo ${#a[@]}", "2\n"),
+            ("echo \"[`<'v 1.txt'`]\"", "[one\ntwo]\n"),
+            ("cat() { echo mine; }; echo \"[$(<'v 1.txt')]\"", "[one\ntwo]\n"),
+            // Only this exact form reads the file.
+            ("echo \"[$(<'v 1.txt'; echo hi)]\"", "[hi]\n"),
+            ("echo \"[$(<<<text)]\"; <'v 1.txt'; echo $?", "[]\n0\n"),
+            ("x=$(<none.txt); echo \"$? [$x]\"", "1 []\n"),
+        ] {
+            let r = run_command(script, Some(&dir.to_string_lossy()), None).await.unwrap();
+            assert_eq!(r.stdout, stdout, "{script}: {}", r.stderr);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]
@@ -16005,5 +16505,44 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn sourced_file_respects_1mib_read_cap() {
+        let dir = std::env::temp_dir().join(format!(
+            "fastsh_plan_source_cap_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let exact = dir.join("exact_1mib.sh");
+        let over = dir.join("over_1mib.sh");
+        let mut exact_bytes = vec![b'#'; 1024 * 1024];
+        exact_bytes[1024 * 1024 - 1] = b'\n';
+        std::fs::write(&exact, &exact_bytes).unwrap();
+        let mut over_bytes = exact_bytes;
+        over_bytes.push(b'\n');
+        std::fs::write(&over, &over_bytes).unwrap();
+
+        let env = std::collections::HashMap::new();
+        let inspect = |script: &str| {
+            let stmts = super::parse_script(script).unwrap();
+            let mut check = super::Preflight::new(&env, &dir);
+            check.sequence(&stmts);
+            check.issue
+        };
+
+        assert!(
+            inspect("source exact_1mib.sh").is_none(),
+            "file of exactly 1 MiB should be pre-read without fallback"
+        );
+        let over_issue = inspect("source over_1mib.sh").expect("file > 1 MiB should trigger cap");
+        assert!(
+            over_issue.contains("cannot be read before the script starts"),
+            "{over_issue}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
