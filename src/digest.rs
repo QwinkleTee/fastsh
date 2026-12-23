@@ -591,6 +591,14 @@ struct MdDelimiters {
 fn precompute_md_delimiters(line: &str) -> MdDelimiters {
     let bytes = line.as_bytes();
     let n = bytes.len();
+    // Guard against huge minified single-line markdown inputs causing O(depth * 16 * len) allocations.
+    const MAX_MD_DELIM_LINE_BYTES: usize = 2 * 1024 * 1024;
+    if n > MAX_MD_DELIM_LINE_BYTES {
+        return MdDelimiters {
+            match_bracket: Vec::new(),
+            match_paren: Vec::new(),
+        };
+    }
     let mut match_bracket = vec![usize::MAX; n];
     let mut match_paren = vec![usize::MAX; n];
     let mut bracket_stack: Vec<usize> = Vec::new();
@@ -642,6 +650,9 @@ fn scan_md_links_line(
 ) -> String {
     let bytes = line.as_bytes();
     let delim = precompute_md_delimiters(line);
+    if delim.match_bracket.is_empty() && !line.is_empty() {
+        return line.to_string();
+    }
     let mut out = String::with_capacity(line.len());
     let mut i = 0usize;
     let mut in_tick = 0usize;
@@ -1361,23 +1372,21 @@ fn settle_fence_bounds(
 
     if ft.closing_fence().is_none() {
         while line_span_bytes(lines, lo, hi) > hard_cap_bytes && hi > lo {
-            // Do not step `hi` backward into a closed fence.
+            // Do not step `hi` backward into a closed fence (scan lines directly, no join alloc).
             hi -= 1;
-            let sub: String = lines[lo..=hi].join("\n");
-            if !fence_is_closed(&sub) {
-                // Step back to before that fence's opener.
-                let mut f2 = FenceTracker::default();
-                let mut inner_open = None;
-                for (k, &l) in lines[lo..=hi].iter().enumerate() {
-                    let w = f2.closing_fence().is_some();
-                    f2.feed_line(l);
-                    let cur = f2.closing_fence().is_some();
-                    if !w && cur {
-                        inner_open = Some(lo + k);
-                    } else if w && !cur {
-                        inner_open = None;
-                    }
+            let mut f2 = FenceTracker::default();
+            let mut inner_open = None;
+            for (k, &l) in lines[lo..=hi].iter().enumerate() {
+                let w = f2.closing_fence().is_some();
+                f2.feed_line(l);
+                let cur = f2.closing_fence().is_some();
+                if !w && cur {
+                    inner_open = Some(lo + k);
+                } else if w && !cur {
+                    inner_open = None;
                 }
+            }
+            if f2.closing_fence().is_some() {
                 match inner_open {
                     Some(op) if op > lo => hi = op - 1,
                     _ => return None,
