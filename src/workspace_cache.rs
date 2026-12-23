@@ -20,12 +20,13 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FileCaseSensitiveInfo, FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo,
-    GetFileInformationByHandle, GetFileInformationByHandleEx, ReadDirectoryChangesW,
-    BY_HANDLE_FILE_INFORMATION, FILE_ACTION_MODIFIED, FILE_ACTION_REMOVED,
-    FILE_ACTION_RENAMED_OLD_NAME, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_ID_BOTH_DIR_INFO, FILE_LIST_DIRECTORY,
-    FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
-    FILE_NOTIFY_CHANGE_SIZE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, ReadDirectoryChangesExW,
+    ReadDirectoryChangesW, ReadDirectoryNotifyExtendedInformation, BY_HANDLE_FILE_INFORMATION,
+    FILE_ACTION_MODIFIED, FILE_ACTION_REMOVED, FILE_ACTION_RENAMED_OLD_NAME,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OVERLAPPED, FILE_ID_BOTH_DIR_INFO, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_DIR_NAME,
+    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
+    FILE_NOTIFY_EXTENDED_INFORMATION, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
@@ -3091,6 +3092,67 @@ fn mark_trees_dirty_for_keys(
     }
 }
 
+/// Watch buffer in bytes. Extended records are about 70 bytes longer than plain ones, so the
+/// buffer is twice the 64 KiB that a network share allows; plain reads stay within that limit.
+const WATCH_BUF_BYTES: usize = 128 * 1024;
+const PLAIN_WATCH_BUF_BYTES: usize = 64 * 1024;
+
+/// One record of a `ReadDirectoryChanges*W` buffer.
+struct ChangeRecord {
+    next: usize,
+    action: u32,
+    /// `FILE_ATTRIBUTE_*` as sent with the change, or `None` when the volume does not send them.
+    attributes: Option<u32>,
+    name: std::ops::Range<usize>,
+}
+
+fn parse_change_record(buf: &[u8], offset: usize, extended: bool) -> Option<ChangeRecord> {
+    let u32_at = |field: usize| {
+        let start = offset.checked_add(field)?;
+        let bytes = buf.get(start..start.checked_add(4)?)?;
+        Some(u32::from_le_bytes(bytes.try_into().ok()?))
+    };
+    let (attributes, len_at, name_at) = if extended {
+        (
+            // Zero is not a valid attribute set (a plain file has `FILE_ATTRIBUTE_NORMAL`).
+            u32_at(std::mem::offset_of!(
+                FILE_NOTIFY_EXTENDED_INFORMATION,
+                FileAttributes
+            ))
+            .filter(|a| *a != 0),
+            std::mem::offset_of!(FILE_NOTIFY_EXTENDED_INFORMATION, FileNameLength),
+            std::mem::offset_of!(FILE_NOTIFY_EXTENDED_INFORMATION, FileName),
+        )
+    } else {
+        (None, 8, 12)
+    };
+    let name_len = u32_at(len_at)? as usize;
+    let name_start = offset + name_at;
+    let name_end = name_start.checked_add(name_len)?;
+    (name_end <= buf.len()).then_some(ChangeRecord {
+        next: u32_at(0)? as usize,
+        action: u32_at(4)?,
+        attributes,
+        name: name_start..name_end,
+    })
+}
+
+/// True when the changed path can have a second name that only the disk knows: it is a link or
+/// a junction, or Windows may have reported an 8.3 short name. The root is canonical already,
+/// and changes behind a junction are not reported through it.
+fn may_have_other_name(attributes: Option<u32>, rel: &str) -> bool {
+    attributes.is_none_or(|a| a & FILE_ATTRIBUTE_REPARSE_POINT != 0) || rel.contains('~')
+}
+
+/// Paths the watcher threads opened, so that a test can prove that ordinary changes open none.
+#[cfg(test)]
+static WATCHER_LOOKUPS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+fn note_watcher_lookup(_path: &Path) {
+    #[cfg(test)]
+    WATCHER_LOOKUPS.lock().push(_path.to_path_buf());
+}
+
 fn spawn_dir_watcher(
     root: PathBuf,
     contents: Arc<[ContentShard; CACHE_SHARD_COUNT]>,
@@ -3199,7 +3261,12 @@ fn spawn_dir_watcher(
             root: root_t.clone(),
             contents: Arc::clone(&contents_t),
         };
-        let mut buf = vec![0u32; 16 * 1024]; // 64 KB, 4-byte aligned
+        // `u32` elements, because the records must start 4-byte aligned.
+        let mut buf = vec![0u32; WATCH_BUF_BYTES / 4];
+        // Extended records carry the attributes, so an ordinary change needs no look at the disk.
+        // That matters to other programs: Windows refuses to rename a folder while anything
+        // below it is open, even for a moment and even with every share flag set.
+        let mut extended = true;
         let mut wide_name: Vec<u16> = Vec::with_capacity(256);
         let filter = FILE_NOTIFY_CHANGE_FILE_NAME
             | FILE_NOTIFY_CHANGE_DIR_NAME
@@ -3215,19 +3282,35 @@ fn spawn_dir_watcher(
                 ResetEvent(io_t.raw());
             }
             let mut io_guard = OverlappedIoGuard::new(dir_t.raw(), io_t.raw(), &mut buf);
-            let buf_len = std::mem::size_of_val(io_guard.buf) as u32;
+            let buf_ptr = io_guard.buf.as_mut_ptr() as *mut core::ffi::c_void;
 
-            let ok = unsafe {
-                ReadDirectoryChangesW(
-                    io_guard.dir,
-                    io_guard.buf.as_mut_ptr() as *mut core::ffi::c_void,
-                    buf_len,
-                    1,
-                    filter,
-                    null_mut(),
-                    io_guard.ov.as_mut(),
-                    None,
-                )
+            let ok = if extended {
+                unsafe {
+                    ReadDirectoryChangesExW(
+                        io_guard.dir,
+                        buf_ptr,
+                        WATCH_BUF_BYTES as u32,
+                        1,
+                        filter,
+                        null_mut(),
+                        io_guard.ov.as_mut(),
+                        None,
+                        ReadDirectoryNotifyExtendedInformation,
+                    )
+                }
+            } else {
+                unsafe {
+                    ReadDirectoryChangesW(
+                        io_guard.dir,
+                        buf_ptr,
+                        PLAIN_WATCH_BUF_BYTES as u32,
+                        1,
+                        filter,
+                        null_mut(),
+                        io_guard.ov.as_mut(),
+                        None,
+                    )
+                }
             };
             if ok != 0 {
                 io_guard.pending = true;
@@ -3242,6 +3325,11 @@ fn spawn_dir_watcher(
                     mut_seq_t.fetch_add(1, Ordering::AcqRel);
                     remove_content_under_shards(&contents_t, &lru_key(&root_t));
                     settled_seq_t.fetch_add(1, Ordering::AcqRel);
+                    continue;
+                } else if extended {
+                    // Not every file system sends extended records.
+                    drop(io_guard);
+                    extended = false;
                     continue;
                 } else {
                     if !armed_sent {
@@ -3273,7 +3361,10 @@ fn spawn_dir_watcher(
                 break;
             }
             if got == 0 {
-                if unsafe { GetLastError() } == ERROR_NOTIFY_ENUM_DIR {
+                let overflowed = unsafe { GetLastError() } == ERROR_NOTIFY_ENUM_DIR;
+                if overflowed || extended {
+                    // Changes were lost, or this file system refused extended records late.
+                    extended &= overflowed;
                     tree_ep_t.fetch_add(1, Ordering::AcqRel);
                     reset_ep_t.fetch_add(1, Ordering::AcqRel);
                     mut_seq_t.fetch_add(1, Ordering::AcqRel);
@@ -3300,24 +3391,15 @@ fn spawn_dir_watcher(
             let mut structural_change = false;
             let mut modified_keys: Vec<String> = Vec::new();
             let mut prefix_keys: Vec<String> = Vec::new();
-            loop {
-                if offset.saturating_add(12) > ret_len {
-                    break;
-                }
-                let next_entry =
-                    u32::from_le_bytes(buf_bytes[offset..offset + 4].try_into().unwrap()) as usize;
-                let action =
-                    u32::from_le_bytes(buf_bytes[offset + 4..offset + 8].try_into().unwrap());
-                let name_len =
-                    u32::from_le_bytes(buf_bytes[offset + 8..offset + 12].try_into().unwrap())
-                        as usize;
-                let name_start = offset + 12;
-                let name_end = name_start.saturating_add(name_len);
-                if name_end > ret_len {
-                    break;
-                }
+            while let Some(record) = parse_change_record(buf_bytes, offset, extended) {
+                let ChangeRecord {
+                    next: next_entry,
+                    action,
+                    attributes,
+                    name,
+                } = record;
                 wide_name.clear();
-                for chunk in buf_bytes[name_start..name_end].as_chunks::<2>().0 {
+                for chunk in buf_bytes[name].as_chunks::<2>().0 {
                     wide_name.push(u16::from_le_bytes([chunk[0], chunk[1]]));
                 }
                 let rel = OsString::from_wide(&wide_name);
@@ -3329,15 +3411,26 @@ fn spawn_dir_watcher(
                 let is_benign_dir_mtime = action == FILE_ACTION_MODIFIED
                     && !rel_lower.ends_with(".gitignore")
                     && !rel_lower.ends_with(".ignore")
-                    && fs::symlink_metadata(&full_changed)
-                        .is_ok_and(|m| m.is_dir() && (m.file_attributes() & 0x0400) == 0);
+                    && attributes
+                        .or_else(|| {
+                            note_watcher_lookup(&full_changed);
+                            fs::symlink_metadata(&full_changed)
+                                .ok()
+                                .map(|m| m.file_attributes())
+                        })
+                        .is_some_and(|a| {
+                            a & FILE_ATTRIBUTE_DIRECTORY != 0
+                                && a & FILE_ATTRIBUTE_REPARSE_POINT == 0
+                        });
                 if !is_benign_dir_mtime {
                     let raw_key = lru_key(&full_changed);
-                    let skip_canon =
-                        action == FILE_ACTION_REMOVED || action == FILE_ACTION_RENAMED_OLD_NAME;
+                    let skip_canon = action == FILE_ACTION_REMOVED
+                        || action == FILE_ACTION_RENAMED_OLD_NAME
+                        || !may_have_other_name(attributes, &rel_lower);
                     let canon_key = if skip_canon {
                         None
                     } else {
+                        note_watcher_lookup(&full_changed);
                         let ck = lru_key(&canonical_key(&full_changed));
                         (ck != raw_key).then_some(ck)
                     };
@@ -4749,7 +4842,7 @@ mod tests {
         assert!(cache.get_tree(&root, false, false, None).is_some());
 
         // Pin the first invalidation on the file shard, then generate more
-        // names than the 64 KiB ReadDirectoryChangesW buffer can hold.
+        // names than the 128 KiB watch buffer can hold.
         let guard = cache.content_shard(&lru_key(&path)).lru.write();
         let seq = ticket.0.mutation_seq.load(Ordering::Acquire);
         fs::write(&path, "new").unwrap();
@@ -4769,6 +4862,104 @@ mod tests {
         assert_eq!(&**cache.read_file_for_watched_walk(&path).unwrap(), b"new");
         cache.clear_all();
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn ordinary_changes_do_not_open_the_changed_files() {
+        let base = std::env::temp_dir().join(format!("fastsh_no_open_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let root = canonical_key(&base);
+        let cache = WorkspaceCache::with_capacity(true, MAX_CACHE_CONTENT_BYTES);
+        let (watcher, _) = cache.begin_watched_walk(&root).unwrap();
+        let lookups = || {
+            let all = WATCHER_LOOKUPS.lock();
+            all.iter()
+                .filter(|p| p.starts_with(&root))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        // Waits until the watcher has handled everything up to the marker file.
+        let settle = |name: &str| {
+            let marker = root.join(name);
+            fs::write(&marker, "v1").unwrap();
+            let kept = cache.read_file_for_watched_walk(&marker).unwrap();
+            assert_eq!(&**kept, b"v1");
+            fs::write(&marker, "v2").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while cache.contains_cached_path(&marker) {
+                assert!(
+                    Instant::now() < deadline,
+                    "the watcher missed a change to {name}"
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+
+        // The way a build tool fills a work folder and then gives it its final name.
+        for i in 0..40 {
+            let work = root.join(format!("work{i}-tmp"));
+            fs::create_dir_all(work.join("out/jars")).unwrap();
+            fs::write(work.join("out/jars/classes.jar"), [7; 9000]).unwrap();
+            fs::write(work.join("out/R.txt"), "r").unwrap();
+            let _ = fs::rename(&work, root.join(format!("work{i}")));
+        }
+        settle("marker-a");
+        assert_eq!(lookups(), Vec::<PathBuf>::new());
+
+        // A name that may be an 8.3 alias still gets looked up.
+        fs::write(root.join("LONGNA~1.TXT"), "x").unwrap();
+        settle("marker-b");
+        assert!(lookups().iter().any(|p| p.ends_with("LONGNA~1.TXT")));
+
+        assert!(watcher.active.load(Ordering::Acquire));
+        cache.clear_all();
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn change_records_are_read_in_both_layouts_and_never_past_the_end() {
+        let name: Vec<u8> = "a.rs".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let build = |extended: bool, attributes: u32| {
+            let head = if extended { 84 } else { 12 };
+            let mut b = vec![0u8; head];
+            b[4..8].copy_from_slice(&FILE_ACTION_MODIFIED.to_le_bytes());
+            let len = (name.len() as u32).to_le_bytes();
+            if extended {
+                b[56..60].copy_from_slice(&attributes.to_le_bytes());
+                b[80..84].copy_from_slice(&len);
+            } else {
+                b[8..12].copy_from_slice(&len);
+            }
+            b.extend_from_slice(&name);
+            b
+        };
+        for (extended, attributes, want) in
+            [(true, 0x10, Some(0x10)), (true, 0, None), (false, 0, None)]
+        {
+            let b = build(extended, attributes);
+            let r = parse_change_record(&b, 0, extended).unwrap();
+            assert_eq!(
+                (r.next, r.action, r.attributes),
+                (0, FILE_ACTION_MODIFIED, want)
+            );
+            assert_eq!(&b[r.name], &name[..]);
+            for cut in 0..b.len() {
+                assert!(
+                    parse_change_record(&b[..cut], 0, extended).is_none(),
+                    "cut {cut}"
+                );
+            }
+            assert!(parse_change_record(&b, usize::MAX - 2, extended).is_none());
+        }
+
+        assert!(!may_have_other_name(Some(0x20), r"src\main.rs"));
+        assert!(may_have_other_name(Some(0x20), r"progra~1\main.rs"));
+        assert!(may_have_other_name(
+            Some(0x20 | FILE_ATTRIBUTE_REPARSE_POINT),
+            "link"
+        ));
+        assert!(may_have_other_name(None, "main.rs"));
     }
 
     #[test]
