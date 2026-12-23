@@ -396,7 +396,12 @@ pub fn with_interpreter(
         program = words.find(|word| *word != "-S").unwrap_or("bash");
     }
     let name = base(program);
-    let mut found = resolve_executable(OsStr::new(&name), cwd, env);
+    let mut found = if name.eq_ignore_ascii_case("bash") || name.eq_ignore_ascii_case("bash.exe") {
+        // `with_interpreter` passes a Windows script path, which WSL's bash.exe cannot open.
+        git_bash::resolve_non_wsl(OsStr::new(&name), env)
+    } else {
+        resolve_executable(OsStr::new(&name), cwd, env)
+    };
     if found.is_err() && name == "python3" {
         found = resolve_executable(OsStr::new("python"), cwd, env);
     }
@@ -719,6 +724,21 @@ mod git_bash {
         cmd: &OsStr,
         env: &HashMap<OsString, OsString>,
     ) -> Result<PathBuf, String> {
+        resolve_with(cmd, env, has_wsl_distribution)
+    }
+
+    pub(super) fn resolve_non_wsl(
+        cmd: &OsStr,
+        env: &HashMap<OsString, OsString>,
+    ) -> Result<PathBuf, String> {
+        resolve_with(cmd, env, || false)
+    }
+
+    fn resolve_with(
+        cmd: &OsStr,
+        env: &HashMap<OsString, OsString>,
+        wsl_installed: impl Fn() -> bool,
+    ) -> Result<PathBuf, String> {
         let dirs: Vec<_> = env
             .iter()
             .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
@@ -727,7 +747,7 @@ mod git_bash {
             .filter(|dir| dir.is_absolute())
             .collect();
         let exts = pathext_candidates(env);
-        select(cmd, &dirs, &exts, has_wsl_distribution, discover)
+        select(cmd, &dirs, &exts, wsl_installed, discover)
     }
 
     fn select(
@@ -919,6 +939,28 @@ mod git_bash {
                 choose("bash", &["System32", r"Programs\Git\cmd"], false),
                 Some(launcher_path)
             );
+
+            // `resolve_non_wsl` prefers Git Bash over WSL's System32\bash.exe even when WSL is installed.
+            let mut wsl_first_env = HashMap::new();
+            let path = std::env::join_paths([
+                base.join("System32"),
+                base.join(r"Programs\Git\bin"),
+            ])
+            .unwrap();
+            wsl_first_env.insert(OsString::from("PATH"), path);
+            wsl_first_env.insert(OsString::from("PATHEXT"), OsString::from(".EXE"));
+            let script = base.join("shebang-test");
+            fs::write(&script, b"#!/bin/bash\necho ok\n").unwrap();
+            let (interp, argv) = crate::runner_win::with_interpreter(
+                "shebang-test",
+                script.clone(),
+                vec![OsString::from("arg1")],
+                &base,
+                &wsl_first_env,
+            )
+            .unwrap();
+            assert!(!is_wsl_launcher(&interp), "expected non-WSL bash, got {}", interp.display());
+            assert_eq!(argv.len(), 2);
 
             for root in ["planted", "ProgramsFake", "ProgramData", ""] {
                 let dir = base.join(root);
