@@ -2008,6 +2008,8 @@ pub(crate) fn classify_command_codec(cmd: &str) -> OutputCodec {
     }
 }
 
+mod summary;
+
 /// Cleaned stdout/stderr of one run. Plain (ANSI-free, unfolded) streams borrow straight from
 /// the `RunOutput` so formatting never copies a multi-MB body just to inspect it.
 #[derive(Debug, Clone)]
@@ -2017,6 +2019,29 @@ pub(crate) struct StreamBody<'a> {
 }
 
 impl<'a> StreamBody<'a> {
+    fn for_command(
+        out: &'a RunOutput,
+        cmd: &str,
+        compact: bool,
+        codec: &OutputCodec,
+    ) -> Self {
+        if !compact || out.source_ref.is_some() {
+            return Self::from_run_for_codec(out, compact, codec);
+        }
+        let Some(summary) = summary::Summary::classify(cmd) else {
+            return Self::from_run_for_codec(out, compact, codec);
+        };
+        let mut streams = Self::from_run_for_codec(out, false, codec);
+        for stream in [&mut streams.stdout, &mut streams.stderr] {
+            if let Some(short) = summary.render(stream) {
+                *stream = Cow::Owned(short);
+            } else if !codec.is_exact() && !stream.is_empty() {
+                *stream = Cow::Owned(fold_compact(stream));
+            }
+        }
+        streams
+    }
+
     pub(crate) fn from_run_for_codec(
         out: &'a RunOutput,
         compact: bool,
@@ -2253,7 +2278,7 @@ pub fn format_capped_run_measured_for_cmd(
     compact: bool,
 ) -> FormattedOutput {
     let codec = cmd.map(classify_command_codec).unwrap_or(OutputCodec::Auto);
-    let streams = StreamBody::from_run_for_codec(out, compact, &codec);
+    let streams = StreamBody::for_command(out, cmd.unwrap_or_default(), compact, &codec);
     let timing_footer = out.timing_footer();
     let body_len = streams.combined_len();
     let sep_len = usize::from(body_len > 0 && !streams.ends_with_newline());
@@ -2281,6 +2306,12 @@ pub fn format_capped_run_measured_for_cmd(
         }
     }
 
+    // Oversized summaries must not replace the source of line-addressed spills.
+    let streams = if compact && cmd.and_then(summary::Summary::classify).is_some() {
+        StreamBody::from_run_for_codec(out, false, &codec)
+    } else {
+        streams
+    };
     let is_web_source = out.source_ref.is_some();
     let reserved_footer = if streams.is_empty() {
         timing_footer.clone()
@@ -4061,7 +4092,7 @@ pub fn format_budgeted_batch_measured(
                     error_count += 1;
                 }
                 exit_failed_flags.push(failed);
-                streams_list.push(StreamBody::from_run_for_codec(run, compact, codec));
+                streams_list.push(StreamBody::for_command(run, job_cmd, compact, codec));
                 footers.push(run.timing_footer());
                 src_refs.push(run.source_ref.as_ref());
             }
@@ -4098,6 +4129,21 @@ pub fn format_budgeted_batch_measured(
     }
     let batch_footer = format!("\n\n[{}]", footer_parts.join(" · "));
 
+    // Keep batch spill offsets and the saved file on the same original lines.
+    if compact && total_budget > 0 {
+        let overhead = headers.iter().map(String::len).sum::<usize>()
+            + footers.iter().map(String::len).sum::<usize>()
+            + jobs.len().saturating_sub(1) * 2 + batch_footer.len();
+        if overhead + streams_list.iter().map(StreamBody::combined_len).sum::<usize>() > total_budget {
+            for (i, job) in jobs.iter().enumerate() {
+                if let Some(Ok(run)) = batch.results.get(i) {
+                    if summary::Summary::classify(&job.cmd).is_some() {
+                        streams_list[i] = StreamBody::from_run_for_codec(run, false, &codecs[i]);
+                    }
+                }
+            }
+        }
+    }
     let body_lens: Vec<usize> = streams_list.iter().map(|s| s.combined_len()).collect();
     let raw_len: usize = headers.iter().map(|h| h.len()).sum::<usize>()
         + body_lens.iter().sum::<usize>()
@@ -4526,6 +4572,41 @@ mod tests {
             web_hits: 0,
             web_cached_hits: 0,
         }
+    }
+
+    #[test]
+    fn opt_in_command_summaries_keep_exit_status_and_source_locations() {
+        let msg = "error TS2322: Type 'number' is not assignable to type 'string'.";
+        let mut run = mk_run(&format!("a.ts(2,3): {msg}\n中文.ts(7,8): {msg}\n"));
+        run.exit_code = 2;
+        run.stderr = "additional details".into();
+        let plain = format_capped_run_for_cmd(&run, "tsc", 8800, false);
+        assert_eq!(plain.matches("TS2322").count(), 2);
+        let short = format_capped_run_for_cmd(&run, "tsc", 8800, true);
+        assert!(short.contains("a.ts(2,3), 中文.ts(7,8): error TS2322"));
+        assert!(short.contains("additional details") && short.contains("exit 2"));
+        let jobs = [BatchJob { id: None, cmd: "npx tsc".into(), cwd: None, timeout_ms: None,
+            after: vec![], after_any: vec![], reserve_output_bytes: None }];
+        let batch = BatchOutput { results: vec![Ok(run)], total_elapsed_ms: 10 };
+        let result = format_budgeted_batch(&batch, &jobs, 8800, true);
+        assert_eq!(result.matches("TS2322").count(), 1);
+        assert!(result.contains("1 failed"));
+    }
+
+    #[test]
+    fn compact_git_preserves_changes_and_ignores_machine_formats() {
+        let raw = "diff --git a/main.rs b/main.rs\nindex abc..def 100644\n--- a/main.rs\n+++ b/main.rs\n@@ -1 +1 @@\n-old\n+new\n";
+        let run = mk_run(raw);
+        let short = format_capped_run_for_cmd(&run, "git diff --staged", 8800, true);
+        assert!(short.starts_with("[diff: main.rs]\n@@ -1 +1 @@\n-old\n+new\n"), "{short}");
+        for cmd in ["git diff --raw", "git diff -z", "git diff | cat", "git status --porcelain=v2"] {
+            assert!(format_capped_run_for_cmd(&run, cmd, 8800, true).starts_with(raw));
+        }
+        let status = mk_run("On branch main\nChanges to be committed:\n  (use old advice)\n\tmodified:   one.rs\n\tdeleted:    two.rs\n");
+        let result = format_capped_run_for_cmd(&status, "git status", 8800, true);
+        assert!(result.contains("[staged: 2]\nmodified:   one.rs\ndeleted:    two.rs"));
+        let log = mk_run(&format!("commit {}\nAuthor: Example\nDate:   2026-01-01\n\n    subject\n", "a".repeat(40)));
+        assert!(format_capped_run_for_cmd(&log, "git log", 8800, true).contains(" | Example | 2026-01-01\n    subject"));
     }
 
     #[test]

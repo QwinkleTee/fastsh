@@ -109,6 +109,12 @@ cargo build --release --locked
 
 ---
 
+### Compact command output
+
+Set `compact: true` on MCP `run` or `run_batch` for human-readable summaries, for example `{"cmd":"pnpm exec tsc --noEmit --pretty false","compact":true}`. Repeated TypeScript diagnostics share one message with all source locations. ESLint messages are grouped within a file. Consecutive passing Go packages, Rust/pytest tests and common install progress lines become counts. Failures and stack traces stay visible.
+
+For plain Git output, compact mode labels status sections, shortens commit metadata and folds repeated same-path diff headers while retaining hunks and changed lines. Use `compact: false` for exact output. Summaries run on captured text in-process, with no tool reruns or external summarizer. Unrecognized formats retain the existing formatter. The CLI and pipe contents are unchanged.
+
 ## Security Boundaries & Opt-Outs
 
 - **`--root` / `FASTSH_ROOT` scope (built-in FS fence + `cwd`, not an OS sandbox):** `--root` restricts `fastsh` built-in file reads, writes, unlinks, redirects, globs, recursive `cp`/`rm`, `fetch -o`, and `cwd` inside the target directory (with eager symlink and NTFS junction canonicalization). It is **not** an OS process or network sandbox — external binaries (`git`, `cargo`, `node`, `python`, `powershell`, etc.) run under your normal Windows user token. Use a VM, container, or Windows Sandbox for untrusted code.
