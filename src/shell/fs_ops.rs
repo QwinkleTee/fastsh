@@ -2396,6 +2396,7 @@ pub(super) const RM_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("recursive", Some('R'), None),
     FlagSpec::flag("force", Some('f'), Some("force")),
     FlagSpec::flag("dir", Some('d'), Some("dir")),
+    FlagSpec::flag("recycle", None, Some("recycle")),
 ];
 
 pub(super) struct GuardedRmCommand {
@@ -2406,7 +2407,170 @@ fn trailing_dot_component(raw: &str) -> Option<&'static str> {
     raw_trailing_dot_or_space_component(raw)
 }
 
-pub(super) fn run_rm_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, String, String) {
+fn parse_env_truthy(val: &OsStr) -> bool {
+    let Some(s) = val.to_str() else {
+        return false;
+    };
+    matches!(
+        s.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+/// Validates and normalizes a path for Windows `SHFileOperationW` recycling.
+///
+/// `SHFileOperationW` does not accept `\\?\` verbatim prefixes or forward slashes, expands `*`/`?`
+/// wildcards, and silently falls back to permanent deletion on UNC shares when `FOF_NOCONFIRMATION`
+/// is set. Rejecting UNC/non-drive paths, wildcards, embedded NULs, and `> MAX_PATH` paths up front
+/// guarantees `rm --recycle` fails loudly instead of hard-deleting.
+fn prepare_recyclable_windows_path(path: &Path) -> io::Result<(String, String)> {
+    let raw = path.to_str().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cannot recycle non-UTF-8 path",
+        )
+    })?;
+    if raw.contains('\0') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cannot recycle path containing NUL byte",
+        ));
+    }
+    if raw.len() >= 8 && raw.as_bytes()[..8].eq_ignore_ascii_case(br"\\?\unc\") {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "cannot recycle network path (Recycle Bin is only supported on local fixed drives)",
+        ));
+    }
+    let mut normalized = match raw.strip_prefix(r"\\?\") {
+        Some(stripped) => stripped.replace('/', "\\"),
+        None => raw.replace('/', "\\"),
+    };
+    if normalized.starts_with(r"\\") {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "cannot recycle network path (Recycle Bin is only supported on local fixed drives)",
+        ));
+    }
+    let bytes = normalized.as_bytes();
+    if bytes.len() < 3
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || bytes[2] != b'\\'
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "cannot recycle path without a local drive root",
+        ));
+    }
+    // Strip trailing separators on non-root paths (e.g. `dist/`) for `SHFileOperationW`.
+    while normalized.len() > 3 && normalized.ends_with('\\') {
+        normalized.pop();
+    }
+    if normalized.contains(['*', '?']) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cannot recycle path containing wildcard characters",
+        ));
+    }
+    if normalized.encode_utf16().count() > 259 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "cannot recycle path exceeding Windows MAX_PATH (259 characters)",
+        ));
+    }
+    let drive_root = format!("{}:\\", (normalized.as_bytes()[0] as char).to_ascii_uppercase());
+    Ok((normalized, drive_root))
+}
+
+/// Moves a file or directory to the Windows Recycle Bin without UI prompts.
+///
+/// Pre-checks `GetDriveTypeW` (`DRIVE_FIXED`) and `SHQueryRecycleBinW` before calling
+/// `SHFileOperationW` (`FO_DELETE | FOF_ALLOWUNDO`) so volumes without an active Recycle Bin
+/// fail cleanly rather than falling back to a permanent delete.
+#[cfg(windows)]
+fn recycle_path_windows(path: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    use windows_sys::Win32::UI::Shell::{
+        SHFileOperationW, SHQueryRecycleBinW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI,
+        FOF_SILENT, FO_DELETE, SHFILEOPSTRUCTW, SHQUERYRBINFO,
+    };
+
+    const DRIVE_FIXED: u32 = 3;
+
+    let (normalized, drive_root) = prepare_recyclable_windows_path(path)?;
+    let root_wide: Vec<u16> = OsStr::new(&drive_root)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: `root_wide` is NUL-terminated UTF-16 for the duration of the call.
+    let drive_type = unsafe { GetDriveTypeW(root_wide.as_ptr()) };
+    if drive_type != DRIVE_FIXED {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "cannot recycle on drive '{drive_root}' (Recycle Bin requires a local fixed drive)"
+            ),
+        ));
+    }
+
+    let mut rb_info = SHQUERYRBINFO {
+        cbSize: std::mem::size_of::<SHQUERYRBINFO>() as u32,
+        i64Size: 0,
+        i64NumItems: 0,
+    };
+    // SAFETY: `root_wide` is NUL-terminated UTF-16 and `rb_info.cbSize` matches `SHQUERYRBINFO`.
+    let hr = unsafe { SHQueryRecycleBinW(root_wide.as_ptr(), &mut rb_info) };
+    if hr < 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            format!(
+                "Recycle Bin is unavailable on drive '{drive_root}' (HRESULT 0x{:08X})",
+                hr as u32
+            ),
+        ));
+    }
+
+    // `SHFileOperationW` requires a double-NUL-terminated UTF-16 path list.
+    let from_wide: Vec<u16> = OsStr::new(&normalized)
+        .encode_wide()
+        .chain([0u16, 0u16])
+        .collect();
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd: std::ptr::null_mut(),
+        wFunc: FO_DELETE,
+        pFrom: from_wide.as_ptr(),
+        pTo: std::ptr::null(),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI) as u16,
+        fAnyOperationsAborted: 0,
+        hNameMappings: std::ptr::null_mut(),
+        lpszProgressTitle: std::ptr::null(),
+    };
+    // SAFETY: `from_wide` stays alive and double-NUL-terminated for the entire call; `pTo` is null.
+    let ret = unsafe { SHFileOperationW(&mut op) };
+    if ret != 0 || op.fAnyOperationsAborted != 0 {
+        return Err(io::Error::other(format!(
+            "failed to move to Recycle Bin (SHFileOperationW code {ret:#x})"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn recycle_path_windows(_path: &Path) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Windows Recycle Bin is only supported on Windows",
+    ))
+}
+
+pub(super) fn run_rm_sync(
+    args: &[String],
+    cwd: &Path,
+    recycle_env: Option<&OsStr>,
+    ctx: &ExecCtx,
+) -> (i32, String, String) {
     let parsed = match PosixArgParser::parse("rm", RM_FLAGS, args, ParseOptions::default()) {
         Ok(p) => p,
         Err(msg) => return (1, String::new(), format!("{msg}\n")),
@@ -2414,6 +2578,11 @@ pub(super) fn run_rm_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
     let recursive = parsed.has("recursive");
     let force = parsed.has("force");
     let remove_empty_dirs = parsed.has("dir");
+    let env_recycle = match recycle_env {
+        Some(v) => parse_env_truthy(v),
+        None => std::env::var_os("FASTSH_RM_RECYCLE").is_some_and(|v| parse_env_truthy(&v)),
+    };
+    let recycle = parsed.has("recycle") || env_recycle;
     let paths = parsed.into_positionals();
     if paths.is_empty() && !force {
         return (1, String::new(), "rm: missing operand\n".to_string());
@@ -2504,17 +2673,44 @@ pub(super) fn run_rm_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
         workspace_cache::global().invalidate_file_mutation(&canon_clean, true);
         let res = if is_link {
             // Never recurse through a symlink/junction target; remove only the link itself.
-            fs::remove_file(&clean).or_else(|_| fs::remove_dir(&clean))
+            if recycle {
+                recycle_path_windows(&canon_clean)
+            } else {
+                fs::remove_file(&clean).or_else(|_| fs::remove_dir(&clean))
+            }
         } else if meta.is_dir() {
             if recursive {
-                fs::remove_dir_all(&clean)
+                if recycle {
+                    recycle_path_windows(&canon_clean)
+                } else {
+                    fs::remove_dir_all(&clean)
+                }
             } else if remove_empty_dirs {
-                fs::remove_dir(&clean)
+                if recycle {
+                    match fs::read_dir(&clean) {
+                        Ok(mut rd) => {
+                            if rd.next().is_some() {
+                                Err(io::Error::new(
+                                    io::ErrorKind::DirectoryNotEmpty,
+                                    "Directory not empty",
+                                ))
+                            } else {
+                                drop(rd);
+                                recycle_path_windows(&canon_clean)
+                            }
+                        }
+                        Err(e) => Err(e),
+                    }
+                } else {
+                    fs::remove_dir(&clean)
+                }
             } else {
                 err.push_str(&format!("rm: {raw}: is a directory\n"));
                 code = 1;
                 continue;
             }
+        } else if recycle {
+            recycle_path_windows(&canon_clean)
         } else {
             fs::remove_file(&clean)
         };
@@ -2533,7 +2729,32 @@ pub(super) fn run_rm_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
 
 impl ShellCommand for GuardedRmCommand {
     fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
-        exec_blocking_fs_mut(context, &self.ctx, run_rm_sync)
+        self.ctx.stats.used_builtin.store(true, Ordering::Relaxed);
+        let ctx = self.ctx.clone();
+        let args = arg_strings(&context.args);
+        let cwd = context.state.cwd().clone();
+        let recycle_env = context
+            .state
+            .get_var(OsStr::new("FASTSH_RM_RECYCLE"))
+            .cloned();
+        let mut stdout = context.stdout;
+        let mut stderr = context.stderr;
+        async move {
+            let code = tokio::task::spawn_blocking(move || {
+                let (c, out, err) = run_rm_sync(&args, &cwd, recycle_env.as_deref(), &ctx);
+                if !out.is_empty() {
+                    let _ = stdout.write_all(out.as_bytes());
+                }
+                if !err.is_empty() {
+                    let _ = stderr.write_all(err.as_bytes());
+                }
+                c
+            })
+            .await
+            .unwrap_or(1);
+            ExecuteResult::from_exit_code(code)
+        }
+        .boxed_local()
     }
 }
 
@@ -3848,6 +4069,73 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r_root.exit_code, 0, "{}", r_root.stderr);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recycle_path_validation_rejects_unc_and_overlong_paths_issue260() {
+        assert_eq!(
+            prepare_recyclable_windows_path(Path::new(r"C:\tmp\a.txt")).unwrap(),
+            (r"C:\tmp\a.txt".to_string(), r"C:\".to_string())
+        );
+        assert_eq!(
+            prepare_recyclable_windows_path(Path::new(r"\\?\d:\work/build.log")).unwrap(),
+            (r"d:\work\build.log".to_string(), r"D:\".to_string())
+        );
+        assert_eq!(
+            prepare_recyclable_windows_path(Path::new(r"C:\tmp\dist/")).unwrap(),
+            (r"C:\tmp\dist".to_string(), r"C:\".to_string())
+        );
+        assert!(prepare_recyclable_windows_path(Path::new(r"\\server\share\a.txt")).is_err());
+        assert!(prepare_recyclable_windows_path(Path::new(r"\\?\UNC\server\share\a.txt")).is_err());
+        assert!(prepare_recyclable_windows_path(Path::new("relative\\file.txt")).is_err());
+        assert!(prepare_recyclable_windows_path(Path::new(r"C:\tmp\*.log")).is_err());
+        let too_long = format!(r"C:\{}", "a".repeat(260));
+        assert!(prepare_recyclable_windows_path(Path::new(&too_long)).is_err());
+    }
+
+    #[tokio::test]
+    async fn rm_recycle_moves_files_and_dirs_to_recycle_bin_issue260() {
+        let dir = temp_dir("rm_recycle_issue260");
+        let cwd_s = dir.to_string_lossy().into_owned();
+
+        // 1. Single file via `--recycle`
+        let f1 = dir.join("build.log");
+        fs::write(&f1, "log data").unwrap();
+        let r1 = crate::shell::run_command("rm --recycle build.log", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(r1.exit_code, 0, "stderr: {}", r1.stderr);
+        assert!(!f1.exists(), "file should be moved to Recycle Bin");
+
+        // 2. Recursive directory via `FASTSH_RM_RECYCLE=1 rm -rf dist/`
+        let dist = dir.join("dist");
+        fs::create_dir_all(dist.join("nested")).unwrap();
+        fs::write(dist.join("nested").join("app.js"), "console.log(1)").unwrap();
+        let r2 = crate::shell::run_command("FASTSH_RM_RECYCLE=1 rm -rf dist/", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(r2.exit_code, 0, "stderr: {}", r2.stderr);
+        assert!(!dist.exists(), "directory tree should be moved to Recycle Bin");
+
+        // 3. `rm -d --recycle` refuses to recycle a non-empty directory
+        let nonempty = dir.join("nonempty");
+        fs::create_dir_all(&nonempty).unwrap();
+        fs::write(nonempty.join("keep.txt"), "keep").unwrap();
+        let r3 = crate::shell::run_command("rm -d --recycle nonempty", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_ne!(r3.exit_code, 0, "non-empty dir with -d must fail");
+        assert!(nonempty.join("keep.txt").exists(), "non-empty dir must remain intact");
+
+        // 4. `rm --recycle` on a directory without -r/-d fails loudly and leaves it intact
+        let r4 = crate::shell::run_command("rm --recycle nonempty", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_ne!(r4.exit_code, 0);
+        assert!(r4.stderr.contains("is a directory"), "{}", r4.stderr);
+        assert!(nonempty.join("keep.txt").exists());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
