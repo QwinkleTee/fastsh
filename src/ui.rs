@@ -67,7 +67,47 @@ impl Drop for UiServerHandle {
     }
 }
 
+fn ct_eq_str(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 fn generate_csrf_token() -> String {
+    let mut buf = [0u8; 16];
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Security::Cryptography::{
+            BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        };
+        // SAFETY: `buf` is valid writable memory of `buf.len()` bytes; system RNG needs no handle.
+        let status = unsafe {
+            BCryptGenRandom(
+                std::ptr::null_mut(),
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+            )
+        };
+        if status == 0 {
+            return buf.iter().map(|b| format!("{b:02x}")).collect();
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+            if std::io::Read::read_exact(&mut f, &mut buf).is_ok() {
+                return buf.iter().map(|b| format!("{b:02x}")).collect();
+            }
+        }
+    }
     let mix = |seed: u64| -> u64 {
         let mut h = RandomState::new().build_hasher();
         h.write_u64(seed);
@@ -272,8 +312,12 @@ fn read_events_cached_gen(
         }
     }
 
+    const MAX_UI_LEDGER_TAIL_READ: u64 = 16 * 1024 * 1024;
     let mut tail_buf = Vec::new();
-    if file.read_to_end(&mut tail_buf).is_err() {
+    if std::io::Read::take(&mut file, MAX_UI_LEDGER_TAIL_READ)
+        .read_to_end(&mut tail_buf)
+        .is_err()
+    {
         return current(&guard);
     }
     if let Some(last_nl) = tail_buf.iter().rposition(|&b| b == b'\n') {
@@ -1087,8 +1131,7 @@ fn serve_loop(listener: TcpListener, state: Arc<UiServerState>) {
         let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
 
-        if state.active.load(Ordering::SeqCst) < MAX_CONCURRENT_CONNS {
-            state.active.fetch_add(1, Ordering::SeqCst);
+        if state.active.fetch_add(1, Ordering::SeqCst) < MAX_CONCURRENT_CONNS {
             let active_c = state.active.clone();
             let state_c = state.clone();
             thread::spawn(move || {
@@ -1096,6 +1139,7 @@ fn serve_loop(listener: TcpListener, state: Arc<UiServerState>) {
                 handle_connection(&mut stream, &state_c);
             });
         } else {
+            state.active.fetch_sub(1, Ordering::SeqCst);
             let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
             write_response(
                 &mut stream,
@@ -1184,10 +1228,15 @@ fn read_http_request(stream: &mut TcpStream) -> Result<ParsedRequest, &'static s
         }
     }
 
-    let content_len: usize = headers
-        .get("content-length")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(0);
+    if headers.contains_key("transfer-encoding") {
+        return Err("transfer-encoding not supported");
+    }
+    let content_len: usize = match headers.get("content-length") {
+        Some(v) => v
+            .parse::<usize>()
+            .map_err(|_| "invalid content-length")?,
+        None => 0,
+    };
     if content_len > MAX_BODY_BYTES {
         return Err("body too large");
     }
@@ -1269,7 +1318,7 @@ fn handle_connection(stream: &mut TcpStream, state: &UiServerState) {
 
     if req.method == "POST" {
         let supplied = req.headers.get("x-fastsh-token").map(String::as_str);
-        if supplied != Some(state.csrf_token.as_str()) {
+        if !supplied.is_some_and(|tok| ct_eq_str(tok, &state.csrf_token)) {
             write_response(
                 stream,
                 403,
@@ -1385,7 +1434,7 @@ fn handle_connection(stream: &mut TcpStream, state: &UiServerState) {
                     write_response(stream, 200, "OK", "application/json", &json)
                 }
                 Err(e) => {
-                    let msg = format!("{{\"error\":\"{}\"}}", e);
+                    let msg = serde_json::json!({ "error": e.to_string() }).to_string();
                     write_response(stream, 500, "Internal Server Error", "application/json", msg.as_bytes());
                 }
             }

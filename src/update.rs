@@ -11,7 +11,7 @@
 //! - Performs Windows rename-while-running atomic swap (`exe -> exe.old.<pid>`, `tmp -> exe`)
 //!   with automatic rollback on failure, and sweeps leftover `.old.*`/`.tmp.*` files.
 
-use std::fs::{self, File};
+use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -57,20 +57,23 @@ fn current_asset_name() -> Result<&'static str, String> {
 }
 
 fn is_pinned_github_url(url: &Url) -> bool {
-    if url.scheme() != "https" {
+    if url.scheme() != "https"
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || !matches!(url.port(), None | Some(443))
+    {
         return false;
     }
     let Some(host) = url.host_str() else {
         return false;
     };
     let low = host.trim_end_matches('.').to_ascii_lowercase();
-    matches!(
-        low.as_str(),
-        "api.github.com"
-            | "github.com"
-            | "release-assets.githubusercontent.com"
-            | "objects.githubusercontent.com"
-    )
+    match low.as_str() {
+        "api.github.com" => url.path().starts_with("/repos/QwinkleTee/fastsh/"),
+        "github.com" => url.path().starts_with("/QwinkleTee/fastsh/"),
+        "release-assets.githubusercontent.com" | "objects.githubusercontent.com" => true,
+        _ => false,
+    }
 }
 
 fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
@@ -237,11 +240,25 @@ pub(crate) fn cleanup_stale_exe_artifacts(exe_path: &Path) {
     };
     for entry in rd.flatten() {
         let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-        let suffix = name
-            .strip_prefix(&prefix_old)
-            .or_else(|| name.strip_prefix(&prefix_tmp));
-        if suffix.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())) {
-            let _ = fs::remove_file(entry.path());
+        let is_old = name.strip_prefix(&prefix_old);
+        let is_tmp = name.strip_prefix(&prefix_tmp);
+        if let Some(s) = is_old.or(is_tmp) {
+            if !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || b == b'.' || b.is_ascii_hexdigit())
+            {
+                // Sweep `.old.*` under the update lock; only sweep `.tmp.*` older than 1 hour.
+                let should_remove = is_old.is_some()
+                    || entry
+                        .metadata()
+                        .ok()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.elapsed().ok())
+                        .is_some_and(|age| age > Duration::from_secs(3600));
+                if should_remove {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
         }
     }
 }
@@ -323,26 +340,70 @@ async fn read_bounded_bytes(mut resp: reqwest::Response, max_bytes: usize) -> Re
     Ok(buf)
 }
 
-async fn stream_download_to_file(
+struct UpdateLockGuard {
+    path: PathBuf,
+}
+
+impl Drop for UpdateLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn acquire_update_lock(exe_path: &Path) -> Result<UpdateLockGuard, String> {
+    let mut lock_os = exe_path.as_os_str().to_os_string();
+    lock_os.push(".update.lock");
+    let lock_path = PathBuf::from(lock_os);
+    // Reclaim stale lock older than 10 minutes.
+    if let Ok(meta) = fs::symlink_metadata(&lock_path) {
+        if meta.file_type().is_file() {
+            if let Ok(age) = meta.modified().and_then(|t| t.elapsed().map_err(|_| std::io::Error::other("time"))) {
+                if age > Duration::from_secs(600) {
+                    let _ = fs::remove_file(&lock_path);
+                }
+            }
+        }
+    }
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&lock_path)
+        .map_err(|e| {
+            format!(
+                "another fastsh update may already be running (lock '{}'): {e}",
+                lock_path.display()
+            )
+        })?;
+    let _ = writeln!(f, "{}", std::process::id());
+    Ok(UpdateLockGuard { path: lock_path })
+}
+
+async fn stream_download_and_hash(
     mut resp: reqwest::Response,
     dst: &Path,
     max_bytes: usize,
-) -> Result<usize, String> {
-    let mut file = File::create(dst)
-        .map_err(|e| format!("failed to create temp file '{}': {e}", dst.display()))?;
+) -> Result<(usize, String), String> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(dst)
+        .map_err(|e| format!("failed to create unique temp file '{}': {e}", dst.display()))?;
     let mut total = 0usize;
     loop {
         let chunk = match resp.chunk().await {
             Ok(Some(c)) => c,
             Ok(None) => break,
             Err(e) => {
-                // Never leave a partial `fastsh.exe.tmp.<pid>` behind on a dropped connection.
                 drop(file);
                 let _ = fs::remove_file(dst);
                 return Err(format!("download read error: {e}"));
             }
         };
-        total += chunk.len();
+        total = total
+            .checked_add(chunk.len())
+            .ok_or_else(|| "download size overflow".to_string())?;
         if total > max_bytes {
             drop(file);
             let _ = fs::remove_file(dst);
@@ -354,12 +415,21 @@ async fn stream_download_to_file(
             return Err(format!("failed writing temp file '{}': {e}", dst.display()));
         }
     }
-    if let Err(e) = file.sync_all() {
+    if let Err(e) = file.sync_all().and_then(|()| file.seek(SeekFrom::Start(0))).map(|_| ()) {
         drop(file);
         let _ = fs::remove_file(dst);
-        return Err(format!("failed flushing temp file '{}': {e}", dst.display()));
+        return Err(format!("failed flushing/rewinding temp file '{}': {e}", dst.display()));
     }
-    Ok(total)
+    // Hash from the already-open file handle to avoid close/reopen TOCTOU.
+    let actual_sha = match hash_ops::sha256_reader(&mut file) {
+        Ok(h) => h,
+        Err(e) => {
+            drop(file);
+            let _ = fs::remove_file(dst);
+            return Err(format!("failed to hash downloaded binary: {e}"));
+        }
+    };
+    Ok((total, actual_sha))
 }
 
 fn replace_exe_atomic(tmp_exe: &Path, target_exe: &Path) -> Result<(), String> {
@@ -379,9 +449,13 @@ pub async fn run_update(check_only: bool) -> Result<String, String> {
         .map_err(|e| format!("failed to locate current fastsh executable: {e}"))?;
     // `--check` and package-managed binaries never touch files next to the executable.
     let updatable = check_updatable_exe_path(&exe_path);
-    if !check_only && updatable.is_ok() {
+    let _lock = if !check_only && updatable.is_ok() {
+        let g = acquire_update_lock(&exe_path)?;
         cleanup_stale_exe_artifacts(&exe_path);
-    }
+        Some(g)
+    } else {
+        None
+    };
 
     let asset_name = current_asset_name()?;
 
@@ -449,8 +523,13 @@ pub async fn run_update(check_only: bool) -> Result<String, String> {
         .map_err(|_| "SHA256SUMS.txt is not valid UTF-8".to_string())?;
     let expected_sha = parse_sha256_for_asset(&sums_text, asset_name)?;
 
-    let tmp_exe: PathBuf = exe_path.with_extension(format!("exe.tmp.{}", std::process::id()));
-    let _ = fs::remove_file(&tmp_exe);
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let mut tmp_name = exe_path.as_os_str().to_os_string();
+    tmp_name.push(format!(".tmp.{}.{:x}", std::process::id(), nonce));
+    let tmp_exe = PathBuf::from(tmp_name);
 
     let bin_resp = pinned_get(
         &bin_asset.browser_download_url,
@@ -458,15 +537,8 @@ pub async fn run_update(check_only: bool) -> Result<String, String> {
         false,
     )
     .await?;
-    let dl_bytes = stream_download_to_file(bin_resp, &tmp_exe, MAX_BINARY_BYTES).await?;
-
-    let actual_sha = match hash_ops::sha256_file(&tmp_exe) {
-        Ok(h) => h,
-        Err(e) => {
-            let _ = fs::remove_file(&tmp_exe);
-            return Err(format!("failed to hash downloaded binary: {e}"));
-        }
-    };
+    let (dl_bytes, actual_sha) =
+        stream_download_and_hash(bin_resp, &tmp_exe, MAX_BINARY_BYTES).await?;
     if !actual_sha.eq_ignore_ascii_case(&expected_sha) {
         let _ = fs::remove_file(&tmp_exe);
         return Err(format!(

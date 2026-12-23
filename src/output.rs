@@ -418,8 +418,11 @@ where
         }));
     };
     let mut w = std::io::BufWriter::with_capacity(64 * 1024, f);
-    write_fn(&mut w)?;
-    w.flush()?;
+    if let Err(err) = write_fn(&mut w).and_then(|()| w.flush()) {
+        drop(w);
+        let _ = std::fs::remove_file(&save_path);
+        return Err(err);
+    }
     Ok(save_path)
 }
 
@@ -486,10 +489,16 @@ pub(crate) fn strip_ansi_with_offset(input: &str, split_byte: usize) -> (String,
                             closed = true;
                             break;
                         }
-                        if bytes[j] == 0x1b && j + 1 < bytes.len() && bytes[j + 1] == b'\\' {
-                            j += 2;
-                            closed = true;
-                            break;
+                        if bytes[j] == 0x1b && j + 1 < bytes.len() {
+                            if bytes[j + 1] == b'\\' {
+                                j += 2;
+                                closed = true;
+                                break;
+                            }
+                            if matches!(bytes[j + 1], b']' | b'P' | b'_' | b'^' | b'X') {
+                                // Stop before a nested string-sequence introducer to prevent O(N * 4096) rescan.
+                                break;
+                            }
                         }
                         if bytes[j] == b'\n' {
                             closed = true;
@@ -4152,9 +4161,10 @@ pub fn format_budgeted_batch_measured(
         }
     }
 
+    let n_jobs = jobs.len().min(batch.results.len());
     let assemble_with = |hdrs: &[String], cur_bodies: &[String], extra_note: Option<&str>| -> String {
         let mut out = String::new();
-        for i in 0..jobs.len() {
+        for i in 0..n_jobs {
             if i > 0 {
                 out.push_str("\n\n");
             }
@@ -4182,10 +4192,10 @@ pub fn format_budgeted_batch_measured(
         let full_uncollapsed_len = headers.iter().map(|h| h.len()).sum::<usize>()
             + body_lens.iter().sum::<usize>()
             + footers.iter().map(|f| f.len()).sum::<usize>()
-            + jobs.len().saturating_sub(1) * 2
+            + n_jobs.saturating_sub(1) * 2
             + batch_footer.len();
         let mut text = String::with_capacity(raw_len);
-        for i in 0..jobs.len() {
+        for i in 0..n_jobs {
             if i > 0 {
                 text.push_str("\n\n");
             }
@@ -4227,9 +4237,9 @@ pub fn format_budgeted_batch_measured(
     // Record the exact 0-based line offset of each job body, then stream the raw output straight
     // into the spill file (no full-batch render copy). `raw_full_bytes` is exact: `body_lens`
     // are the byte lengths `write_combined_to` emits.
-    let mut job_line_offsets = Vec::with_capacity(jobs.len());
+    let mut job_line_offsets = Vec::with_capacity(n_jobs);
     let mut cur_lines = 0usize;
-    for i in 0..jobs.len() {
+    for i in 0..n_jobs {
         if i > 0 {
             cur_lines += 2;
         }
@@ -4241,10 +4251,10 @@ pub fn format_budgeted_batch_measured(
     let raw_full_bytes = headers.iter().map(|h| h.len()).sum::<usize>()
         + body_lens.iter().sum::<usize>()
         + footers.iter().map(|f| f.len()).sum::<usize>()
-        + jobs.len().saturating_sub(1) * 2
+        + n_jobs.saturating_sub(1) * 2
         + batch_footer.len();
     let spill_res = save_overflow_file_registered_with_writer(|w| {
-        for i in 0..jobs.len() {
+        for i in 0..n_jobs {
             if i > 0 {
                 w.write_all(b"\n\n")?;
             }

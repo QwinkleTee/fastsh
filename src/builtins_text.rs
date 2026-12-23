@@ -5154,9 +5154,20 @@ impl AwkVm {
             let sink = self.open_out_sink(name, append)?;
             self.io.writers.insert(name.to_string(), sink);
         }
+        const MAX_AWK_OUT_BYTES: usize = 32 * 1024 * 1024;
         match self.io.writers.get_mut(name) {
-            Some(AwkOutSink::Stdout) => self.out.push_str(text),
-            Some(AwkOutSink::Stderr) => self.err_out.push_str(text),
+            Some(AwkOutSink::Stdout) => {
+                if self.out.len().saturating_add(text.len()) > MAX_AWK_OUT_BYTES {
+                    return Err("awk: stdout buffer exceeds maximum size (33554432 bytes)".into());
+                }
+                self.out.push_str(text);
+            }
+            Some(AwkOutSink::Stderr) => {
+                if self.err_out.len().saturating_add(text.len()) > MAX_AWK_OUT_BYTES {
+                    return Err("awk: stderr buffer exceeds maximum size (33554432 bytes)".into());
+                }
+                self.err_out.push_str(text);
+            }
             Some(AwkOutSink::File(f)) => f
                 .write(text.as_bytes())
                 .map_err(|e| format!("awk: {name}: {e}"))?,
@@ -5269,6 +5280,10 @@ impl AwkVm {
         };
         match redirect {
             None => {
+                const MAX_AWK_OUT_BYTES: usize = 32 * 1024 * 1024;
+                if self.out.len().saturating_add(text.len()) > MAX_AWK_OUT_BYTES {
+                    return Err("awk: stdout buffer exceeds maximum size (33554432 bytes)".into());
+                }
                 self.out.push_str(&text);
                 Ok(())
             }
@@ -5435,6 +5450,13 @@ impl AwkVm {
             for slot in &mut self.fields[self.field_count..new_count] {
                 *slot = AwkVal::Str(String::new());
             }
+        }
+        let sep_bytes = new_nf.saturating_sub(1).saturating_mul(self.ofs.len());
+        const MAX_AWK_STRING_BYTES: usize = 16 * 1024 * 1024;
+        if sep_bytes > MAX_AWK_STRING_BYTES {
+            return Err(format!(
+                "awk: rebuilt $0 exceeds maximum size ({MAX_AWK_STRING_BYTES} bytes)"
+            ));
         }
         self.field_count = new_count;
         let rebuilt = self.fields[1..new_count]
@@ -5712,6 +5734,12 @@ impl AwkVm {
             AwkBinOp::Concat => {
                 let l = self.eval_expr(lhs, depth + 1)?.to_awk_str().into_owned();
                 let r = self.eval_expr(rhs, depth + 1)?.to_awk_str().into_owned();
+                const MAX_AWK_STRING_BYTES: usize = 16 * 1024 * 1024;
+                if l.len().saturating_add(r.len()) > MAX_AWK_STRING_BYTES {
+                    return Err(format!(
+                        "awk: string concatenation exceeds maximum size ({MAX_AWK_STRING_BYTES} bytes)"
+                    ));
+                }
                 Ok(AwkVal::Str(format!("{l}{r}")))
             }
             AwkBinOp::Lt | AwkBinOp::Le | AwkBinOp::Eq | AwkBinOp::Ne | AwkBinOp::Ge | AwkBinOp::Gt => {
@@ -6026,6 +6054,7 @@ impl AwkVm {
 
                 let mut count = 0usize;
                 let mut res = String::new();
+                let mut overflowed = false;
                 if let Ok(rm) = self.get_or_compile_regex(&pat) {
                     let mut last = 0usize;
                     let _ = rm.find_iter(orig.as_bytes(), |m| {
@@ -6034,12 +6063,26 @@ impl AwkVm {
                         else {
                             return false;
                         };
+                        let expanded = expand_awk_sub_repl(&repl, matched);
+                        const MAX_AWK_STRING_BYTES: usize = 16 * 1024 * 1024;
+                        if res
+                            .len()
+                            .saturating_add(prefix.len())
+                            .saturating_add(expanded.len())
+                            > MAX_AWK_STRING_BYTES
+                        {
+                            overflowed = true;
+                            return false;
+                        }
                         res.push_str(prefix);
-                        res.push_str(&expand_awk_sub_repl(&repl, matched));
+                        res.push_str(&expanded);
                         last = m.end();
                         count += 1;
                         global
                     });
+                    if overflowed {
+                        return Err("awk: gsub/sub result exceeds maximum size (16777216 bytes)".into());
+                    }
                     res.push_str(orig.get(last..).unwrap_or(""));
                 } else {
                     res = orig;

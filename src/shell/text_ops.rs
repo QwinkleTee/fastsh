@@ -2099,7 +2099,12 @@ fn apply_sed_sub(
         if should_replace {
             matched = true;
             out.extend_from_slice(&bytes[last_end..full.start()]);
-            out.extend_from_slice(expand_sed_replacement(repl, bytes, c).as_bytes());
+            let expanded = expand_sed_replacement(repl, bytes, c);
+            const MAX_SED_LINE_BYTES: usize = 16 * 1024 * 1024;
+            if out.len().saturating_add(expanded.len()) > MAX_SED_LINE_BYTES {
+                return false;
+            }
+            out.extend_from_slice(expanded.as_bytes());
             last_end = full.end();
             global
         } else {
@@ -2176,6 +2181,9 @@ pub(super) fn run_sed_sync(
             .collect();
         let mut quit = None;
         for (idx, (raw_line, terminated)) in lines.into_iter().enumerate() {
+            if ctx.stats.abort_flag.load(Ordering::Relaxed) {
+                break;
+            }
             let lnum = idx + 1;
             let mut line = raw_line;
             let mut deleted = false;
@@ -2336,6 +2344,11 @@ pub(super) fn run_sed_sync(
                             }
                             None => bak_cand,
                         };
+                        if let Err(msg) = validate_safe_write_path_components(&bak_path, false) {
+                            let _ = stderr.write_line(&format!("sed: {f}{backup_ext}: {msg}"));
+                            code = 1;
+                            continue;
+                        }
                         if let Err(e) =
                             write_atomic_safe(&bak_path, &raw_bytes, ctx.root.as_deref(), true)
                         {

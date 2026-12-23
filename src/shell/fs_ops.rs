@@ -75,7 +75,9 @@ fn try_strip_prefix_display_ci(base: &Path, path: &Path) -> Option<String> {
     if p_low == b_low {
         return Some(".".to_string());
     }
-    if p_low.len() > b_low.len()
+    if b_s.is_ascii()
+        && p_s.is_ascii()
+        && p_low.len() > b_low.len()
         && p_low.starts_with(&b_low)
         && p_low.as_bytes()[b_low.len()] == b'\\'
         && p_s.is_char_boundary(b_trim.len() + 1)

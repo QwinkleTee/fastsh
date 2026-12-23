@@ -1171,7 +1171,7 @@ impl SessionManager {
         self.ensure_capacity_before_spawn()?;
 
         let env = runner_win::cached_process_env();
-        let launch = resolve_session_command(cmd, &resolved_cwd, &env)?;
+        let launch = resolve_session_command_with_root(cmd, &resolved_cwd, &env, root)?;
 
         let abort_flag = Arc::new(AtomicBool::new(false));
         let shutdown_event = Arc::new(runner_win::create_manual_reset_event()?);
@@ -1389,9 +1389,9 @@ impl SessionManager {
                 exited,
                 exit_code,
                 matched,
-            } if !is_cancelled(cancel) => (text, exited, exit_code, matched),
+            } => (text, exited, exit_code, matched),
             WaitOutcome::Closed(reason) => return Err(reason.error_message(&id)),
-            WaitOutcome::Done { .. } | WaitOutcome::Cancelled => {
+            WaitOutcome::Cancelled => {
                 let _ = self.kill(&id);
                 return Err("session request cancelled".to_string());
             }
@@ -1510,9 +1510,9 @@ impl SessionManager {
                 exited,
                 exit_code,
                 matched,
-            } if !is_cancelled(cancel) => (text, exited, exit_code, matched),
+            } => (text, exited, exit_code, matched),
             WaitOutcome::Closed(reason) => return Err(reason.error_message(id)),
-            WaitOutcome::Done { .. } | WaitOutcome::Cancelled => {
+            WaitOutcome::Cancelled => {
                 return Err("session request cancelled".to_string());
             }
         };
@@ -1599,8 +1599,10 @@ impl SessionManager {
                 stdin.ensure_writable(id)?;
             }
         }
-        let stall_timeout =
-            Duration::from_millis(timeout_ms.unwrap_or(STDIN_STALL_MS).min(STDIN_STALL_MS));
+        let stall_timeout = match timeout_ms {
+            Some(0) | None => Duration::from_millis(STDIN_STALL_MS),
+            Some(ms) => Duration::from_millis(ms.min(STDIN_STALL_MS)),
+        };
 
         // Fire-and-forget write (no wait_for/wait_ms/timeout_ms): bypass the output consumer
         // queue so a caller can send stdin to wake a concurrently blocked `read(wait_for)`.
@@ -1675,9 +1677,9 @@ impl SessionManager {
                 exited,
                 exit_code,
                 matched,
-            } if !is_cancelled(cancel) => (text, exited, exit_code, matched),
+            } => (text, exited, exit_code, matched),
             WaitOutcome::Closed(reason) => return Err(reason.error_message(id)),
-            WaitOutcome::Done { .. } | WaitOutcome::Cancelled => {
+            WaitOutcome::Cancelled => {
                 return Err("session request cancelled".to_string());
             }
         };
@@ -2566,10 +2568,30 @@ fn is_valid_env_key(key: &str) -> bool {
         && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
+#[cfg(test)]
 fn resolve_session_command(
     cmd: &str,
     cwd: &Path,
     env: &HashMap<OsString, OsString>,
+) -> Result<SessionLaunch, String> {
+    resolve_session_command_with_root(cmd, cwd, env, None)
+}
+
+fn is_blocked_root_session_env_key(key: &str) -> bool {
+    key.eq_ignore_ascii_case("PATH")
+        || key.eq_ignore_ascii_case("PATHEXT")
+        || key.eq_ignore_ascii_case("COMSPEC")
+}
+
+fn is_path_qualified_executable(name: &str) -> bool {
+    name.contains('/') || name.contains('\\') || name.contains(':')
+}
+
+fn resolve_session_command_with_root(
+    cmd: &str,
+    cwd: &Path,
+    env: &HashMap<OsString, OsString>,
+    root: Option<&Path>,
 ) -> Result<SessionLaunch, String> {
     let normalized = shell::preprocess_command(cmd);
     if let Ok(list) = parser::parse(&normalized) {
@@ -2597,6 +2619,14 @@ fn resolve_session_command(
                                         let mut eff_env = env.clone();
                                         let mut env_eval_ok = true;
                                         for ev in &s.env_vars {
+                                            if root.is_some()
+                                                && is_blocked_root_session_env_key(&ev.name)
+                                            {
+                                                return Err(format!(
+                                                    "session command cannot override '{}' under --root",
+                                                    ev.name
+                                                ));
+                                            }
                                             if let Some(val) = eval_session_word(&ev.value, &eff_env) {
                                                 set_env_case_insensitive(&mut eff_env, &ev.name, &val);
                                             } else {
@@ -2617,6 +2647,13 @@ fn resolve_session_command(
                                                         if let Some((k, v)) = parts[idx].split_once('=')
                                                         {
                                                             if is_valid_env_key(k) {
+                                                                if root.is_some()
+                                                                    && is_blocked_root_session_env_key(k)
+                                                                {
+                                                                    return Err(format!(
+                                                                        "session command cannot override '{k}' under --root"
+                                                                    ));
+                                                                }
                                                                 set_env_case_insensitive(
                                                                     &mut eff_env,
                                                                     k,
@@ -2636,11 +2673,23 @@ fn resolve_session_command(
                                                     }
                                                     parts.drain(..idx);
                                                 }
+                                                if let Some(r) = root {
+                                                    if is_path_qualified_executable(&parts[0]) {
+                                                        let p = shell::normalize_windows_path(&parts[0]);
+                                                        let candidate = if p.is_absolute() { p } else { cwd.join(p) };
+                                                        shell::check_path_within_root(r, &candidate)?;
+                                                    }
+                                                }
                                                 let prog = runner_win::resolve_executable(
                                                     OsStr::new(&parts[0]),
                                                     cwd,
                                                     &eff_env,
                                                 )?;
+                                                if let Some(r) = root {
+                                                    if is_path_qualified_executable(&parts[0]) {
+                                                        shell::check_path_within_root(r, &prog)?;
+                                                    }
+                                                }
                                                 let args: Vec<OsString> = parts
                                                     .into_iter()
                                                     .skip(1)
