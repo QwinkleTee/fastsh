@@ -83,8 +83,9 @@ Print `<FASTSH_EXE>` first (`$env:LOCALAPPDATA\fastsh\fastsh.exe` — clients do
 | **Strata** | `%STRATA_HOME%\data\agent\home\profiles\web\cordis.patch.yml` *(default `%USERPROFILE%\.strata\...`; embedded DSH `web` profile, Cordis YAML below)* | `%STRATA_HOME%\data\agent\home\AGENTS.md` |
 | **AtomCode** | `%ATOMCODE_HOME%\mcp.json` *(default `%USERPROFILE%\.atomcode\mcp.json`; standard JSON shape below; map-based `PreToolUse` hook written to `hooks.json`)* | `%ATOMCODE_HOME%\ATOMCODE.md` |
 | **Crush** | `%CRUSH_GLOBAL_CONFIG%\crushrc` *(default `%XDG_CONFIG_HOME%\crush\crushrc`, else `%USERPROFILE%\.config\crush\crushrc`; Bash below)* | `CRUSH.md` in the same directory |
+| **Trae** / **Trae CN** | `%APPDATA%\Trae\User\mcp.json` / `%APPDATA%\Trae CN\User\mcp.json` *(standard JSON shape below; a path that contains a space needs its own quotes: `"command": "\"C:\\Users\\First Last\\...\\fastsh.exe\""`)* | Project / Custom Instructions |
 
-Standard JSON clients (`Antigravity`, `Claude Code`, `Claude Desktop`, `Cursor`, `Devin`, `Windsurf`, `Pi`, `MiniMax Code`, `Kimi Code`, `CodeBuddy`, `Qoder CLI`, `AtomCode`; add `"--root", "C:\\my\\repo"` to `args` to fence built-ins):
+Standard JSON clients (`Antigravity`, `Claude Code`, `Claude Desktop`, `Cursor`, `Devin`, `Windsurf`, `Pi`, `MiniMax Code`, `Kimi Code`, `CodeBuddy`, `Qoder CLI`, `AtomCode`, `Trae`, `Trae CN`; add `"--root", "C:\\my\\repo"` to `args` to fence built-ins):
 
 ```json
 {

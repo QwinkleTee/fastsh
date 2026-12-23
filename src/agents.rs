@@ -17,6 +17,8 @@ pub enum JsonServerShape {
     /// Antigravity 2.0: `{ "command": "<exe>", "args": [...] }`. Install clears `"disabled": true`
     /// and removes `tools.<fastsh tool>.eager: true`, which hides the whole server in App 2.42.0.
     Antigravity,
+    /// Standard, with a command that contains a space in double quotes: Trae splits it otherwise.
+    Trae,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,7 +214,7 @@ const DEVIN_BASE: HomeBase = if cfg!(windows) {
     HomeBase::XdgConfig
 };
 
-/// Canonical registry of all 24 supported coding agents.
+/// Canonical registry of all 26 supported coding agents.
 /// Ordering matters: `claude-code` MUST precede `claude-desktop`, `devin` MUST precede `windsurf`,
 /// and `oh-my-pi` MUST precede `pi`.
 pub const AGENTS: &[AgentSpec] = &[
@@ -1084,6 +1086,56 @@ pub const AGENTS: &[AgentSpec] = &[
         }],
         hook: None,
     },
+    // 25. Trae: MCP only. Its rules file and MCP client name are not known.
+    AgentSpec {
+        id: "trae",
+        display_name: "Trae",
+        default_preset: None,
+        client_matchers: &[],
+        runtime_env_rules: &[],
+        config: AgentConfigSpec {
+            label: "Trae",
+            base: HomeBase::AppData,
+            rel_dir: &["Trae", "User"],
+            detect_rel_dir: None,
+            file_name: "mcp.json",
+            preferred_alt_file_name: None,
+            legacy_file_name: None,
+            detect_mode: DetectMode::FileOrDir,
+            kind: ConfigKindSpec::JsonServers {
+                path: MCP_SERVERS_PATH,
+                shape: JsonServerShape::Trae,
+                ensure_schema_version: None,
+            },
+        },
+        rules: &[],
+        hook: None,
+    },
+    // 26. Trae CN: MCP only. Its rules file and MCP client name are not known.
+    AgentSpec {
+        id: "trae-cn",
+        display_name: "Trae CN",
+        default_preset: None,
+        client_matchers: &[],
+        runtime_env_rules: &[],
+        config: AgentConfigSpec {
+            label: "Trae CN",
+            base: HomeBase::AppData,
+            rel_dir: &["Trae CN", "User"],
+            detect_rel_dir: None,
+            file_name: "mcp.json",
+            preferred_alt_file_name: None,
+            legacy_file_name: None,
+            detect_mode: DetectMode::FileOrDir,
+            kind: ConfigKindSpec::JsonServers {
+                path: MCP_SERVERS_PATH,
+                shape: JsonServerShape::Trae,
+                ensure_schema_version: None,
+            },
+        },
+        rules: &[],
+        hook: None,
+    },
 ];
 
 pub fn find_agent(id: &str) -> Option<&'static AgentSpec> {
@@ -1449,8 +1501,8 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn registry_has_24_unique_agents_in_canonical_order() {
-        assert_eq!(AGENTS.len(), 24);
+    fn registry_has_26_unique_agents_in_canonical_order() {
+        assert_eq!(AGENTS.len(), 26);
         let ids: Vec<&str> = AGENTS.iter().map(|a| a.id).collect();
         assert_eq!(
             ids,
@@ -1479,14 +1531,16 @@ mod tests {
                 "strata",
                 "atomcode",
                 "crush",
+                "trae",
+                "trae-cn",
             ]
         );
 
         let unique_ids: HashSet<&str> = ids.iter().copied().collect();
-        assert_eq!(unique_ids.len(), 24);
+        assert_eq!(unique_ids.len(), 26);
 
         let unique_names: HashSet<&str> = AGENTS.iter().map(|a| a.display_name).collect();
-        assert_eq!(unique_names.len(), 24);
+        assert_eq!(unique_names.len(), 26);
     }
 
     #[test]
