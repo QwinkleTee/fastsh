@@ -127,6 +127,9 @@ enum Commands {
         /// Write only the binary, rules and hooks; leave every MCP config alone (for MCP hubs)
         #[arg(long)]
         no_mcp: bool,
+        /// Print the MCP entry of each agent (and its rules with --with-rules) to paste by hand, and write nothing
+        #[arg(long, conflicts_with = "dry_run")]
+        print_config: bool,
     },
     /// Remove fastsh from detected AI coding agent configs
     Uninstall {
@@ -1526,6 +1529,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             no_copy,
             binary,
             no_mcp,
+            print_config,
         } => match install::run_install_opts_no_mcp(
             dry_run,
             root.as_deref(),
@@ -1536,6 +1540,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             no_copy,
             binary.as_deref(),
             no_mcp,
+            print_config,
         ) {
             Ok(msg) => println!("{msg}"),
             Err(e) => {

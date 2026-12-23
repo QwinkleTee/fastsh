@@ -19,6 +19,9 @@
 .\fastsh-windows-x86_64.exe install --root C:\my\repo --with-rules
 .\fastsh-windows-x86_64.exe install --no-copy --with-rules          # keep current exe in place (auto-enabled for Scoop/winget)
 .\fastsh-windows-x86_64.exe install --binary C:\tools\fastsh.exe    # register an explicit fastsh binary path
+
+# Print the MCP entries to paste by hand and write nothing; --only also takes agents that are not on this PC
+.\fastsh-windows-x86_64.exe install --print-config --only codex --with-rules
 ```
 
 Restart your client (or reload MCP servers), then run `fastsh doctor`.
