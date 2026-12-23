@@ -2791,6 +2791,7 @@ fn is_cmd_form<'a>(name: &str, mut args: impl Iterator<Item = &'a str>) -> bool 
     }
 }
 
+/// Also true for `$x = 1` and `[Type]::Member`: Bash reads them as the name of a command.
 fn may_be_for_windows(stmts: &[Stmt]) -> bool {
     fn any_cmd_form(stmt: &Stmt) -> bool {
         match stmt {
@@ -2804,7 +2805,13 @@ fn may_be_for_windows(stmts: &[Stmt]) -> bool {
                     SimpleItem::Word(w) => w.as_str(),
                     SimpleItem::ProcSub(_) => "",
                 });
-                words.next().is_some_and(|name| is_cmd_form(name, words))
+                words.next().is_some_and(|name| {
+                    if name.starts_with(['$', '[']) {
+                        let next = words.next().unwrap_or("");
+                        return route_win::is_powershell_expression(&name.to_ascii_lowercase(), next);
+                    }
+                    is_cmd_form(name, words)
+                })
             }
             _ => false,
         }
@@ -13416,6 +13423,10 @@ mod tests {
             ("type sub\\in.txt", "alpha\nbeta\n", "via cmd.exe"),
             ("dir /b sub\\in.txt", "in.txt\n", "via cmd.exe"),
             ("Get-Content sub\\in.txt", "alpha\nbeta\n", "via PowerShell"),
+            ("$x = 'a,b'; $x.Split(',')[1]", "b\n", "via PowerShell"),
+            ("echo hi; $n=1; $n += 4; $n", "hi\n5\n", "via PowerShell"),
+            ("[math]::Max(3, 7)", "7\n", "via PowerShell"),
+            ("[Environment]::NewLine.Length", "2\n", "via PowerShell"),
             (
                 "copy sub\\in.txt b.txt >nul & type b.txt",
                 "alpha\nbeta\n",
@@ -13449,6 +13460,11 @@ mod tests {
             "set a=1",
             "echo x > $null",
             "sort a.txt",
+            "x=echo; $x = 5",
+            "for c in echo; do $c = 5; done",
+            "set -- echo; $1 = 5",
+            "$CMD --opt=1",
+            "[abc]*",
         ] {
             assert!(
                 matches!(route(script, false, None), super::Route::Native(_)),
