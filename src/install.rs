@@ -23,6 +23,8 @@ pub(crate) fn env_flag_enabled(name: &str) -> bool {
 
 thread_local! {
     static PREVIEW_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// What the last config write under [`preview`] would have saved.
+    static PREVIEWED: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
 }
 
 /// Runs a config update with every config write and backup turned off, so `--dry-run` reports
@@ -40,6 +42,7 @@ fn preview<T>(update: impl FnOnce() -> T) -> T {
 
 fn atomic_write_text(path: &Path, content: &str) -> Result<(), String> {
     if PREVIEW_ONLY.get() {
+        PREVIEWED.set(content.to_string());
         return Ok(());
     }
     crate::atomic_fs::write_atomic_durable(path, content.as_bytes(), None, false)
@@ -2497,11 +2500,13 @@ pub fn run_install_opts(
     no_copy: bool,
     binary: Option<&str>,
 ) -> Result<String, String> {
-    run_install_opts_no_mcp(dry_run, root, with_rules, no_hooks, only, profile, no_copy, binary, false)
+    run_install_opts_no_mcp(
+        dry_run, root, with_rules, no_hooks, only, profile, no_copy, binary, false, false,
+    )
 }
 
 /// CLI entry point for `fastsh install`. `no_copy` (`--no-copy`) and `binary` (`--binary <PATH>`)
-/// are mutually exclusive. `no_mcp`: see [`InstallRequest::no_mcp`].
+/// are mutually exclusive. `no_mcp`, `print_config`: see [`InstallRequest`].
 #[allow(clippy::too_many_arguments)]
 pub fn run_install_opts_no_mcp(
     dry_run: bool,
@@ -2513,6 +2518,7 @@ pub fn run_install_opts_no_mcp(
     no_copy: bool,
     binary: Option<&str>,
     no_mcp: bool,
+    print_config: bool,
 ) -> Result<String, String> {
     if no_copy && binary.is_some() {
         return Err("--no-copy and --binary cannot be used together".to_string());
@@ -2549,6 +2555,7 @@ pub fn run_install_opts_no_mcp(
         only,
         binary_mode,
         no_mcp,
+        print_config,
     };
     run_install_request(&homes, &current_exe, &request)
 }
@@ -2624,6 +2631,8 @@ pub struct InstallRequest<'a> {
     /// Leave every MCP config alone and write only the binary, rules and hooks: for people who
     /// serve fastsh to their agents through an MCP hub. Implies `with_rules`.
     pub no_mcp: bool,
+    /// Return the MCP entries (and rules) as text to paste, and write nothing.
+    pub print_config: bool,
 }
 
 /// [`run_install_filtered`] with an explicit [`InstallBinaryMode`] (`--no-copy` / `--binary`).
@@ -2646,6 +2655,7 @@ pub fn run_install_with_mode(
         only,
         binary_mode: binary_mode.clone(),
         no_mcp: false,
+        print_config: false,
     };
     run_install_request(homes, source_exe, &request)
 }
@@ -2663,7 +2673,9 @@ pub fn run_install_request(
         only,
         ref binary_mode,
         no_mcp,
+        print_config,
     } = request;
+    let dry_run = dry_run || print_config;
     let with_rules = with_rules || no_mcp;
     if let Some(ids) = only {
         let valid = agent_ids();
@@ -2796,6 +2808,9 @@ pub fn run_install_request(
     if let Some(r) = root {
         args.push("--root".to_string());
         args.push(r.to_string());
+    }
+    if print_config {
+        return config_snippets(homes, request, &config_exe, &args);
     }
 
     let mut targets = detect_targets(homes);
@@ -3120,6 +3135,72 @@ pub fn run_install_request(
         ));
     }
     Ok(out)
+}
+
+/// The text of `--print-config`: for each agent what the installer would write into an empty file,
+/// so nothing else from the user's own files is shown.
+fn config_snippets(
+    homes: &HomePaths,
+    request: &InstallRequest,
+    exe: &Path,
+    args: &[String],
+) -> Result<String, String> {
+    let mut targets = detect_targets(homes);
+    match request.only {
+        None => targets.retain(|t| t.detected && !atomcode_mcp_disabled(t)),
+        Some(ids) => {
+            // An agent that is not on this computer is shown with its first location.
+            let found: Vec<_> = targets.iter().filter(|t| t.detected).map(|t| t.id).collect();
+            targets.retain(|t| ids.iter().any(|id| id == t.id) && (t.detected || !found.contains(&t.id)));
+            targets.dedup_by(|a, b| a.id == b.id && !a.detected);
+            targets.iter_mut().for_each(|t| t.detected = true);
+        }
+    }
+    if targets.is_empty() {
+        return Err("no supported AI agent detected; name one with --only <id>".to_string());
+    }
+    let written = |update: &dyn Fn() -> Result<bool, String>| {
+        preview(update)?;
+        Ok::<_, String>(PREVIEWED.take())
+    };
+    // Below a file, so it never exists.
+    let empty = |path: &Path| path.join("empty");
+    let mut parts = Vec::new();
+    for t in targets.iter().filter(|_| !request.no_mcp) {
+        let existing = registered_args(t).map_err(|e| format!("{}: {e}", t.name))?.unwrap_or_default();
+        let kept = user_args_to_keep(&existing, args);
+        let fresh = AgentTarget { config_path: empty(&t.config_path), ..t.clone() };
+        let text = written(&|| register_target(&fresh, exe, kept.as_deref().unwrap_or(args)))?;
+        let comment = match t.kind {
+            TargetConfigKind::T3Stdio { .. }
+            | TargetConfigKind::Spec(ConfigKindSpec::JsonServers { .. }) => "//",
+            _ => "#",
+        };
+        parts.push(format!("{comment} {}: {}\n{text}", t.name, t.config_path.display()));
+    }
+    if request.with_rules || request.no_mcp {
+        for r in detect_rule_targets(homes, &targets, true, request.no_hooks) {
+            let agent = r.agent();
+            let (path, text) = match r {
+                RuleTarget::Standalone { path, content, detected: true, .. } => (path, content),
+                RuleTarget::MarkedBlock { path, content, detected: true, .. } => {
+                    let (from, to) = (RULE_BLOCK_START, RULE_BLOCK_END);
+                    let policy = EmptyFilePolicy::DeleteFile;
+                    let file = empty(&path);
+                    (path, written(&|| upsert_marked_block(&file, from, to, &content, policy))?)
+                }
+                _ => continue,
+            };
+            parts.push(format!("<!-- {agent} rules: {} -->\n{text}", path.display()));
+        }
+    }
+    if !exe.is_file() {
+        eprintln!(
+            "note: {} does not exist yet; run `fastsh install`, or add --no-copy or --binary <PATH>",
+            exe.display()
+        );
+    }
+    Ok(parts.iter().map(|p| p.trim_end()).collect::<Vec<_>>().join("\n\n"))
 }
 
 /// The arguments already registered, when a plain `fastsh install` would otherwise drop the ones
@@ -10160,6 +10241,7 @@ model:
                 only: Some(&only),
                 binary_mode: InstallBinaryMode::Explicit(exe.to_path_buf()),
                 no_mcp: false,
+                print_config: false,
             },
         )
         .unwrap_or_else(|e| e)
@@ -12045,6 +12127,64 @@ console.log("GUARD_TRUTH_TABLE_OK");
             assert!(after.contains("args = ['mcp', '--root', 'C:/x']"), "{after}");
             assert!(after.contains("env") && after.contains("'1, }'") && !after.contains("'old'"), "{after}");
         }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn print_config_shows_what_install_writes_and_writes_nothing_issue262() {
+        fn files(dir: &Path) -> Vec<(PathBuf, String)> {
+            let mut all = Vec::new();
+            for e in fs::read_dir(dir).unwrap().flatten() {
+                if e.path().is_dir() {
+                    all.push((e.path(), String::new()));
+                    all.extend(files(&e.path()));
+                } else {
+                    all.push((e.path(), fs::read_to_string(e.path()).unwrap()));
+                }
+            }
+            all.sort();
+            all
+        }
+        let (base, homes) = temp_homes("print_config");
+        let exe = std::env::current_exe().unwrap();
+        let print = |only: Option<&[String]>, with_rules, no_mcp| {
+            let before = files(&base);
+            let request =
+                InstallRequest { only, with_rules, no_mcp, print_config: true, ..Default::default() };
+            let out = run_install_request(&homes, &exe, &request);
+            assert_eq!(files(&base), before);
+            out
+        };
+        assert!(print(None, false, false).unwrap_err().contains("--only"));
+
+        let installed = homes.local_appdata.join("fastsh").join("fastsh.exe");
+        for id in agent_ids() {
+            let shown = print(Some(&[id.to_string()]), false, false).unwrap();
+            let t = detect_targets(&homes).into_iter().find(|t| t.id == id).unwrap();
+            fs::create_dir_all(t.config_path.parent().unwrap()).unwrap();
+            register_target(&t, &installed, &["mcp".to_string()]).unwrap();
+            let (header, text) = shown.split_once('\n').unwrap();
+            assert!(header.ends_with(&t.config_path.display().to_string()), "{header}");
+            assert_eq!(text, fs::read_to_string(&t.config_path).unwrap().trim_end(), "{id}");
+        }
+
+        // Only the entry of fastsh is shown, with the arguments that the user added to it.
+        let cursor = detect_targets(&homes).into_iter().find(|t| t.id == "cursor").unwrap();
+        fs::write(
+            &cursor.config_path,
+            r#"{"mcpServers":{"other":{"env":{"KEY":"secret"}},"fastsh":{"command":"old","args":["mcp","--root","C:/x"]}}}"#,
+        )
+        .unwrap();
+        let all = print(None, false, false).unwrap();
+        assert!(all.contains("\"C:/x\"") && !all.contains("secret"), "{all}");
+        assert!(all.contains("// Cursor: ") && all.contains("# Codex CLI: "), "{all}");
+
+        let claude = ["claude-code".to_string(), "codex".to_string()];
+        let both = print(Some(&claude), true, false).unwrap();
+        let rules = print(Some(&claude), false, true).unwrap();
+        assert!(both.contains("mcpServers") && both.ends_with(&rules), "{both}");
+        assert!(rules.starts_with("<!-- claude-code rules: ") && rules.contains(RULE_BLOCK_END), "{rules}");
+        assert!(!rules.contains("mcpServers"), "{rules}");
         let _ = fs::remove_dir_all(&base);
     }
 
