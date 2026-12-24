@@ -5421,12 +5421,12 @@ mod tests {
         let cwd = base.to_string_lossy().into_owned();
         let data = base.join("data");
 
-        let py = crate::runner_win::test_python_cmd();
+        let py_path = crate::runner_win::test_python_path_export();
         // R2-P0-2: Kill and SessionManager::drop shutdown must publish cancellation before
         // terminating children so the command following the killed child never overwrites `data`
         // (12 consecutive trials: 9 via explicit kill, 3 via manager drop/shutdown).
         let kill_cmd = format!(
-            "for i in 1; do {py} -c \"import time; print(123); time.sleep(2)\"; echo yes > data; done"
+            "{py_path}for i in 1; do python -c \"import time; print(123); time.sleep(2)\"; echo yes > data; done"
         );
         for trial in 0..12 {
             let mgr = SessionManager::new();
@@ -5467,7 +5467,7 @@ mod tests {
         let mgr = SessionManager::new();
         let t_ps = Instant::now();
         let diff_cmd = format!(
-            "diff <({py} -c \"import sys,time; sys.stderr.write('123'); sys.stderr.flush(); time.sleep(3)\") <(echo ok)"
+            "{py_path}diff <(python -c \"import sys,time; sys.stderr.write('123'); sys.stderr.flush(); time.sleep(3)\") <(echo ok)"
         );
         let s_ps = mgr
             .start_with_root_opts(
@@ -5489,7 +5489,7 @@ mod tests {
 
         let t_cs = Instant::now();
         let subst_cmd = format!(
-            "for i in 1; do echo \"$({py} -c 'import sys,time; sys.stderr.write(\"123\"); sys.stderr.flush(); time.sleep(3)')\"; done"
+            "{py_path}for i in 1; do echo \"$(python -c 'import sys,time; sys.stderr.write(\"123\"); sys.stderr.flush(); time.sleep(3)')\"; done"
         );
         let s_cs = mgr
             .start_with_root_opts(
@@ -5519,20 +5519,20 @@ mod tests {
         std::fs::create_dir_all(&base).unwrap();
         let cwd = base.to_string_lossy().into_owned();
         let data = base.join("data");
-        let py = crate::runner_win::test_python_cmd();
+        let py_path = crate::runner_win::test_python_path_export();
 
         let cases = [
             (
                 "pipeline_worker",
-                format!("for i in 1; do {py} -c \"import time; print(123); time.sleep(2)\"; echo yes > data; done | cat"),
+                format!("{py_path}for i in 1; do python -c \"import time; print(123); time.sleep(2)\"; echo yes > data; done | cat"),
             ),
             (
                 "diff_procsub_worker",
-                format!("diff <({py} -c 'import time,sys; print(123,file=sys.stderr,flush=True); time.sleep(2)'; echo yes > data) <(echo other)"),
+                format!("{py_path}diff <(python -c 'import time,sys; print(123,file=sys.stderr,flush=True); time.sleep(2)'; echo yes > data) <(echo other)"),
             ),
             (
                 "redirect_target_subst",
-                format!("for i in 1; do echo hi > \"$(echo data; {py} -c 'import time,sys; print(123,file=sys.stderr,flush=True); time.sleep(2)')\"; done"),
+                format!("{py_path}for i in 1; do echo hi > \"$(echo data; python -c 'import time,sys; print(123,file=sys.stderr,flush=True); time.sleep(2)')\"; done"),
             ),
         ];
 
