@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -93,6 +94,12 @@ fn has_outline_rules(ext: &str) -> bool {
             | "java"
             | "kt"
             | "kts"
+            | "ps1"
+            | "psm1"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "toml"
             | "md"
             | "markdown"
     )
@@ -486,9 +493,344 @@ fn is_markdown_heading(line: &str) -> bool {
     rest.starts_with([' ', '\t']) && !rest.trim().is_empty()
 }
 
+fn strip_ascii_ci_keyword<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
+    let rest = strip_ascii_ci_prefix(s, kw)?;
+    rest.starts_with(char::is_whitespace).then(|| rest.trim_start())
+}
+
+/// `get` and not a slice index: the prefix length may fall inside a multi-byte character.
+fn strip_ascii_ci_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    s.get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .map(|_| &s[prefix.len()..])
+}
+
+/// Extracts the declared symbol name from a PowerShell `function`/`filter`/`workflow`/`class`/`enum`
+/// header (case-insensitive, allowing optional `script:`/`global:`/`local:`/`private:` scope prefix
+/// and hyphenated cmdlet names like `Get-ReleaseHash`).
+fn extract_powershell_decl_name(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    if line.len() - trimmed.len() > 4 || trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let rest = ["function", "filter", "workflow", "class", "enum"]
+        .into_iter()
+        .find_map(|kw| strip_ascii_ci_keyword(trimmed, kw))?;
+    // Strip optional PowerShell scope qualifier such as `script:` or `global:`.
+    let after_scope = ["script:", "global:", "local:", "private:"]
+        .into_iter()
+        .find_map(|prefix| strip_ascii_ci_prefix(rest, prefix))
+        .unwrap_or(rest);
+    let bytes = after_scope.as_bytes();
+    if bytes.is_empty() || !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return None;
+    }
+    let len = bytes
+        .iter()
+        .take_while(|&&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        .count();
+    let tail = after_scope[len..].trim_start();
+    if tail.is_empty()
+        || tail.starts_with(['(', '{', ':', '#'])
+        || tail.get(..1).is_some_and(|c| c == "\r")
+    {
+        Some(&after_scope[..len])
+    } else {
+        None
+    }
+}
+
+/// Extracts a POSIX/Bash/Zsh function name from `function foo`, `function foo() {`, or `foo() {`.
+fn extract_shell_decl_name(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    if line.len() - trimmed.len() > 4 || trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let (candidate, used_keyword) = if let Some(rest) = trimmed.strip_prefix("function") {
+        if rest.starts_with(char::is_whitespace) {
+            (rest.trim_start(), true)
+        } else {
+            (trimmed, false)
+        }
+    } else {
+        (trimmed, false)
+    };
+    let bytes = candidate.as_bytes();
+    if bytes.is_empty() || !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return None;
+    }
+    let len = bytes
+        .iter()
+        .take_while(|&&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        .count();
+    let name = &candidate[..len];
+    if !used_keyword
+        && matches!(
+            name,
+            "if" | "elif" | "else" | "fi" | "for" | "while" | "until" | "do" | "done" | "case"
+                | "esac" | "return" | "eval" | "exec" | "local" | "export" | "unset"
+        )
+    {
+        return None;
+    }
+    let rest = candidate[len..].trim_start();
+    if let Some(after_parens) = rest.strip_prefix("()") {
+        let tail = after_parens.trim_start();
+        if tail.is_empty() || tail.starts_with(['{', '(', '#']) {
+            return Some(name);
+        }
+        return None;
+    }
+    if used_keyword && (rest.is_empty() || rest.starts_with(['{', '(', '#'])) {
+        return Some(name);
+    }
+    None
+}
+
+/// `lines` with the text inside shell heredocs, PowerShell here-strings and `<# #>` comments, and TOML
+/// multi-line strings replaced by `.`, so that text there is not taken for a declaration or a brace.
+/// A block that never closes is left as it is.
+pub(crate) fn mask_text_blocks<'a, 'l>(ext: &str, lines: &'l [&'a str]) -> Cow<'l, [&'a str]> {
+    match ext {
+        "sh" | "bash" | "zsh" => Cow::Owned(mask_heredocs(lines)),
+        "ps1" | "psm1" | "toml" => Cow::Owned(mask_quoted_blocks(ext != "toml", lines)),
+        _ => Cow::Borrowed(lines),
+    }
+}
+
+const MASKED_LINE: &str = ".";
+
+fn mask_heredocs<'a>(lines: &[&'a str]) -> Vec<&'a str> {
+    let mut out = lines.to_vec();
+    let mut idx = 0;
+    while idx < lines.len() {
+        let first = idx + 1;
+        // Several heredocs opened on one line follow each other.
+        let end = heredoc_delimiters(lines[idx])
+            .into_iter()
+            .try_fold(first, |from, (delimiter, strip_tabs)| {
+                let at = lines[from..].iter().position(|line| {
+                    let line = line.trim_end_matches('\r');
+                    let line = if strip_tabs { line.trim_start_matches('\t') } else { line };
+                    line == delimiter
+                })?;
+                Some(from + at + 1)
+            })
+            .unwrap_or(first);
+        out[first..end].fill(MASKED_LINE);
+        idx = end;
+    }
+    out
+}
+
+/// Delimiters of the heredocs opened on `line`, each with whether it is the `<<-` form.
+fn heredoc_delimiters(line: &str) -> Vec<(String, bool)> {
+    let mut found = Vec::new();
+    if !line.contains("<<") {
+        return found;
+    }
+    let bytes = line.as_bytes();
+    let (mut in_single, mut in_double) = (false, false);
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' if !in_double => in_single = !in_single,
+            _ if in_single => {}
+            b'\\' => i += 1,
+            b'"' => in_double = !in_double,
+            // `"$(cat <<EOF` starts a command, with its own quotes, inside the string.
+            b'$' if bytes.get(i + 1) == Some(&b'(') => in_double = false,
+            _ if in_double => {}
+            b'#' if i == 0 || bytes[i - 1].is_ascii_whitespace() => break,
+            b'<' if bytes[i..].starts_with(b"<<<") => i += 2,
+            b'<' if bytes[i..].starts_with(b"<<") => {
+                let mut rest = &line[i + 2..];
+                let strip_tabs = rest.starts_with('-');
+                if strip_tabs {
+                    rest = &rest[1..];
+                }
+                rest = rest.trim_start_matches([' ', '\t']);
+                let (word, after) = match rest.chars().next() {
+                    Some(q @ ('\'' | '"')) => rest[1..].split_once(q).unwrap_or(("", "")),
+                    _ => rest.split_at(
+                        rest.find(|c: char| c.is_whitespace() || ";&|<>()".contains(c))
+                            .unwrap_or(rest.len()),
+                    ),
+                };
+                if !word.is_empty() {
+                    found.push((word.replace('\\', ""), strip_tabs));
+                }
+                i = line.len() - after.len();
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    found
+}
+
+fn mask_quoted_blocks<'a>(powershell: bool, lines: &[&'a str]) -> Vec<&'a str> {
+    let openers: &[(&str, &str)] = if powershell {
+        &[("@\"", "\"@"), ("@'", "'@"), ("<#", "#>")]
+    } else {
+        &[("\"\"\"", "\"\"\""), ("'''", "'''")]
+    };
+    let escape = if powershell { b'`' } else { b'\\' };
+    let mut out = lines.to_vec();
+    let mut open: Option<(usize, &str)> = None;
+    for (idx, line) in lines.iter().enumerate() {
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        if open.is_some() {
+            out[idx] = MASKED_LINE;
+        }
+        while i < bytes.len() {
+            if let Some((start, close)) = open {
+                if bytes[i..].starts_with(close.as_bytes()) {
+                    i += close.len();
+                    // A TOML string may end with up to two quotes of its own: `"""""`.
+                    while !powershell && bytes.get(i) == Some(&close.as_bytes()[0]) {
+                        i += 1;
+                    }
+                    open = None;
+                    if start < idx && !line[i..].trim().is_empty() {
+                        out[idx] = &line[i..];
+                    }
+                } else if close.ends_with('@') {
+                    // A here-string ends only at the start of a line.
+                    break;
+                } else {
+                    i += if close == "\"\"\"" && bytes[i] == b'\\' { 2 } else { 1 };
+                }
+                continue;
+            }
+            let opener = openers.iter().find(|(token, _)| {
+                bytes[i..].starts_with(token.as_bytes())
+                    && (!token.starts_with('@') || bytes[i + 2..].trim_ascii().is_empty())
+            });
+            if let Some((token, close)) = opener {
+                open = Some((idx, close));
+                i += token.len();
+                continue;
+            }
+            match bytes[i] {
+                b'#' if !powershell || i == 0 || bytes[i - 1].is_ascii_whitespace() => break,
+                b'`' if powershell => i += 1,
+                quote @ (b'"' | b'\'') => {
+                    i += 1;
+                    while i < bytes.len() && bytes[i] != quote {
+                        i += if quote == b'"' && bytes[i] == escape { 2 } else { 1 };
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+    if let Some((start, _)) = open {
+        out[start + 1..].copy_from_slice(&lines[start + 1..]);
+    }
+    out
+}
+
+/// Extracts the table name from a top-level TOML `[table]` or `[[array_of_tables]]` header,
+/// ignoring indented lines and inline array literals containing unquoted commas.
+fn toml_table_header(line: &str) -> Option<&str> {
+    if line.starts_with([' ', '\t']) {
+        return None;
+    }
+    // Strip trailing `# comment` outside quotes so `[package] # meta` still matches.
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut code_end = line.len();
+    for (idx, b) in line.bytes().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_double = true,
+            b'\'' => in_single = true,
+            b'#' => {
+                code_end = idx;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let body = line[..code_end].trim_end();
+    let inner = body
+        .strip_prefix("[[")
+        .and_then(|s| s.strip_suffix("]]"))
+        .or_else(|| body.strip_prefix('[').and_then(|s| s.strip_suffix(']')))?
+        .trim();
+    if inner.is_empty() {
+        return None;
+    }
+    // Reject nested brackets or commas outside quotes (those belong to array literals, not headers).
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for b in inner.bytes() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_double = true,
+            b'\'' => in_single = true,
+            b'[' | b']' | b',' | b'=' => return None,
+            _ => {}
+        }
+    }
+    if in_single || in_double {
+        return None;
+    }
+    Some(inner)
+}
+
 pub(crate) fn is_outline_line(ext: &str, line: &str) -> bool {
     if is_markdown_ext(ext) {
         return is_markdown_heading(line);
+    }
+    if ext == "toml" {
+        return toml_table_header(line).is_some();
+    }
+    if matches!(ext, "ps1" | "psm1") {
+        return extract_powershell_decl_name(line).is_some();
+    }
+    if matches!(ext, "sh" | "bash" | "zsh") {
+        return extract_shell_decl_name(line).is_some();
     }
     if ext == "cs" {
         return is_cs_declaration(line, true);
@@ -837,14 +1179,16 @@ pub(crate) fn run_outline_sync(
         // Shared CommonMark fence rules (indent <= 3 spaces, matching closer, and an
         // info string containing '`' is inline code rather than a fence opener).
         let mut md_fence = crate::digest::FenceTracker::default();
-        for (line_idx, line) in text.lines().enumerate() {
+        let lines: Vec<&str> = text.lines().collect();
+        let code = mask_text_blocks(&ext, &lines);
+        for (line_idx, line) in lines.iter().enumerate() {
             if ctx.stats.abort_flag.load(Ordering::Relaxed) {
                 return None;
             }
             if is_md && md_fence.feed_line(line) {
                 continue;
             }
-            if is_outline_line(&ext, line) {
+            if is_outline_line(&ext, code[line_idx]) {
                 file_matched_outline = true;
                 if !collect_lines {
                     break;
@@ -1295,6 +1639,24 @@ fn extract_decl_names(ext: &str, line: &str) -> Vec<String> {
     if is_markdown_ext(ext) {
         if let Some((_, title)) = markdown_heading_info(line) {
             names.push(title.to_string());
+        }
+        return names;
+    }
+    if ext == "toml" {
+        if let Some(table) = toml_table_header(line) {
+            names.push(table.to_string());
+        }
+        return names;
+    }
+    if matches!(ext, "ps1" | "psm1") {
+        if let Some(name) = extract_powershell_decl_name(line) {
+            names.push(name.to_string());
+        }
+        return names;
+    }
+    if matches!(ext, "sh" | "bash" | "zsh") {
+        if let Some(name) = extract_shell_decl_name(line) {
+            names.push(name.to_string());
         }
         return names;
     }
@@ -1798,6 +2160,20 @@ fn find_markdown_span_end(lines: &[&str], start_idx: usize, start_level: usize) 
     last_non_blank + 1
 }
 
+fn find_toml_span_end(lines: &[&str], start_idx: usize) -> usize {
+    let mut last_non_blank = start_idx;
+    for (idx, raw) in lines.iter().enumerate().skip(start_idx + 1) {
+        let line = raw.trim_end_matches('\r');
+        if toml_table_header(line).is_some() {
+            break;
+        }
+        if !line.trim().is_empty() {
+            last_non_blank = idx;
+        }
+    }
+    last_non_blank + 1
+}
+
 fn find_symbol_spans(ext: &str, lines: &[&str], symbol: &str) -> Vec<(usize, usize)> {
     let mut exact = Vec::new();
     let mut fallback_ci = Vec::new();
@@ -1805,6 +2181,7 @@ fn find_symbol_spans(ext: &str, lines: &[&str], symbol: &str) -> Vec<(usize, usi
     let mut in_md_fence = false;
     let mut md_fence_ch = b'`';
     let is_md = is_markdown_ext(ext);
+    let is_ps = matches!(ext, "ps1" | "psm1");
 
     for (idx, raw) in lines.iter().enumerate() {
         let line = raw.trim_end_matches('\r');
@@ -1839,13 +2216,19 @@ fn find_symbol_spans(ext: &str, lines: &[&str], symbol: &str) -> Vec<(usize, usi
             continue;
         }
         let names = extract_decl_names(ext, line);
-        if names.iter().any(|n| n == symbol) {
-            let end = if ext == "py" {
+        let span_end = |ext: &str| {
+            if ext == "py" {
                 find_python_span_end(lines, idx)
+            } else if ext == "toml" {
+                find_toml_span_end(lines, idx)
             } else {
                 find_brace_span_end(ext, lines, idx)
-            };
-            exact.push((idx + 1, end));
+            }
+        };
+        if names.iter().any(|n| n == symbol) {
+            exact.push((idx + 1, span_end(ext)));
+        } else if is_ps && names.iter().any(|n| n.eq_ignore_ascii_case(symbol)) {
+            fallback_ci.push((idx + 1, span_end(ext)));
         }
     }
 
@@ -2092,6 +2475,7 @@ fn nested_spans(ext: &str, lines: &[&str], symbol: &str) -> Vec<(usize, usize)> 
 /// Spans for `symbol`: a top-level declaration, else a nested one, else `Container.member` /
 /// `Container::member`.
 fn resolve_symbol_spans(ext: &str, lines: &[&str], symbol: &str) -> Vec<(usize, usize)> {
+    let lines = &*mask_text_blocks(ext, lines);
     let spans = find_symbol_spans(ext, lines, symbol);
     if !spans.is_empty() || is_markdown_ext(ext) {
         return spans;
@@ -2156,6 +2540,7 @@ fn edit_distance(a: &str, b: &str) -> usize {
 /// so that the next call can name one of them.
 fn missing_symbol_message(file: &str, ext: &str, lines: &[&str], symbol: &str) -> String {
     const SHOWN: usize = 8;
+    let lines = &*mask_text_blocks(ext, lines);
     let normalize = |s: &str| -> String {
         s.chars()
             .filter(|c| !matches!(c, '_' | '-' | ' '))
@@ -4592,5 +4977,165 @@ static const char* name_of(int id) {
         check_symbols("go", go, &[("f", &[(1, 5)])]);
         let ts = "function f({ a }: { a: string }) {\n  return `x ${a ? '}' : `{`} y`;\n}\nconst g = wrap(() => {\n  return 1;\n})\nconst h = 1;\n";
         check_symbols("ts", ts, &[("f", &[(1, 3)]), ("g", &[(4, 6)])]);
+    }
+
+    #[test]
+    fn outline_accepts_non_ascii_text_at_any_keyword_length() {
+        // Put a multi-byte character across every offset the keyword and scope checks cut at.
+        for ch in ["é", "漢", "😀"] {
+            for n in 0..12 {
+                let text = format!("{}{ch} = 1", "a".repeat(n));
+                for ext in ["ps1", "sh", "toml"] {
+                    assert!(!is_outline_line(ext, &text), "{ext}: {text}");
+                    assert!(!is_outline_line(ext, &format!("function {text}")), "{ext}: {text}");
+                }
+            }
+        }
+        check_symbols("ps1", "abcé = 1\nfunction Get-A {\n  1\n}\n", &[("Get-A", &[(2, 4)])]);
+    }
+
+    #[test]
+    fn outline_ignores_declarations_inside_text_blocks() {
+        let listed = |ext: &str, text: &str| -> Vec<usize> {
+            let lines: Vec<&str> = text.lines().collect();
+            let code = mask_text_blocks(ext, &lines);
+            assert_eq!(code.len(), lines.len());
+            (1..=code.len()).filter(|n| is_outline_line(ext, code[n - 1])).collect()
+        };
+        // Heredocs: quoted, `<<-`, two on one line, and inside `"$(...)"`
+        assert_eq!(listed("sh", "cat <<EOF\nfake() {\nEOF\nreal() {\n}\n"), [4]);
+        assert_eq!(listed("sh", "cat <<-'E F' | x\nfake() {\n\tE F\nreal() {\n}\n"), [4]);
+        assert_eq!(listed("sh", "a <<A 3<<B\nf() {\nA\ng() {\nB\nreal() {\n}\n"), [6]);
+        assert_eq!(listed("sh", "x=\"$(cat <<\\EOF\nfake() {\nEOF\n)\"\nreal() {\n}\n"), [5]);
+        // Not heredocs
+        for line in ["cat <<<EOF", "echo '<<EOF'", "echo \"<<EOF\"", "# <<EOF", "((1<<n))", "é <<"] {
+            assert_eq!(listed("sh", &format!("{line}\nreal() {{\n}}\nEOF\n")), [2], "{line}");
+        }
+        // TOML multi-line strings, also closed on the same line, escaped, and with extra quotes
+        assert_eq!(listed("toml", "a = \"\"\"\n[x]\n\\\"\"\"\n[y]\n\"\"\"\"\"\n[real]\n"), [6]);
+        assert_eq!(listed("toml", "a = '''\n[x]\n'''\nb = '''c'''\n[real]\n"), [5]);
+        assert_eq!(listed("toml", "a = \"'''\" # \"\"\"\n[real]\n"), [2]);
+        // PowerShell here-strings and block comments
+        let ps = "$a = @\"\nfunction Fake {\n \"@\nclass Fake {\n\"@\nfunction Real {\n}\n";
+        assert_eq!(listed("ps1", ps), [6]);
+        let ps = "<#\nfunction Fake {\n#>\n'<#'\n$b = @'\nenum Fake {\n'@\nfunction Real {\n}\n";
+        assert_eq!(listed("ps1", ps), [8]);
+        // A block that never closes hides nothing
+        assert_eq!(listed("sh", "cat <<EOF\nreal() {\n}\n"), [2]);
+        assert_eq!(listed("toml", "a = '''\n[real]\n"), [2]);
+        assert_eq!(listed("ps1", "<#\nfunction Real {\n}\n"), [2]);
+
+        // Braces and headers in the text do not move the end of the symbol
+        let sh = "f() {\n  cat <<EOF\n}\nf() {\nEOF\n}\necho\n";
+        check_symbols("sh", sh, &[("f", &[(1, 6)])]);
+        check_symbols("ps1", "function F {\n  $a = @'\n}\n'@ }\n1\n", &[("F", &[(1, 4)])]);
+        let toml = "[a]\nt = \"\"\"\n[b]\n\"\"\"\n\n[b]\nx = 1\n";
+        check_symbols("toml", toml, &[("a", &[(1, 4)]), ("b", &[(6, 7)])]);
+    }
+
+    #[test]
+    fn outline_and_slice_support_powershell_shell_and_toml() {
+        for ext in ["ps1", "psm1", "sh", "bash", "zsh", "toml"] {
+            assert!(has_outline_rules(ext), "missing outline rules for {ext}");
+        }
+
+        // PowerShell (.ps1 / .psm1): case-insensitive keywords, scope qualifiers, hyphenated names
+        let ps = "\
+# comment
+Function Get-ReleaseHash {
+    param([string]$Path)
+    return $Path
+}
+
+filter script:Normalize-Line {
+    $_.Trim()
+}
+
+class BuildConfig : BaseConfig {
+    [string]$Arch
+}
+
+# Not a declaration:
+$function = 'nope'
+";
+        assert!(is_outline_line("ps1", "Function Get-ReleaseHash {"));
+        assert!(is_outline_line("psm1", "filter script:Normalize-Line {"));
+        assert!(is_outline_line("ps1", "class BuildConfig : BaseConfig {"));
+        assert!(!is_outline_line("ps1", "$function = 'nope'"));
+        assert!(!is_outline_line("ps1", "# Function Fake-Fn {"));
+        check_symbols(
+            "ps1",
+            ps,
+            &[
+                ("Get-ReleaseHash", &[(2, 5)]),
+                ("get-releasehash", &[(2, 5)]),
+                ("Normalize-Line", &[(7, 9)]),
+                ("BuildConfig", &[(11, 13)]),
+            ],
+        );
+
+        // Shell (.sh / .bash / .zsh): POSIX `name() {`, `function name`, and `function name() {`
+        let sh = "\
+#!/usr/bin/env bash
+build_all() {
+    echo building
+}
+
+function deploy-prod() {
+    echo deploying
+}
+
+function cleanup {
+    rm -rf tmp
+}
+
+if true; then
+    echo ok
+fi
+";
+        assert!(is_outline_line("sh", "build_all() {"));
+        assert!(is_outline_line("bash", "function deploy-prod() {"));
+        assert!(is_outline_line("zsh", "function cleanup {"));
+        assert!(!is_outline_line("sh", "if true; then"));
+        assert!(!is_outline_line("sh", "echo foo()"));
+        check_symbols(
+            "sh",
+            sh,
+            &[
+                ("build_all", &[(2, 4)]),
+                ("deploy-prod", &[(6, 8)]),
+                ("cleanup", &[(10, 12)]),
+            ],
+        );
+
+        // TOML (.toml): `[table]` and `[[array_of_tables]]` headers, excluding indented/inline arrays
+        let toml = "\
+[package] # metadata
+name = \"fastsh\"
+features = [
+    [\"a\", \"b\"],
+]
+
+[dependencies]
+serde = \"1\"
+
+[[bin]]
+name = \"fastsh\"
+path = \"src/main.rs\"
+";
+        assert!(is_outline_line("toml", "[package] # metadata"));
+        assert!(is_outline_line("toml", "[dependencies]"));
+        assert!(is_outline_line("toml", "[[bin]]"));
+        assert!(!is_outline_line("toml", "    [\"a\", \"b\"],"));
+        assert!(!is_outline_line("toml", "[\"a\", \"b\"]"));
+        check_symbols(
+            "toml",
+            toml,
+            &[
+                ("package", &[(1, 5)]),
+                ("dependencies", &[(7, 8)]),
+                ("bin", &[(10, 12)]),
+            ],
+        );
     }
 }
