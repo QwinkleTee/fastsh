@@ -493,13 +493,15 @@ fn is_markdown_heading(line: &str) -> bool {
 }
 
 fn strip_ascii_ci_keyword<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
-    if s.len() > kw.len() && s[..kw.len()].eq_ignore_ascii_case(kw) {
-        let rest = &s[kw.len()..];
-        if rest.starts_with(char::is_whitespace) {
-            return Some(rest.trim_start());
-        }
-    }
-    None
+    let rest = strip_ascii_ci_prefix(s, kw)?;
+    rest.starts_with(char::is_whitespace).then(|| rest.trim_start())
+}
+
+/// `get` and not a slice index: the prefix length may fall inside a multi-byte character.
+fn strip_ascii_ci_prefix<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    s.get(..prefix.len())
+        .filter(|head| head.eq_ignore_ascii_case(prefix))
+        .map(|_| &s[prefix.len()..])
 }
 
 /// Extracts the declared symbol name from a PowerShell `function`/`filter`/`workflow`/`class`/`enum`
@@ -516,13 +518,7 @@ fn extract_powershell_decl_name(line: &str) -> Option<&str> {
     // Strip optional PowerShell scope qualifier such as `script:` or `global:`.
     let after_scope = ["script:", "global:", "local:", "private:"]
         .into_iter()
-        .find_map(|prefix| {
-            if rest.len() > prefix.len() && rest[..prefix.len()].eq_ignore_ascii_case(prefix) {
-                Some(&rest[prefix.len()..])
-            } else {
-                None
-            }
-        })
+        .find_map(|prefix| strip_ascii_ci_prefix(rest, prefix))
         .unwrap_or(rest);
     let bytes = after_scope.as_bytes();
     if bytes.is_empty() || !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
@@ -4829,6 +4825,21 @@ static const char* name_of(int id) {
         check_symbols("go", go, &[("f", &[(1, 5)])]);
         let ts = "function f({ a }: { a: string }) {\n  return `x ${a ? '}' : `{`} y`;\n}\nconst g = wrap(() => {\n  return 1;\n})\nconst h = 1;\n";
         check_symbols("ts", ts, &[("f", &[(1, 3)]), ("g", &[(4, 6)])]);
+    }
+
+    #[test]
+    fn outline_accepts_non_ascii_text_at_any_keyword_length() {
+        // Put a multi-byte character across every offset the keyword and scope checks cut at.
+        for ch in ["é", "漢", "😀"] {
+            for n in 0..12 {
+                let text = format!("{}{ch} = 1", "a".repeat(n));
+                for ext in ["ps1", "sh", "toml"] {
+                    assert!(!is_outline_line(ext, &text), "{ext}: {text}");
+                    assert!(!is_outline_line(ext, &format!("function {text}")), "{ext}: {text}");
+                }
+            }
+        }
+        check_symbols("ps1", "abcé = 1\nfunction Get-A {\n  1\n}\n", &[("Get-A", &[(2, 4)])]);
     }
 
     #[test]
