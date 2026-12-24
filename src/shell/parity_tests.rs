@@ -639,6 +639,25 @@ b
 "#,
             0,
         ),
+        (
+            r#"printf 'b\na\n' | awk '{print | "sort"}'; awk 'BEGIN{system("printf \"d\\nc\\n\" | sort | head -n 1"); "basename a/b" | getline x; print x}'; perl -e 'print `basename c/d`'"#,
+            r#"a
+b
+c
+b
+d
+"#,
+            0,
+        ),
+        (
+            r#"printf 'x\ny\n' >f; awk -f /dev/stdin f <<< '{print NR, $0}'; echo '{print $0 "!"}' | awk -f - f"#,
+            r#"1 x
+2 y
+x!
+y!
+"#,
+            0,
+        ),
     ];
     check("programs", &cases).await;
 }

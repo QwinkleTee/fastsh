@@ -3109,6 +3109,37 @@ pub fn spawn_cmd_raw(
     spawn_win32_process(&comspec, cmdline_w, cwd, env)
 }
 
+/// The environment for an MSYS `awk` or `perl`, which start their commands with an `sh` that looks
+/// for `sort` and `ls` on PATH alone. The tools beside the program come first, as in Git Bash:
+/// Windows has its own `sort`.
+fn unix_tools_first(
+    program: &Path,
+    env: &HashMap<OsString, OsString>,
+) -> Option<HashMap<OsString, OsString>> {
+    let stem = program.file_stem()?.to_str()?.to_ascii_lowercase();
+    if !["awk", "gawk", "perl"].contains(&stem.as_str()) {
+        return None;
+    }
+    let tools = program.parent()?;
+    if !tools.join("msys-2.0.dll").is_file() {
+        return None;
+    }
+    let mut changed = env.clone();
+    let key = env
+        .keys()
+        .find(|k| k.to_string_lossy().eq_ignore_ascii_case("PATH"))
+        .cloned()
+        .unwrap_or_else(|| OsString::from("PATH"));
+    let path = changed.entry(key).or_default();
+    let mut dirs = tools.as_os_str().to_os_string();
+    if !path.is_empty() {
+        dirs.push(";");
+        dirs.push(&*path);
+    }
+    *path = dirs;
+    Some(changed)
+}
+
 struct ChildStdioHandles {
     stdin_read: OwnedHandle,
     stdout_write: OwnedHandle,
@@ -3179,7 +3210,7 @@ fn spawn_into_job_with_stdio(
         );
         Cow::Owned(cloned)
     } else {
-        Cow::Borrowed(env)
+        unix_tools_first(actual_prog, env).map_or(Cow::Borrowed(env), Cow::Owned)
     };
 
     let app_w = to_wide_null(actual_prog.as_os_str());
