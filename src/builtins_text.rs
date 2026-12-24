@@ -3945,6 +3945,34 @@ pub(crate) const FOLD_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
+/// `-3`, `-b3` and `-sb3` are the old way to write `-w3`.
+pub(crate) fn parse_fold(args: &[String]) -> Result<crate::args::ParsedArgs, String> {
+    let mut words = Vec::with_capacity(args.len() + 1);
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            words.push(arg.clone());
+            words.extend(args.by_ref().cloned());
+            break;
+        }
+        let split = arg.strip_prefix('-').and_then(|rest| {
+            let at = rest.find(|c| !matches!(c, 'b' | 's'))?;
+            let (flags, width) = rest.split_at(at);
+            width.bytes().all(|b| b.is_ascii_digit()).then_some((flags, width))
+        });
+        match split {
+            Some((flags, width)) => {
+                if !flags.is_empty() {
+                    words.push(format!("-{flags}"));
+                }
+                words.push(format!("-w{width}"));
+            }
+            None => words.push(arg.clone()),
+        }
+    }
+    PosixArgParser::parse("fold", FOLD_SPECS, &words, ParseOptions::default())
+}
+
 pub(crate) fn run_fold_sync(
     args: &[String],
     cwd: &Path,
@@ -3953,7 +3981,7 @@ pub(crate) fn run_fold_sync(
     stdout: &mut ShellPipeWriter,
     stderr: &mut ShellPipeWriter,
 ) -> i32 {
-    let parsed = match PosixArgParser::parse("fold", FOLD_SPECS, args, ParseOptions::default()) {
+    let parsed = match parse_fold(args) {
         Ok(p) => p,
         Err(e) => {
             let _ = stderr.write_line(&e);
