@@ -13,7 +13,7 @@ use deno_task_shell::ShellPipeReader;
 use grep_matcher::{Captures as _, Matcher as _};
 
 use crate::args::{ParseOptions, PosixArgParser};
-use crate::builtins_text::{run_printf_sync, COMPACT_SPECS, CUT_SPECS, FOLD_SPECS, NL_SPECS};
+use crate::builtins_text::{run_printf_sync, COMPACT_SPECS, CUT_SPECS, NL_SPECS};
 use crate::encoding::ICONV_SPECS;
 use crate::hash_ops::HASH_FLAGS;
 use crate::runner_win::{self, ChildHooks, ChildMode, ManagedChild, OwnedHandle, PipeSink};
@@ -5641,6 +5641,26 @@ fn replace_pattern(
     out
 }
 
+/// `${PWD##*/}` and similar: the folder is stored with `\`, so an operator that looks for `/` gets
+/// it with `/`. `None` when that finds nothing either.
+fn transform_folder(
+    val: &str,
+    op: &str,
+    frame: &mut PlanFrame,
+    sink: &mut OutputBuf,
+) -> Result<Option<String>, String> {
+    let looks_for_slash = match op.as_bytes().first() {
+        Some(b'#' | b'%') => op.contains('/'),
+        Some(b'/') => op.contains("\\/"),
+        _ => false,
+    };
+    if !looks_for_slash || !val.contains('\\') {
+        return Ok(None);
+    }
+    let slashed = val.replace('\\', "/");
+    Ok(transform_value(&slashed, op, frame, sink)?.filter(|new| *new != slashed))
+}
+
 /// Applies an operator that turns one value into another; `None` when `op` is not one.
 fn transform_value(
     val: &str,
@@ -5953,6 +5973,11 @@ fn eval_param_outcome<'a>(
         let chars: Vec<char> = val.chars().collect();
         let range = eval_slice_range(spec, chars.len(), frame, sink)?;
         return Ok(ParamOutcome::Scalar(chars[range].iter().collect()));
+    }
+    if subscript.is_none() && matches!(name.as_str(), "PWD" | "OLDPWD") {
+        if let Some(v) = transform_folder(&val, op, frame, sink)? {
+            return Ok(ParamOutcome::Scalar(v));
+        }
     }
     match transform_value(&val, op, frame, sink)? {
         Some(v) => Ok(ParamOutcome::Scalar(v)),
@@ -10824,9 +10849,7 @@ fn cmd_actually_reads_stdin(cmd_name: &str, rest_args: &[String]) -> bool {
             !parsed.has("help") && operands_need_stdin(&parsed.into_positionals())
         }
         "fold" => {
-            let Ok(parsed) =
-                PosixArgParser::parse("fold", FOLD_SPECS, rest_args, ParseOptions::default())
-            else {
+            let Ok(parsed) = crate::builtins_text::parse_fold(rest_args) else {
                 return true;
             };
             !parsed.has("help") && operands_need_stdin(&parsed.into_positionals())

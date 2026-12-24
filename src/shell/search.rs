@@ -2611,6 +2611,28 @@ fn basic_regex_to_rust(pattern: &str) -> String {
     out
 }
 
+/// Why the real grep has to run: the regex engine here has no back-references such as `\1`.
+pub(super) fn grep_back_reference(parsed: &crate::args::ParsedArgs) -> Option<String> {
+    if parsed.has("fixed_strings") {
+        return None;
+    }
+    let mut patterns = parsed.strs("regexp");
+    if patterns.is_empty() {
+        patterns.extend(parsed.positionals().first().map(String::as_str));
+    }
+    let refers_back = |pattern: &&str| {
+        let mut chars = pattern.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' && matches!(chars.next(), Some('1'..='9')) {
+                return true;
+            }
+        }
+        false
+    };
+    let pattern = patterns.into_iter().find(refers_back)?;
+    Some(format!("grep: unsupported back-reference in '{pattern}'"))
+}
+
 /// Error text for a pattern the regex engine rejected. The usual cause is a literal string
 /// that happens to contain regex metacharacters, so unless `-F` is already on the message
 /// ends with the two ways out.
