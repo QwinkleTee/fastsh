@@ -4668,6 +4668,42 @@ fn compute_wait_ms(deadline: Option<Instant>, now: Instant) -> u32 {
     }
 }
 
+/// Resolves `python` to its leaf interpreter (`sys.executable`) once per test process,
+/// shell-quoted if needed, so Job Object helper/kill tests keep passing when `PATH` points to
+/// a Microsoft Store App Execution Alias or `PythonManager` shim (#204).
+///
+/// Probing `sys.executable` directly bypasses multi-hop redirectors (e.g. `WindowsApps\python.exe`
+/// → `PythonManager\python.exe` → `pythoncore\python.exe`) where resolving `IO_REPARSE_TAG_APPEXECLINK`
+/// once is not enough. Falls back to `"python"` if probing fails.
+#[cfg(test)]
+pub(crate) fn test_python_cmd() -> &'static str {
+    static CMD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CMD.get_or_init(|| {
+        let resolved = std::process::Command::new("python")
+            .args(["-I", "-c", "import sys; print(sys.executable)"])
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && std::path::Path::new(s).is_file());
+        match resolved {
+            Some(exe) => format_test_exe_for_shell(&exe),
+            None => "python".to_string(),
+        }
+    })
+}
+
+#[cfg(test)]
+fn format_test_exe_for_shell(exe: &str) -> String {
+    let posix = exe.replace('\\', "/");
+    if posix.contains([' ', '\t', '\'', '"', '(', ')', '&', ';', '$']) {
+        format!("'{}'", posix.replace('\'', "'\\''"))
+    } else {
+        posix
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5466,5 +5502,17 @@ mod tests {
         assert!(changed_just_now(Some(u128::MAX)));
         assert!(!changed_just_now(Some(0)));
         assert!(!changed_just_now(None));
+    }
+
+    #[test]
+    fn format_test_exe_for_shell_handles_spaces_and_backslashes() {
+        assert_eq!(
+            format_test_exe_for_shell(r"C:\Python312\python.exe"),
+            "C:/Python312/python.exe"
+        );
+        assert_eq!(
+            format_test_exe_for_shell(r"C:\Program Files\Python 3.12\python.exe"),
+            "'C:/Program Files/Python 3.12/python.exe'"
+        );
     }
 }

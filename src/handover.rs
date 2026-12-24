@@ -212,18 +212,24 @@ mod tests {
     }
 
     // Each line is one write: two pipes may otherwise mix within a line.
-    const TICKS: &str = "python -c \"import time,sys\nfor i in range(12):\n  sys.stdout.write('t%d\\n' % i); sys.stdout.flush(); sys.stderr.write('e%d\\n' % i); sys.stderr.flush(); time.sleep(.25)\nsys.exit(3)\"";
+    fn ticks_cmd() -> String {
+        let py = crate::runner_win::test_python_cmd();
+        format!(
+            "{py} -c \"import time,sys\nfor i in range(12):\n  sys.stdout.write('t%d\\n' % i); sys.stdout.flush(); sys.stderr.write('e%d\\n' % i); sys.stderr.flush(); time.sleep(.25)\nsys.exit(3)\""
+        )
+    }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn every_kind_of_command_goes_on_and_loses_no_line() {
+        let ticks = ticks_cmd();
         let shapes = [
-            (TICKS.to_string(), 3),
-            (format!("echo first; {TICKS}; echo last"), 0),
-            (format!("{TICKS} 2>&1 | cat"), 0),
-            (format!("{{ {TICKS}; }} 2>&1"), 3),
-            (format!("for i in 1; do ({TICKS}); done"), 3),
-            (format!("x=$(echo a); {TICKS} | grep -v zzz; echo $x"), 0),
-            (format!("{TICKS} & wait"), 0),
+            (ticks.clone(), 3),
+            (format!("echo first; {ticks}; echo last"), 0),
+            (format!("{ticks} 2>&1 | cat"), 0),
+            (format!("{{ {ticks}; }} 2>&1"), 3),
+            (format!("for i in 1; do ({ticks}); done"), 3),
+            (format!("x=$(echo a); {ticks} | grep -v zzz; echo $x"), 0),
+            (format!("{ticks} & wait"), 0),
         ];
         let sessions = Arc::new(SessionManager::new());
         let all = shapes.iter().map(|(cmd, code)| {
@@ -266,11 +272,16 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_result_before_the_deadline_is_the_same_as_without_one() {
         let sessions = Arc::new(SessionManager::new());
+        let py = crate::runner_win::test_python_cmd();
+        let py_exit = format!(
+            "{py} -c \"import sys; print('x'); print('y', file=sys.stderr); sys.exit(4)\""
+        );
+        let py_subst = format!("x=$({py} -c \"print(5)\" 2>&1); echo $((x+1))");
         for cmd in [
             "echo a; echo b >&2; false",
-            "python -c \"import sys; print('x'); print('y', file=sys.stderr); sys.exit(4)\"",
+            py_exit.as_str(),
             "printf 'b\\na\\n' | sort | tee /dev/stderr",
-            "x=$(python -c \"print(5)\" 2>&1); echo $((x+1))",
+            py_subst.as_str(),
             "ls /no/such/dir_834; echo $?",
             "echo ${bad:?no value}",
             "f() { return 5; }; f",
@@ -295,11 +306,12 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn the_callers_timeout_keeps_running_after_the_handover() {
         let sessions = Arc::new(SessionManager::new());
-        let early = run(job(TICKS, Some(700)), None, &host(&sessions, 1_500))
+        let ticks = ticks_cmd();
+        let early = run(job(&ticks, Some(700)), None, &host(&sessions, 1_500))
             .await
             .unwrap();
         assert!(early.timed_out && session_of(&early).is_none(), "{early:?}");
-        let late = run(job(TICKS, Some(1_600)), None, &host(&sessions, 900))
+        let late = run(job(&ticks, Some(1_600)), None, &host(&sessions, 900))
             .await
             .unwrap();
         let rest = read_to_end(&sessions, session_of(&late).unwrap()).await;
@@ -313,11 +325,12 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn without_a_free_session_the_command_is_stopped_with_its_output() {
         let sessions = Arc::new(SessionManager::with_max_sessions(1));
-        let first = run(job(TICKS, None), None, &host(&sessions, 700))
+        let ticks = ticks_cmd();
+        let first = run(job(&ticks, None), None, &host(&sessions, 700))
             .await
             .unwrap();
         assert!(session_of(&first).is_some());
-        let second = run(job(TICKS, None), None, &host(&sessions, 1_200))
+        let second = run(job(&ticks, None), None, &host(&sessions, 1_200))
             .await
             .unwrap();
         assert!(
@@ -332,9 +345,12 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_closing_note_does_not_push_out_unread_output() {
-        let cmd = "python -c \"import sys,time; time.sleep(.8); sys.stdout.write('FIRST'+'x'*3000000); sys.stdout.flush(); time.sleep(20)\"";
+        let py = crate::runner_win::test_python_cmd();
+        let cmd = format!(
+            "{py} -c \"import sys,time; time.sleep(.8); sys.stdout.write('FIRST'+'x'*3000000); sys.stdout.flush(); time.sleep(20)\""
+        );
         let sessions = Arc::new(SessionManager::new());
-        let out = run(job(cmd, Some(2_000)), None, &host(&sessions, 500))
+        let out = run(job(&cmd, Some(2_000)), None, &host(&sessions, 500))
             .await
             .unwrap();
         let rest = read_to_end(&sessions, session_of(&out).unwrap()).await;
@@ -346,8 +362,9 @@ mod tests {
     fn beating(name: &str) -> (PathBuf, String) {
         let file = std::env::temp_dir().join(format!("fastsh_{name}_{}", std::process::id()));
         let _ = std::fs::remove_file(&file);
+        let py = crate::runner_win::test_python_cmd();
         let cmd = format!(
-            "python -c \"import time\nfor i in range(200):\n  open(r'{}','a').write('x'); time.sleep(.05)\"",
+            "{py} -c \"import time\nfor i in range(200):\n  open(r'{}','a').write('x'); time.sleep(.05)\"",
             file.display()
         );
         (file, cmd)

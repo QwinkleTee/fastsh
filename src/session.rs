@@ -5421,15 +5421,19 @@ mod tests {
         let cwd = base.to_string_lossy().into_owned();
         let data = base.join("data");
 
+        let py = crate::runner_win::test_python_cmd();
         // R2-P0-2: Kill and SessionManager::drop shutdown must publish cancellation before
         // terminating children so the command following the killed child never overwrites `data`
         // (12 consecutive trials: 9 via explicit kill, 3 via manager drop/shutdown).
+        let kill_cmd = format!(
+            "for i in 1; do {py} -c \"import time; print(123); time.sleep(2)\"; echo yes > data; done"
+        );
         for trial in 0..12 {
             let mgr = SessionManager::new();
             std::fs::write(&data, b"KEEP\n").unwrap();
             let started = mgr
                 .start_with_root_opts(
-                    "for i in 1; do python -c \"import time; print(123); time.sleep(2)\"; echo yes > data; done",
+                    &kill_cmd,
                     Some(&cwd),
                     Some(&base),
                     Some("123"),
@@ -5462,9 +5466,12 @@ mod tests {
         // well before a 3 s trailing sleep completes.
         let mgr = SessionManager::new();
         let t_ps = Instant::now();
+        let diff_cmd = format!(
+            "diff <({py} -c \"import sys,time; sys.stderr.write('123'); sys.stderr.flush(); time.sleep(3)\") <(echo ok)"
+        );
         let s_ps = mgr
             .start_with_root_opts(
-                "diff <(python -c \"import sys,time; sys.stderr.write('123'); sys.stderr.flush(); time.sleep(3)\") <(echo ok)",
+                &diff_cmd,
                 Some(&cwd),
                 Some(&base),
                 Some("123"),
@@ -5481,9 +5488,12 @@ mod tests {
         );
 
         let t_cs = Instant::now();
+        let subst_cmd = format!(
+            "for i in 1; do echo \"$({py} -c 'import sys,time; sys.stderr.write(\"123\"); sys.stderr.flush(); time.sleep(3)')\"; done"
+        );
         let s_cs = mgr
             .start_with_root_opts(
-                "for i in 1; do echo \"$(python -c 'import sys,time; sys.stderr.write(\"123\"); sys.stderr.flush(); time.sleep(3)')\"; done",
+                &subst_cmd,
                 Some(&cwd),
                 Some(&base),
                 Some("123"),
@@ -5509,23 +5519,24 @@ mod tests {
         std::fs::create_dir_all(&base).unwrap();
         let cwd = base.to_string_lossy().into_owned();
         let data = base.join("data");
+        let py = crate::runner_win::test_python_cmd();
 
         let cases = [
             (
                 "pipeline_worker",
-                "for i in 1; do python -c \"import time; print(123); time.sleep(2)\"; echo yes > data; done | cat",
+                format!("for i in 1; do {py} -c \"import time; print(123); time.sleep(2)\"; echo yes > data; done | cat"),
             ),
             (
                 "diff_procsub_worker",
-                "diff <(python -c 'import time,sys; print(123,file=sys.stderr,flush=True); time.sleep(2)'; echo yes > data) <(echo other)",
+                format!("diff <({py} -c 'import time,sys; print(123,file=sys.stderr,flush=True); time.sleep(2)'; echo yes > data) <(echo other)"),
             ),
             (
                 "redirect_target_subst",
-                "for i in 1; do echo hi > \"$(echo data; python -c 'import time,sys; print(123,file=sys.stderr,flush=True); time.sleep(2)')\"; done",
+                format!("for i in 1; do echo hi > \"$(echo data; {py} -c 'import time,sys; print(123,file=sys.stderr,flush=True); time.sleep(2)')\"; done"),
             ),
         ];
 
-        for (label, cmd) in cases {
+        for (label, cmd) in &cases {
             for trial in 0..8 {
                 let mgr = SessionManager::new();
                 std::fs::write(&data, b"KEEP\n").unwrap();
@@ -5648,10 +5659,12 @@ mod tests {
 
     #[test]
     fn direct_session_is_running_until_its_last_helper_is_gone() {
+        let py = crate::runner_win::test_python_cmd();
+        let cmd = format!("{py} -I helper_main.py");
         for inherited in [false, true] {
             let fx = HelperFixture::new(&format!("helper_direct_{inherited}"), inherited);
             let mgr = SessionManager::new();
-            let id = fx.start(&mgr, "python -I helper_main.py");
+            let id = fx.start(&mgr, &cmd);
             let shared = session_shared(&mgr, &id);
             wait_state(&shared, "main exit", |st| st.main_exit.is_some());
             let job = lock_unpoisoned(&shared.0).job.clone().unwrap();
@@ -5694,10 +5707,12 @@ mod tests {
 
     #[test]
     fn ending_a_session_leaves_no_helper_behind() {
+        let py = crate::runner_win::test_python_cmd();
+        let cmd = format!("{py} -I helper_main.py");
         for how in ["kill", "drop", "blocked write"] {
             let fx = HelperFixture::new(&format!("helper_end_{}", how.replace(' ', "_")), false);
             let mgr = Arc::new(SessionManager::new());
-            let id = fx.start(&mgr, "python -I helper_main.py");
+            let id = fx.start(&mgr, &cmd);
             let shared = session_shared(&mgr, &id);
             wait_state(&shared, "main exit", |st| st.main_exit.is_some());
             let job = lock_unpoisoned(&shared.0).job.clone().unwrap();
@@ -5722,14 +5737,15 @@ mod tests {
 
     #[test]
     fn script_session_exits_only_after_a_steps_helper_is_gone() {
+        let py = crate::runner_win::test_python_cmd();
+        let cmd = format!(
+            "true; FASTSH_TEST_HELPER_END_PAUSE_MS=400 {py} -I helper_main.py; echo AFTER $?"
+        );
         for inherited in [false, true] {
             let fx = HelperFixture::new(&format!("helper_script_{inherited}"), inherited);
             let mgr = SessionManager::new();
             // The pause holds the step between the main process's exit and the helper's end.
-            let id = fx.start(
-                &mgr,
-                "true; FASTSH_TEST_HELPER_END_PAUSE_MS=400 python -I helper_main.py; echo AFTER $?",
-            );
+            let id = fx.start(&mgr, &cmd);
             let shared = session_shared(&mgr, &id);
             let job = {
                 let sessions = lock_unpoisoned(&mgr.sessions);
