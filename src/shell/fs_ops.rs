@@ -2417,12 +2417,9 @@ fn parse_env_truthy(val: &OsStr) -> bool {
     )
 }
 
-/// Validates and normalizes a path for Windows `SHFileOperationW` recycling.
-///
-/// `SHFileOperationW` does not accept `\\?\` verbatim prefixes or forward slashes, expands `*`/`?`
-/// wildcards, and silently falls back to permanent deletion on UNC shares when `FOF_NOCONFIRMATION`
-/// is set. Rejecting UNC/non-drive paths, wildcards, embedded NULs, and `> MAX_PATH` paths up front
-/// guarantees `rm --recycle` fails loudly instead of hard-deleting.
+/// Validates and normalizes a path for the Windows shell, which does not accept `\\?\` verbatim
+/// prefixes or forward slashes. UNC/non-drive paths, wildcards, embedded NULs, and `> MAX_PATH`
+/// paths are refused up front with a clear message.
 fn prepare_recyclable_windows_path(path: &Path) -> io::Result<(String, String)> {
     let raw = path.to_str().ok_or_else(|| {
         io::Error::new(
@@ -2463,7 +2460,7 @@ fn prepare_recyclable_windows_path(path: &Path) -> io::Result<(String, String)> 
             "cannot recycle path without a local drive root",
         ));
     }
-    // Strip trailing separators on non-root paths (e.g. `dist/`) for `SHFileOperationW`.
+    // Strip trailing separators on non-root paths (e.g. `dist/`) for the shell.
     while normalized.len() > 3 && normalized.ends_with('\\') {
         normalized.pop();
     }
@@ -2485,17 +2482,15 @@ fn prepare_recyclable_windows_path(path: &Path) -> io::Result<(String, String)> 
 
 /// Moves a file or directory to the Windows Recycle Bin without UI prompts.
 ///
-/// Pre-checks `GetDriveTypeW` (`DRIVE_FIXED`) and `SHQueryRecycleBinW` before calling
-/// `SHFileOperationW` (`FO_DELETE | FOF_ALLOWUNDO`) so volumes without an active Recycle Bin
-/// fail cleanly rather than falling back to a permanent delete.
+/// Drives without a Recycle Bin are refused first. Windows also removes an item for good when the bin
+/// is turned off or too small. For a folder `recycle_bin::delete` stops that in time. For a single
+/// file Windows does not tell beforehand, so a second hard link keeps the data until the file is seen
+/// in the bin, and puts it back otherwise.
 #[cfg(windows)]
 fn recycle_path_windows(path: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
-    use windows_sys::Win32::UI::Shell::{
-        SHFileOperationW, SHQueryRecycleBinW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI,
-        FOF_SILENT, FO_DELETE, SHFILEOPSTRUCTW, SHQUERYRBINFO,
-    };
+    use windows_sys::Win32::UI::Shell::{SHQueryRecycleBinW, SHQUERYRBINFO};
 
     const DRIVE_FIXED: u32 = 3;
 
@@ -2532,29 +2527,367 @@ fn recycle_path_windows(path: &Path) -> io::Result<()> {
         ));
     }
 
-    // `SHFileOperationW` requires a double-NUL-terminated UTF-16 path list.
-    let from_wide: Vec<u16> = OsStr::new(&normalized)
+    let wide: Vec<u16> = OsStr::new(&normalized)
         .encode_wide()
-        .chain([0u16, 0u16])
+        .chain(std::iter::once(0))
         .collect();
-    let mut op = SHFILEOPSTRUCTW {
-        hwnd: std::ptr::null_mut(),
-        wFunc: FO_DELETE,
-        pFrom: from_wide.as_ptr(),
-        pTo: std::ptr::null(),
-        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI) as u16,
-        fAnyOperationsAborted: 0,
-        hNameMappings: std::ptr::null_mut(),
-        lpszProgressTitle: std::ptr::null(),
+    let spare = if fs::symlink_metadata(path)?.is_file() {
+        Some(spare_hard_link(path)?)
+    } else {
+        None
     };
-    // SAFETY: `from_wide` stays alive and double-NUL-terminated for the entire call; `pTo` is null.
-    let ret = unsafe { SHFileOperationW(&mut op) };
-    if ret != 0 || op.fAnyOperationsAborted != 0 {
-        return Err(io::Error::other(format!(
-            "failed to move to Recycle Bin (SHFileOperationW code {ret:#x})"
-        )));
+    // The shell objects need a single-threaded COM apartment, which a pooled thread may not have.
+    let result = std::thread::scope(|s| s.spawn(|| recycle_bin::delete(&wide)).join())
+        .unwrap_or_else(|_| Err(io::Error::other("Recycle Bin worker thread panicked")));
+    let Some(spare) = spare else {
+        return result;
+    };
+    let gone = matches!(fs::symlink_metadata(path), Err(e) if e.kind() == io::ErrorKind::NotFound);
+    if result.is_err() && gone {
+        fs::rename(&spare, path).map_err(|e| {
+            io::Error::other(format!(
+                "the Recycle Bin did not take it; its data is kept in {} ({e})",
+                spare.display()
+            ))
+        })?;
+        return Err(io::Error::new(io::ErrorKind::Unsupported, recycle_bin::REFUSED));
     }
-    Ok(())
+    fs::remove_file(&spare).map_err(|e| {
+        io::Error::other(format!("cannot remove the temporary link {}: {e}", spare.display()))
+    })?;
+    result
+}
+
+/// Gives a file a second, unused name in its own folder.
+#[cfg(windows)]
+fn spare_hard_link(path: &Path) -> io::Result<PathBuf> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let spare = path.with_file_name(format!(".fastsh-recycle-{}-{n}", std::process::id()));
+        match fs::hard_link(path, &spare) {
+            Ok(()) => return Ok(spare),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("cannot recycle safely, the file could not be hard-linked first ({e})"),
+                ))
+            }
+        }
+    }
+}
+
+/// `IFileOperation` with a progress sink. `SHFileOperationW` cannot do this job: without a prompt it
+/// deletes for good whatever does not fit in the bin, and still reports success.
+#[cfg(windows)]
+mod recycle_bin {
+    use std::cell::Cell;
+    use std::ffi::c_void;
+    use std::io;
+    use std::ptr::null_mut;
+    use windows_sys::core::{GUID, HRESULT};
+    use windows_sys::Win32::Foundation::{E_ABORT, E_NOINTERFACE, E_POINTER, S_OK};
+    use windows_sys::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+    };
+    use windows_sys::Win32::UI::Shell::{
+        FileOperation, SHCreateItemFromParsingName, FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE,
+        FOF_ALLOWUNDO, FOF_NO_CONNECTED_ELEMENTS, FOF_NO_UI, TSF_DELETE_RECYCLE_IF_POSSIBLE,
+    };
+
+    const IID_IUNKNOWN: GUID = GUID::from_u128(0x00000000_0000_0000_c000_000000000046);
+    const IID_ISHELL_ITEM: GUID = GUID::from_u128(0x43826d1e_e718_42ee_bc55_a1e261c37bfe);
+    const IID_IFILE_OPERATION: GUID = GUID::from_u128(0x947aab5f_0a5c_4c13_b4d6_4bf7836fc9f8);
+    const IID_IFILE_OPERATION_PROGRESS_SINK: GUID =
+        GUID::from_u128(0x04b0f1a7_9490_44bc_96e1_4296a31252e2);
+
+    pub(super) const REFUSED: &str =
+        "not deleted: it cannot go to the Recycle Bin (too large, or the bin is turned off)";
+
+    type Obj = *mut c_void;
+
+    /// `IFileOperationProgressSink`, in vtable order.
+    #[repr(C)]
+    struct SinkVtbl {
+        query_interface: unsafe extern "system" fn(Obj, *const GUID, *mut Obj) -> HRESULT,
+        add_ref: unsafe extern "system" fn(Obj) -> u32,
+        release: unsafe extern "system" fn(Obj) -> u32,
+        start: unsafe extern "system" fn(Obj) -> HRESULT,
+        finish: unsafe extern "system" fn(Obj, HRESULT) -> HRESULT,
+        pre_rename: unsafe extern "system" fn(Obj, u32, Obj, *const u16) -> HRESULT,
+        post_rename: unsafe extern "system" fn(Obj, u32, Obj, *const u16, HRESULT, Obj) -> HRESULT,
+        pre_move: unsafe extern "system" fn(Obj, u32, Obj, Obj, *const u16) -> HRESULT,
+        post_move:
+            unsafe extern "system" fn(Obj, u32, Obj, Obj, *const u16, HRESULT, Obj) -> HRESULT,
+        pre_copy: unsafe extern "system" fn(Obj, u32, Obj, Obj, *const u16) -> HRESULT,
+        post_copy:
+            unsafe extern "system" fn(Obj, u32, Obj, Obj, *const u16, HRESULT, Obj) -> HRESULT,
+        pre_delete: unsafe extern "system" fn(Obj, u32, Obj) -> HRESULT,
+        post_delete: unsafe extern "system" fn(Obj, u32, Obj, HRESULT, Obj) -> HRESULT,
+        pre_new: unsafe extern "system" fn(Obj, u32, Obj, *const u16) -> HRESULT,
+        #[allow(clippy::type_complexity)]
+        post_new: unsafe extern "system" fn(
+            Obj,
+            u32,
+            Obj,
+            *const u16,
+            *const u16,
+            u32,
+            HRESULT,
+            Obj,
+        ) -> HRESULT,
+        update_progress: unsafe extern "system" fn(Obj, u32, u32) -> HRESULT,
+        reset_timer: unsafe extern "system" fn(Obj) -> HRESULT,
+        pause_timer: unsafe extern "system" fn(Obj) -> HRESULT,
+        resume_timer: unsafe extern "system" fn(Obj) -> HRESULT,
+    }
+
+    /// Lives on the stack of `delete`, which outlives every COM reference to it, so the reference
+    /// count is not tracked.
+    #[repr(C)]
+    struct Sink {
+        vtbl: *const SinkVtbl,
+        refused: Cell<bool>,
+        recycled: Cell<bool>,
+        delete_hr: Cell<HRESULT>,
+    }
+
+    unsafe extern "system" fn query_interface(
+        this: Obj,
+        iid: *const GUID,
+        out: *mut Obj,
+    ) -> HRESULT {
+        if iid.is_null() || out.is_null() {
+            return E_POINTER;
+        }
+        let same = |a: &GUID, b: &GUID| {
+            (a.data1, a.data2, a.data3, a.data4) == (b.data1, b.data2, b.data3, b.data4)
+        };
+        let known = same(&*iid, &IID_IUNKNOWN) || same(&*iid, &IID_IFILE_OPERATION_PROGRESS_SINK);
+        *out = if known { this } else { null_mut() };
+        if known {
+            S_OK
+        } else {
+            E_NOINTERFACE
+        }
+    }
+    unsafe extern "system" fn count(_: Obj) -> u32 {
+        1
+    }
+    unsafe extern "system" fn ok(_: Obj) -> HRESULT {
+        S_OK
+    }
+    unsafe extern "system" fn finish(_: Obj, _: HRESULT) -> HRESULT {
+        S_OK
+    }
+    unsafe extern "system" fn pre_rename(_: Obj, _: u32, _: Obj, _: *const u16) -> HRESULT {
+        S_OK
+    }
+    unsafe extern "system" fn post_rename(
+        _: Obj,
+        _: u32,
+        _: Obj,
+        _: *const u16,
+        _: HRESULT,
+        _: Obj,
+    ) -> HRESULT {
+        S_OK
+    }
+    unsafe extern "system" fn pre_transfer(
+        _: Obj,
+        _: u32,
+        _: Obj,
+        _: Obj,
+        _: *const u16,
+    ) -> HRESULT {
+        S_OK
+    }
+    unsafe extern "system" fn post_transfer(
+        _: Obj,
+        _: u32,
+        _: Obj,
+        _: Obj,
+        _: *const u16,
+        _: HRESULT,
+        _: Obj,
+    ) -> HRESULT {
+        S_OK
+    }
+    /// Windows leaves the recycle flag out for an item inside a folder it would delete for good.
+    unsafe extern "system" fn pre_delete(this: Obj, flags: u32, _: Obj) -> HRESULT {
+        if flags & TSF_DELETE_RECYCLE_IF_POSSIBLE as u32 != 0 {
+            return S_OK;
+        }
+        (*(this as *const Sink)).refused.set(true);
+        E_ABORT
+    }
+    /// `in_bin` is the item in the Recycle Bin, or null when it was deleted for good.
+    unsafe extern "system" fn post_delete(
+        this: Obj,
+        _: u32,
+        _: Obj,
+        hr: HRESULT,
+        in_bin: Obj,
+    ) -> HRESULT {
+        let sink = &*(this as *const Sink);
+        if hr < 0 {
+            sink.delete_hr.set(hr);
+        } else if !in_bin.is_null() {
+            sink.recycled.set(true);
+        }
+        S_OK
+    }
+    unsafe extern "system" fn post_new(
+        _: Obj,
+        _: u32,
+        _: Obj,
+        _: *const u16,
+        _: *const u16,
+        _: u32,
+        _: HRESULT,
+        _: Obj,
+    ) -> HRESULT {
+        S_OK
+    }
+    unsafe extern "system" fn update_progress(_: Obj, _: u32, _: u32) -> HRESULT {
+        S_OK
+    }
+
+    static SINK_VTBL: SinkVtbl = SinkVtbl {
+        query_interface,
+        add_ref: count,
+        release: count,
+        start: ok,
+        finish,
+        pre_rename,
+        post_rename,
+        pre_move: pre_transfer,
+        post_move: post_transfer,
+        pre_copy: pre_transfer,
+        post_copy: post_transfer,
+        pre_delete,
+        post_delete,
+        pre_new: pre_rename,
+        post_new,
+        update_progress,
+        reset_timer: ok,
+        pause_timer: ok,
+        resume_timer: ok,
+    };
+
+    struct ComApartment;
+    impl Drop for ComApartment {
+        fn drop(&mut self) {
+            // SAFETY: made only after `CoInitializeEx` succeeded on this thread.
+            unsafe { CoUninitialize() };
+        }
+    }
+
+    struct ComPtr(Obj);
+    impl ComPtr {
+        /// SAFETY: `slot` must be a valid vtable index of the object, and `T` its signature.
+        unsafe fn method<T: Copy>(&self, slot: usize) -> T {
+            let vtbl = *(self.0 as *const *const *const c_void);
+            std::mem::transmute_copy(&*vtbl.add(slot))
+        }
+    }
+    impl Drop for ComPtr {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: slot 2 of every COM object is `Release`.
+                unsafe {
+                    let release: unsafe extern "system" fn(Obj) -> u32 = self.method(2);
+                    release(self.0);
+                }
+            }
+        }
+    }
+
+    fn check(step: &str, hr: HRESULT) -> io::Result<()> {
+        if hr < 0 {
+            return Err(io::Error::other(format!(
+                "failed to move to Recycle Bin ({step}: HRESULT 0x{:08X})",
+                hr as u32
+            )));
+        }
+        Ok(())
+    }
+
+    /// `path` is a NUL-terminated absolute path. Call on a thread without a COM apartment.
+    pub(super) fn delete(path: &[u16]) -> io::Result<()> {
+        debug_assert_eq!(path.last(), Some(&0));
+        // Declared first, so it is dropped after the COM objects that point to it.
+        let sink = Sink {
+            vtbl: &SINK_VTBL,
+            refused: Cell::new(false),
+            recycled: Cell::new(false),
+            delete_hr: Cell::new(S_OK),
+        };
+        // SAFETY: every pointer passed below is valid for its call, the vtable slots and signatures
+        // are those of `IFileOperation` in shobjidl_core.h, and all calls stay on this thread.
+        unsafe {
+            check(
+                "CoInitializeEx",
+                CoInitializeEx(std::ptr::null(), COINIT_APARTMENTTHREADED as u32),
+            )?;
+            let _apartment = ComApartment;
+
+            let mut item = ComPtr(null_mut());
+            check(
+                "SHCreateItemFromParsingName",
+                SHCreateItemFromParsingName(
+                    path.as_ptr(),
+                    null_mut(),
+                    &IID_ISHELL_ITEM,
+                    &mut item.0,
+                ),
+            )?;
+            let mut op = ComPtr(null_mut());
+            check(
+                "CoCreateInstance",
+                CoCreateInstance(
+                    &FileOperation,
+                    null_mut(),
+                    CLSCTX_ALL,
+                    &IID_IFILE_OPERATION,
+                    &mut op.0,
+                ),
+            )?;
+
+            let set_flags: unsafe extern "system" fn(Obj, u32) -> HRESULT = op.method(5);
+            // Without FOF_NO_CONNECTED_ELEMENTS, `page.htm` takes the folder `page_files` with it.
+            let flags = FOF_ALLOWUNDO
+                | FOF_NO_UI
+                | FOF_NO_CONNECTED_ELEMENTS
+                | FOFX_EARLYFAILURE
+                | FOFX_RECYCLEONDELETE;
+            check("SetOperationFlags", set_flags(op.0, flags))?;
+
+            let delete_item: unsafe extern "system" fn(Obj, Obj, Obj) -> HRESULT = op.method(18);
+            let sink_ptr = &sink as *const Sink as Obj;
+            check("DeleteItem", delete_item(op.0, item.0, sink_ptr))?;
+
+            let perform: unsafe extern "system" fn(Obj) -> HRESULT = op.method(21);
+            let hr = perform(op.0);
+            if sink.refused.get() {
+                return Err(io::Error::new(io::ErrorKind::Unsupported, REFUSED));
+            }
+            check("delete", sink.delete_hr.get())?;
+            check("PerformOperations", hr)?;
+
+            let mut aborted = 0i32;
+            let any_aborted: unsafe extern "system" fn(Obj, *mut i32) -> HRESULT = op.method(22);
+            check("GetAnyOperationsAborted", any_aborted(op.0, &mut aborted))?;
+            if aborted != 0 {
+                return Err(io::Error::other("the move to the Recycle Bin was stopped"));
+            }
+            if !sink.recycled.get() {
+                return Err(io::Error::other("the Recycle Bin did not take it"));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(not(windows))]
@@ -4107,6 +4440,7 @@ mod tests {
             .unwrap();
         assert_eq!(r1.exit_code, 0, "stderr: {}", r1.stderr);
         assert!(!f1.exists(), "file should be moved to Recycle Bin");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0, "a temporary link was left behind");
 
         // 2. Recursive directory via `FASTSH_RM_RECYCLE=1 rm -rf dist/`
         let dist = dir.join("dist");
@@ -4135,6 +4469,48 @@ mod tests {
         assert_ne!(r4.exit_code, 0);
         assert!(r4.stderr.contains("is a directory"), "{}", r4.stderr);
         assert!(nonempty.join("keep.txt").exists());
+
+        // 5. Windows links `page.htm` with a folder `page_files`; only the named file may go
+        fs::create_dir_all(dir.join("page_files")).unwrap();
+        fs::write(dir.join("page.htm"), "page").unwrap();
+        let r5 = crate::shell::run_command("rm --recycle page.htm", Some(&cwd_s), None)
+            .await
+            .unwrap();
+        assert_eq!(r5.exit_code, 0, "stderr: {}", r5.stderr);
+        assert!(!dir.join("page.htm").exists());
+        assert!(dir.join("page_files").exists(), "a folder nobody named was removed");
+
+        // 6. A file or folder too large for the bin stays, with an error. Sparse, so it takes no space
+        fs::create_dir_all(dir.join("tree")).unwrap();
+        for name in ["huge.bin", "tree/huge.bin"] {
+            let huge = dir.join(name);
+            fs::write(&huge, "data").unwrap();
+            let sparse = std::process::Command::new("fsutil")
+                .args(["sparse", "setflag"])
+                .arg(&huge)
+                .output()
+                .is_ok_and(|o| o.status.success());
+            let grown = sparse
+                && fs::OpenOptions::new()
+                    .write(true)
+                    .open(&huge)
+                    .and_then(|f| f.set_len(8 << 40))
+                    .is_ok();
+            if !grown {
+                eprintln!("skipped: no 8 TB sparse file on this drive");
+                break;
+            }
+            let target = name.split('/').next().unwrap();
+            let r6 =
+                crate::shell::run_command(&format!("rm -r --recycle {target}"), Some(&cwd_s), None)
+                    .await
+                    .unwrap();
+            assert_ne!(r6.exit_code, 0, "{name}");
+            assert!(r6.stderr.contains("not deleted"), "stderr: {}", r6.stderr);
+            assert_eq!(fs::metadata(&huge).unwrap().len(), 8 << 40, "{name}");
+        }
+        let left = fs::read_dir(&dir).unwrap().flatten();
+        assert!(!left.into_iter().any(|e| e.file_name().to_string_lossy().starts_with(".fastsh")));
 
         let _ = fs::remove_dir_all(&dir);
     }
