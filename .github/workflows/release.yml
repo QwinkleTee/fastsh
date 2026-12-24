@@ -112,6 +112,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - name: Download release artifacts
         uses: actions/download-artifact@v4
@@ -134,6 +136,13 @@ jobs:
           } > dist/THIRD_PARTY_LICENSES.txt
           (cd dist && sha256sum -c SHA256SUMS.txt)
 
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/fastsh-windows-x86_64.exe
+            dist/fastsh-windows-arm64.exe
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -146,11 +155,14 @@ jobs:
           body: |
             ### Quick Install & SHA-256 Verification (Windows 10/11 `x86_64` & `ARM64`)
 
-            Download `fastsh-windows-x86_64.exe` (Intel/AMD) or `fastsh-windows-arm64.exe` (Snapdragon / Windows on ARM). Prebuilt binaries are compiled directly on GitHub Actions (`windows-latest` / `windows-11-arm`, `+crt-static`) and are not yet Authenticode-signed, so Windows SmartScreen may prompt on first run. Verify the checksum before running, or build locally from source with `cargo build --release --locked`.
+            Download `fastsh-windows-x86_64.exe` (Intel/AMD) or `fastsh-windows-arm64.exe` (Snapdragon / Windows on ARM). Prebuilt binaries are compiled directly on GitHub Actions (`windows-latest` / `windows-11-arm`, `+crt-static`) and are not yet Authenticode-signed, so Windows SmartScreen may prompt on first run. Verify the checksum and GitHub build provenance attestation before running, or build locally from source with `cargo build --release --locked`.
 
             ```powershell
             # 1. Verify SHA-256 against SHA256SUMS.txt (replace x86_64 with arm64 on Snapdragon/ARM64)
             Get-FileHash .\fastsh-windows-x86_64.exe -Algorithm SHA256
+
+            # 1b. (Optional) Verify GitHub build provenance attestation
+            gh attestation verify .\fastsh-windows-x86_64.exe --repo QwinkleTee/fastsh
 
             # 2. Preview detected AI agents without editing anything
             .\fastsh-windows-x86_64.exe install --dry-run
