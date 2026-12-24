@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -586,6 +587,153 @@ fn extract_shell_decl_name(line: &str) -> Option<&str> {
     None
 }
 
+/// `lines` with the text inside shell heredocs, PowerShell here-strings and `<# #>` comments, and TOML
+/// multi-line strings replaced by `.`, so that text there is not taken for a declaration or a brace.
+/// A block that never closes is left as it is.
+pub(crate) fn mask_text_blocks<'a, 'l>(ext: &str, lines: &'l [&'a str]) -> Cow<'l, [&'a str]> {
+    match ext {
+        "sh" | "bash" | "zsh" => Cow::Owned(mask_heredocs(lines)),
+        "ps1" | "psm1" | "toml" => Cow::Owned(mask_quoted_blocks(ext != "toml", lines)),
+        _ => Cow::Borrowed(lines),
+    }
+}
+
+const MASKED_LINE: &str = ".";
+
+fn mask_heredocs<'a>(lines: &[&'a str]) -> Vec<&'a str> {
+    let mut out = lines.to_vec();
+    let mut idx = 0;
+    while idx < lines.len() {
+        let first = idx + 1;
+        // Several heredocs opened on one line follow each other.
+        let end = heredoc_delimiters(lines[idx])
+            .into_iter()
+            .try_fold(first, |from, (delimiter, strip_tabs)| {
+                let at = lines[from..].iter().position(|line| {
+                    let line = line.trim_end_matches('\r');
+                    let line = if strip_tabs { line.trim_start_matches('\t') } else { line };
+                    line == delimiter
+                })?;
+                Some(from + at + 1)
+            })
+            .unwrap_or(first);
+        out[first..end].fill(MASKED_LINE);
+        idx = end;
+    }
+    out
+}
+
+/// Delimiters of the heredocs opened on `line`, each with whether it is the `<<-` form.
+fn heredoc_delimiters(line: &str) -> Vec<(String, bool)> {
+    let mut found = Vec::new();
+    if !line.contains("<<") {
+        return found;
+    }
+    let bytes = line.as_bytes();
+    let (mut in_single, mut in_double) = (false, false);
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\'' if !in_double => in_single = !in_single,
+            _ if in_single => {}
+            b'\\' => i += 1,
+            b'"' => in_double = !in_double,
+            // `"$(cat <<EOF` starts a command, with its own quotes, inside the string.
+            b'$' if bytes.get(i + 1) == Some(&b'(') => in_double = false,
+            _ if in_double => {}
+            b'#' if i == 0 || bytes[i - 1].is_ascii_whitespace() => break,
+            b'<' if bytes[i..].starts_with(b"<<<") => i += 2,
+            b'<' if bytes[i..].starts_with(b"<<") => {
+                let mut rest = &line[i + 2..];
+                let strip_tabs = rest.starts_with('-');
+                if strip_tabs {
+                    rest = &rest[1..];
+                }
+                rest = rest.trim_start_matches([' ', '\t']);
+                let (word, after) = match rest.chars().next() {
+                    Some(q @ ('\'' | '"')) => rest[1..].split_once(q).unwrap_or(("", "")),
+                    _ => rest.split_at(
+                        rest.find(|c: char| c.is_whitespace() || ";&|<>()".contains(c))
+                            .unwrap_or(rest.len()),
+                    ),
+                };
+                if !word.is_empty() {
+                    found.push((word.replace('\\', ""), strip_tabs));
+                }
+                i = line.len() - after.len();
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    found
+}
+
+fn mask_quoted_blocks<'a>(powershell: bool, lines: &[&'a str]) -> Vec<&'a str> {
+    let openers: &[(&str, &str)] = if powershell {
+        &[("@\"", "\"@"), ("@'", "'@"), ("<#", "#>")]
+    } else {
+        &[("\"\"\"", "\"\"\""), ("'''", "'''")]
+    };
+    let escape = if powershell { b'`' } else { b'\\' };
+    let mut out = lines.to_vec();
+    let mut open: Option<(usize, &str)> = None;
+    for (idx, line) in lines.iter().enumerate() {
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        if open.is_some() {
+            out[idx] = MASKED_LINE;
+        }
+        while i < bytes.len() {
+            if let Some((start, close)) = open {
+                if bytes[i..].starts_with(close.as_bytes()) {
+                    i += close.len();
+                    // A TOML string may end with up to two quotes of its own: `"""""`.
+                    while !powershell && bytes.get(i) == Some(&close.as_bytes()[0]) {
+                        i += 1;
+                    }
+                    open = None;
+                    if start < idx && !line[i..].trim().is_empty() {
+                        out[idx] = &line[i..];
+                    }
+                } else if close.ends_with('@') {
+                    // A here-string ends only at the start of a line.
+                    break;
+                } else {
+                    i += if close == "\"\"\"" && bytes[i] == b'\\' { 2 } else { 1 };
+                }
+                continue;
+            }
+            let opener = openers.iter().find(|(token, _)| {
+                bytes[i..].starts_with(token.as_bytes())
+                    && (!token.starts_with('@') || bytes[i + 2..].trim_ascii().is_empty())
+            });
+            if let Some((token, close)) = opener {
+                open = Some((idx, close));
+                i += token.len();
+                continue;
+            }
+            match bytes[i] {
+                b'#' if !powershell || i == 0 || bytes[i - 1].is_ascii_whitespace() => break,
+                b'`' if powershell => i += 1,
+                quote @ (b'"' | b'\'') => {
+                    i += 1;
+                    while i < bytes.len() && bytes[i] != quote {
+                        i += if quote == b'"' && bytes[i] == escape { 2 } else { 1 };
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+    if let Some((start, _)) = open {
+        out[start + 1..].copy_from_slice(&lines[start + 1..]);
+    }
+    out
+}
+
 /// Extracts the table name from a top-level TOML `[table]` or `[[array_of_tables]]` header,
 /// ignoring indented lines and inline array literals containing unquoted commas.
 fn toml_table_header(line: &str) -> Option<&str> {
@@ -1031,14 +1179,16 @@ pub(crate) fn run_outline_sync(
         // Shared CommonMark fence rules (indent <= 3 spaces, matching closer, and an
         // info string containing '`' is inline code rather than a fence opener).
         let mut md_fence = crate::digest::FenceTracker::default();
-        for (line_idx, line) in text.lines().enumerate() {
+        let lines: Vec<&str> = text.lines().collect();
+        let code = mask_text_blocks(&ext, &lines);
+        for (line_idx, line) in lines.iter().enumerate() {
             if ctx.stats.abort_flag.load(Ordering::Relaxed) {
                 return None;
             }
             if is_md && md_fence.feed_line(line) {
                 continue;
             }
-            if is_outline_line(&ext, line) {
+            if is_outline_line(&ext, code[line_idx]) {
                 file_matched_outline = true;
                 if !collect_lines {
                     break;
@@ -2325,6 +2475,7 @@ fn nested_spans(ext: &str, lines: &[&str], symbol: &str) -> Vec<(usize, usize)> 
 /// Spans for `symbol`: a top-level declaration, else a nested one, else `Container.member` /
 /// `Container::member`.
 fn resolve_symbol_spans(ext: &str, lines: &[&str], symbol: &str) -> Vec<(usize, usize)> {
+    let lines = &*mask_text_blocks(ext, lines);
     let spans = find_symbol_spans(ext, lines, symbol);
     if !spans.is_empty() || is_markdown_ext(ext) {
         return spans;
@@ -2389,6 +2540,7 @@ fn edit_distance(a: &str, b: &str) -> usize {
 /// so that the next call can name one of them.
 fn missing_symbol_message(file: &str, ext: &str, lines: &[&str], symbol: &str) -> String {
     const SHOWN: usize = 8;
+    let lines = &*mask_text_blocks(ext, lines);
     let normalize = |s: &str| -> String {
         s.chars()
             .filter(|c| !matches!(c, '_' | '-' | ' '))
@@ -4840,6 +4992,45 @@ static const char* name_of(int id) {
             }
         }
         check_symbols("ps1", "abcé = 1\nfunction Get-A {\n  1\n}\n", &[("Get-A", &[(2, 4)])]);
+    }
+
+    #[test]
+    fn outline_ignores_declarations_inside_text_blocks() {
+        let listed = |ext: &str, text: &str| -> Vec<usize> {
+            let lines: Vec<&str> = text.lines().collect();
+            let code = mask_text_blocks(ext, &lines);
+            assert_eq!(code.len(), lines.len());
+            (1..=code.len()).filter(|n| is_outline_line(ext, code[n - 1])).collect()
+        };
+        // Heredocs: quoted, `<<-`, two on one line, and inside `"$(...)"`
+        assert_eq!(listed("sh", "cat <<EOF\nfake() {\nEOF\nreal() {\n}\n"), [4]);
+        assert_eq!(listed("sh", "cat <<-'E F' | x\nfake() {\n\tE F\nreal() {\n}\n"), [4]);
+        assert_eq!(listed("sh", "a <<A 3<<B\nf() {\nA\ng() {\nB\nreal() {\n}\n"), [6]);
+        assert_eq!(listed("sh", "x=\"$(cat <<\\EOF\nfake() {\nEOF\n)\"\nreal() {\n}\n"), [5]);
+        // Not heredocs
+        for line in ["cat <<<EOF", "echo '<<EOF'", "echo \"<<EOF\"", "# <<EOF", "((1<<n))", "é <<"] {
+            assert_eq!(listed("sh", &format!("{line}\nreal() {{\n}}\nEOF\n")), [2], "{line}");
+        }
+        // TOML multi-line strings, also closed on the same line, escaped, and with extra quotes
+        assert_eq!(listed("toml", "a = \"\"\"\n[x]\n\\\"\"\"\n[y]\n\"\"\"\"\"\n[real]\n"), [6]);
+        assert_eq!(listed("toml", "a = '''\n[x]\n'''\nb = '''c'''\n[real]\n"), [5]);
+        assert_eq!(listed("toml", "a = \"'''\" # \"\"\"\n[real]\n"), [2]);
+        // PowerShell here-strings and block comments
+        let ps = "$a = @\"\nfunction Fake {\n \"@\nclass Fake {\n\"@\nfunction Real {\n}\n";
+        assert_eq!(listed("ps1", ps), [6]);
+        let ps = "<#\nfunction Fake {\n#>\n'<#'\n$b = @'\nenum Fake {\n'@\nfunction Real {\n}\n";
+        assert_eq!(listed("ps1", ps), [8]);
+        // A block that never closes hides nothing
+        assert_eq!(listed("sh", "cat <<EOF\nreal() {\n}\n"), [2]);
+        assert_eq!(listed("toml", "a = '''\n[real]\n"), [2]);
+        assert_eq!(listed("ps1", "<#\nfunction Real {\n}\n"), [2]);
+
+        // Braces and headers in the text do not move the end of the symbol
+        let sh = "f() {\n  cat <<EOF\n}\nf() {\nEOF\n}\necho\n";
+        check_symbols("sh", sh, &[("f", &[(1, 6)])]);
+        check_symbols("ps1", "function F {\n  $a = @'\n}\n'@ }\n1\n", &[("F", &[(1, 4)])]);
+        let toml = "[a]\nt = \"\"\"\n[b]\n\"\"\"\n\n[b]\nx = 1\n";
+        check_symbols("toml", toml, &[("a", &[(1, 4)]), ("b", &[(6, 7)])]);
     }
 
     #[test]

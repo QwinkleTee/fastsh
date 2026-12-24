@@ -2991,8 +2991,9 @@ pub(crate) fn summarize_omitted_code_outline(
 
     let mut items: Vec<String> = Vec::new();
     let mut total_found = 0usize;
+    let code = crate::builtins_code::mask_text_blocks(&ext, omitted_lines);
     for (idx, &raw) in omitted_lines.iter().enumerate() {
-        if !crate::builtins_code::is_outline_line(&ext, raw) {
+        if !crate::builtins_code::is_outline_line(&ext, code[idx]) {
             continue;
         }
         total_found += 1;
