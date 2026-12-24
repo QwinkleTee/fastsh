@@ -93,6 +93,12 @@ fn has_outline_rules(ext: &str) -> bool {
             | "java"
             | "kt"
             | "kts"
+            | "ps1"
+            | "psm1"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "toml"
             | "md"
             | "markdown"
     )
@@ -486,9 +492,201 @@ fn is_markdown_heading(line: &str) -> bool {
     rest.starts_with([' ', '\t']) && !rest.trim().is_empty()
 }
 
+fn strip_ascii_ci_keyword<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
+    if s.len() > kw.len() && s[..kw.len()].eq_ignore_ascii_case(kw) {
+        let rest = &s[kw.len()..];
+        if rest.starts_with(char::is_whitespace) {
+            return Some(rest.trim_start());
+        }
+    }
+    None
+}
+
+/// Extracts the declared symbol name from a PowerShell `function`/`filter`/`workflow`/`class`/`enum`
+/// header (case-insensitive, allowing optional `script:`/`global:`/`local:`/`private:` scope prefix
+/// and hyphenated cmdlet names like `Get-ReleaseHash`).
+fn extract_powershell_decl_name(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    if line.len() - trimmed.len() > 4 || trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let rest = ["function", "filter", "workflow", "class", "enum"]
+        .into_iter()
+        .find_map(|kw| strip_ascii_ci_keyword(trimmed, kw))?;
+    // Strip optional PowerShell scope qualifier such as `script:` or `global:`.
+    let after_scope = ["script:", "global:", "local:", "private:"]
+        .into_iter()
+        .find_map(|prefix| {
+            if rest.len() > prefix.len() && rest[..prefix.len()].eq_ignore_ascii_case(prefix) {
+                Some(&rest[prefix.len()..])
+            } else {
+                None
+            }
+        })
+        .unwrap_or(rest);
+    let bytes = after_scope.as_bytes();
+    if bytes.is_empty() || !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return None;
+    }
+    let len = bytes
+        .iter()
+        .take_while(|&&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        .count();
+    let tail = after_scope[len..].trim_start();
+    if tail.is_empty()
+        || tail.starts_with(['(', '{', ':', '#'])
+        || tail.get(..1).is_some_and(|c| c == "\r")
+    {
+        Some(&after_scope[..len])
+    } else {
+        None
+    }
+}
+
+/// Extracts a POSIX/Bash/Zsh function name from `function foo`, `function foo() {`, or `foo() {`.
+fn extract_shell_decl_name(line: &str) -> Option<&str> {
+    let trimmed = line.trim_start();
+    if line.len() - trimmed.len() > 4 || trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let (candidate, used_keyword) = if let Some(rest) = trimmed.strip_prefix("function") {
+        if rest.starts_with(char::is_whitespace) {
+            (rest.trim_start(), true)
+        } else {
+            (trimmed, false)
+        }
+    } else {
+        (trimmed, false)
+    };
+    let bytes = candidate.as_bytes();
+    if bytes.is_empty() || !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return None;
+    }
+    let len = bytes
+        .iter()
+        .take_while(|&&b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        .count();
+    let name = &candidate[..len];
+    if !used_keyword
+        && matches!(
+            name,
+            "if" | "elif" | "else" | "fi" | "for" | "while" | "until" | "do" | "done" | "case"
+                | "esac" | "return" | "eval" | "exec" | "local" | "export" | "unset"
+        )
+    {
+        return None;
+    }
+    let rest = candidate[len..].trim_start();
+    if let Some(after_parens) = rest.strip_prefix("()") {
+        let tail = after_parens.trim_start();
+        if tail.is_empty() || tail.starts_with(['{', '(', '#']) {
+            return Some(name);
+        }
+        return None;
+    }
+    if used_keyword && (rest.is_empty() || rest.starts_with(['{', '(', '#'])) {
+        return Some(name);
+    }
+    None
+}
+
+/// Extracts the table name from a top-level TOML `[table]` or `[[array_of_tables]]` header,
+/// ignoring indented lines and inline array literals containing unquoted commas.
+fn toml_table_header(line: &str) -> Option<&str> {
+    if line.starts_with([' ', '\t']) {
+        return None;
+    }
+    // Strip trailing `# comment` outside quotes so `[package] # meta` still matches.
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut code_end = line.len();
+    for (idx, b) in line.bytes().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_double = true,
+            b'\'' => in_single = true,
+            b'#' => {
+                code_end = idx;
+                break;
+            }
+            _ => {}
+        }
+    }
+    let body = line[..code_end].trim_end();
+    let inner = body
+        .strip_prefix("[[")
+        .and_then(|s| s.strip_suffix("]]"))
+        .or_else(|| body.strip_prefix('[').and_then(|s| s.strip_suffix(']')))?
+        .trim();
+    if inner.is_empty() {
+        return None;
+    }
+    // Reject nested brackets or commas outside quotes (those belong to array literals, not headers).
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for b in inner.bytes() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double {
+            if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+            continue;
+        }
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_double = true,
+            b'\'' => in_single = true,
+            b'[' | b']' | b',' | b'=' => return None,
+            _ => {}
+        }
+    }
+    if in_single || in_double {
+        return None;
+    }
+    Some(inner)
+}
+
 pub(crate) fn is_outline_line(ext: &str, line: &str) -> bool {
     if is_markdown_ext(ext) {
         return is_markdown_heading(line);
+    }
+    if ext == "toml" {
+        return toml_table_header(line).is_some();
+    }
+    if matches!(ext, "ps1" | "psm1") {
+        return extract_powershell_decl_name(line).is_some();
+    }
+    if matches!(ext, "sh" | "bash" | "zsh") {
+        return extract_shell_decl_name(line).is_some();
     }
     if ext == "cs" {
         return is_cs_declaration(line, true);
@@ -1298,6 +1496,24 @@ fn extract_decl_names(ext: &str, line: &str) -> Vec<String> {
         }
         return names;
     }
+    if ext == "toml" {
+        if let Some(table) = toml_table_header(line) {
+            names.push(table.to_string());
+        }
+        return names;
+    }
+    if matches!(ext, "ps1" | "psm1") {
+        if let Some(name) = extract_powershell_decl_name(line) {
+            names.push(name.to_string());
+        }
+        return names;
+    }
+    if matches!(ext, "sh" | "bash" | "zsh") {
+        if let Some(name) = extract_shell_decl_name(line) {
+            names.push(name.to_string());
+        }
+        return names;
+    }
     let trimmed = line.trim();
     let mut s = strip_rust_visibility(trimmed);
     let is_js_ts = matches!(ext, "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs");
@@ -1798,6 +2014,20 @@ fn find_markdown_span_end(lines: &[&str], start_idx: usize, start_level: usize) 
     last_non_blank + 1
 }
 
+fn find_toml_span_end(lines: &[&str], start_idx: usize) -> usize {
+    let mut last_non_blank = start_idx;
+    for (idx, raw) in lines.iter().enumerate().skip(start_idx + 1) {
+        let line = raw.trim_end_matches('\r');
+        if toml_table_header(line).is_some() {
+            break;
+        }
+        if !line.trim().is_empty() {
+            last_non_blank = idx;
+        }
+    }
+    last_non_blank + 1
+}
+
 fn find_symbol_spans(ext: &str, lines: &[&str], symbol: &str) -> Vec<(usize, usize)> {
     let mut exact = Vec::new();
     let mut fallback_ci = Vec::new();
@@ -1805,6 +2035,7 @@ fn find_symbol_spans(ext: &str, lines: &[&str], symbol: &str) -> Vec<(usize, usi
     let mut in_md_fence = false;
     let mut md_fence_ch = b'`';
     let is_md = is_markdown_ext(ext);
+    let is_ps = matches!(ext, "ps1" | "psm1");
 
     for (idx, raw) in lines.iter().enumerate() {
         let line = raw.trim_end_matches('\r');
@@ -1839,13 +2070,19 @@ fn find_symbol_spans(ext: &str, lines: &[&str], symbol: &str) -> Vec<(usize, usi
             continue;
         }
         let names = extract_decl_names(ext, line);
-        if names.iter().any(|n| n == symbol) {
-            let end = if ext == "py" {
+        let span_end = |ext: &str| {
+            if ext == "py" {
                 find_python_span_end(lines, idx)
+            } else if ext == "toml" {
+                find_toml_span_end(lines, idx)
             } else {
                 find_brace_span_end(ext, lines, idx)
-            };
-            exact.push((idx + 1, end));
+            }
+        };
+        if names.iter().any(|n| n == symbol) {
+            exact.push((idx + 1, span_end(ext)));
+        } else if is_ps && names.iter().any(|n| n.eq_ignore_ascii_case(symbol)) {
+            fallback_ci.push((idx + 1, span_end(ext)));
         }
     }
 
@@ -4592,5 +4829,111 @@ static const char* name_of(int id) {
         check_symbols("go", go, &[("f", &[(1, 5)])]);
         let ts = "function f({ a }: { a: string }) {\n  return `x ${a ? '}' : `{`} y`;\n}\nconst g = wrap(() => {\n  return 1;\n})\nconst h = 1;\n";
         check_symbols("ts", ts, &[("f", &[(1, 3)]), ("g", &[(4, 6)])]);
+    }
+
+    #[test]
+    fn outline_and_slice_support_powershell_shell_and_toml() {
+        for ext in ["ps1", "psm1", "sh", "bash", "zsh", "toml"] {
+            assert!(has_outline_rules(ext), "missing outline rules for {ext}");
+        }
+
+        // PowerShell (.ps1 / .psm1): case-insensitive keywords, scope qualifiers, hyphenated names
+        let ps = "\
+# comment
+Function Get-ReleaseHash {
+    param([string]$Path)
+    return $Path
+}
+
+filter script:Normalize-Line {
+    $_.Trim()
+}
+
+class BuildConfig : BaseConfig {
+    [string]$Arch
+}
+
+# Not a declaration:
+$function = 'nope'
+";
+        assert!(is_outline_line("ps1", "Function Get-ReleaseHash {"));
+        assert!(is_outline_line("psm1", "filter script:Normalize-Line {"));
+        assert!(is_outline_line("ps1", "class BuildConfig : BaseConfig {"));
+        assert!(!is_outline_line("ps1", "$function = 'nope'"));
+        assert!(!is_outline_line("ps1", "# Function Fake-Fn {"));
+        check_symbols(
+            "ps1",
+            ps,
+            &[
+                ("Get-ReleaseHash", &[(2, 5)]),
+                ("get-releasehash", &[(2, 5)]),
+                ("Normalize-Line", &[(7, 9)]),
+                ("BuildConfig", &[(11, 13)]),
+            ],
+        );
+
+        // Shell (.sh / .bash / .zsh): POSIX `name() {`, `function name`, and `function name() {`
+        let sh = "\
+#!/usr/bin/env bash
+build_all() {
+    echo building
+}
+
+function deploy-prod() {
+    echo deploying
+}
+
+function cleanup {
+    rm -rf tmp
+}
+
+if true; then
+    echo ok
+fi
+";
+        assert!(is_outline_line("sh", "build_all() {"));
+        assert!(is_outline_line("bash", "function deploy-prod() {"));
+        assert!(is_outline_line("zsh", "function cleanup {"));
+        assert!(!is_outline_line("sh", "if true; then"));
+        assert!(!is_outline_line("sh", "echo foo()"));
+        check_symbols(
+            "sh",
+            sh,
+            &[
+                ("build_all", &[(2, 4)]),
+                ("deploy-prod", &[(6, 8)]),
+                ("cleanup", &[(10, 12)]),
+            ],
+        );
+
+        // TOML (.toml): `[table]` and `[[array_of_tables]]` headers, excluding indented/inline arrays
+        let toml = "\
+[package] # metadata
+name = \"fastsh\"
+features = [
+    [\"a\", \"b\"],
+]
+
+[dependencies]
+serde = \"1\"
+
+[[bin]]
+name = \"fastsh\"
+path = \"src/main.rs\"
+";
+        assert!(is_outline_line("toml", "[package] # metadata"));
+        assert!(is_outline_line("toml", "[dependencies]"));
+        assert!(is_outline_line("toml", "[[bin]]"));
+        assert!(!is_outline_line("toml", "    [\"a\", \"b\"],"));
+        assert!(!is_outline_line("toml", "[\"a\", \"b\"]"));
+        check_symbols(
+            "toml",
+            toml,
+            &[
+                ("package", &[(1, 5)]),
+                ("dependencies", &[(7, 8)]),
+                ("bin", &[(10, 12)]),
+            ],
+        );
     }
 }
