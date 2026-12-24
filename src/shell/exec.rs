@@ -558,11 +558,15 @@ fn d_rm(
     _n: &str,
     args: &[String],
     cwd: &Path,
-    _env: &HashMap<OsString, OsString>,
+    env: &HashMap<OsString, OsString>,
     ctx: &ExecCtx,
     _stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    run_rm_sync(args, cwd, ctx)
+    let recycle_env = env
+        .iter()
+        .find(|(k, _)| k.to_str().is_some_and(|s| s.eq_ignore_ascii_case("FASTSH_RM_RECYCLE")))
+        .map(|(_, v)| v.as_os_str());
+    run_rm_sync(args, cwd, recycle_env, ctx)
 }
 
 fn d_cp(
