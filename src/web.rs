@@ -241,36 +241,17 @@ fn nonblank(value: Option<String>) -> Option<String> {
 
 #[cfg(windows)]
 fn registry_setting(name: &str) -> Option<String> {
-    use windows_sys::core::w;
-    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE};
-    let machine = w!(r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment");
-    registry_text(name, &[(HKEY_CURRENT_USER, w!("Environment")), (HKEY_LOCAL_MACHINE, machine)])
-}
-
-/// Whether Windows uses a PAC script to choose the proxy. "Automatically detect settings" does not
-/// count: it is on by default, also on networks without a proxy.
-#[cfg(windows)]
-fn windows_uses_pac_script() -> bool {
-    use windows_sys::core::w;
-    use windows_sys::Win32::System::Registry::HKEY_CURRENT_USER;
-    let settings = w!(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
-    nonblank(registry_text("AutoConfigURL", &[(HKEY_CURRENT_USER, settings)])).is_some()
-}
-
-#[cfg(not(windows))]
-fn windows_uses_pac_script() -> bool {
-    false
-}
-
-/// The first of `keys` that holds a readable text named `name`.
-#[cfg(windows)]
-fn registry_text(
-    name: &str,
-    keys: &[(windows_sys::Win32::System::Registry::HKEY, windows_sys::core::PCWSTR)],
-) -> Option<String> {
-    use windows_sys::Win32::System::Registry::{RegGetValueW, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ};
+    use windows_sys::Win32::System::Registry::{
+        RegGetValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
+    };
     let name: Vec<_> = name.encode_utf16().chain([0]).collect();
-    for &(root, path) in keys {
+    for (root, path) in [
+        (HKEY_CURRENT_USER, windows_sys::core::w!("Environment")),
+        (
+            HKEY_LOCAL_MACHINE,
+            windows_sys::core::w!(r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+        ),
+    ] {
         let mut bytes = 0;
         // RegGetValueW expands REG_EXPAND_SZ and checks the supplied buffer
         // length again if the value changes between the two calls.
@@ -347,107 +328,59 @@ fn parse_wininet_proxy_server(raw: &str) -> (Option<String>, Option<String>, Opt
     (http_p, https_p, socks_p)
 }
 
+#[derive(Default)]
 struct WinInetProxy {
     http: Option<String>,
     https: Option<String>,
     all: Option<String>,
     overrides: Vec<String>,
+    /// Whether a PAC script chooses the proxy. "Automatically detect settings" does not count: it is
+    /// on by default, also on networks without a proxy.
+    pac_script: bool,
 }
 
+/// Asks Windows which proxy settings it uses. The registry key of the user is not enough: a policy
+/// can replace those settings with the ones of the machine.
 #[cfg(windows)]
-fn read_wininet_proxy() -> Option<WinInetProxy> {
-    use std::ffi::c_void;
-    use std::os::windows::ffi::OsStrExt;
-    use std::ptr::null_mut;
-    use windows_sys::Win32::System::Registry::{
-        RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
+fn read_wininet_proxy() -> WinInetProxy {
+    use windows_sys::Win32::Foundation::GlobalFree;
+    use windows_sys::Win32::Networking::WinHttp::{
+        WinHttpGetIEProxyConfigForCurrentUser, WINHTTP_CURRENT_USER_IE_PROXY_CONFIG,
     };
-
-    fn wide_z(s: &str) -> Vec<u16> {
-        std::ffi::OsStr::new(s)
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
+    let mut found = WINHTTP_CURRENT_USER_IE_PROXY_CONFIG::default();
+    // SAFETY: `found` is a valid place for the answer.
+    if unsafe { WinHttpGetIEProxyConfigForCurrentUser(&mut found) } == 0 {
+        return WinInetProxy::default();
     }
-
-    let subkey = wide_z(r"Software\Microsoft\Windows\CurrentVersion\Internet Settings");
-    let enable_val = wide_z("ProxyEnable");
-    let mut enabled: u32 = 0;
-    let mut enabled_len: u32 = std::mem::size_of::<u32>() as u32;
-    let st = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            subkey.as_ptr(),
-            enable_val.as_ptr(),
-            RRF_RT_REG_DWORD,
-            null_mut(),
-            (&mut enabled as *mut u32).cast::<c_void>(),
-            &mut enabled_len,
-        )
-    };
-    if st != 0 || enabled == 0 {
-        return None;
-    }
-
-    let read_sz = |name: &str| -> Option<String> {
-        let val_w = wide_z(name);
-        let mut bytes_len: u32 = 0;
-        let st1 = unsafe {
-            RegGetValueW(
-                HKEY_CURRENT_USER,
-                subkey.as_ptr(),
-                val_w.as_ptr(),
-                RRF_RT_REG_SZ,
-                null_mut(),
-                null_mut(),
-                &mut bytes_len,
-            )
-        };
-        if st1 != 0 || !(2..=64 * 1024).contains(&bytes_len) {
+    let take = |text: *mut u16| {
+        if text.is_null() {
             return None;
         }
-        let mut buf: Vec<u16> = vec![0u16; (bytes_len as usize).div_ceil(2)];
-        let st2 = unsafe {
-            RegGetValueW(
-                HKEY_CURRENT_USER,
-                subkey.as_ptr(),
-                val_w.as_ptr(),
-                RRF_RT_REG_SZ,
-                null_mut(),
-                buf.as_mut_ptr().cast::<c_void>(),
-                &mut bytes_len,
-            )
+        // SAFETY: Windows returned `text`. It ends with a zero, and the caller must free it.
+        let value = unsafe {
+            let len = (0..).take_while(|&i| *text.add(i) != 0).count();
+            let value = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+            GlobalFree(text.cast());
+            value
         };
-        if st2 != 0 {
-            return None;
-        }
-        let end = buf.iter().position(|&u| u == 0).unwrap_or(buf.len());
-        let s = String::from_utf16_lossy(&buf[..end]).trim().to_string();
-        (!s.is_empty()).then_some(s)
+        nonblank(Some(value))
     };
-
-    let server = read_sz("ProxyServer")?;
-    let (http_p, https_p, all_p) = parse_wininet_proxy_server(&server);
-    let overrides = read_sz("ProxyOverride")
-        .map(|s| {
-            s.split([';', ','])
-                .map(str::trim)
-                .filter(|x| !x.is_empty())
-                .map(str::to_string)
-                .collect()
-        })
-        .unwrap_or_default();
-    Some(WinInetProxy {
-        http: http_p,
-        https: https_p,
-        all: all_p,
-        overrides,
-    })
+    let (server, bypass, script) =
+        (take(found.lpszProxy), take(found.lpszProxyBypass), take(found.lpszAutoConfigUrl));
+    let (http, https, all) = parse_wininet_proxy_server(&server.unwrap_or_default());
+    let overrides = bypass
+        .unwrap_or_default()
+        .split([';', ','])
+        .map(str::trim)
+        .filter(|x| !x.is_empty())
+        .map(str::to_string)
+        .collect();
+    WinInetProxy { http, https, all, overrides, pac_script: script.is_some() }
 }
 
 #[cfg(not(windows))]
-fn read_wininet_proxy() -> Option<WinInetProxy> {
-    None
+fn read_wininet_proxy() -> WinInetProxy {
+    WinInetProxy::default()
 }
 
 type SettingLookup<'a> = dyn Fn(&str) -> Option<String> + 'a;
@@ -464,16 +397,7 @@ fn resolve_proxy_config(env: Option<&HashMap<OsString, OsString>>) -> ProxyConfi
 fn proxy_config_from(env: Option<&HashMap<OsString, OsString>>) -> ProxyConfig {
     let mut cfg = proxy_settings(&|key| explicit_setting(env, &[key]), &registry_setting);
     if cfg.http_proxy.is_none() && cfg.https_proxy.is_none() && cfg.all_proxy.is_none() {
-        if let Some(wp) = read_wininet_proxy() {
-            cfg.http_proxy = wp.http;
-            cfg.https_proxy = wp.https;
-            cfg.all_proxy = wp.all;
-            if cfg.no_proxy.is_empty() {
-                cfg.no_proxy = wp.overrides;
-            }
-        } else {
-            cfg.only_pac = windows_uses_pac_script();
-        }
+        cfg.use_windows_settings(read_wininet_proxy());
     }
     cfg
 }
@@ -595,6 +519,16 @@ fn matches_no_proxy_rule(rule: &str, host_lower: &str, host_ip: Option<IpAddr>, 
 }
 
 impl ProxyConfig {
+    fn use_windows_settings(&mut self, wp: WinInetProxy) {
+        self.http_proxy = wp.http;
+        self.https_proxy = wp.https;
+        self.all_proxy = wp.all;
+        if self.no_proxy.is_empty() {
+            self.no_proxy = wp.overrides;
+        }
+        self.only_pac = wp.pac_script && self.proxies().next().is_none();
+    }
+
     fn proxies(&self) -> impl Iterator<Item = &String> {
         [&self.http_proxy, &self.https_proxy, &self.all_proxy].into_iter().flatten()
     }
@@ -6470,6 +6404,22 @@ mod tests {
                 .proxy_for_url(&Url::parse("https://example.org").unwrap()),
             Some("http://explicit:8080")
         );
+    }
+
+    #[test]
+    fn a_pac_script_counts_only_when_windows_has_no_manual_proxy() {
+        for (server, pac_script, only_pac) in [
+            ("", true, true),
+            ("", false, false),
+            ("proxy:8080", true, false),
+            ("https=proxy:8080", true, false),
+            ("socks=proxy:1080", true, false),
+        ] {
+            let (http, https, all) = parse_wininet_proxy_server(server);
+            let mut cfg = ProxyConfig::default();
+            cfg.use_windows_settings(WinInetProxy { http, https, all, pac_script, ..Default::default() });
+            assert_eq!(cfg.only_pac, only_pac, "{server}");
+        }
     }
 
     #[test]
