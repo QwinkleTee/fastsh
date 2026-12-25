@@ -1968,23 +1968,36 @@ fn page_tag(mut tag: String, tokens: Option<&str>) -> String {
 /// What to add to the message when a request gets no answer: reqwest only says "error sending
 /// request".
 pub(crate) fn send_hint(e: &reqwest::Error, proxy_cfg: &ProxyConfig) -> String {
-    let Some(url) = e.url().filter(|_| e.is_connect()) else {
+    let Some(url) = e.url() else {
         return String::new();
     };
+    // Only the address: the URL of a proxy can hold a login.
+    let via = proxy_cfg.proxy_for_url(url).map_or_else(String::new, |proxy| {
+        let address = proxy.trim_end_matches('/').rsplit(['@', '/']).next().unwrap_or_default();
+        format!(" through proxy {address}")
+    });
+    // After the connection is made, a server can put words of its own into the error.
+    if !e.is_connect() {
+        return via;
+    }
     // How the proxy answered the CONNECT of an HTTPS request is a private error type of hyper-util.
-    // Only its text identifies it, and the headers that name the accepted logins are lost. Compare
-    // the whole text: a server can put words of its own into other errors.
-    let mut causes = std::iter::successors(std::error::Error::source(e), |cause| cause.source());
-    let refusal = causes.find_map(|cause| match cause.to_string().as_str() {
+    // Only its text identifies it, and the headers that name the accepted logins are lost.
+    let cause = std::iter::successors(std::error::Error::source(e), |cause| cause.source()).last();
+    let reason = match cause.map(ToString::to_string).unwrap_or_default().as_str() {
         "tunnel error: proxy authorization required" => {
-            Some(format!(" — HTTP 407: {}", proxy_login_hint(&HeaderMap::new())))
+            format!(" — HTTP 407: {}", proxy_login_hint(&HeaderMap::new()))
         }
         "tunnel error: unsuccessful" => {
-            Some(" — the proxy refused to connect to this host, or could not reach it".into())
+            " — the proxy refused to connect to this host, or could not reach it".into()
         }
-        _ => None,
-    });
-    refusal.unwrap_or_else(|| proxy_cfg.pac_hint(url).into())
+        // Connecting has its own time limit, shorter than the one for the request.
+        _ if e.is_timeout() => {
+            let limit = DEFAULT_CONNECT_TIMEOUT_MS;
+            format!(": timed out after {limit}ms while connecting{}", proxy_cfg.pac_hint(url))
+        }
+        cause => format!(": {cause}{}", proxy_cfg.pac_hint(url)),
+    };
+    format!("{via}{reason}")
 }
 
 /// What to do about a proxy that wants a login. `headers` name the logins that it accepts.
@@ -2242,13 +2255,10 @@ async fn fetch_url_internal(
         let r = match req.send().await {
             Ok(r) => r,
             Err(e) => {
-                let reason = if e.is_timeout() && e.is_connect() {
-                    // Connecting has its own time limit, shorter than the one for the request.
-                    format!("timed out after {DEFAULT_CONNECT_TIMEOUT_MS}ms while connecting")
+                let reason = if e.is_connect() {
+                    format!("connection failed: {e}")
                 } else if e.is_timeout() {
                     format!("timed out after {}ms", timeout.as_millis())
-                } else if e.is_connect() {
-                    format!("connection failed: {e}")
                 } else {
                     e.to_string()
                 };
@@ -6739,22 +6749,44 @@ MIT
         let proxy = server_that_sends(b"HTTP/1.1 403 Blocked by policy\r\n\r\n".into()).await;
         let env = HashMap::from([("HTTPS_PROXY".into(), format!("http://bob:canary@{proxy}").into())]);
         let page = fetch_url_internal(sidecar_opts("https://1.1.1.1/"), true, true, None, Some(&env)).await;
-        assert!(page.stderr.contains("the proxy") && !page.stderr.contains("canary"), "{}", page.stderr);
+        assert!(page.stderr.contains(&format!(" through proxy {proxy} — the proxy refused")), "{}", page.stderr);
+        assert!(!page.stderr.contains("canary"), "{}", page.stderr);
         assert_eq!(page.exit_code, 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_connection_says_why() {
+        let server = server_that_sends(b"this is not TLS".into()).await;
+        let env = HashMap::from([("NO_PROXY".into(), "*".into())]);
+        let page = fetch_url_internal(sidecar_opts(&format!("https://{server}/")), true, true, None, Some(&env)).await;
+        assert!(page.stderr.contains("(os error ") && !page.stderr.contains("proxy"), "{}", page.stderr);
+
+        // A '#' in the password ends the address early: fastsh looks for a host with the name of the user.
+        let proxy = format!("http://{}:12#canary@127.0.0.1:9", unresolvable_host());
+        let env = HashMap::from([("HTTPS_PROXY".into(), proxy.into())]);
+        let page = fetch_url_internal(sidecar_opts("https://1.1.1.1/"), true, true, None, Some(&env)).await;
+        assert!(!page.stderr.contains("canary") && !page.stderr.contains(":12"), "{}", page.stderr);
     }
 
     #[tokio::test]
     async fn a_connection_that_takes_too_long_names_its_own_time_limit() {
         // The proxy accepts the connection, but never answers.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let proxy = format!("http://{}", listener.local_addr().unwrap());
-        let env = HashMap::from([("HTTPS_PROXY".into(), proxy.into())]);
-        for (timeout_ms, limit) in [(DEFAULT_TOTAL_TIMEOUT_MS, "3000ms"), (200, "200ms")] {
+        let proxy = listener.local_addr().unwrap();
+        let env = HashMap::from([("HTTPS_PROXY".into(), format!("http://{proxy}").into())]);
+        let fetch = async |timeout_ms, message: &str| {
             let opts = FetchOptions { timeout_ms: Some(timeout_ms), ..sidecar_opts("https://1.1.1.1/") };
             let page = fetch_url_internal(opts, true, true, None, Some(&env)).await;
-            assert!(page.stderr.contains(&format!("timed out after {limit}")), "{}", page.stderr);
+            assert!(page.stderr.contains(message), "{}", page.stderr);
             assert_eq!(page.exit_code, 124);
-        }
+        };
+        let connecting = format!(" through proxy {proxy}: timed out after 3000ms while connecting");
+        let request = format!("timed out after 200ms through proxy {proxy}");
+        let provider = SearchProvider::Searxng("https://1.1.1.1".into());
+        let search = query_provider(web_runtime().unwrap(), &provider, "q", 1, Duration::from_secs(8), &env);
+        let (_, _, found) = tokio::join!(fetch(DEFAULT_TOTAL_TIMEOUT_MS, &connecting), fetch(200, &request), search);
+        let message = found.unwrap_err();
+        assert!(message.contains(&connecting), "{message}");
     }
 
     /// Windows refuses a label of more than 63 characters by itself, so no DNS server is asked.
