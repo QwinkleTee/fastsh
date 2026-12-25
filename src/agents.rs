@@ -38,6 +38,8 @@ pub enum HomeBase {
     KimiCodeHome,
     CopilotHome,
     CodeBuddyHome,
+    /// Standalone WorkBuddy directory: `WORKBUDDY_CONFIG_DIR` if set, else `%USERPROFILE%\.workbuddy`.
+    WorkBuddyHome,
     QoderHome,
     /// Strata home directory: `STRATA_HOME` if set, else `%USERPROFILE%\.strata`.
     /// Its embedded DSH harness home lives at `<strata_home>\data\agent\home`.
@@ -212,9 +214,9 @@ const DEVIN_BASE: HomeBase = if cfg!(windows) {
     HomeBase::XdgConfig
 };
 
-/// Canonical registry of all 24 supported coding agents.
+/// Canonical registry of all 25 supported coding agents.
 /// Ordering matters: `claude-code` MUST precede `claude-desktop`, `devin` MUST precede `windsurf`,
-/// and `oh-my-pi` MUST precede `pi`.
+/// `oh-my-pi` MUST precede `pi`, and `codebuddy` MUST precede `workbuddy`.
 pub const AGENTS: &[AgentSpec] = &[
     // 1. Antigravity
     AgentSpec {
@@ -908,12 +910,11 @@ pub const AGENTS: &[AgentSpec] = &[
         default_preset: None,
         client_matchers: &[
             ClientMatcher::Contains("codebuddy"),
-            ClientMatcher::Contains("workbuddy"),
+            ClientMatcher::Contains("workbuddy-code"),
+            ClientMatcher::Contains("workbuddy_code"),
+            ClientMatcher::Contains("workbuddy code"),
         ],
-        runtime_env_rules: &[
-            RuntimeEnvRule::RuntimePrefix("CODEBUDDY_"),
-            RuntimeEnvRule::RuntimePrefix("WORKBUDDY_"),
-        ],
+        runtime_env_rules: &[RuntimeEnvRule::RuntimePrefix("CODEBUDDY_")],
         config: AgentConfigSpec {
             label: "CodeBuddy",
             base: HomeBase::CodeBuddyHome,
@@ -1079,6 +1080,38 @@ pub const AGENTS: &[AgentSpec] = &[
             rel_path: &["CRUSH.md"],
             format: RuleFormat::MarkedBlock {
                 naming: RuleNaming::DoubleUnderscore,
+            },
+            requires_dir: None,
+        }],
+        hook: None,
+    },
+    // 25. WorkBuddy (standalone desktop app; `~/.workbuddy/mcp.json`, separate from CodeBuddy / WorkBuddy Code)
+    AgentSpec {
+        id: "workbuddy",
+        display_name: "WorkBuddy",
+        default_preset: None,
+        client_matchers: &[ClientMatcher::Contains("workbuddy")],
+        runtime_env_rules: &[RuntimeEnvRule::RuntimePrefix("WORKBUDDY_")],
+        config: AgentConfigSpec {
+            label: "WorkBuddy",
+            base: HomeBase::WorkBuddyHome,
+            rel_dir: &[],
+            detect_rel_dir: None,
+            file_name: "mcp.json",
+            preferred_alt_file_name: None,
+            legacy_file_name: None,
+            detect_mode: DetectMode::FileOrDir,
+            kind: ConfigKindSpec::JsonServers {
+                path: MCP_SERVERS_PATH,
+                shape: JsonServerShape::Standard,
+                ensure_schema_version: None,
+            },
+        },
+        rules: &[AgentRuleSpec {
+            base: HomeBase::WorkBuddyHome,
+            rel_path: &["CODEBUDDY.md"],
+            format: RuleFormat::MarkedBlock {
+                naming: RuleNaming::Plain,
             },
             requires_dir: None,
         }],
@@ -1449,8 +1482,8 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn registry_has_24_unique_agents_in_canonical_order() {
-        assert_eq!(AGENTS.len(), 24);
+    fn registry_has_25_unique_agents_in_canonical_order() {
+        assert_eq!(AGENTS.len(), 25);
         let ids: Vec<&str> = AGENTS.iter().map(|a| a.id).collect();
         assert_eq!(
             ids,
@@ -1479,14 +1512,15 @@ mod tests {
                 "strata",
                 "atomcode",
                 "crush",
+                "workbuddy",
             ]
         );
 
         let unique_ids: HashSet<&str> = ids.iter().copied().collect();
-        assert_eq!(unique_ids.len(), 24);
+        assert_eq!(unique_ids.len(), 25);
 
         let unique_names: HashSet<&str> = AGENTS.iter().map(|a| a.display_name).collect();
-        assert_eq!(unique_names.len(), 24);
+        assert_eq!(unique_names.len(), 25);
     }
 
     #[test]
@@ -1559,7 +1593,7 @@ mod tests {
             ("MINIMAX_SESSION_ID", "minimax-code"),
             ("KIMI_CODE_SESSION_ID", "kimi-code"),
             ("COPILOT_SESSION_ID", "copilot-cli"),
-            ("WORKBUDDY_SESSION_ID", "codebuddy"),
+            ("WORKBUDDY_SESSION_ID", "workbuddy"),
             ("CODEBUDDY_SESSION_ID", "codebuddy"),
             ("QODER_SESSION_ID", "qoder-cli"),
             ("STRATA_SESSION_ID", "strata"),
@@ -1665,7 +1699,9 @@ mod tests {
         assert_eq!(normalize_client("github-copilot-chat"), "github-copilot-chat");
         // Other MiniMax products are not MiniMax Code.
         assert_eq!(normalize_client("MiniMax Agent"), "minimax-agent");
-        assert_eq!(normalize_client("WorkBuddy"), "codebuddy");
+        assert_eq!(normalize_client("WorkBuddy"), "workbuddy");
+        assert_eq!(normalize_client("WorkBuddy Code"), "codebuddy");
+        assert_eq!(normalize_client("workbuddy-code"), "codebuddy");
         assert_eq!(normalize_client("CodeBuddy"), "codebuddy");
         assert_eq!(normalize_client("qodercli"), "qoder-cli");
         assert_eq!(normalize_client("Qoder CLI"), "qoder-cli");
@@ -1696,6 +1732,7 @@ mod tests {
         assert_eq!(display_name("kimi-code"), "Kimi Code");
         assert_eq!(display_name("copilot-cli"), "Copilot CLI");
         assert_eq!(display_name("codebuddy"), "CodeBuddy");
+        assert_eq!(display_name("workbuddy"), "WorkBuddy");
         assert_eq!(display_name("qoder-cli"), "Qoder CLI");
         assert_eq!(display_name("strata"), "Strata");
         assert_eq!(display_name("atomcode"), "AtomCode");
