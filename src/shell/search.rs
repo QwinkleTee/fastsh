@@ -1978,6 +1978,7 @@ pub(super) const RG_FLAGS: &[FlagSpec] = &[
     FlagSpec::usize_range("max_columns", Some('M'), Some("max-columns"), 0, usize::MAX),
     // `-r VALUE` is recognised by the parser when the value names a group.
     FlagSpec::str("replace", None, Some("replace")),
+    FlagSpec::str("path_separator", None, Some("path-separator")),
 ];
 
 pub(super) const GREP_FLAGS: &[FlagSpec] = &[
@@ -2845,6 +2846,20 @@ pub(super) fn run_search_sync(
     let only_matching = parsed.has("only_matching");
     let line_regexp = parsed.has("line_regexp");
     let replace = parsed.last_str("replace").map(str::to_string);
+    let path_sep: Option<String> = if is_rg {
+        match parsed.last_str("path_separator") {
+            None | Some("") => None,
+            Some(sep) if sep.len() == 1 => Some(sep.to_string()),
+            Some(bad) => {
+                return Err((
+                    2,
+                    format!("rg: a path separator must be exactly one byte, but got '{bad}'"),
+                ));
+            }
+        }
+    } else {
+        None
+    };
     let line_output = LineOutput {
         replace: replace.as_deref(),
         // `-M 0` means "no limit", as in ripgrep.
@@ -2987,7 +3002,16 @@ pub(super) fn run_search_sync(
         .map(|p| if p.is_dir() { canonicalize_clean(&p).unwrap_or(p) } else { p })
         .collect();
         return run_rg_files(
-            &roots, &path_args, cwd, hidden, no_ignore, max_depth, &globs, &types, ctx,
+            &roots,
+            &path_args,
+            cwd,
+            hidden,
+            no_ignore,
+            max_depth,
+            &globs,
+            &types,
+            path_sep.as_deref(),
+            ctx,
         );
     }
 
@@ -3362,10 +3386,13 @@ pub(super) fn run_search_sync(
                 &mut ws.walk_searcher
             };
             let display = prefixes.display(entry.abs_path, entry.multi_root_depth);
-            let display = display.as_deref().unwrap_or(&entry.rel_path);
+            let display = apply_path_separator(
+                display.as_deref().unwrap_or(&entry.rel_path),
+                path_sep.as_deref(),
+            );
             match search_one_file(
                 entry.abs_path,
-                display,
+                &display,
                 preloaded,
                 is_explicit,
                 entry.watched,
@@ -3389,14 +3416,14 @@ pub(super) fn run_search_sync(
             ) {
                 Ok(Some(chunk)) => {
                     let rank = rank_of_path(entry.abs_path);
-                    ws.local.push((rank, display.to_owned(), chunk));
+                    ws.local.push((rank, display.into_owned(), chunk));
                 }
                 Ok(None) => {}
                 Err(err) => {
                     // GNU grep reports unreadable files too (exit 2 unless a
                     // match was found under `-q`).
                     ws.local_errs
-                        .push(format!("{cmd_name}: {}: {err}\n", entry.rel_path));
+                        .push(format!("{cmd_name}: {}: {err}\n", display));
                 }
             }
         },
@@ -3928,6 +3955,13 @@ fn run_rg_counts(
     Ok((search_exit_code(any, false, !err_out.is_empty()), out, err_out))
 }
 
+fn apply_path_separator<'a>(display: &'a str, sep: Option<&str>) -> std::borrow::Cow<'a, str> {
+    match sep {
+        Some(s) if s != "/" => std::borrow::Cow::Owned(display.replace('/', s)),
+        _ => std::borrow::Cow::Borrowed(display),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_rg_files(
     roots: &[PathBuf],
@@ -3938,6 +3972,7 @@ fn run_rg_files(
     max_depth: Option<usize>,
     globs: &[String],
     types: &FileTypes,
+    path_sep: Option<&str>,
     ctx: &ExecCtx,
 ) -> Result<(i32, String, String), (i32, String)> {
     let walk_cfg = WalkConfig {
@@ -3964,9 +3999,10 @@ fn run_rg_files(
         .files
         .into_iter()
         .map(|f| {
-            prefixes
+            let raw = prefixes
                 .display(&f.abs_path, f.multi_root_depth)
-                .unwrap_or(f.rel_path)
+                .unwrap_or(f.rel_path);
+            apply_path_separator(&raw, path_sep).into_owned()
         })
         .collect();
     list.sort();
@@ -8446,6 +8482,71 @@ mod tests {
             "{:?}",
             globbed.hint
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn rg_path_separator_overrides_printed_slashes_issue283() {
+        let dir = temp_dir("rg_path_sep");
+        write_file(&dir, "sub/nested/hit.txt", "alpha\ntarget line\n");
+        let cwd = dir.to_string_lossy().into_owned();
+
+        // Default remains POSIX forward slash.
+        let def = run_command("rg -l target", Some(&cwd), None).await.unwrap();
+        assert_eq!((def.exit_code, def.stdout.trim()), (0, "sub/nested/hit.txt"));
+
+        // Opt-in `--path-separator '\'` prints backslashes across match lines, -l, -c, and --files.
+        let r_match = run_command(r#"rg -n --path-separator '\' target"#, Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            (r_match.exit_code, r_match.stdout.trim()),
+            (0, r"sub\nested\hit.txt:2:target line"),
+            "{}",
+            r_match.stderr
+        );
+
+        let r_list = run_command(r#"rg -l --path-separator '\' target"#, Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            (r_list.exit_code, r_list.stdout.trim()),
+            (0, r"sub\nested\hit.txt")
+        );
+
+        let r_count = run_command(r#"rg -c --path-separator '\' target"#, Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            (r_count.exit_code, r_count.stdout.trim()),
+            (0, r"sub\nested\hit.txt:1")
+        );
+
+        let r_files = run_command(r#"rg --files --path-separator '\'"#, Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            (r_files.exit_code, r_files.stdout.trim()),
+            (0, r"sub\nested\hit.txt")
+        );
+
+        // Empty `--path-separator ""` resets to default `/`.
+        let r_reset = run_command(r#"rg -l --path-separator '\' --path-separator "" target"#, Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!((r_reset.exit_code, r_reset.stdout.trim()), (0, "sub/nested/hit.txt"));
+
+        // Multi-byte path separator is rejected with exit code 2.
+        let r_bad = run_command(r#"rg -l --path-separator '//' target"#, Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(r_bad.exit_code, 2);
+        assert!(
+            r_bad.stderr.contains("exactly one byte"),
+            "stderr: {}",
+            r_bad.stderr
+        );
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
