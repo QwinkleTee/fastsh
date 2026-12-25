@@ -8199,7 +8199,9 @@ pub(crate) fn awk_input(args: &[String]) -> AwkInput {
     if parsed.has("help") {
         return nothing;
     }
-    let has_program_file = !parsed.strs("progfile").is_empty();
+    let program_files = parsed.strs("progfile");
+    let has_program_file = !program_files.is_empty();
+    let program_is_input = program_files.iter().any(|f| *f == "-" || *f == "/dev/stdin");
     let positionals = parsed.into_positionals();
     let skipped = usize::from(!has_program_file);
     let operands = positionals.get(skipped..).unwrap_or_default();
@@ -8214,7 +8216,7 @@ pub(crate) fn awk_input(args: &[String]) -> AwkInput {
     };
     let mut files = operands.iter().filter(is_file).peekable();
     let has_files = files.peek().is_some();
-    if has_files && !files.any(|f| f == "-" || f == "/dev/stdin") {
+    if has_files && !program_is_input && !files.any(|f| f == "-" || f == "/dev/stdin") {
         return nothing;
     }
     if has_program_file {
@@ -8721,6 +8723,8 @@ mod tests {
             ("{print}", "v=1", true, false),
             ("{print}", "v=1 file", false, false),
             ("{print}", "file -", true, false),
+            ("-f", "/dev/stdin file", true, false),
+            ("-f", "prog file", false, false),
             ("{print; exit}", "file", false, false),
         ] {
             let mut args = vec![program.to_string()];
