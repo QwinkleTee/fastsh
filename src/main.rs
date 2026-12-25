@@ -742,7 +742,7 @@ fn start_progress_heartbeat(
 #[tool_router]
 impl FastshMcp {
     #[tool(
-        description = "Run a POSIX/bash command or multi-line script (loops, functions, heredocs) with fast built-ins (rg, grep, fd, find, ls, cat, head, tail, wc, sort, uniq, sed, diff, cut, tr, awk, jq, xargs, tee, nl, stat, du, outline, slice, fetch, websearch, mkdir, rm, cp, mv, fold, compact) and any Windows program, without orphan-pipe hangs. Use `session` for work that may pass 2 minutes."
+        description = "Run a POSIX/bash command or multi-line script (loops, functions, heredocs) with fast built-ins (rg, grep, fd, find, ls, cat, head, tail, wc, sort, uniq, sed, diff, cut, tr, awk, jq, xargs, tee, nl, stat, du, outline, slice (path:start-end or path#symbol), fetch, websearch, mkdir, rm, cp, mv, fold, compact) and any Windows program, without orphan-pipe hangs. Use `session` for work that may pass 2 minutes."
     )]
     async fn run(
         &self,
@@ -2826,6 +2826,17 @@ mod tests {
                 "instructions missing advertised V2 capability '{required}': {instr}"
             );
         }
+        let run_tool = mcp
+            .tool_router
+            .list_all()
+            .into_iter()
+            .find(|t| t.name == "run")
+            .expect("run tool must be registered");
+        let run_desc = run_tool.description.as_deref().unwrap_or("");
+        assert!(
+            run_desc.contains("slice (path:start-end"),
+            "run tool description must document slice syntax: {run_desc}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

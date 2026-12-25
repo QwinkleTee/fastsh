@@ -1240,6 +1240,131 @@ fn parse_slice_target(spec: &str, default_ctx: usize) -> Option<SliceTarget<'_>>
     Some(SliceTarget::Symbol(path_part, sym_part))
 }
 
+fn parse_pure_uint(s: &str) -> Option<usize> {
+    let t = s.trim();
+    if t.is_empty() || !t.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    t.parse::<usize>().ok()
+}
+
+/// Parses one standalone range segment (`start-end`, `start:end`, `start-`, `start:`, or `line`).
+fn parse_standalone_range_seg(seg: &str, default_ctx: usize) -> Option<(usize, usize)> {
+    if let Some((a, b)) = seg.split_once('-').or_else(|| seg.split_once(':')) {
+        let s = parse_pure_uint(a)?.max(1);
+        let e = if b.trim().is_empty() {
+            s.saturating_add(50)
+        } else {
+            parse_pure_uint(b)?.max(s)
+        };
+        Some((s, e))
+    } else {
+        let center = parse_pure_uint(seg)?.max(1);
+        Some((
+            center.saturating_sub(default_ctx).max(1),
+            center.saturating_add(default_ctx),
+        ))
+    }
+}
+
+/// Parses one or more comma-separated standalone line ranges (`1-200`, `1:250`, `1-10,20-30`, `42`).
+fn parse_standalone_range_list(s: &str, default_ctx: usize) -> Option<Vec<(usize, usize)>> {
+    if s.is_empty() {
+        return None;
+    }
+    let mut ranges = Vec::new();
+    for seg in s.split(',') {
+        ranges.push(parse_standalone_range_seg(seg, default_ctx)?);
+    }
+    Some(ranges)
+}
+
+/// Like `parse_standalone_range_list`, but requires an explicit `-` or `:` range separator so a
+/// bare filename isn't misread as a range-before-file selector.
+fn parse_explicit_range_arg(s: &str, default_ctx: usize) -> Option<Vec<(usize, usize)>> {
+    if !s.contains(['-', ':']) {
+        return None;
+    }
+    parse_standalone_range_list(s, default_ctx)
+}
+
+/// Parses positional `slice` arguments, accepting canonical `file:start-end` / `file#symbol`
+/// specs alongside common multi-token forms:
+/// - `file start end` (e.g. `slice src/main.rs 1 120`)
+/// - `file start-end` / `file start:end` / `file line` (e.g. `slice src/main.rs 1-200`)
+/// - `range file` / `start end file` (e.g. `slice -n 1-30 src/main.rs`)
+fn parse_slice_args<'a>(
+    specs: &'a [String],
+    default_ctx: usize,
+) -> Vec<Result<SliceTarget<'a>, &'a str>> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < specs.len() {
+        // Range-first: `<start-end | start:end> <file>` (e.g. `slice -n 1-30 path/to/file`).
+        // Checked before `parse_slice_target` so `1:30 path/to/file` isn't misread as file `1` line `30`.
+        if i + 1 < specs.len() {
+            if let Some(ranges) = parse_explicit_range_arg(&specs[i], default_ctx) {
+                if parse_slice_target(&specs[i + 1], default_ctx).is_none()
+                    && parse_explicit_range_arg(&specs[i + 1], default_ctx).is_none()
+                {
+                    out.push(Ok(SliceTarget::LineRanges(specs[i + 1].as_str(), ranges)));
+                    i += 2;
+                    continue;
+                }
+            }
+        }
+        // Range-first with two numbers: `<start> <end> <file>` (e.g. `slice -n 1 30 path/to/file`).
+        if i + 2 < specs.len() {
+            if let (Some(a), Some(b)) = (parse_pure_uint(&specs[i]), parse_pure_uint(&specs[i + 1]))
+            {
+                if parse_slice_target(&specs[i + 2], default_ctx).is_none()
+                    && parse_pure_uint(&specs[i + 2]).is_none()
+                    && parse_explicit_range_arg(&specs[i + 2], default_ctx).is_none()
+                {
+                    let s = a.max(1);
+                    let e = b.max(s);
+                    out.push(Ok(SliceTarget::LineRanges(
+                        specs[i + 2].as_str(),
+                        vec![(s, e)],
+                    )));
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        // Canonical single-token spec: `file:start-end[,...]`, `file:line`, `file#symbol`.
+        if let Some(target) = parse_slice_target(&specs[i], default_ctx) {
+            out.push(Ok(target));
+            i += 1;
+            continue;
+        }
+        // File-first with two numbers: `<file> <start> <end>` (e.g. `slice path/to/file 1 120`).
+        if i + 2 < specs.len() {
+            if let (Some(a), Some(b)) = (
+                parse_pure_uint(&specs[i + 1]),
+                parse_pure_uint(&specs[i + 2]),
+            ) {
+                let s = a.max(1);
+                let e = b.max(s);
+                out.push(Ok(SliceTarget::LineRanges(specs[i].as_str(), vec![(s, e)])));
+                i += 3;
+                continue;
+            }
+        }
+        // File-first with range token: `<file> <start-end | start:end | line>`.
+        if i + 1 < specs.len() {
+            if let Some(ranges) = parse_standalone_range_list(&specs[i + 1], default_ctx) {
+                out.push(Ok(SliceTarget::LineRanges(specs[i].as_str(), ranges)));
+                i += 2;
+                continue;
+            }
+        }
+        out.push(Err(specs[i].as_str()));
+        i += 1;
+    }
+    out
+}
+
 fn is_ident_char(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_'
 }
@@ -2238,6 +2363,7 @@ fn missing_symbol_message(file: &str, ext: &str, lines: &[&str], symbol: &str) -
 const SLICE_SPECS: &[FlagSpec] = &[
     FlagSpec::usize_range("context", Some('C'), Some("context"), 0, usize::MAX),
     FlagSpec::flag("no_line_number", Some('N'), Some("no-line-number")),
+    FlagSpec::flag("line_number", Some('n'), Some("line-number")),
     FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
@@ -2255,7 +2381,7 @@ pub(crate) fn run_slice_sync(
             0,
             PosixArgParser::format_usage(
                 "slice",
-                "[OPTIONS] <file:start-end[,start-end...] | file:line | file#symbol> [...]",
+                "[OPTIONS] <file:start-end[,start-end...] | file:line | file#symbol | file start-end | file start end> [...]",
                 "View line ranges (several comma-separated ranges per file) or symbol bodies from one or more files.",
                 SLICE_SPECS,
             ),
@@ -2270,7 +2396,7 @@ pub(crate) fn run_slice_sync(
         return (
             1,
             String::new(),
-            "slice: usage: slice <file:start-end[,start-end...] | file:line | file#symbol> [...]\n"
+            "slice: usage: slice <file:start-end[,start-end...] | file:line | file#symbol | file start-end | file start end> [...]\n"
                 .to_string(),
         );
     }
@@ -2280,13 +2406,16 @@ pub(crate) fn run_slice_sync(
     let mut code = 0;
     // Sections printed so far: a blank line goes between sections, never before the first.
     let mut sections = 0usize;
-    for raw in &specs {
-        let Some(target) = parse_slice_target(raw, context) else {
-            err.push_str(&format!(
-                "slice: invalid spec '{raw}' (expected file:start-end, file:start-end,start-end, file:line, or file#symbol)\n"
-            ));
-            code = 1;
-            continue;
+    for parsed_target in parse_slice_args(&specs, context) {
+        let target = match parsed_target {
+            Ok(t) => t,
+            Err(raw) => {
+                err.push_str(&format!(
+                    "slice: invalid spec '{raw}' (expected file:start-end, file:start-end,start-end, file:line, file#symbol, file start-end, or file start end)\n"
+                ));
+                code = 1;
+                continue;
+            }
         };
         let file_str = match target {
             SliceTarget::LineRanges(f, _) | SliceTarget::Symbol(f, _) => f,
@@ -3205,6 +3334,71 @@ mod tests {
         assert!(err.contains("slice: invalid spec 'f.txt:1-2,'"), "{err}");
         assert!(err.contains("slice: missing.txt:"), "{err}");
         assert_eq!(out, "==> f.txt:10-20 (of 20) <==\n10: line10\n11: line11\n12: line12\n13: line13\n14: line14\n15: line15\n16: line16\n17: line17\n18: line18\n19: line19\n20: line20\n");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn slice_accepts_separate_line_range_syntaxes_and_dash_n() {
+        let base = std::env::temp_dir().join(format!("fastsh_slice_flex_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let body: String = (1..=20).map(|n| format!("line{n}\n")).collect();
+        fs::write(base.join("f.txt"), &body).unwrap();
+        fs::write(base.join("g.txt"), "g1\ng2\ng3\ng4\n").unwrap();
+        let ctx = test_ctx();
+        let run = |args: &[&str]| {
+            let owned: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
+            run_slice_sync(&owned, &base, &ctx)
+        };
+
+        let expected_1_3 = "==> f.txt:1-3 (of 20) <==\n1: line1\n2: line2\n3: line3\n";
+
+        // Issue #281 common forms:
+        // 1. slice <file> <start> <end>
+        let (code, out, err) = run(&["f.txt", "1", "3"]);
+        assert_eq!((code, out.as_str()), (0, expected_1_3), "{err}");
+
+        // 2. slice <file> <start-end>
+        let (code, out, err) = run(&["f.txt", "1-3"]);
+        assert_eq!((code, out.as_str()), (0, expected_1_3), "{err}");
+
+        // 3. slice <file> <start:end>
+        let (code, out, err) = run(&["f.txt", "1:3"]);
+        assert_eq!((code, out.as_str()), (0, expected_1_3), "{err}");
+
+        // 4. slice -n <range> <file> (dash, colon, and two-number variants)
+        let (code, out, err) = run(&["-n", "1-3", "f.txt"]);
+        assert_eq!((code, out.as_str()), (0, expected_1_3), "{err}");
+        let (code, out, err) = run(&["-n", "1:3", "f.txt"]);
+        assert_eq!((code, out.as_str()), (0, expected_1_3), "{err}");
+        let (code, out, err) = run(&["-n", "1", "3", "f.txt"]);
+        assert_eq!((code, out.as_str()), (0, expected_1_3), "{err}");
+
+        // -n alongside canonical form and comma-separated separate ranges
+        let (code, out, err) = run(&["-n", "f.txt:1-3"]);
+        assert_eq!((code, out.as_str()), (0, expected_1_3), "{err}");
+        let (code, out, err) = run(&["f.txt", "1-2,19:20"]);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(
+            out,
+            "==> f.txt:1-2 (of 20) <==\n1: line1\n2: line2\n\n\
+             ==> f.txt:19-20 (of 20) <==\n19: line19\n20: line20\n"
+        );
+
+        // Single line argument uses -C context, and multiple targets can mix forms
+        let (code, out, err) = run(&["-C", "0", "f.txt", "5", "g.txt", "2", "3"]);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(
+            out,
+            "==> f.txt:5-5 (of 20) <==\n5: line5\n\n\
+             ==> g.txt:2-3 (of 4) <==\n2: g2\n3: g3\n"
+        );
+
+        // Bare file without any range is still rejected cleanly
+        let (code, _, err) = run(&["f.txt"]);
+        assert_eq!(code, 1);
+        assert!(err.contains("slice: invalid spec 'f.txt'"), "{err}");
 
         let _ = fs::remove_dir_all(&base);
     }
