@@ -86,6 +86,8 @@ pub struct HomePaths {
     pub copilot_home: PathBuf,
     /// CodeBuddy directory: `CODEBUDDY_CONFIG_DIR` (with `~` expansion), else `%USERPROFILE%\.codebuddy`.
     pub codebuddy_home: PathBuf,
+    /// Standalone WorkBuddy directory: `WORKBUDDY_CONFIG_DIR` (with `~` expansion), else `%USERPROFILE%\.workbuddy`.
+    pub workbuddy_home: PathBuf,
     /// Qoder CLI directory: `QODER_CONFIG_DIR` (with `~` expansion), else `%USERPROFILE%\.qoder`.
     pub qoder_home: PathBuf,
     /// Strata home directory: `STRATA_HOME` (with `~` expansion), else `%USERPROFILE%\.strata`.
@@ -432,6 +434,11 @@ impl HomePaths {
             std::env::var("CODEBUDDY_CONFIG_DIR").ok().as_deref(),
             ".codebuddy",
         );
+        let workbuddy_home = resolve_env_home(
+            &user_profile,
+            std::env::var("WORKBUDDY_CONFIG_DIR").ok().as_deref(),
+            ".workbuddy",
+        );
         let qoder_home = resolve_env_home(
             &user_profile,
             std::env::var("QODER_CONFIG_DIR").ok().as_deref(),
@@ -477,6 +484,7 @@ impl HomePaths {
             kimi_code_home,
             copilot_home,
             codebuddy_home,
+            workbuddy_home,
             qoder_home,
             strata_home,
             atomcode_home,
@@ -503,6 +511,7 @@ impl HomePaths {
             HomeBase::KimiCodeHome => &self.kimi_code_home,
             HomeBase::CopilotHome => &self.copilot_home,
             HomeBase::CodeBuddyHome => &self.codebuddy_home,
+            HomeBase::WorkBuddyHome => &self.workbuddy_home,
             HomeBase::QoderHome => &self.qoder_home,
             HomeBase::StrataHome => &self.strata_home,
             HomeBase::AtomCodeHome => &self.atomcode_home,
@@ -7531,6 +7540,7 @@ mod tests {
                 kimi_code_home: up.join(".kimi-code"),
                 copilot_home: up.join(".copilot"),
                 codebuddy_home: up.join(".codebuddy"),
+                workbuddy_home: up.join(".workbuddy"),
                 qoder_home: up.join(".qoder"),
                 strata_home: up.join(".strata"),
                 atomcode_home: up.join(".atomcode"),
@@ -10271,6 +10281,40 @@ model:
         let out = install_crush(&homes, &exe, false, None);
         assert!(out.contains("already has an `mcp.fastsh` entry"), "{out}");
         assert!(!crushrc.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn workbuddy_install_and_uninstall_stay_separate_from_codebuddy_issue113() {
+        let (base, homes) = temp_homes("workbuddy_standalone");
+        fs::create_dir_all(&homes.workbuddy_home).unwrap();
+        let wb_cfg = homes.workbuddy_home.join("mcp.json");
+        let wb_rules = homes.workbuddy_home.join("CODEBUDDY.md");
+        fs::write(&wb_cfg, r#"{"mcpServers":{"other":{"command":"x","args":[]}}}"#).unwrap();
+        let cb_cfg = homes.codebuddy_home.join(".mcp.json");
+        let cb_rules = homes.codebuddy_home.join("CODEBUDDY.md");
+        let exe = std::env::current_exe().unwrap();
+
+        let only_wb = ["workbuddy".to_string()];
+        let out = run_install_filtered(&homes, &exe, false, None, true, false, Some(&only_wb))
+            .unwrap();
+        assert!(out.contains("WorkBuddy"), "out: {out}");
+        assert!(!cb_cfg.exists(), "must not touch CodeBuddy .mcp.json");
+        assert!(!cb_rules.exists(), "must not touch CodeBuddy CODEBUDDY.md");
+
+        let wb_val: Value =
+            serde_json::from_str(&fs::read_to_string(&wb_cfg).unwrap()).unwrap();
+        assert_eq!(wb_val["mcpServers"]["other"]["command"], "x");
+        assert_eq!(wb_val["mcpServers"]["fastsh"]["args"], json!(["mcp"]));
+        assert!(has_marked_block(&wb_rules, RULE_BLOCK_START));
+
+        run_uninstall_with_paths(&homes, false).unwrap();
+        let wb_after: Value =
+            serde_json::from_str(&fs::read_to_string(&wb_cfg).unwrap()).unwrap();
+        assert_eq!(wb_after["mcpServers"]["other"]["command"], "x");
+        assert!(wb_after["mcpServers"].get("fastsh").is_none());
+        assert!(!has_marked_block(&wb_rules, RULE_BLOCK_START));
+
         let _ = fs::remove_dir_all(&base);
     }
 
