@@ -559,11 +559,16 @@ impl ProxyConfig {
             .to_ascii_lowercase();
         let host_ip = clean_host.parse::<IpAddr>().ok();
         let port = url.port_or_known_default().unwrap_or(80);
-        if self
-            .no_proxy
-            .iter()
-            .any(|rule| matches_no_proxy_rule(rule, &clean_host, host_ip, port))
-        {
+        let bypassed = if is_loopback_origin(url) {
+            // To a proxy elsewhere, `localhost` is its own machine, not this PC. As in Windows, only
+            // this rule sends it such a request, for example to record it in a debugging proxy.
+            !self.no_proxy.iter().any(|rule| rule.eq_ignore_ascii_case("<-loopback>"))
+        } else {
+            self.no_proxy
+                .iter()
+                .any(|rule| matches_no_proxy_rule(rule, &clean_host, host_ip, port))
+        };
+        if bypassed {
             return None;
         }
         match url.scheme() {
@@ -6322,6 +6327,127 @@ mod tests {
         assert!(matches_no_proxy_rule("<local>", "localhost", None, 80));
     }
 
+    /// Answers every request with `answer`. Returns its port and the number of its connections.
+    async fn counting_server(ip: &str, answer: String) -> (u16, Arc<AtomicU64>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind(format!("{ip}:0")).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let connections = Arc::new(AtomicU64::new(0));
+        let count = Arc::clone(&connections);
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                count.fetch_add(1, Ordering::Relaxed);
+                let _ = sock.read(&mut [0u8; 1024]).await;
+                let _ = sock.write_all(answer.as_bytes()).await;
+            }
+        });
+        (port, connections)
+    }
+
+    fn page_with(text: &str) -> String {
+        format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}", text.len())
+    }
+
+    fn redirect_to(url: &str) -> String {
+        format!("HTTP/1.1 302 Found\r\nLocation: {url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    }
+
+    fn proxy_env(port: u16, no_proxy: &str) -> HashMap<OsString, OsString> {
+        let proxy = format!("http://127.0.0.1:{port}");
+        HashMap::from([("HTTP_PROXY".into(), proxy.into()), ("NO_PROXY".into(), no_proxy.into())])
+    }
+
+    async fn fetch_with_proxy(url: &str, allow_local: bool, port: u16, no_proxy: &str) -> FetchResult {
+        let opts = FetchOptions { fresh: true, ..sidecar_opts(url) };
+        fetch_url_internal(opts, allow_local, true, None, Some(&proxy_env(port, no_proxy))).await
+    }
+
+    #[tokio::test]
+    async fn a_server_on_this_pc_is_read_without_the_proxy() {
+        let (proxy, asked) = counting_server("127.0.0.1", page_with("from the proxy")).await;
+        for (host, ip) in [
+            ("localhost", "127.0.0.1"),
+            ("127.0.0.1", "127.0.0.1"),
+            ("127.8.9.10", "127.8.9.10"),
+            ("[::1]", "[::1]"),
+        ] {
+            let (port, _) = counting_server(ip, page_with("from this PC")).await;
+            let url = format!("http://{host}:{port}/");
+            let page = fetch_with_proxy(&url, true, proxy, "").await;
+            assert!(page.stdout.contains("from this PC"), "{url}: {page:?}");
+            assert_eq!(asked.swap(0, Ordering::Relaxed), 0, "{url} reached the proxy");
+
+            let page = fetch_with_proxy(&url, true, proxy, "<-loopback>").await;
+            assert!(page.stdout.contains("from the proxy"), "{url}: {page:?}");
+            assert_eq!(asked.swap(0, Ordering::Relaxed), 1, "{url} did not reach the proxy");
+        }
+
+        let (port, _) = counting_server("127.0.0.1", page_with("{\"results\": []}")).await;
+        let provider = SearchProvider::Searxng(format!("http://localhost:{port}"));
+        let env = proxy_env(proxy, "");
+        let found = query_provider(web_runtime().unwrap(), &provider, "q", 1, Duration::from_secs(3), &env).await;
+        assert!(found.is_ok_and(|hits| hits.is_empty()), "the search server on this PC was not asked");
+
+        // Other addresses still go through the proxy, also when a page on this PC redirects to them.
+        let (port, _) = counting_server("127.0.0.1", redirect_to("http://1.1.1.1/")).await;
+        for url in ["http://1.1.1.1/", &format!("http://localhost:{port}/")] {
+            let page = fetch_with_proxy(url, true, proxy, "").await;
+            assert!(page.stdout.contains("from the proxy"), "{url}: {page:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_loopback_rule_sends_requests_for_this_pc_to_the_proxy() {
+        let proxied = |rules: &str, url: &str| {
+            let cfg = ProxyConfig {
+                all_proxy: Some("http://proxy:3128".into()),
+                no_proxy: rules.split(';').map(str::to_string).collect(),
+                ..Default::default()
+            };
+            cfg.proxy_for_url(&Url::parse(url).unwrap()).is_some()
+        };
+        for url in [
+            "http://localhost:3000/",
+            "https://LOCALHOST./",
+            "http://app.localhost/",
+            "https://127.0.0.1/",
+            "http://127.255.255.254/",
+            "http://[::1]/",
+        ] {
+            for rules in ["", "<local>", "corp.example"] {
+                assert!(!proxied(rules, url), "{url} with {rules:?}");
+            }
+            for rules in ["<-loopback>", "<-Loopback>;<local>", "<local>;<-loopback>"] {
+                assert!(proxied(rules, url), "{url} with {rules:?}");
+            }
+        }
+        for url in ["http://localhost.example/", "http://128.0.0.1/", "https://[::2]/"] {
+            for rules in ["", "<-loopback>"] {
+                assert!(proxied(rules, url), "{url} with {rules:?}");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_proxy_does_not_let_other_pages_reach_this_pc() {
+        let (port, reached) = counting_server("127.0.0.1", page_with("SECRET")).await;
+        for host in ["localhost", "app.localhost", "127.0.0.1", "127.8.9.10", "[::1]"] {
+            let url = format!("http://{host}:{port}/");
+            let (proxy, asked) = counting_server("127.0.0.1", redirect_to(&url)).await;
+            for no_proxy in ["", "<-loopback>"] {
+                let redirected = fetch_with_proxy("http://1.1.1.1/", true, proxy, no_proxy).await;
+                assert_eq!(asked.swap(0, Ordering::Relaxed), 1, "{url}");
+                let search = fetch_with_proxy(&url, false, proxy, no_proxy).await;
+                assert_eq!(asked.swap(0, Ordering::Relaxed), 0, "{url}");
+                for page in [redirected, search] {
+                    assert_eq!(page.exit_code, 2, "{url}: {page:?}");
+                    assert!(page.stderr.contains("blocked by SSRF guard"), "{url}: {page:?}");
+                }
+            }
+        }
+        assert_eq!(reached.load(Ordering::Relaxed), 0);
+    }
+
     #[test]
     fn registry_settings_fill_only_missing_values_and_refresh() {
         let registry = |key: &str| match key {
@@ -6561,6 +6687,15 @@ MIT
             assert!(route(private, false).await.is_ok(), "the user's own proxy may be anywhere");
         }
         assert!(route("http://127.0.0.1:7890", true).await.is_ok());
+
+        let cfg = ProxyConfig {
+            http_proxy: Some("http://10.0.0.1:3128".into()),
+            no_proxy: vec!["<-loopback>".into()],
+            set_by_command: vec!["http://10.0.0.1:3128".into()],
+            ..Default::default()
+        };
+        let this_pc = validate_hop_and_route("http://localhost:3000/", SsrfPolicy::LoopbackOnly, &cfg).await;
+        assert!(this_pc.err().unwrap().contains("private address"));
 
         let env = HashMap::from([("HTTPS_PROXY".into(), "http://10.0.0.1:3128".into())]);
         assert_eq!(resolve_proxy_config(Some(&env)).set_by_command, ["http://10.0.0.1:3128"]);
