@@ -546,6 +546,39 @@ enum ColdEntryIndex {
     Fresh(FileExtract),
 }
 
+/// Choose a work-stealing chunk size that keeps all workers busy on small-count
+/// large-file searches without increasing atomic contention on huge trees.
+fn cached_steal_chunk(total: usize, workers: usize, max_chunk: usize) -> usize {
+    if workers <= 1 {
+        return total.max(1);
+    }
+    (total / (workers * 4)).clamp(1, max_chunk.max(1))
+}
+
+/// Only take the single-threaded candidate fast path when both file count and
+/// known total byte size are small; large unindexed files should fan out across workers.
+fn should_scan_single_threaded(cands: &[u32], idx: Option<&WorkspaceTrigramIndex>) -> bool {
+    const SINGLE_THREAD_MAX_FILES: usize = 32;
+    const SINGLE_THREAD_MAX_BYTES: u64 = 1024 * 1024;
+    if cands.len() > SINGLE_THREAD_MAX_FILES {
+        return false;
+    }
+    if cands.len() <= 1 {
+        return true;
+    }
+    let Some(idx) = idx else {
+        return false;
+    };
+    let mut total_bytes: u64 = 0;
+    for &fid in cands {
+        total_bytes = total_bytes.saturating_add(idx.file_size(fid as usize));
+        if total_bytes > SINGLE_THREAD_MAX_BYTES {
+            return false;
+        }
+    }
+    true
+}
+
 fn read_and_extract_for_index(
     path: &Path,
     cache: &workspace_cache::WorkspaceCache,
@@ -953,7 +986,7 @@ impl WorkspaceWalk {
                     let display_prefix = DisplayPrefix::resolve(cfg.cwd, tree_root);
                     if let Some(cands) = cand_ids {
                         if !cands.is_empty() {
-                            if cands.len() <= 32 {
+                            if should_scan_single_threaded(&cands, existing_idx.as_deref()) {
                                 let mut state = init_worker();
                                 for &fid in &cands {
                                     if ctx.stats.abort_flag.load(Ordering::Relaxed) {
@@ -965,9 +998,9 @@ impl WorkspaceWalk {
                                 }
                                 flush_worker(state);
                             } else {
-                                const STEAL_CHUNK: usize = 8;
                                 let _permit = WalkPermit::acquire();
                                 let workers = _permit.threads().min(cands.len()).max(1);
+                                let steal_chunk = cached_steal_chunk(cands.len(), workers, 8);
                                 let next_idx = AtomicUsize::new(0);
                                 let cands_ref = &cands;
                                 std::thread::scope(|s| {
@@ -981,12 +1014,12 @@ impl WorkspaceWalk {
                                             let mut state = init_ref();
                                             loop {
                                                 let start = next_ref
-                                                    .fetch_add(STEAL_CHUNK, Ordering::Relaxed);
+                                                    .fetch_add(steal_chunk, Ordering::Relaxed);
                                                 if start >= cands_ref.len() {
                                                     break;
                                                 }
                                                 let end =
-                                                    (start + STEAL_CHUNK).min(cands_ref.len());
+                                                    (start + steal_chunk).min(cands_ref.len());
                                                 for &fid in &cands_ref[start..end] {
                                                     if ctx
                                                         .stats
@@ -1017,9 +1050,9 @@ impl WorkspaceWalk {
                     } else if build_warm_index {
                         let warm_watcher_snap = cache.snapshot_watcher_for_root(&tree.root);
                         let warm_start_ns = workspace_cache::now_unix_ns();
-                        const STEAL_CHUNK: usize = 16;
                         let _permit = WalkPermit::acquire();
                         let workers = _permit.threads().min(entries.len()).max(1);
+                        let steal_chunk = cached_steal_chunk(entries.len(), workers, 16);
                         let next_idx = AtomicUsize::new(0);
                         let shared_extracts: Mutex<Vec<(usize, FileExtract)>> =
                             Mutex::new(Vec::with_capacity(entries.len()));
@@ -1041,11 +1074,11 @@ impl WorkspaceWalk {
                                     let mut local_ex: Vec<(usize, FileExtract)> = Vec::new();
                                     loop {
                                         let start =
-                                            next_ref.fetch_add(STEAL_CHUNK, Ordering::Relaxed);
+                                            next_ref.fetch_add(steal_chunk, Ordering::Relaxed);
                                         if start >= entries.len() {
                                             break;
                                         }
-                                        let end = (start + STEAL_CHUNK).min(entries.len());
+                                        let end = (start + steal_chunk).min(entries.len());
                                         for (offset, e) in entries[start..end].iter().enumerate() {
                                             let idx_pos = start + offset;
                                             if ctx.stats.abort_flag.load(Ordering::Relaxed) {
@@ -1134,9 +1167,9 @@ impl WorkspaceWalk {
                             }
                         }
                     } else {
-                        const STEAL_CHUNK: usize = 16;
                         let _permit = WalkPermit::acquire();
                         let workers = _permit.threads().min(entries.len()).max(1);
+                        let steal_chunk = cached_steal_chunk(entries.len(), workers, 16);
                         let next_idx = AtomicUsize::new(0);
                         std::thread::scope(|s| {
                             for _ in 0..workers {
@@ -1149,11 +1182,11 @@ impl WorkspaceWalk {
                                     let mut state = init_ref();
                                     loop {
                                         let start =
-                                            next_ref.fetch_add(STEAL_CHUNK, Ordering::Relaxed);
+                                            next_ref.fetch_add(steal_chunk, Ordering::Relaxed);
                                         if start >= entries.len() {
                                             break;
                                         }
-                                        let end = (start + STEAL_CHUNK).min(entries.len());
+                                        let end = (start + steal_chunk).min(entries.len());
                                         for e in &entries[start..end] {
                                             if ctx.stats.abort_flag.load(Ordering::Relaxed) {
                                                 break;
@@ -8447,5 +8480,41 @@ mod tests {
             globbed.hint
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cached_parallel_scheduling_fans_out_large_small_count_trees() {
+        // Few files on many workers steal one file at a time; huge trees stay capped.
+        assert_eq!(cached_steal_chunk(24, 12, 16), 1);
+        assert_eq!(cached_steal_chunk(24, 8, 8), 1);
+        assert_eq!(cached_steal_chunk(100, 12, 16), 2);
+        assert_eq!(cached_steal_chunk(2_000, 12, 16), 16);
+        assert_eq!(cached_steal_chunk(2_000, 12, 8), 8);
+        assert_eq!(cached_steal_chunk(24, 1, 16), 24);
+
+        let paths: Vec<PathBuf> = (0..24)
+            .map(|i| PathBuf::from(format!("a{i:02}.log")))
+            .collect();
+        let small_extracts: Vec<FileExtract> = (0..24)
+            .map(|_| FileExtract {
+                meta: IndexedFileMeta::unindexed(4 * 1024, 0, 0, 0),
+                trigrams: Vec::new(),
+            })
+            .collect();
+        let small_idx = WorkspaceTrigramIndex::build(&paths, small_extracts, 0);
+        let all_ids: Vec<u32> = (0..24).collect();
+        assert!(should_scan_single_threaded(&all_ids, Some(&small_idx)));
+        assert!(should_scan_single_threaded(&[0], None));
+        assert!(!should_scan_single_threaded(&all_ids, None));
+
+        let large_extracts: Vec<FileExtract> = (0..24)
+            .map(|_| FileExtract {
+                meta: IndexedFileMeta::unindexed(90_000_000, 0, 0, 0),
+                trigrams: Vec::new(),
+            })
+            .collect();
+        let large_idx = WorkspaceTrigramIndex::build(&paths, large_extracts, 0);
+        assert!(!should_scan_single_threaded(&all_ids, Some(&large_idx)));
+        assert!(should_scan_single_threaded(&[0], Some(&large_idx)));
     }
 }

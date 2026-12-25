@@ -1294,6 +1294,12 @@ impl WorkspaceTrigramIndex {
         self.has_case_collision
     }
 
+    /// Observed byte size for `file_id`, including files marked unindexed (>512 KiB).
+    #[inline]
+    pub fn file_size(&self, file_id: usize) -> u64 {
+        self.files.get(file_id).map_or(0, |m| m.size)
+    }
+
     /// Build a compact delta-varint index from per-entry metadata & extracted trigrams.
     /// `entries_paths` and `extracts` MUST have identical length (1:1 with `TreeRecord.entries`).
     pub fn build(
