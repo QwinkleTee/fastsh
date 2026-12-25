@@ -1905,6 +1905,34 @@ mod tests {
     }
 
     #[test]
+    fn ui_html_gives_each_language_its_own_fonts() {
+        // Yu Gothic UI has only some of the Simplified characters: in the Chinese list it splits words between two fonts.
+        let (style, script) = UI_HTML_TEMPLATE.split_once("</style>").unwrap();
+        let rule_at = |lang: &str| style.find(&format!(":root:lang({lang})")).unwrap_or_else(|| panic!("no font rule for {lang}"));
+        let rule = |lang: &str| style[rule_at(lang)..].split('}').next().unwrap();
+        for (lang, font, lists) in [
+            ("ja", "Yu Gothic UI", 1),
+            ("ja", "Yu Mincho", 1),
+            ("zh", "Microsoft YaHei UI", 2),
+            ("zh", "SimSun", 1),
+            ("zh-TW", "Microsoft JhengHei UI", 1),
+            ("zh-TW", "PMingLiU", 1),
+            ("ko", "Malgun Gothic", 1),
+        ] {
+            assert!(rule(lang).contains(font), "{lang} does not name {font}: {}", rule(lang));
+            assert_eq!(UI_HTML_TEMPLATE.matches(font).count(), lists, "number of lists with {font}");
+        }
+        // The other list with YaHei. A Chinese folder name has characters that Yu Gothic UI lacks, and the browser would take SimSun.
+        assert!(rule("ja").contains("\"Yu Gothic UI\", \"Microsoft YaHei UI\", sans-serif"));
+        // A zh-TW locale pack matches the rule for zh too, so its own must follow it to win.
+        assert!(rule_at("zh") < rule_at("zh-TW"));
+        // system-ui is the menu font of the Windows display language, so it can be a font of another language.
+        assert!(!style.contains("system-ui"));
+        // The share card is a canvas, so it reads the page's font lists: a list of its own would miss these rules.
+        assert!(!script.contains("Segoe UI"), "the script has its own font list");
+    }
+
+    #[test]
     fn time_lead_keeps_bold_from_the_template_only() {
         let code = UI_HTML_TEMPLATE.split("function trBold(").nth(1).unwrap();
         let code = code.split("function fmtUnit(").next().unwrap();

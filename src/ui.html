@@ -12,8 +12,10 @@
     --bg: #101315; --raised: #1b2023; --line: #2c3235; --edge: #465056;
     --ink: #f0f3f4; --ink-2: #a7b1b6; --mint: #62efb2; --paper: #bec8cf; --act: #fbb315;
     --antigravity: #4a97f0; --claude-code: #ec7a3c; --codex: #9085e9; --other: #9aa3a3;
-    --sans: "Segoe UI Variable Text", "Segoe UI", "Yu Gothic UI", "Microsoft YaHei UI", system-ui, sans-serif;
-    --display: "Segoe UI Variable Display", "Segoe UI", "Yu Gothic UI", "Microsoft YaHei UI", system-ui, sans-serif;
+    --cjk: sans-serif; --cjk-serif: serif;
+    --sans: "Segoe UI Variable Text", "Segoe UI", var(--cjk);
+    --display: "Segoe UI Variable Display", "Segoe UI", var(--cjk);
+    --serif: "Sitka Display", Sitka, Georgia, var(--cjk-serif);
     --mono: "Cascadia Mono", Consolas, ui-monospace, monospace;
     --small: clamp(14px, .88vw, 18px);
     --pad: clamp(28px, 5.25vw, 164px);
@@ -24,6 +26,12 @@
     --ink: #162021; --ink-2: #536163; --mint: #007450; --paper: #45585b; --act: #8a5200;
     --antigravity: #1b64be; --claude-code: #c14d12; --codex: #5b4bc4; --other: #6b7373;
   }
+  /* Each language names its own fonts. A font of another language lacks some characters, and one word would mix two fonts.
+     Japanese also ends with a Chinese font, for Chinese folder names: without it the browser fills the gaps with a serif font. */
+  :root:lang(ja) { --cjk: "Yu Gothic UI", "Microsoft YaHei UI", sans-serif; --cjk-serif: "Yu Mincho", serif; }
+  :root:lang(zh) { --cjk: "Microsoft YaHei UI", sans-serif; --cjk-serif: SimSun, serif; }
+  :root:lang(zh-Hant), :root:lang(zh-TW), :root:lang(zh-HK), :root:lang(zh-MO) { --cjk: "Microsoft JhengHei UI", sans-serif; --cjk-serif: PMingLiU, serif; }
+  :root:lang(ko) { --cjk: "Malgun Gothic", sans-serif; }
   * { box-sizing: border-box; }
   body { margin: 0; background: var(--bg); color: var(--ink); font: var(--small)/1.4 var(--sans); }
   h1, h2, h3, p, ul, figure { margin: 0; padding: 0; }
@@ -381,7 +389,6 @@
 (() => {
   const TOKEN = "__FASTSH_CSRF_TOKEN__";
   const CUSTOM_LOCALES = __FASTSH_CUSTOM_LOCALES__;
-  const UI_FONT = '"Segoe UI Variable Text", "Segoe UI", "Yu Gothic UI", "Microsoft YaHei UI", system-ui, sans-serif';
   const HOUR = 3600000;
   const AT_WORK_MS = 5 * 60000;
   const OWN_COLOUR = new Set(["antigravity", "claude-code", "codex"]);
@@ -2558,7 +2565,8 @@
     const g = $("shareCanvas").getContext("2d");
     const [W, H, X] = [1200, 630, 64];
     const [ink, dim, mint, paper, line] = ["#f0f3f4", "#a7b1b6", "#62efb2", "#bec8cf", "#2c3235"];
-    const serif = '"Sitka Display", Sitka, Georgia, "Yu Mincho", "SimSun", serif';
+    const css = getComputedStyle(document.documentElement);
+    const [sans, serif] = ["--sans", "--serif"].map(v => css.getPropertyValue(v));
     const f = shareFacts(snap);
     g.fillStyle = "#101315";
     g.fillRect(0, 0, W, H);
@@ -2566,7 +2574,7 @@
     g.textAlign = "left";
     let y = 34;
     for (const line of f.head.split("\n")) y = drawRich(g, line, X, y + 58, W - 2 * X, 50, 58, serif, ink, ink);
-    y = drawRich(g, [f.kept, f.basis].filter(Boolean).join(" "), X, y + 40, W - 2 * X - 60, 20, 28, UI_FONT, ink, dim);
+    y = drawRich(g, [f.kept, f.basis].filter(Boolean).join(" "), X, y + 40, W - 2 * X - 60, 20, 28, sans, ink, dim);
 
     // Commands upwards, bytes kept out downwards, over the whole period.
     const t = snap.timeline;
@@ -2588,16 +2596,16 @@
     moments.forEach((m, i) => {
       const mx = X + i * ((W - 2 * X) / 3);
       g.fillStyle = mint;
-      g.font = `600 19px ${UI_FONT}`;
+      g.font = `600 19px ${sans}`;
       const day = snap.now_ms - snap.oldest_ts > 25 * HOUR;
       const time = fmtWhen(m.ts, day);
       g.fillText(time, mx, 512);
       const tw = g.measureText(time).width;
       g.fillStyle = ink;
       g.fillText(m.title, mx + tw + 10, 512);
-      drawRich(g, m.text, mx, 537, (W - 2 * X) / 3 - 30, 17, 22, UI_FONT, ink, dim);
+      drawRich(g, m.text, mx, 537, (W - 2 * X) / 3 - 30, 17, 22, sans, ink, dim);
     });
-    g.font = `400 17px ${UI_FONT}`;
+    g.font = `400 17px ${sans}`;
     g.fillStyle = paper;
     g.fillRect(X, 594, 11, 11);
     g.fillStyle = dim;
@@ -2614,11 +2622,11 @@
       g.fillText(names, x, 605);
     }
     g.textAlign = "right";
-    g.font = `700 24px ${UI_FONT}`;
+    g.font = `700 24px ${sans}`;
     g.fillStyle = ink;
     g.fillText("fastsh", W - X, 606);
     const bw = g.measureText("fastsh").width;
-    g.font = `400 17px ${UI_FONT}`;
+    g.font = `400 17px ${sans}`;
     g.fillStyle = dim;
     g.fillText(f.when, W - X - bw - 14, 605);
   }
