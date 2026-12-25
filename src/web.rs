@@ -1971,8 +1971,9 @@ pub(crate) fn send_hint(e: &reqwest::Error, proxy_cfg: &ProxyConfig) -> String {
     let Some(url) = e.url() else {
         return String::new();
     };
+    let proxy = proxy_cfg.proxy_for_url(url);
     // Only the address: the URL of a proxy can hold a login.
-    let via = proxy_cfg.proxy_for_url(url).map_or_else(String::new, |proxy| {
+    let via = proxy.map_or_else(String::new, |proxy| {
         let address = proxy.trim_end_matches('/').rsplit(['@', '/']).next().unwrap_or_default();
         format!(" through proxy {address}")
     });
@@ -1985,7 +1986,7 @@ pub(crate) fn send_hint(e: &reqwest::Error, proxy_cfg: &ProxyConfig) -> String {
     let cause = std::iter::successors(std::error::Error::source(e), |cause| cause.source()).last();
     let reason = match cause.map(ToString::to_string).unwrap_or_default().as_str() {
         "tunnel error: proxy authorization required" => {
-            format!(" — HTTP 407: {}", proxy_login_hint(&HeaderMap::new()))
+            format!(" — HTTP 407: {}", proxy_login_hint(&HeaderMap::new(), proxy.unwrap_or_default()))
         }
         "tunnel error: unsuccessful" => {
             " — the proxy refused to connect to this host, or could not reach it".into()
@@ -2000,8 +2001,9 @@ pub(crate) fn send_hint(e: &reqwest::Error, proxy_cfg: &ProxyConfig) -> String {
     format!("{via}{reason}")
 }
 
-/// What to do about a proxy that wants a login. `headers` name the logins that it accepts.
-fn proxy_login_hint(headers: &HeaderMap) -> String {
+/// What to do about the proxy at the URL `proxy`, which wants a login. `headers` name the logins
+/// that it accepts.
+fn proxy_login_hint(headers: &HeaderMap, proxy: &str) -> String {
     let offers: Vec<&str> = headers.get_all(PROXY_AUTHENTICATE).iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(','))
@@ -2016,17 +2018,20 @@ fn proxy_login_hint(headers: &HeaderMap) -> String {
     } else {
         format!(" (it accepts {})", logins.join(", "))
     };
-    format!("the proxy requires a login{accepts}. fastsh can send only a Basic login, from the proxy URL. Any other type needs a proxy on this PC that adds the login, with HTTP_PROXY/HTTPS_PROXY set to it")
+    let problem = if proxy.contains('@') { "refused the login in the proxy URL" } else { "requires a login" };
+    format!("the proxy {problem}{accepts}. fastsh can send only a Basic login, from the proxy URL. Any other type needs a proxy on this PC that adds the login, with HTTP_PROXY/HTTPS_PROXY set to it")
 }
 
 /// What to add to the message when the answer to a request is an error.
 fn answer_hint(resp: &reqwest::Response, proxy_cfg: &ProxyConfig) -> String {
     // Without a proxy, and inside the tunnel of an HTTPS request, a 407 is from the server.
-    let from_proxy = resp.url().scheme() == "http" && proxy_cfg.proxy_for_url(resp.url()).is_some();
-    if from_proxy && resp.status() == StatusCode::PROXY_AUTHENTICATION_REQUIRED {
-        return proxy_login_hint(resp.headers());
+    let proxy = proxy_cfg.proxy_for_url(resp.url()).filter(|_| resp.url().scheme() == "http");
+    match proxy {
+        Some(proxy) if resp.status() == StatusCode::PROXY_AUTHENTICATION_REQUIRED => {
+            proxy_login_hint(resp.headers(), proxy)
+        }
+        _ => http_hint(resp.status(), resp.headers()),
     }
-    http_hint(resp.status(), resp.headers())
 }
 
 fn http_hint(status: StatusCode, headers: &HeaderMap) -> String {
@@ -6705,23 +6710,27 @@ MIT
     #[tokio::test]
     async fn a_proxy_that_wants_a_login_is_named() {
         let refusal = "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Negotiate\r\nProxy-Authenticate: ntlm, Basic realm=\"read this\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-        let proxy = OsString::from(format!("http://bob:canary@{}", server_that_sends(refusal.into()).await));
-        let env = HashMap::from(["HTTP_PROXY", "HTTPS_PROXY"].map(|key| (key.into(), proxy.clone())));
+        let address = server_that_sends(refusal.into()).await;
+        for (login, problem) in [("", "requires a login"), ("bob:canary@", "refused the login in the proxy URL")] {
+            let proxy = OsString::from(format!("http://{login}{address}"));
+            let env = HashMap::from(["HTTP_PROXY", "HTTPS_PROXY"].map(|key| (key.into(), proxy.clone())));
 
-        let mut messages = Vec::new();
-        for url in ["http://1.1.1.1/", "https://1.1.1.1/"] {
-            let opts = FetchOptions { fresh: true, ..sidecar_opts(url) };
-            messages.push(fetch_url_internal(opts, true, true, None, Some(&env)).await.stderr);
-        }
-        assert!(messages[0].contains("Negotiate, NTLM, Basic"), "{}", messages[0]);
-        for server in ["http://1.1.1.1", "https://1.1.1.1"] {
-            let provider = SearchProvider::Searxng(server.into());
-            let found = query_provider(web_runtime().unwrap(), &provider, "q", 1, Duration::from_secs(3), &env).await;
-            messages.push(found.unwrap_err());
-        }
-        for message in messages {
-            assert!(message.contains("HTTP 407") && message.contains("HTTP_PROXY/HTTPS_PROXY"), "{message}");
-            assert!(!message.contains("canary") && !message.contains("read this"), "{message}");
+            let mut messages = Vec::new();
+            for url in ["http://1.1.1.1/", "https://1.1.1.1/"] {
+                let opts = FetchOptions { fresh: true, ..sidecar_opts(url) };
+                messages.push(fetch_url_internal(opts, true, true, None, Some(&env)).await.stderr);
+            }
+            assert!(messages[0].contains("Negotiate, NTLM, Basic"), "{}", messages[0]);
+            for server in ["http://1.1.1.1", "https://1.1.1.1"] {
+                let provider = SearchProvider::Searxng(server.into());
+                let found = query_provider(web_runtime().unwrap(), &provider, "q", 1, Duration::from_secs(3), &env).await;
+                messages.push(found.unwrap_err());
+            }
+            for message in messages {
+                assert!(message.contains("HTTP 407") && message.contains("HTTP_PROXY/HTTPS_PROXY"), "{message}");
+                assert!(message.contains(&format!("the proxy {problem}")), "{message}");
+                assert!(!message.contains("canary") && !message.contains("read this"), "{message}");
+            }
         }
     }
 
