@@ -617,6 +617,15 @@ c
 "#,
             0,
         ),
+        (
+            r#"awk 'BEGIN { x = "a0"; sub(/a/, "", x); y = "a01"; gsub(/a/, "", y); z[1] = "b01"; sub(/b/, "", z[1]); print (x ? "T" : "F"), (y == 1), (z[1] == 1), y + 1 }'; echo a0 b01 | awk '{ sub(/a/, "", $1); gsub(/b/, "", $2); print ($1 ? "T" : "F"), ($2 == 1), $2 + 1, $0 }'; echo a0 | awk '{ sub(/a/, ""); print ($0 ? "T" : "F"), ($1 ? "T" : "F") }'; echo 01 | awk '{ sub(/x/, "", $1); print ($1 == 1) }' "#,
+            r#"T 0 0 2
+T 0 2 0 01
+T F
+1
+"#,
+            0,
+        ),
     ];
     check("text_tools", &cases).await;
 }

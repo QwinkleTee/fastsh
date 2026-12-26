@@ -6080,12 +6080,18 @@ impl AwkVm {
                 if count == 0 {
                     return Ok(AwkVal::Num(0.0));
                 }
+                // The result is a string, even when it looks like a number.
                 match target_dest {
-                    SubTarget::WholeLine => self.split_fields(&res),
+                    SubTarget::WholeLine | SubTarget::Field(0) => {
+                        self.split_fields(&res);
+                        if let Some(line) = self.fields.first_mut() {
+                            *line = AwkVal::Str(res);
+                        }
+                    }
                     SubTarget::Var(v) if v == "NF" => self.set_nf(&AwkVal::from_input(res))?,
-                    SubTarget::Var(v) => self.set_var(v, AwkVal::from_input(res)),
-                    SubTarget::Arr(arr, key) => self.set_arr(&arr, key, AwkVal::from_input(res)),
-                    SubTarget::Field(idx) => self.set_field(idx, AwkVal::from_input(res))?,
+                    SubTarget::Var(v) => self.set_var(v, AwkVal::Str(res)),
+                    SubTarget::Arr(arr, key) => self.set_arr(&arr, key, AwkVal::Str(res)),
+                    SubTarget::Field(idx) => self.set_field(idx, AwkVal::Str(res))?,
                     SubTarget::None => {}
                 }
                 Ok(AwkVal::Num(count as f64))
