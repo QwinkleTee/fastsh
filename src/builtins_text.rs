@@ -1234,7 +1234,8 @@ pub(crate) struct SeqPlan {
     scale: u32,
     decimals: usize,
     separator: String,
-    equal_width: bool,
+    /// Shorter numbers get zeros in front up to this width.
+    width: usize,
 }
 
 /// More numbers than any script reads; the limit keeps a typo from filling the memory.
@@ -1299,6 +1300,14 @@ pub(crate) fn parse_seq_args(args: &[String]) -> Result<SeqPlan, String> {
         Ok(if s.starts_with('-') { -value } else { value })
     };
     let decimals = decimals_of(first).max(decimals_of(step));
+    // `-w` goes by FIRST and LAST as they are written, also when LAST is never reached.
+    let written = |s: &str| {
+        let s = s.strip_prefix('+').unwrap_or(s);
+        let whole = s.split_once('.').map_or(s, |(whole, _)| whole);
+        let missing_zero = usize::from(matches!(whole, "" | "-"));
+        whole.len() + missing_zero + if decimals > 0 { decimals + 1 } else { 0 }
+    };
+    let width = if equal_width { written(first).max(written(last)) } else { 0 };
     let (first, step, last) = (parse(first)?, parse(step)?, parse(last)?);
     if step == 0 {
         return Err("seq: invalid Zero increment value: '0'".to_string());
@@ -1317,7 +1326,7 @@ pub(crate) fn parse_seq_args(args: &[String]) -> Result<SeqPlan, String> {
         scale: scale as u32,
         decimals,
         separator,
-        equal_width,
+        width,
     })
 }
 
@@ -1339,8 +1348,7 @@ pub(crate) fn run_seq_sync(args: &[String]) -> (i32, String, String) {
     if plan.count == 0 {
         return (0, String::new(), String::new());
     }
-    let end = plan.first + plan.step * (plan.count as i128 - 1);
-    let width = show(plan.first).len().max(show(end).len());
+    let width = plan.width;
     let mut out = String::new();
     for n in 0..plan.count {
         if n > 0 {
@@ -1348,8 +1356,7 @@ pub(crate) fn run_seq_sync(args: &[String]) -> (i32, String, String) {
         }
         let text = show(plan.first + plan.step * n as i128);
         match text.strip_prefix('-') {
-            _ if !plan.equal_width => out.push_str(&text),
-            Some(digits) => out.push_str(&format!("-{digits:0>w$}", w = width - 1)),
+            Some(digits) => out.push_str(&format!("-{digits:0>w$}", w = width.saturating_sub(1))),
             None => out.push_str(&format!("{text:0>width$}")),
         }
     }
