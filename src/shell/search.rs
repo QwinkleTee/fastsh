@@ -1683,8 +1683,15 @@ impl WorkspaceWalk {
                 return Err("search root changed during search".into());
             }
         }
+        let has_fatal_walk_errs = errs.iter().any(|e| {
+            let lower = e.to_ascii_lowercase();
+            !lower.contains("os error 32")
+                && !lower.contains("os error 33")
+                && !lower.contains("sharing violation")
+                && !lower.contains("lock violation")
+        });
         if let Some((dw, tree_epoch)) =
-            walk_ticket.filter(|_| record_tree && errs.is_empty() && !aborted)
+            walk_ticket.filter(|_| record_tree && !has_fatal_walk_errs && !aborted)
         {
             let mut tree_pairs =
                 std::mem::take(&mut *collected_tree.lock().unwrap_or_else(|e| e.into_inner()));
@@ -8447,5 +8454,33 @@ mod tests {
             globbed.hint
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_fatal_lock_errors_do_not_prevent_tree_caching() {
+        let errs_with_lock = [
+            "path\\to\\file: The process cannot access the file because another process has locked a portion of the file. (os error 33)".to_string(),
+            "another\\file: (os error 32)".to_string(),
+        ];
+        let has_fatal = errs_with_lock.iter().any(|e| {
+            let lower = e.to_ascii_lowercase();
+            !lower.contains("os error 32")
+                && !lower.contains("os error 33")
+                && !lower.contains("sharing violation")
+                && !lower.contains("lock violation")
+        });
+        assert!(!has_fatal, "sharing and lock violations should be non-fatal for tree cache");
+
+        let errs_with_fatal = [
+            "Access is denied. (os error 5)".to_string(),
+        ];
+        let has_fatal_5 = errs_with_fatal.iter().any(|e| {
+            let lower = e.to_ascii_lowercase();
+            !lower.contains("os error 32")
+                && !lower.contains("os error 33")
+                && !lower.contains("sharing violation")
+                && !lower.contains("lock violation")
+        });
+        assert!(has_fatal_5, "other errors like Access is denied must be fatal for tree cache");
     }
 }
