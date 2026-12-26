@@ -10173,13 +10173,23 @@ fn eval_simple_expanded(
         }
         frame.stats.used_external.store(true, Ordering::Relaxed);
         let keep_posix = is_stand_in || crate::remote::preserves_posix_args(cmd_name, &exe);
+        let mut ssh_tracker = (!is_stand_in)
+            .then(|| crate::remote::OpenSshKind::from_cmd_or_exe(cmd_name, &exe))
+            .flatten()
+            .map(crate::remote::OpenSshArgTracker::new);
         let os_args: Vec<OsString> = rest_args
             .iter()
             .enumerate()
-            .map(|(i, a)| match verbatim.get(i + 1) {
-                Some(true) => OsString::from(a),
-                _ if keep_posix => OsString::from(a),
-                _ => OsString::from(&*to_native_program_arg(a)),
+            .map(|(i, a)| {
+                let allow_native = match ssh_tracker.as_mut() {
+                    Some(tracker) => tracker.advance(a),
+                    None => !keep_posix,
+                };
+                match verbatim.get(i + 1) {
+                    Some(true) => OsString::from(a),
+                    _ if !allow_native => OsString::from(a),
+                    _ => OsString::from(&*to_native_program_arg(a)),
+                }
             })
             .collect();
         let launch = runner_win::with_interpreter(cmd_name, exe, os_args, &frame.cwd, &child_env);

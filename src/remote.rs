@@ -331,10 +331,161 @@ pub fn is_wsl_executable(exe: &Path) -> bool {
     matches!(exe_stem.as_str(), "wsl" | "wslconfig") || is_wsl_bash_launcher(exe)
 }
 
-/// Returns `true` when arguments passed to `cmd_name`/`exe` target a remote or WSL POSIX system
+/// Which native OpenSSH command-line tool a command/executable refers to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpenSshKind {
+    Ssh,
+    Scp,
+    Sftp,
+}
+
+impl OpenSshKind {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "ssh" => Some(Self::Ssh),
+            "scp" => Some(Self::Scp),
+            "sftp" => Some(Self::Sftp),
+            _ => None,
+        }
+    }
+
+    pub fn from_cmd_or_exe(cmd_name: &str, exe: &Path) -> Option<Self> {
+        for s in [cmd_name, exe.file_stem().and_then(OsStr::to_str).unwrap_or("")] {
+            let base = s.rsplit(['/', '\\']).next().unwrap_or(s);
+            let stem = base
+                .strip_suffix(".exe")
+                .or_else(|| base.strip_suffix(".EXE"))
+                .unwrap_or(base)
+                .to_ascii_lowercase();
+            if let Some(kind) = Self::from_name(&stem) {
+                return Some(kind);
+            }
+        }
+        None
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SshNextArg {
+    None,
+    LocalPath,
+    Other,
+}
+
+/// Tracks which arguments of an OpenSSH (`ssh` / `scp` / `sftp`) invocation refer to local
+/// Windows paths (so `/c/...` and `/dev/null` convert to `C:/...` / `NUL`) versus remote
+/// commands or remote operands (which must stay POSIX verbatim).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpenSshArgTracker {
+    kind: OpenSshKind,
+    next_arg: SshNextArg,
+    end_of_opts: bool,
+    seen_dest: bool,
+}
+
+impl OpenSshArgTracker {
+    pub fn new(kind: OpenSshKind) -> Self {
+        Self {
+            kind,
+            next_arg: SshNextArg::None,
+            end_of_opts: false,
+            seen_dest: false,
+        }
+    }
+
+    /// Whether `arg` is a local path operand whose MSYS prefix should be converted.
+    /// Does not advance the tracker.
+    pub fn is_local_path_arg(&self, arg: &str) -> bool {
+        match self.next_arg {
+            SshNextArg::LocalPath => return true,
+            SshNextArg::Other => return false,
+            SshNextArg::None => {}
+        }
+        if !self.end_of_opts && arg == "--" {
+            return false;
+        }
+        match self.kind {
+            OpenSshKind::Ssh | OpenSshKind::Sftp => false,
+            OpenSshKind::Scp => {
+                if !self.end_of_opts && arg.starts_with('-') && arg.len() > 1 {
+                    return false;
+                }
+                !is_scp_remote_operand(arg)
+            }
+        }
+    }
+
+    /// Advances past `arg` and returns whether `arg` is a local path operand.
+    pub fn advance(&mut self, arg: &str) -> bool {
+        let is_local = self.is_local_path_arg(arg);
+        if self.next_arg != SshNextArg::None {
+            self.next_arg = SshNextArg::None;
+            return is_local;
+        }
+        if self.seen_dest && matches!(self.kind, OpenSshKind::Ssh | OpenSshKind::Sftp) {
+            return false;
+        }
+        if !self.end_of_opts && arg == "--" {
+            self.end_of_opts = true;
+            return false;
+        }
+        if !self.end_of_opts && arg.starts_with('-') && arg.len() > 1 {
+            let rest = &arg[1..];
+            for (idx, ch) in rest.char_indices() {
+                let kind = match (self.kind, ch) {
+                    (OpenSshKind::Ssh, 'i' | 'F' | 'E')
+                    | (OpenSshKind::Scp, 'i' | 'F' | 'S')
+                    | (OpenSshKind::Sftp, 'b' | 'F' | 'i' | 'S') => SshNextArg::LocalPath,
+                    (
+                        OpenSshKind::Ssh,
+                        'B' | 'b' | 'c' | 'D' | 'e' | 'I' | 'J' | 'L' | 'l' | 'm' | 'O' | 'o'
+                        | 'P' | 'p' | 'Q' | 'R' | 'S' | 'W' | 'w',
+                    )
+                    | (OpenSshKind::Scp, 'c' | 'D' | 'J' | 'l' | 'o' | 'P' | 'X')
+                    | (OpenSshKind::Sftp, 'B' | 'c' | 'D' | 'J' | 'l' | 'o' | 'P' | 'R' | 's' | 'X') => {
+                        SshNextArg::Other
+                    }
+                    _ => continue,
+                };
+                if idx + ch.len_utf8() == rest.len() {
+                    self.next_arg = kind;
+                }
+                return false;
+            }
+            return false;
+        }
+        if matches!(self.kind, OpenSshKind::Ssh | OpenSshKind::Sftp) {
+            self.seen_dest = true;
+        }
+        is_local
+    }
+}
+
+/// Returns `true` when `s` is a remote `scp` operand (`host:path`, `[::1]:path`, `scp://...`).
+pub fn is_scp_remote_operand(s: &str) -> bool {
+    if s.starts_with("scp://") || s.starts_with("sftp://") {
+        return true;
+    }
+    if let Some(colon) = s.find(':') {
+        // A single ASCII letter followed by `:` is a Windows drive path, not a remote host.
+        if colon == 1 && s.as_bytes()[0].is_ascii_alphabetic() {
+            return false;
+        }
+        // Any path separator before `:` means a local path containing a colon.
+        if s[..colon].contains(['/', '\\']) {
+            return false;
+        }
+        return true;
+    }
+    false
+}
+
+/// Returns `true` when arguments passed to `cmd_name`/`exe` target a WSL POSIX system
 /// and must NOT have `/dev/null` or `/c/...` rewritten into Windows `NUL` / `C:/...`.
+/// OpenSSH tools (`ssh`/`scp`/`sftp`) are handled per-argument via [`OpenSshArgTracker`]
+/// so local file options and local `scp` operands still convert cleanly.
 pub fn preserves_posix_args(cmd_name: &str, exe: &Path) -> bool {
-    is_wsl_tool(cmd_name, exe) || is_ssh_family_tool(cmd_name, exe)
+    is_wsl_tool(cmd_name, exe)
 }
 
 pub fn posix_single_quote(s: &str) -> String {
@@ -1323,6 +1474,61 @@ mod tests {
         assert_eq!(forwarded.read(&mut buf).unwrap(), 0);
         assert!(settled_empty.load(Ordering::Acquire));
         drop(writer);
+    }
+
+    #[test]
+    fn openssh_arg_tracker_distinguishes_local_paths_from_remote_args() {
+        let trace = |kind: OpenSshKind, args: &[&str]| -> Vec<bool> {
+            let mut tracker = OpenSshArgTracker::new(kind);
+            args.iter().map(|a| tracker.advance(a)).collect()
+        };
+
+        assert_eq!(
+            trace(
+                OpenSshKind::Ssh,
+                &["-i", "/c/keys/id_ed25519", "-F", "/c/ssh/config", "-l", "user", "host", "ls", "/c/data"]
+            ),
+            vec![false, true, false, true, false, false, false, false, false]
+        );
+        assert_eq!(
+            trace(
+                OpenSshKind::Ssh,
+                &["-E", "/c/tmp/ssh.log", "--", "host", "-i", "/c/remote/key"]
+            ),
+            vec![false, true, false, false, false, false]
+        );
+        assert_eq!(
+            trace(
+                OpenSshKind::Scp,
+                &["-r", "-P", "2222", "-i", "/c/keys/id", "/c/work/file.txt", "host:/c/remote/"]
+            ),
+            vec![false, false, false, false, true, true, false]
+        );
+        assert_eq!(
+            trace(
+                OpenSshKind::Scp,
+                &["host:/c/remote/a", "/c/local/b", "scp://host/c/x"]
+            ),
+            vec![false, true, false]
+        );
+        assert_eq!(
+            trace(
+                OpenSshKind::Sftp,
+                &["-b", "/c/work/batch.txt", "-i", "/c/keys/id", "user@host:/c/data"]
+            ),
+            vec![false, true, false, true, false]
+        );
+
+        assert!(is_scp_remote_operand("host:/tmp/a"));
+        assert!(is_scp_remote_operand("user@host:file.txt"));
+        assert!(is_scp_remote_operand("scp://host/tmp/a"));
+        assert!(!is_scp_remote_operand("/c/work/file.txt"));
+        assert!(!is_scp_remote_operand("C:/work/file.txt"));
+        assert!(!is_scp_remote_operand("/c/dir:withcolon/file.txt"));
+        assert!(preserves_posix_args("wsl", Path::new("wsl.exe")));
+        assert!(!preserves_posix_args("ssh", Path::new("ssh.exe")));
+        assert!(!preserves_posix_args("scp", Path::new("scp.exe")));
+        assert!(!preserves_posix_args("sftp", Path::new("sftp.exe")));
     }
 
     #[test]

@@ -2835,12 +2835,22 @@ fn resolve_session_command_with_policy(
                                                 }
                                                 let keep_posix =
                                                     crate::remote::preserves_posix_args(&parts[0], &prog);
+                                                let mut ssh_tracker =
+                                                    crate::remote::OpenSshKind::from_cmd_or_exe(
+                                                        &parts[0], &prog,
+                                                    )
+                                                    .map(crate::remote::OpenSshArgTracker::new);
                                                 let args: Vec<OsString> = parts
                                                     .into_iter()
                                                     .zip(verbatim)
                                                     .skip(1)
                                                     .map(|(a, verbatim)| {
-                                                        if keep_posix || verbatim {
+                                                        let allow_native = match ssh_tracker.as_mut()
+                                                        {
+                                                            Some(tracker) => tracker.advance(&a),
+                                                            None => !keep_posix,
+                                                        };
+                                                        if verbatim || !allow_native {
                                                             OsString::from(a)
                                                         } else {
                                                             OsString::from(&*shell::to_native_program_arg(&a))

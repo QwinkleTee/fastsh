@@ -7545,13 +7545,19 @@ fn dispatch_subcommand_inner(
         });
     }
     let keep_posix = crate::remote::preserves_posix_args(cmd_name, &exe);
+    let mut ssh_tracker = crate::remote::OpenSshKind::from_cmd_or_exe(cmd_name, &exe)
+        .map(crate::remote::OpenSshArgTracker::new);
     let os_args: Vec<OsString> = args
         .iter()
         .map(|a| {
-            if keep_posix {
-                OsString::from(a)
-            } else {
+            let allow_native = match ssh_tracker.as_mut() {
+                Some(tracker) => tracker.advance(a),
+                None => !keep_posix,
+            };
+            if allow_native {
                 OsString::from(&*super::preprocess::to_native_program_arg(a))
+            } else {
+                OsString::from(a)
             }
         })
         .collect();
