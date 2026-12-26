@@ -553,6 +553,7 @@ impl SessionInput {
 
 struct Session {
     pid: u32,
+    target_label: Option<String>,
     job: Option<Arc<OwnedHandle>>,
     active_jobs: Arc<Mutex<Vec<Arc<OwnedHandle>>>>,
     stdin_write: Arc<Mutex<Option<SessionInput>>>,
@@ -645,7 +646,12 @@ impl RunningOutput {
     }
 }
 
-type SessionSnapshotRow = (String, u32, Arc<(Mutex<SessionOutputState>, Condvar)>);
+type SessionSnapshotRow = (
+    String,
+    u32,
+    Option<String>,
+    Arc<(Mutex<SessionOutputState>, Condvar)>,
+);
 
 /// Manages long-running background sessions separately from one-shot `run` / `run_batch`.
 pub struct SessionManager {
@@ -655,6 +661,7 @@ pub struct SessionManager {
     /// Bounded cache of compiled `wait_for` regexes (never `port:` specs).
     wait_for_cache: Mutex<HashMap<String, Arc<RegexMatcher>>>,
     unread_limit: Duration,
+    remote_policy: crate::remote::RemotePolicy,
 }
 
 impl Default for SessionManager {
@@ -878,12 +885,17 @@ fn unknown_session(id: &str) -> String {
 
 impl SessionManager {
     pub fn new() -> Self {
+        Self::with_remote_policy(crate::remote::RemotePolicy::default())
+    }
+
+    pub fn with_remote_policy(remote_policy: crate::remote::RemotePolicy) -> Self {
         Self {
             sessions: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
             max_sessions: MAX_SESSIONS,
             wait_for_cache: Mutex::new(HashMap::new()),
             unread_limit: UNREAD_LIMIT,
+            remote_policy,
         }
     }
 
@@ -902,6 +914,7 @@ impl SessionManager {
             max_sessions: max_sessions.max(1),
             wait_for_cache: Mutex::new(HashMap::new()),
             unread_limit: UNREAD_LIMIT,
+            remote_policy: crate::remote::RemotePolicy::default(),
         }
     }
 
@@ -977,17 +990,29 @@ impl SessionManager {
 
     /// Registers a command that is still running and returns its new session id, or `None` when
     /// every session slot is taken.
+    #[allow(dead_code)]
     pub(crate) fn adopt(
         &self,
         output: &RunningOutput,
         cancel: &CancelHandle,
         label: CommandLabel,
     ) -> Option<String> {
+        self.adopt_with_target(output, cancel, label, None)
+    }
+
+    pub(crate) fn adopt_with_target(
+        &self,
+        output: &RunningOutput,
+        cancel: &CancelHandle,
+        label: CommandLabel,
+        target_label: Option<String>,
+    ) -> Option<String> {
         self.ensure_capacity_before_spawn().ok()?;
         let shutdown_event = Arc::new(runner_win::create_manual_reset_event().ok()?);
         lock_unpoisoned(&output.0 .0).last_read = Some(Instant::now());
         let session = Session {
             pid: 0,
+            target_label,
             job: None,
             active_jobs: Arc::default(),
             stdin_write: Arc::default(),
@@ -1059,11 +1084,12 @@ impl SessionManager {
             let guard = lock_unpoisoned(&self.sessions);
             guard
                 .iter()
-                .map(|(id, s)| (id.clone(), s.pid, s.shared.clone()))
+                .map(|(id, s)| (id.clone(), s.pid, s.target_label.clone(), s.shared.clone()))
                 .collect()
         };
-        let mut rows: Vec<(u64, String, u32, String, usize)> = Vec::with_capacity(snap.len());
-        for (id, pid, shared) in snap {
+        let mut rows: Vec<(u64, String, u32, Option<String>, String, usize)> =
+            Vec::with_capacity(snap.len());
+        for (id, pid, target_label, shared) in snap {
             let num = id.strip_prefix('s').and_then(|n| n.parse::<u64>().ok()).unwrap_or(u64::MAX);
             let (lock, _) = &*shared;
             let st = lock_unpoisoned(lock);
@@ -1075,7 +1101,7 @@ impl SessionManager {
                     None => "running".to_string(),
                 }
             };
-            rows.push((num, id, pid, status, st.buf.len()));
+            rows.push((num, id, pid, target_label, status, st.buf.len()));
         }
         rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         let ms = t0.elapsed().as_millis();
@@ -1087,8 +1113,15 @@ impl SessionManager {
             ));
         }
         let mut out = String::new();
-        for (_, id, pid, status, buf_len) in &rows {
-            out.push_str(&format!("{id} · pid {pid} · {status} · buffered {buf_len}B\n"));
+        for (_, id, pid, target_label, status, buf_len) in &rows {
+            match target_label {
+                Some(t) => {
+                    out.push_str(&format!("{id} · pid {pid} · {t} · {status} · buffered {buf_len}B\n"));
+                }
+                None => {
+                    out.push_str(&format!("{id} · pid {pid} · {status} · buffered {buf_len}B\n"));
+                }
+            }
         }
         let plural = if rows.len() == 1 { "" } else { "s" };
         out.push_str(&format!("[{ms}ms · {} session{plural}]", rows.len()));
@@ -1120,7 +1153,7 @@ impl SessionManager {
         self.start_with_root_opts_cancel_cap(cmd, cwd, root, wait_for, timeout_ms, cancel, None)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, dead_code)]
     pub fn start_with_root_opts_cancel_cap(
         &self,
         cmd: &str,
@@ -1131,28 +1164,36 @@ impl SessionManager {
         cancel: Option<&AtomicBool>,
         max_output_bytes: Option<usize>,
     ) -> Result<String, String> {
+        self.start_target_with_root_opts_cancel_cap(
+            cmd,
+            cwd,
+            None,
+            root,
+            wait_for,
+            timeout_ms,
+            cancel,
+            max_output_bytes,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_target_with_root_opts_cancel_cap(
+        &self,
+        cmd: &str,
+        cwd: Option<&str>,
+        target: Option<&str>,
+        root: Option<&Path>,
+        wait_for: Option<&str>,
+        timeout_ms: Option<u64>,
+        cancel: Option<&AtomicBool>,
+        max_output_bytes: Option<usize>,
+    ) -> Result<String, String> {
         if is_cancelled(cancel) {
             return Err("session request cancelled".to_string());
         }
         let t0 = Instant::now();
-        let resolved_cwd = match (root, cwd) {
-            (Some(r), None) => shell::canonicalize_clean(r).unwrap_or_else(|_| r.to_path_buf()),
-            (Some(r), Some(raw)) if raw.trim().is_empty() => {
-                shell::canonicalize_clean(r).unwrap_or_else(|_| r.to_path_buf())
-            }
-            (Some(r), Some(raw)) => {
-                let p = shell::normalize_windows_path(raw.trim());
-                let candidate = if p.is_absolute() { p } else { r.join(p) };
-                shell::check_path_within_root(r, &candidate)?
-            }
-            (None, _) => shell::resolve_cwd(cwd).map_err(|e| e.to_string())?,
-        };
-        if !resolved_cwd.is_dir() {
-            return Err(format!(
-                "session cwd is not an existing directory: {}",
-                resolved_cwd.display()
-            ));
-        }
+        let target_spec = crate::remote::TargetSpec::parse(target)?;
+        self.remote_policy.check_target(&target_spec, root)?;
 
         // Validate wait_for BEFORE spawning so an invalid regex or port:0 never leaks a child.
         let wait_spec = match wait_for {
@@ -1161,6 +1202,12 @@ impl SessionManager {
         };
 
         if let Some(WaitForSpec::Port(port)) = wait_spec.as_ref() {
+            if target_spec.is_ssh() {
+                return Err(
+                    "wait_for=\"port:<N>\" probes local 127.0.0.1/[::1] and cannot check remote SSH ports; match server readiness output with a regex instead"
+                        .to_string(),
+                );
+            }
             if is_loopback_port_listening(*port, Duration::from_millis(12)) {
                 return Err(format!(
                     "port {port} already has an active listener before session start"
@@ -1168,11 +1215,54 @@ impl SessionManager {
             }
         }
 
-        self.ensure_capacity_before_spawn()?;
-
         let env = runner_win::cached_process_env();
         let clean_root = root.map(|r| shell::canonicalize_clean(r).unwrap_or_else(|_| r.to_path_buf()));
-        let launch = resolve_session_command(cmd, &resolved_cwd, &env, clean_root.as_deref())?;
+        let (resolved_cwd, launch) = if !target_spec.is_local() {
+            let plan = crate::remote::prepare_remote_launch(
+                &target_spec,
+                cmd,
+                cwd,
+                clean_root.as_deref(),
+                self.remote_policy,
+                &env,
+                None,
+                true,
+            )?;
+            self.ensure_capacity_before_spawn()?;
+            (
+                plan.host_cwd,
+                SessionLaunch::Direct(plan.program, plan.args, plan.env),
+            )
+        } else {
+            let resolved_cwd = match (root, cwd) {
+                (Some(r), None) => shell::canonicalize_clean(r).unwrap_or_else(|_| r.to_path_buf()),
+                (Some(r), Some(raw)) if raw.trim().is_empty() => {
+                    shell::canonicalize_clean(r).unwrap_or_else(|_| r.to_path_buf())
+                }
+                (Some(r), Some(raw)) => {
+                    let p = shell::normalize_windows_path(raw.trim());
+                    let candidate = if p.is_absolute() { p } else { r.join(p) };
+                    shell::check_path_within_root(r, &candidate)?
+                }
+                (None, _) => shell::resolve_cwd(cwd).map_err(|e| e.to_string())?,
+            };
+            if !resolved_cwd.is_dir() {
+                return Err(format!(
+                    "session cwd is not an existing directory: {}",
+                    resolved_cwd.display()
+                ));
+            }
+            self.ensure_capacity_before_spawn()?;
+            let launch = resolve_session_command_with_policy(
+                cmd,
+                &resolved_cwd,
+                &env,
+                clean_root.as_deref(),
+                self.remote_policy,
+            )?;
+            (resolved_cwd, launch)
+        };
+        let target_label = target_spec.metric_verb().map(str::to_string);
 
         let abort_flag = Arc::new(AtomicBool::new(false));
         let shutdown_event = Arc::new(runner_win::create_manual_reset_event()?);
@@ -1285,6 +1375,7 @@ impl SessionManager {
                 let root_pump = root.map(|r| {
                     shell::canonicalize_clean(r).unwrap_or_else(|_| r.to_path_buf())
                 });
+                let policy_pump = self.remote_policy;
                 let env_pump = env.clone();
                 let pump_thread = thread::spawn(move || {
                     let sh_live = shared_pump.clone();
@@ -1305,6 +1396,7 @@ impl SessionManager {
                         cwd_pump,
                         env_pump,
                         root_pump,
+                        policy_pump,
                         abort_pump,
                         sess_rt,
                     );
@@ -1322,6 +1414,7 @@ impl SessionManager {
         let id = format!("s{}", self.next_id.fetch_add(1, Ordering::Relaxed));
         let session = Session {
             pid,
+            target_label,
             job,
             active_jobs,
             stdin_write: Arc::new(Mutex::new(stdin_opt.map(|handle| SessionInput {
@@ -2570,11 +2663,28 @@ fn is_valid_env_key(key: &str) -> bool {
 /// Decides what a session starts. Under `root` the rules are those of `run`: built-ins and
 /// redirections go through the evaluator, which checks every path, a program named by a path
 /// outside is refused, and so is text that only cmd.exe could run.
+#[cfg(test)]
 fn resolve_session_command(
     cmd: &str,
     cwd: &Path,
     env: &HashMap<OsString, OsString>,
     root: Option<&Path>,
+) -> Result<SessionLaunch, String> {
+    resolve_session_command_with_policy(
+        cmd,
+        cwd,
+        env,
+        root,
+        crate::remote::RemotePolicy::default(),
+    )
+}
+
+fn resolve_session_command_with_policy(
+    cmd: &str,
+    cwd: &Path,
+    env: &HashMap<OsString, OsString>,
+    root: Option<&Path>,
+    remote_policy: crate::remote::RemotePolicy,
 ) -> Result<SessionLaunch, String> {
     let normalized = shell::preprocess_command(cmd);
     if let Ok(list) = parser::parse(&normalized) {
@@ -2658,14 +2768,27 @@ fn resolve_session_command(
                                                 }
                                                 let prog = found?;
                                                 if let Some(refusal) =
-                                                    shell::refuse_program_outside_root(&parts[0], &prog, root)
+                                                    shell::refuse_program_outside_root(
+                                                        &parts[0],
+                                                        &prog,
+                                                        root,
+                                                        remote_policy,
+                                                    )
                                                 {
                                                     return Err(refusal);
                                                 }
+                                                let keep_posix =
+                                                    crate::remote::preserves_posix_args(&parts[0], &prog);
                                                 let args: Vec<OsString> = parts
                                                     .into_iter()
                                                     .skip(1)
-                                                    .map(OsString::from)
+                                                    .map(|a| {
+                                                        if keep_posix {
+                                                            OsString::from(a)
+                                                        } else {
+                                                            OsString::from(&*shell::to_native_program_arg(&a))
+                                                        }
+                                                    })
                                                     .collect();
                                                 return Ok(SessionLaunch::Direct(prog, args, eff_env));
                                             }
@@ -2836,6 +2959,7 @@ pub async fn run_doctor(json: bool) -> String {
             id: None,
             cmd: "ls . | wc -l".to_string(),
             cwd: probe_cwd.clone(),
+            target: None,
             timeout_ms: None,
             after: Vec::new(),
             after_any: Vec::new(),
@@ -2854,6 +2978,7 @@ pub async fn run_doctor(json: bool) -> String {
             id: None,
             cmd: "rg -c \"fastsh\" .".to_string(),
             cwd: probe_cwd.clone(),
+            target: None,
             timeout_ms: Some(5000),
             after: Vec::new(),
             after_any: Vec::new(),
@@ -2899,6 +3024,7 @@ pub async fn run_doctor(json: bool) -> String {
 
     let storage_info = runner_win::inspect_volume(&cwd);
     let tool_names = ["git", "python", "node", "cargo"];
+    let (wsl_bin, wsl_distro, ssh_bin) = crate::remote::doctor_transport_status();
     let total_ms = total_start.elapsed().as_millis();
 
     if json {
@@ -2939,6 +3065,10 @@ pub async fn run_doctor(json: bool) -> String {
                 "misses": misses,
             },
             "tools": tools,
+            "transports": {
+                "wsl": { "binary": wsl_bin, "default_distro": wsl_distro },
+                "ssh": { "binary": ssh_bin },
+            },
         });
         return serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string());
     }
@@ -2976,6 +3106,20 @@ pub async fn run_doctor(json: bool) -> String {
             Err(_) => report.push_str(&format!("  {tool:<7} -> not found\n")),
         }
     }
+
+    report.push_str("\nRemote transports:\n");
+    let wsl_desc = match (wsl_bin, wsl_distro) {
+        (true, true) => "ready (wsl.exe + default distro registered)",
+        (true, false) => "installed (no default distro registered)",
+        (false, _) => "not found",
+    };
+    let ssh_desc = if ssh_bin {
+        "ready (Windows OpenSSH ssh.exe)"
+    } else {
+        "not found"
+    };
+    report.push_str(&format!("  wsl     -> {wsl_desc}\n"));
+    report.push_str(&format!("  ssh     -> {ssh_desc}\n"));
 
     report.push_str(&format!("\n[{total_ms}ms · doctor]"));
     report

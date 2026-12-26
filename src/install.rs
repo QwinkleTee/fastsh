@@ -2497,7 +2497,9 @@ pub fn run_install_opts(
     no_copy: bool,
     binary: Option<&str>,
 ) -> Result<String, String> {
-    run_install_opts_no_mcp(dry_run, root, with_rules, no_hooks, only, profile, no_copy, binary, false)
+    run_install_opts_no_mcp(
+        dry_run, root, false, false, with_rules, no_hooks, only, profile, no_copy, binary, false,
+    )
 }
 
 /// CLI entry point for `fastsh install`. `no_copy` (`--no-copy`) and `binary` (`--binary <PATH>`)
@@ -2506,6 +2508,8 @@ pub fn run_install_opts(
 pub fn run_install_opts_no_mcp(
     dry_run: bool,
     root: Option<&str>,
+    allow_wsl: bool,
+    allow_ssh: bool,
     with_rules: bool,
     no_hooks: bool,
     only: Option<&[String]>,
@@ -2544,6 +2548,8 @@ pub fn run_install_opts_no_mcp(
     let request = InstallRequest {
         dry_run,
         root: resolved_root.as_deref(),
+        allow_wsl,
+        allow_ssh,
         with_rules,
         no_hooks,
         only,
@@ -2617,6 +2623,8 @@ pub fn run_install_filtered(
 pub struct InstallRequest<'a> {
     pub dry_run: bool,
     pub root: Option<&'a str>,
+    pub allow_wsl: bool,
+    pub allow_ssh: bool,
     pub with_rules: bool,
     pub no_hooks: bool,
     pub only: Option<&'a [String]>,
@@ -2641,6 +2649,8 @@ pub fn run_install_with_mode(
     let request = InstallRequest {
         dry_run,
         root,
+        allow_wsl: false,
+        allow_ssh: false,
         with_rules,
         no_hooks,
         only,
@@ -2658,6 +2668,8 @@ pub fn run_install_request(
     let &InstallRequest {
         dry_run,
         root,
+        allow_wsl,
+        allow_ssh,
         with_rules,
         no_hooks,
         only,
@@ -2797,6 +2809,12 @@ pub fn run_install_request(
         args.push("--root".to_string());
         args.push(r.to_string());
     }
+    if allow_wsl {
+        args.push("--allow-wsl".to_string());
+    }
+    if allow_ssh {
+        args.push("--allow-ssh".to_string());
+    }
 
     let mut targets = detect_targets(homes);
     let mut detected_count = 0usize;
@@ -2842,8 +2860,12 @@ pub fn run_install_request(
             }
         };
         let kept_args = user_args_to_keep(&existing_args, &args);
-        let replaced_args =
-            root.is_none() && kept_args.is_none() && !existing_args.is_empty() && existing_args != args;
+        let replaced_args = root.is_none()
+            && !allow_wsl
+            && !allow_ssh
+            && kept_args.is_none()
+            && !existing_args.is_empty()
+            && existing_args != args;
         let args = kept_args.as_deref().unwrap_or(&args);
         if dry_run {
             if let Err(e) = preview(|| register_target(t, &config_exe, args)) {
@@ -10155,6 +10177,8 @@ model:
             &InstallRequest {
                 dry_run,
                 root,
+                allow_wsl: false,
+                allow_ssh: false,
                 with_rules: true,
                 no_hooks: false,
                 only: Some(&only),

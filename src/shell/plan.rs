@@ -10161,18 +10161,24 @@ fn eval_simple_expanded(
                 return Ok(Flow::Next);
             }
         };
-        if let Some(msg) = refuse_program_outside_root(cmd_name, &exe, frame.root.as_deref()) {
+        if let Some(msg) = refuse_program_outside_root(
+            cmd_name,
+            &exe,
+            frame.root.as_deref(),
+            frame.stats.remote_policy,
+        ) {
             sink.push_stderr(format!("{msg}\n").as_bytes());
             frame.last_status = 1;
             return Ok(Flow::Exit(1));
         }
         frame.stats.used_external.store(true, Ordering::Relaxed);
+        let keep_posix = is_stand_in || crate::remote::preserves_posix_args(cmd_name, &exe);
         let os_args: Vec<OsString> = rest_args
             .iter()
             .enumerate()
             .map(|(i, a)| match verbatim.get(i + 1) {
                 Some(true) => OsString::from(a),
-                _ if is_stand_in => OsString::from(a),
+                _ if keep_posix => OsString::from(a),
                 _ => OsString::from(&*to_native_program_arg(a)),
             })
             .collect();
@@ -12963,6 +12969,7 @@ pub(crate) fn run_plan_in_session(
     resolved_cwd: PathBuf,
     env: HashMap<OsString, OsString>,
     root: Option<PathBuf>,
+    remote_policy: crate::remote::RemotePolicy,
     abort_flag: Arc<AtomicBool>,
     session_rt: SessionRuntime,
 ) -> i32 {
@@ -12983,7 +12990,10 @@ pub(crate) fn run_plan_in_session(
     // Share the session's exact `Arc<AtomicBool>` directly inside `ExecStats` so
     // `shutdown_session` publishing cancellation before terminating child jobs is
     // instantaneously visible with zero polling latency.
-    let stats = Arc::new(ExecStats::with_abort_flag(abort_flag));
+    let stats = Arc::new(ExecStats::with_abort_flag_and_policy(
+        abort_flag,
+        remote_policy,
+    ));
     let mut frame = PlanFrame {
         state: ShellState::default(),
         cwd: resolved_cwd,
