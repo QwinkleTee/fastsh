@@ -723,6 +723,10 @@ const SHELL_SUPPORT: &str = "Write normal Bash, multi-line if needed (loops, fun
 /// Header of the content Antigravity rules/workflows were rendered with; used to recognize the
 /// legacy `~/.gemini/antigravity/global_workflows/fastsh.md` as fastsh-owned before removing it.
 const RULE_CONTENT_HEADING: &str = "# fastsh Usage (Windows)";
+const REMOTE_TARGET_RULE: &str = concat!(
+    "- Use the MCP connection pool via `run`/`run_batch` with `target` (`wsl`, `wsl:Ubuntu-22.04`, `ssh:user@host`). ",
+    "Pass `cmd` directly without `wsl.exe` or `ssh.exe`.\n",
+);
 
 fn render_antigravity_always_on_rule(always_on_frontmatter: bool, include_allow_shell: bool) -> String {
     let mut out = String::new();
@@ -736,6 +740,7 @@ fn render_antigravity_always_on_rule(always_on_frontmatter: bool, include_allow_
     out.push_str(&format!(
         "- Use fastsh MCP instead of `run_command` for local searches, file/log inspection, git/build/test runs, and web doc fetches: {ANTIGRAVITY_TOOL_ROUTE}.\n"
     ));
+    out.push_str(REMOTE_TARGET_RULE);
     out.push_str(
         "- Batch independent lookups in 1 `run_batch` call; pass `compact: true` or `max_output_bytes`, and narrow reads with `outline`/`slice`/`rg --counts`.\n",
     );
@@ -755,7 +760,7 @@ fn render_antigravity_always_on_rule(always_on_frontmatter: bool, include_allow_
         );
     }
     out.push_str(
-        "- Use the `/fastsh` skill (`skills/fastsh/SKILL.md`) for built-ins, `run_batch` DAG jobs, 2-step `fetch` cache queries, and `session` workflows.\n",
+        "- See `/fastsh` (skills/fastsh/SKILL.md) for built-ins, DAG jobs, `fetch` and `session`.\n",
     );
     out
 }
@@ -787,11 +792,14 @@ fn render_skill_content(naming: RuleNaming, include_allow_shell: bool) -> String
         out.push_str(&format!("- Route: {ANTIGRAVITY_TOOL_ROUTE}. Arguments are identical either way.\n"));
     }
     out.push_str(&format!(
-        "- `{run_tool}`: single command (`cmd`, optional `cwd`, `timeout_ms`, `compact`, `max_output_bytes`).\n"
+        "- `{run_tool}`: single command (`cmd`, optional `target`, `cwd`, `timeout_ms`, `compact`, `max_output_bytes`).\n"
     ));
     out.push_str(&format!(
         "- `{batch_tool}`: parallel lookups via `cwd` + `cmds: [...]`, or DAG chains via `jobs: [{{\"id\": \"a\", \"cmd\": \"...\"}}, {{\"id\": \"b\", \"cmd\": \"...\", \"after\": [\"a\"]}}]` (`$OUT_a` / `$FILE_a`).\n"
     ));
+    out.push_str(REMOTE_TARGET_RULE);
+    out.push_str("- Example `run` arguments for WSL and SSH are `{\"target\":\"wsl\",\"cmd\":\"echo ok\"}` and `{\"target\":\"ssh:user@host\",\"cmd\":\"echo ok\"}`.\n");
+    out.push_str("- Set `target` on the batch or override it per job in `jobs`. For shared shell state, set `target` on session start.\n");
     out.push_str(&format!(
         "- `{session_tool}`: background servers/REPLs — `action: \"start\"` with `wait_for: \"READY\"` or `\"port:3000\"`, then `read`, `write`, `kill`.\n\n"
     ));
@@ -873,6 +881,7 @@ fn render_rule_content(
     out.push_str(&format!(
         "- Use `fastsh` MCP ({tools_list}) instead of {native_list} for local code/file searches, log/JSON inspection, multi-step checks, git/build/test runs, and web fetches.\n"
     ));
+    out.push_str(REMOTE_TARGET_RULE);
     out.push_str(&format!(
         "- Batch independent lookups in 1 call with {batch_name} (`cwd` + `cmds: [...]`), or chain dependent steps via `jobs: [{{id, cmd, after: [\"prev\"]}}]` (`$OUT_prev` / `$FILE_prev`).\n"
     ));
@@ -3784,6 +3793,12 @@ fn to_wide_z(s: &str) -> Vec<u16> {
         .collect()
 }
 
+// Parallel installer tests use separate homes but share Explorer's in-process
+// shell components. Overlapping ShellLink/COM teardown can fail fast in
+// Windows.FileExplorer.Common.dll. Keep the lock through COM guard drops.
+#[cfg(all(test, windows))]
+static SHORTCUT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(windows)]
 fn create_start_menu_shortcut(shortcut_path: &Path, target_exe: &Path) -> Result<(), String> {
     use std::ffi::c_void;
@@ -3888,6 +3903,8 @@ fn create_start_menu_shortcut(shortcut_path: &Path, target_exe: &Path) -> Result
     const CLSCTX_INPROC_SERVER: u32 = 0x1;
     const SW_SHOWMINNOACTIVE: i32 = 7;
 
+    #[cfg(test)]
+    let _shortcut = SHORTCUT_LOCK.lock().unwrap();
     let co_hr = unsafe { CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED) };
     let need_uninit = if co_hr == 0 || co_hr == 1 {
         true
@@ -4005,6 +4022,8 @@ fn remove_start_menu_shortcut(shortcut_path: &Path) -> Result<bool, String> {
     if !shortcut_path.is_file() {
         return Ok(false);
     }
+    #[cfg(test)]
+    let _shortcut = SHORTCUT_LOCK.lock().unwrap();
     fs::remove_file(shortcut_path)
         .map_err(|e| format!("failed to remove {}: {e}", shortcut_path.display()))?;
     if let Some(parent) = shortcut_path.parent() {
@@ -9280,6 +9299,7 @@ model:
         assert!(agents_txt.starts_with("# Existing Codex Rules\nKeep diffs focused."));
         assert!(has_marked_block(&agents_md, RULE_BLOCK_START));
         assert!(agents_txt.contains("Use `fastsh` MCP (`run`, `run_batch`, `session`)"));
+        assert!(agents_txt.contains(REMOTE_TARGET_RULE.trim()));
         assert!(!agents_txt.contains("# allow-shell"));
 
         // Re-running --with-rules is idempotent (only one marked block)
@@ -11482,6 +11502,22 @@ console.log("GUARD_TRUTH_TABLE_OK");
                     assert!(
                         String::from_utf8_lossy(&out.stdout).contains("GUARD_TRUTH_TABLE_OK")
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rules_and_skills_route_remote_commands_through_the_mcp_pool() {
+        for naming in [
+            RuleNaming::Antigravity,
+            RuleNaming::DoubleUnderscore,
+            RuleNaming::Omp,
+            RuleNaming::Plain,
+        ] {
+            for text in [render_rule_content(true, naming, true), render_skill_content(naming, false)] {
+                for hint in ["`target`", "wsl:Ubuntu-22.04", "ssh:user@host", "connection pool", "wsl.exe", "ssh.exe"] {
+                    assert!(text.contains(hint), "missing {hint} in {naming:?}");
                 }
             }
         }

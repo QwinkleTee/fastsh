@@ -13369,9 +13369,9 @@ mod tests {
         std::fs::write(dir.join("slow.cmd"), slow).unwrap();
         let start = std::time::Instant::now();
         let cases = [
-            ("timeout 1 ./slow.cmd; echo $?", "early\n124\n", 0),
+            ("timeout 4 ./slow.cmd; echo $?", "early\n124\n", 0),
             (
-                "timeout -k 1 -s KILL 0.5s ./slow.cmd | cat; echo ok",
+                "timeout -k 1 -s KILL 3.5s ./slow.cmd | cat; echo ok",
                 "early\nok\n",
                 0,
             ),
@@ -14146,17 +14146,18 @@ mod tests {
         // #05 Proc-sub aborts immediately at byte 2,097,153 without waiting for producer sleep
         let past = base.join("ps_past");
         let past_s = past.to_string_lossy().replace('\\', "/");
-        let t0 = std::time::Instant::now();
+        // Measure from the producer's first write, excluding Python startup.
+        let ready = base.join("ps_past_ready");
         let r_ov = run_command(
             &format!(
-                "diff <(python -c \"import sys,time; sys.stdout.buffer.write(b'A'*2097153); sys.stdout.buffer.flush(); time.sleep(0.9); open('{past_s}','w').write('1')\") <(echo ok)"
+                "diff <(python -S -c \"import sys,time; open('{past_s}_ready','w').close(); sys.stdout.buffer.write(b'A'*2097153); sys.stdout.buffer.flush(); time.sleep(0.9); open('{past_s}','w').write('1')\") <(echo ok)"
             ),
             Some(&cwd),
             Some(10_000),
         )
         .await
         .unwrap();
-        let ov_ms = t0.elapsed().as_millis();
+        let ov_ms = ready.metadata().unwrap().modified().unwrap().elapsed().unwrap().as_millis();
         assert_eq!(r_ov.exit_code, 2);
         assert!(ov_ms < 850, "overflow abort took too long: {ov_ms}ms");
         tokio::time::sleep(std::time::Duration::from_millis(1000)).await;

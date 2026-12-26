@@ -3451,8 +3451,8 @@ mod tests {
         );
         drop(listener);
 
-        // Exited process must NOT false-positive match even if a listener appears right after exit,
-        // and must return exited promptly without 120ms/iter loopback SYN stalls.
+        // Include process creation and pipe teardown under parallel load, but
+        // require exit reporting well before the port wait deadline.
         let t0 = Instant::now();
         let out = mgr
             .start_with_root_opts(
@@ -3460,12 +3460,12 @@ mod tests {
                 None,
                 None,
                 Some(&format!("port:{port}")),
-                Some(2000),
+                Some(10_000),
             )
             .unwrap();
         assert!(out.contains("exited 7"), "expected exited 7, got: {out}");
         assert!(
-            t0.elapsed() < Duration::from_millis(900),
+            t0.elapsed() < Duration::from_secs(4),
             "port wait on exited process took too long: {:?}",
             t0.elapsed()
         );

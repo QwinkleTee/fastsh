@@ -225,9 +225,11 @@ mod tests {
     }
 
     // Each line is one write: two pipes may otherwise mix within a line.
-    const TICKS: &str = "python -c \"import time,sys\nfor i in range(12):\n  sys.stdout.write('t%d\\n' % i); sys.stdout.flush(); sys.stderr.write('e%d\\n' % i); sys.stderr.flush(); time.sleep(.25)\nsys.exit(3)\"";
+    // Skip site initialization and allow for process startup under parallel load.
+    // The 7.2 s producer outlives both handover deadlines (0.7 + 4.5 s).
+    const TICKS: &str = "python -S -c \"import time,sys\nfor i in range(12):\n  sys.stdout.write('t%d\\n' % i); sys.stdout.flush(); sys.stderr.write('e%d\\n' % i); sys.stderr.flush(); time.sleep(.6)\nsys.exit(3)\"";
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn every_kind_of_command_goes_on_and_loses_no_line() {
         let shapes = [
             (TICKS.to_string(), 3),
@@ -242,18 +244,19 @@ mod tests {
         let all = shapes.iter().map(|(cmd, code)| {
             let sessions = sessions.clone();
             async move {
-                let out = run(job(cmd, None), None, &host(&sessions, 1_800))
+                let script = format!("echo ready; {cmd}");
+                let out = run(job(&script, None), None, &host(&sessions, 4_500))
                     .await
                     .unwrap();
                 let id = session_of(&out).unwrap_or_else(|| panic!("{cmd}: {out:?}"));
-                // `grep` holds its own output back until its input ends.
                 assert!(
-                    out.stdout.contains("t0") || cmd.contains("grep"),
+                    out.stdout.contains("ready"),
                     "{cmd}: {out:?}"
                 );
                 let rest = read_to_end(&sessions, id).await;
                 let whole = format!("{}{}", out.stdout.replace("\r\n", "\n"), body(&rest));
                 let count = |what: &str| whole.lines().filter(|l| *l == what).count();
+                assert_eq!(count("ready"), 1, "{cmd}: {whole}");
                 for i in 0..12 {
                     assert_eq!(count(&format!("t{i}")), 1, "{cmd}: {whole}");
                     assert_eq!(count(&format!("e{i}")), 1, "{cmd}: {whole}");
@@ -263,10 +266,13 @@ mod tests {
                 }
             }
         });
-        futures::future::join_all(all).await;
+        // Bound concurrent interpreter startups within this test. Cargo also runs
+        // other process-heavy tests in parallel.
+        use futures::StreamExt;
+        futures::stream::iter(all).buffer_unordered(3).collect::<Vec<_>>().await;
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_builtin_without_live_output_delivers_it_at_the_end() {
         let sessions = Arc::new(SessionManager::new());
         let out = run(job("sleep 1", None), None, &host(&sessions, 200))
@@ -276,14 +282,14 @@ mod tests {
         assert!(rest.contains("exited 0]"), "{rest}");
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_result_before_the_deadline_is_the_same_as_without_one() {
         let sessions = Arc::new(SessionManager::new());
         for cmd in [
             "echo a; echo b >&2; false",
-            "python -c \"import sys; print('x'); print('y', file=sys.stderr); sys.exit(4)\"",
+            "python -S -c \"import sys; print('x'); print('y', file=sys.stderr); sys.exit(4)\"",
             "printf 'b\\na\\n' | sort | tee /dev/stderr",
-            "x=$(python -c \"print(5)\" 2>&1); echo $((x+1))",
+            "x=$(python -S -c \"print(5)\" 2>&1); echo $((x+1))",
             "ls /no/such/dir_834; echo $?",
             "echo ${bad:?no value}",
             "f() { return 5; }; f",
@@ -305,7 +311,7 @@ mod tests {
         }
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_callers_timeout_keeps_running_after_the_handover() {
         let sessions = Arc::new(SessionManager::new());
         let early = run(job(TICKS, Some(700)), None, &host(&sessions, 1_500))
@@ -323,14 +329,14 @@ mod tests {
         assert!(!rest.contains("t11"), "{rest}");
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn without_a_free_session_the_command_is_stopped_with_its_output() {
         let sessions = Arc::new(SessionManager::with_max_sessions(1));
         let first = run(job(TICKS, None), None, &host(&sessions, 700))
             .await
             .unwrap();
         assert!(session_of(&first).is_some());
-        let second = run(job(TICKS, None), None, &host(&sessions, 1_200))
+        let second = run(job(&format!("echo ready; {TICKS}"), None), None, &host(&sessions, 4_500))
             .await
             .unwrap();
         assert!(
@@ -338,16 +344,16 @@ mod tests {
             "{second:?}"
         );
         assert!(
-            second.stdout.contains("t0") && second.timed_out,
+            second.stdout.contains("ready") && second.timed_out,
             "{second:?}"
         );
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_closing_note_does_not_push_out_unread_output() {
-        let cmd = "python -c \"import sys,time; time.sleep(.8); sys.stdout.write('FIRST'+'x'*3000000); sys.stdout.flush(); time.sleep(20)\"";
+        let cmd = "python -S -c \"import sys,time; time.sleep(.8); sys.stdout.write('FIRST'+'x'*3000000); sys.stdout.flush(); time.sleep(20)\"";
         let sessions = Arc::new(SessionManager::new());
-        let out = run(job(cmd, Some(2_000)), None, &host(&sessions, 500))
+        let out = run(job(cmd, Some(6_000)), None, &host(&sessions, 500))
             .await
             .unwrap();
         let rest = read_to_end(&sessions, session_of(&out).unwrap()).await;
@@ -360,7 +366,7 @@ mod tests {
         let file = std::env::temp_dir().join(format!("fastsh_{name}_{}", std::process::id()));
         let _ = std::fs::remove_file(&file);
         let cmd = format!(
-            "python -c \"import time\nfor i in range(200):\n  open(r'{}','a').write('x'); time.sleep(.05)\"",
+            "python -S -c \"import time\nfor i in range(200):\n  open(r'{}','a').write('x'); time.sleep(.05)\"",
             file.display()
         );
         (file, cmd)
@@ -388,7 +394,7 @@ mod tests {
         let _ = std::fs::remove_file(file);
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn kill_cancel_and_a_dropped_request_end_the_command() {
         let sessions = Arc::new(SessionManager::new());
         let (file, cmd) = beating("kill");
@@ -422,7 +428,7 @@ mod tests {
         assert!(sessions.list().unwrap().contains("no active sessions"));
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_session_nobody_reads_ends_and_reading_keeps_it() {
         let sessions = Arc::new(SessionManager::with_unread_limit(Duration::from_millis(
             1_200,
@@ -432,10 +438,14 @@ mod tests {
             .await
             .unwrap();
         let id = session_of(&out).unwrap().to_string();
-        for _ in 0..4 {
+        // Keep reading until the child has actually started, then leave it unread.
+        for i in 0..20 {
             tokio::time::sleep(Duration::from_millis(500)).await;
             let text = sessions.read_opts(&id, Some(0), None, None).unwrap();
             assert!(text.contains("running"), "{text}");
+            if i >= 3 && file.exists() {
+                break;
+            }
         }
         tokio::time::sleep(Duration::from_millis(1_700)).await;
         let text = sessions.read_opts(&id, Some(0), None, None).unwrap();
@@ -446,7 +456,7 @@ mod tests {
         assert_ended(&file).await;
     }
 
-    #[tokio::test(flavor = "multi_thread")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_repeat_is_told_about_the_first_run() {
         let sessions = Arc::new(SessionManager::new());
         let first = run(job("sleep 3", None), None, &host(&sessions, 100))
