@@ -582,6 +582,21 @@ f
 "#,
             0,
         ),
+        (
+            r#"d() { printf "$1" >p; printf "$2" >q; diff -b p q >/dev/null; echo $?; }; d 'a\n' '  a\n'; d ' a\n' '\t\ta\n'; d 'a\n' 'a  \n'; d 'a b\n' 'a \t b\n'; d 'ab\n' 'a b\n'; d ' \n' '\n'; diff -bq p q; printf 'if x:\n    a()\n    b()\n' >p; printf 'if x:\n    a()\nb()\n' >q; diff -b --normal p q"#,
+            r#"1
+0
+0
+0
+1
+0
+3c3
+<     b()
+---
+> b()
+"#,
+            1,
+        ),
     ];
     check("text_tools", &cases).await;
 }
