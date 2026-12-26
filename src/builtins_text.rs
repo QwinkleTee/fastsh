@@ -338,10 +338,10 @@ pub(crate) fn run_cut_sync(
         pipe_bytes(stdout, stderr, usage.as_bytes(), b"");
         return 0;
     }
+    // `-d ''` is a NUL, as in GNU cut.
     let delim = parsed
         .last_str("delimiter")
-        .and_then(|v| v.chars().next())
-        .unwrap_or('\t');
+        .map_or('\t', |v| v.chars().next().unwrap_or('\0'));
     let only_delimited = parsed.has("only_delimited");
     let complement = parsed.has("complement");
     let mode = parsed.last_of(&["fields", "chars", "bytes"]);

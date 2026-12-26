@@ -626,6 +626,16 @@ T F
 "#,
             0,
         ),
+        (
+            r#"printf 'a\0b\0c\n' >f; cut -d '' -f2 f; cut -d '' -f1,3 f | tr '\0' :; cut -d '' --complement -f1 f | tr '\0' :; printf 'a\tb\n' | cut -d '' -f1; printf 'a\tb\n' | cut -f1"#,
+            r#"b
+a:c
+b:c
+a	b
+a
+"#,
+            0,
+        ),
     ];
     check("text_tools", &cases).await;
 }
