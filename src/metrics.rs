@@ -2837,11 +2837,16 @@ pub fn attach_replaceable_hint(out: &mut RunOutput, cmd: &str) {
     });
 }
 
-/// [`attach_replaceable_hint`] for every successful job of a batch.
+/// [`attach_replaceable_hint`] for every successful local job of a batch.
 pub fn attach_replaceable_hints(batch: &mut BatchOutput, jobs: &[BatchJob]) {
     for (job, res) in jobs.iter().zip(batch.results.iter_mut()) {
-        if let Ok(out) = res {
-            attach_replaceable_hint(out, &job.cmd);
+        let is_local = crate::remote::TargetSpec::parse(job.target.as_deref())
+            .as_ref()
+            .is_ok_and(crate::remote::TargetSpec::is_local);
+        if is_local {
+            if let Ok(out) = res {
+                attach_replaceable_hint(out, &job.cmd);
+            }
         }
     }
 }
@@ -2977,14 +2982,44 @@ pub fn build_run_event(
     out: &RunOutput,
     formatted: &FormattedOutput,
 ) -> MetricEvent {
+    build_run_event_with_target(client, tool, cmd, cwd, None, out, formatted)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn build_run_event_with_target(
+    client: &str,
+    tool: &str,
+    cmd: &str,
+    cwd: Option<&str>,
+    target: Option<&str>,
+    out: &RunOutput,
+    formatted: &FormattedOutput,
+) -> MetricEvent {
     let project = sanitize_project(cwd);
-    let ops = extract_primary_ops(cmd);
+    let target_verb = crate::remote::TargetSpec::parse(target)
+        .ok()
+        .and_then(|s| s.metric_verb());
+    let mut ops = Vec::with_capacity(4);
+    if let Some(tv) = target_verb {
+        ops.push(tv.to_string());
+    }
+    for op in extract_primary_ops(cmd) {
+        if ops.len() >= 4 {
+            break;
+        }
+        if !ops.contains(&op) {
+            ops.push(op);
+        }
+    }
     let op_sig = hash_op_sig(&project, cmd);
     let web_raw_b = out.web_raw_bytes as u64;
     let sent_b = formatted.sent_bytes as u64;
     let effective_raw_b = (formatted.raw_bytes as u64).max(web_raw_b).max(sent_b);
     let web_hits = out.web_hits.max(usize::from(out.web_tag.is_some())) as u32;
-    let slowest_op = select_primary_op(&ops, out.used_external);
+    let slowest_op = target_verb
+        .map(str::to_string)
+        .or_else(|| select_primary_op(&ops, out.used_external));
+    let ext_src = target_verb.unwrap_or(cmd);
     MetricEvent {
         v: SCHEMA_VERSION,
         ts: now_unix_ms(),
@@ -3011,7 +3046,7 @@ pub fn build_run_event(
         ms: out.elapsed_ms as u64,
         slowest_ms: out.elapsed_ms as u64,
         slowest_op,
-        ext: out.used_external.then(|| ExternalSummary::from_cmd(cmd)),
+        ext: out.used_external.then(|| ExternalSummary::from_cmd(ext_src)),
     }
 }
 
@@ -3045,6 +3080,14 @@ pub fn build_batch_event(
     let mut first_fail_sig_src: Option<(String, &str)> = None;
 
     for (job, res) in jobs.iter().zip(batch.results.iter()) {
+        let target_verb = crate::remote::TargetSpec::parse(job.target.as_deref())
+            .ok()
+            .and_then(|s| s.metric_verb());
+        if let Some(tv) = target_verb {
+            if seen_ops.insert(tv.to_string()) && ops.len() < 4 {
+                ops.push(tv.to_string());
+            }
+        }
         let job_ops = extract_primary_ops(&job.cmd);
         for op in &job_ops {
             if seen_ops.insert(op.clone()) && ops.len() < 4 {
@@ -3055,7 +3098,8 @@ pub fn build_batch_event(
             Ok(o) => {
                 if o.used_external {
                     external += 1;
-                    ext.get_or_insert_with(ExternalSummary::default).add_cmd(&job.cmd);
+                    let ext_src = target_verb.unwrap_or(&job.cmd);
+                    ext.get_or_insert_with(ExternalSummary::default).add_cmd(ext_src);
                 } else {
                     builtin += 1;
                 }
@@ -3081,7 +3125,10 @@ pub fn build_batch_event(
                 let j_ms = o.elapsed_ms as u64;
                 if j_ms >= slowest_ms {
                     slowest_ms = j_ms;
-                    slowest_op = select_primary_op(&job_ops, o.used_external).or(slowest_op);
+                    slowest_op = target_verb
+                        .map(str::to_string)
+                        .or_else(|| select_primary_op(&job_ops, o.used_external))
+                        .or(slowest_op);
                 }
             }
             Err(_) => {
@@ -4880,8 +4927,8 @@ mod tests {
 
         // Fail twice inside different batches + once in `run` with the exact same failing sub-command!
         let batch_jobs_1 = vec![
-            BatchJob { id: None, cmd: "echo ok".into(), cwd: Some("F:\\w\\projA".into()), timeout_ms: None, after: vec![], after_any: vec![], reserve_output_bytes: None },
-            BatchJob { id: None, cmd: "cargo test --locked".into(), cwd: Some("F:\\w\\projA".into()), timeout_ms: None, after: vec![], after_any: vec![], reserve_output_bytes: None },
+            BatchJob { id: None, cmd: "echo ok".into(), cwd: Some("F:\\w\\projA".into()), target: None, timeout_ms: None, after: vec![], after_any: vec![], reserve_output_bytes: None },
+            BatchJob { id: None, cmd: "cargo test --locked".into(), cwd: Some("F:\\w\\projA".into()), target: None, timeout_ms: None, after: vec![], after_any: vec![], reserve_output_bytes: None },
         ];
         let mut e1 = build_batch_event(
             "antigravity",
@@ -4893,8 +4940,8 @@ mod tests {
         e1.ts = base_ts;
 
         let batch_jobs_2 = vec![
-            BatchJob { id: None, cmd: "git status".into(), cwd: Some("F:\\w\\projA".into()), timeout_ms: None, after: vec![], after_any: vec![], reserve_output_bytes: None },
-            BatchJob { id: None, cmd: "cargo test --locked".into(), cwd: Some("F:\\w\\projA".into()), timeout_ms: None, after: vec![], after_any: vec![], reserve_output_bytes: None },
+            BatchJob { id: None, cmd: "git status".into(), cwd: Some("F:\\w\\projA".into()), target: None, timeout_ms: None, after: vec![], after_any: vec![], reserve_output_bytes: None },
+            BatchJob { id: None, cmd: "cargo test --locked".into(), cwd: Some("F:\\w\\projA".into()), target: None, timeout_ms: None, after: vec![], after_any: vec![], reserve_output_bytes: None },
         ];
         let mut e2 = build_batch_event(
             "antigravity",
@@ -5221,8 +5268,8 @@ mod tests {
 
         // Mixed batch where sent_b > web_raw_b still attributes proportional web_trimmed_b
         let mixed_jobs = vec![
-            BatchJob { id: None, cmd: "fetch https://example.com".into(), cwd: Some("F:\\r\\alpha".into()), timeout_ms: None, after: vec![], after_any: vec![], reserve_output_bytes: None },
-            BatchJob { id: None, cmd: "rg foo".into(), cwd: Some("F:\\r\\alpha".into()), timeout_ms: None, after: vec![], after_any: vec![], reserve_output_bytes: None },
+            BatchJob { id: None, cmd: "fetch https://example.com".into(), cwd: Some("F:\\r\\alpha".into()), target: None, timeout_ms: None, after: vec![], after_any: vec![], reserve_output_bytes: None },
+            BatchJob { id: None, cmd: "rg foo".into(), cwd: Some("F:\\r\\alpha".into()), target: None, timeout_ms: None, after: vec![], after_any: vec![], reserve_output_bytes: None },
         ];
         let mixed_web_out = mk_run_out(&"w".repeat(1_000), false, 0, 10_000, 0);
         let mixed_rg_out = mk_run_out(&"s".repeat(10_000), false, 0, 0, 0);
@@ -6099,6 +6146,7 @@ mod tests {
                 id: None,
                 cmd: "echo ok".into(),
                 cwd: Some("F:\\r\\alpha".into()),
+                target: None,
                 timeout_ms: None,
                 after: vec![],
                 after_any: vec![],
@@ -6108,6 +6156,7 @@ mod tests {
                 id: None,
                 cmd: "export FOO=1 && cargo clippy".into(),
                 cwd: Some("F:\\r\\alpha".into()),
+                target: None,
                 timeout_ms: None,
                 after: vec![],
                 after_any: vec![],
@@ -6344,6 +6393,7 @@ mod tests {
             id: None,
             cmd: cmd.into(),
             cwd: Some("F:\\r\\alpha".into()),
+            target: None,
             timeout_ms: None,
             after: vec![],
             after_any: vec![],

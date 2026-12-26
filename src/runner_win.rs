@@ -400,6 +400,22 @@ pub fn with_interpreter(
     if found.is_err() && name == "python3" {
         found = resolve_executable(OsStr::new("python"), cwd, env);
     }
+    // A local script needs a shell that understands its Windows file path.
+    // Bare `bash` may resolve to WSL, even when Git Bash is also installed.
+    if found.as_ref().is_ok_and(|path| crate::remote::is_wsl_executable(path))
+        && name.eq_ignore_ascii_case("bash")
+    {
+        let path = env.iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+            .map(|(_, value)| value.as_os_str());
+        if let Some(bash) = git_bash::tool(
+            OsStr::new("bash"),
+            path.map(hash_os_str).unwrap_or(0),
+            &path_search_dirs(path, cwd),
+        ) {
+            found = Ok(bash);
+        }
+    }
     let found = found.map_err(|_| {
         format!("{typed}: {program}: bad interpreter: No such file or directory")
     })?;
@@ -1347,8 +1363,8 @@ mod msys_args {
         let mut mapped = Cow::Borrowed(args);
         let tool = program.file_stem().unwrap_or_default();
         let is = |name: &str| tool.eq_ignore_ascii_case(name);
-        // The operands of ssh belong to the other computer.
-        if is("ssh") {
+        // The operands of ssh/scp/sftp/wsl belong to a POSIX environment.
+        if ["ssh", "scp", "sftp", "wsl", "wslconfig"].iter().any(|t| is(t)) {
             return mapped;
         }
         let script = is_posix_shell(program)
@@ -2527,12 +2543,16 @@ mod cmd_lookup {
                 (vec!["/d", "/c", "echo x& call build.bat 1"], "x\r\nBUILD 1"),
                 (vec!["/d", "/c", "cmd", "/d", "/c", "build.bat", "1"], "BUILD 1"),
                 (vec!["/d", "/c", "cmd", "/d", "/c", "tool"], "TOOL-PATH"),
-                (vec!["/d", "/c", "tool & build.bat"], "TOOL-PATH\r\n'build.bat' is not recognized as an internal or external command,\r\noperable program or batch file."),
                 (vec!["/d", "/c", "if exist build.bat build 1"], "BUILD 1"),
                 (vec!["/d", "/c", "cd sub dir&& inner"], "INNER"),
             ] {
                 assert_eq!(f.run(Path::new(CMD), &args), want, "{args:?}");
             }
+            // CMD localizes its command-not-found diagnostic on non-English Windows.
+            let output = f.run(Path::new(CMD), &["/d", "/c", "tool & build.bat"]);
+            assert!(output.starts_with("TOOL-PATH\r\n"), "{output}");
+            assert!(output.contains("'build.bat'"), "{output}");
+            assert!(!output.contains("BUILD"), "{output}");
             // A wrapper on PATH started without a typed `cmd`, and a batch file of the project.
             assert_eq!(f.run(&f.base.join(r"bin\shim.cmd"), &[]), "TOOL-PATH");
             std::fs::write(f.cwd.join("uses.bat"), "@call build.bat 2\r\n").unwrap();
@@ -3178,6 +3198,14 @@ fn spawn_into_job_with_stdio(
             OsString::from("1"),
         );
         Cow::Owned(cloned)
+    } else if crate::remote::is_wsl_executable(actual_prog)
+        && !env
+            .keys()
+            .any(|k| k.to_string_lossy().eq_ignore_ascii_case("WSL_UTF8"))
+    {
+        let mut cloned = env.clone();
+        cloned.insert(OsString::from("WSL_UTF8"), OsString::from("1"));
+        Cow::Owned(cloned)
     } else {
         Cow::Borrowed(env)
     };
@@ -3335,7 +3363,7 @@ impl PipeSink {
         Self::tapped(max_bytes, None)
     }
 
-    fn tapped(max_bytes: usize, tap: Option<(OutputTap, Stream)>) -> Self {
+    pub(crate) fn tapped(max_bytes: usize, tap: Option<(OutputTap, Stream)>) -> Self {
         Self::Capped {
             buf: Vec::new(),
             max_bytes,
@@ -3349,7 +3377,7 @@ impl PipeSink {
         Self::Stream(Box::new(f))
     }
 
-    fn push(&mut self, chunk: &[u8]) {
+    pub(crate) fn push(&mut self, chunk: &[u8]) {
         if chunk.is_empty() {
             return;
         }

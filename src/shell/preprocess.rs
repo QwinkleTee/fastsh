@@ -75,6 +75,7 @@ enum CmdRole {
     Sed { need_script: bool, next_arg: SedNextArg, end_of_opts: bool, after_bare_i: bool },
     Awk { need_prog: bool, next_arg: AwkNextArg, end_of_opts: bool },
     Grep { is_rg: bool, need_pat: bool, next_arg: GrepNextArg, end_of_opts: bool },
+    Ssh(crate::remote::OpenSshArgTracker),
     LiteralArgs,
     Other,
 }
@@ -363,6 +364,13 @@ fn path_rewrite_policy(state: &LexState, word_preview: Option<&str>) -> PathRewr
                 PathRewritePolicy::Normal
             }
         }
+        CmdRole::Ssh(tracker) => {
+            if tracker.is_local_path_arg(word) {
+                PathRewritePolicy::Normal
+            } else {
+                PathRewritePolicy::SuppressMsys
+            }
+        }
         CmdRole::LiteralArgs => PathRewritePolicy::SuppressMsys,
         CmdRole::ExpectCmd { .. } | CmdRole::Other => PathRewritePolicy::Normal,
     }
@@ -426,6 +434,11 @@ fn advance_lex_state(state: &mut LexState, raw_word: &str) {
                     | "sha1sum"
                     | "sha512sum"
                     | "md5sum"
+                    | "wsl"
+                    | "wslconfig"
+                    | "ssh"
+                    | "scp"
+                    | "sftp"
             );
             state.role = match base.as_str() {
                 "sed" => CmdRole::Sed {
@@ -451,7 +464,22 @@ fn advance_lex_state(state: &mut LexState, raw_word: &str) {
                     next_arg: GrepNextArg::None,
                     end_of_opts: false,
                 },
-                "echo" | "printf" | "jq" | "basename" | "dirname" => CmdRole::LiteralArgs,
+                "echo"
+                | "printf"
+                | "jq"
+                | "basename"
+                | "dirname"
+                | "wsl"
+                | "wslconfig" => CmdRole::LiteralArgs,
+                "ssh" => CmdRole::Ssh(crate::remote::OpenSshArgTracker::new(
+                    crate::remote::OpenSshKind::Ssh,
+                )),
+                "scp" => CmdRole::Ssh(crate::remote::OpenSshArgTracker::new(
+                    crate::remote::OpenSshKind::Scp,
+                )),
+                "sftp" => CmdRole::Ssh(crate::remote::OpenSshArgTracker::new(
+                    crate::remote::OpenSshKind::Sftp,
+                )),
                 _ => CmdRole::Other,
             };
         }
@@ -650,6 +678,9 @@ fn advance_lex_state(state: &mut LexState, raw_word: &str) {
                 return;
             }
             *need_pat = false;
+        }
+        CmdRole::Ssh(tracker) => {
+            let _ = tracker.advance(word);
         }
         CmdRole::LiteralArgs | CmdRole::Other => {}
     }
@@ -6082,6 +6113,12 @@ mod tests {
             ("ls /f/work", "ls F:/work"),
             (r"cat C:\dir\f.txt", "cat C:/dir/f.txt"),
             ("ls c:/x", "ls C:/x"),
+            ("wsl cat /dev/null /c/work 2>/dev/null", "wsl cat /dev/null /c/work 2>NUL"),
+            ("ssh myhost ls /dev/null /c/data > /dev/null", "ssh myhost ls /dev/null /c/data > NUL"),
+            ("ssh -i /c/keys/id_ed25519 -F /c/ssh/config myhost ls /dev/null /c/data > /dev/null", "ssh -i C:/keys/id_ed25519 -F C:/ssh/config myhost ls /dev/null /c/data > NUL"),
+            ("scp -i /c/keys/id /c/work/file.txt host:/c/remote/a", "scp -i C:/keys/id C:/work/file.txt host:/c/remote/a"),
+            ("scp host:/c/remote/a /c/local/b", "scp host:/c/remote/a C:/local/b"),
+            ("sftp -b /c/work/batch.txt -i /c/keys/id user@host:/c/data", "sftp -b C:/work/batch.txt -i C:/keys/id user@host:/c/data"),
         ] {
             let out = preprocess_command_cow(cmd);
             assert!(matches!(out, Cow::Owned(_)), "{cmd:?}");

@@ -472,6 +472,17 @@ pub(crate) fn decode_bytes_with_system_fallback(
 
     let err_offset = match std::str::from_utf8(bytes) {
         Ok(valid) => {
+            if matches!(pref, FallbackPreference::Unset)
+                && memchr::memchr(0, valid.as_bytes()).is_some()
+            {
+                if let Some(decoded) = try_decode_bomless_utf16le_lines(bytes) {
+                    return DecodedText {
+                        text: decoded,
+                        invalid_sequences: 0,
+                        is_binary: false,
+                    };
+                }
+            }
             return DecodedText {
                 text: valid.to_string(),
                 invalid_sequences: 0,
@@ -492,6 +503,14 @@ pub(crate) fn decode_bytes_with_system_fallback(
         }
     } else if bytes.starts_with(&[0xFE, 0xFF]) {
         if let Some(decoded) = decode_bom_output(&bytes[2..], UTF_16BE) {
+            return DecodedText {
+                text: decoded,
+                invalid_sequences: 0,
+                is_binary: false,
+            };
+        }
+    } else if matches!(pref, FallbackPreference::Unset) {
+        if let Some(decoded) = try_decode_bomless_utf16le_lines(bytes) {
             return DecodedText {
                 text: decoded,
                 invalid_sequences: 0,
@@ -752,6 +771,56 @@ pub(crate) fn decode_bytes_smart_with_encoding(
     decode_bytes_with_system_fallback_and_encoding(bytes, pref, sys)
 }
 
+/// Conservative BOM-less UTF-16LE line-output detector (e.g. `wsl.exe -l -v` or localized
+/// `wsl.exe` diagnostics when `WSL_UTF8` is absent). Requires even length (`>= 8`), at least one
+/// UTF-16LE newline (`\n\0`), zero NUL code units (`[0, 0]`), strictly printable ASCII in all
+/// zero-high-byte units, at least 25% ASCII-range units (spaces/digits/punctuation/CRLF), and
+/// clean surrogate-valid UTF-16LE decoding with no control characters outside `\r`/`\n`/`\t`.
+fn try_decode_bomless_utf16le_lines(bytes: &[u8]) -> Option<String> {
+    if bytes.len() < 8
+        || !bytes.len().is_multiple_of(2)
+        || bytes.starts_with(&[0xFF, 0xFE])
+        || bytes.starts_with(&[0xFE, 0xFF])
+        || bytes.starts_with(&[0xEF, 0xBB, 0xBF])
+    {
+        return None;
+    }
+    let sample = &bytes[..bytes.len().min(FALLBACK_PROBE_BYTES)];
+    let total_units = sample.len() / 2;
+    let mut ascii_units = 0usize;
+    let mut saw_lf = false;
+    for pair in sample.as_chunks::<2>().0 {
+        let (lo, hi) = (pair[0], pair[1]);
+        if lo == 0 && hi == 0 {
+            return None;
+        }
+        if hi == 0 {
+            if lo == b'\n' {
+                saw_lf = true;
+                ascii_units += 1;
+            } else if lo == b'\r' || lo == b'\t' || (0x20..=0x7E).contains(&lo) {
+                ascii_units += 1;
+            } else {
+                return None;
+            }
+        }
+    }
+    if !saw_lf || ascii_units * 4 < total_units {
+        return None;
+    }
+    let (cow, had_errors) = UTF_16LE.decode_without_bom_handling(bytes);
+    if had_errors {
+        return None;
+    }
+    if cow
+        .chars()
+        .any(|c| c == '\0' || (c.is_control() && !matches!(c, '\n' | '\r' | '\t')))
+    {
+        return None;
+    }
+    Some(cow.into_owned())
+}
+
 fn decode_bytes_with_system_fallback_and_encoding(
     bytes: &[u8],
     pref: FallbackPreference,
@@ -826,6 +895,17 @@ fn decode_bytes_with_system_fallback_and_encoding(
                     is_binary: false,
                 },
                 SourceEncoding::Utf16Be { bom: true },
+            );
+        }
+    } else if matches!(pref, FallbackPreference::Unset) {
+        if let Some(decoded) = try_decode_bomless_utf16le_lines(bytes) {
+            return (
+                DecodedText {
+                    text: decoded,
+                    invalid_sequences: 0,
+                    is_binary: false,
+                },
+                SourceEncoding::Utf16Le { bom: false },
             );
         }
     }
@@ -998,6 +1078,20 @@ pub(crate) fn decode_vec_smart_preserving_binary(
     if !explicit_utf16 {
         match String::from_utf8(bytes) {
             Ok(text) => {
+                if matches!(pref, FallbackPreference::Unset)
+                    && memchr::memchr(0, text.as_bytes()).is_some()
+                {
+                    if let Some(decoded) = try_decode_bomless_utf16le_lines(text.as_bytes()) {
+                        return (
+                            DecodedText {
+                                text: decoded,
+                                invalid_sequences: 0,
+                                is_binary: false,
+                            },
+                            None,
+                        );
+                    }
+                }
                 return (
                     DecodedText {
                         text,
@@ -2949,5 +3043,31 @@ mod tests {
         let (_, enc_bin) =
             decode_bytes_with_system_fallback_and_encoding(&bin, FallbackPreference::Unset, None);
         assert_eq!(enc_bin, SourceEncoding::Utf8);
+    }
+
+    #[test]
+    fn bomless_utf16le_wsl_lines_decode_without_corrupting_nul_separated_streams() {
+        let encode_u16le = |s: &str| -> Vec<u8> {
+            s.encode_utf16().flat_map(|u| u.to_le_bytes()).collect()
+        };
+
+        // Pure ASCII BOM-less UTF-16LE (`wsl -l -v`)
+        let wsl_ascii = encode_u16le("  NAME      STATE           VERSION\r\n* Ubuntu    Running         2\r\n");
+        let dec_ascii = decode_vec_smart(wsl_ascii, FallbackPreference::Unset, true);
+        assert_eq!(
+            dec_ascii.text,
+            "  NAME      STATE           VERSION\r\n* Ubuntu    Running         2\r\n"
+        );
+        assert!(!dec_ascii.text.contains('\0'));
+
+        // Localized CJK BOM-less UTF-16LE (`wsl.exe` error message)
+        let wsl_cjk = encode_u16le("存取被拒。\r\n錯誤碼: Wsl/E_ACCESSDENIED\r\n");
+        let dec_cjk = decode_vec_smart(wsl_cjk, FallbackPreference::Unset, true);
+        assert_eq!(dec_cjk.text, "存取被拒。\r\n錯誤碼: Wsl/E_ACCESSDENIED\r\n");
+
+        // NUL-delimited `find -print0` / `printf 'a\0b\0c\0d\0'` without UTF-16LE newlines stays untouched
+        let nul_list = b"a\0b\0c\0d\0".to_vec();
+        let dec_nul = decode_vec_smart(nul_list, FallbackPreference::Unset, true);
+        assert_eq!(dec_nul.text, "a\0b\0c\0d\0");
     }
 }

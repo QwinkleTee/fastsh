@@ -723,6 +723,10 @@ const SHELL_SUPPORT: &str = "Write normal Bash, multi-line if needed (loops, fun
 /// Header of the content Antigravity rules/workflows were rendered with; used to recognize the
 /// legacy `~/.gemini/antigravity/global_workflows/fastsh.md` as fastsh-owned before removing it.
 const RULE_CONTENT_HEADING: &str = "# fastsh Usage (Windows)";
+const REMOTE_TARGET_RULE: &str = concat!(
+    "- Use the MCP connection pool via `run`/`run_batch` with `target` (`wsl`, `wsl:Ubuntu-22.04`, `ssh:user@host`). ",
+    "Pass `cmd` directly without `wsl.exe` or `ssh.exe`.\n",
+);
 
 fn render_antigravity_always_on_rule(always_on_frontmatter: bool, include_allow_shell: bool) -> String {
     let mut out = String::new();
@@ -736,6 +740,7 @@ fn render_antigravity_always_on_rule(always_on_frontmatter: bool, include_allow_
     out.push_str(&format!(
         "- Use fastsh MCP instead of `run_command` for local searches, file/log inspection, git/build/test runs, and web doc fetches: {ANTIGRAVITY_TOOL_ROUTE}.\n"
     ));
+    out.push_str(REMOTE_TARGET_RULE);
     out.push_str(
         "- Batch independent lookups in 1 `run_batch` call; pass `compact: true` or `max_output_bytes`, and narrow reads with `outline`/`slice`/`rg --counts`.\n",
     );
@@ -755,7 +760,7 @@ fn render_antigravity_always_on_rule(always_on_frontmatter: bool, include_allow_
         );
     }
     out.push_str(
-        "- Use the `/fastsh` skill (`skills/fastsh/SKILL.md`) for built-ins, `run_batch` DAG jobs, 2-step `fetch` cache queries, and `session` workflows.\n",
+        "- See `/fastsh` (skills/fastsh/SKILL.md) for built-ins, DAG jobs, `fetch` and `session`.\n",
     );
     out
 }
@@ -787,11 +792,14 @@ fn render_skill_content(naming: RuleNaming, include_allow_shell: bool) -> String
         out.push_str(&format!("- Route: {ANTIGRAVITY_TOOL_ROUTE}. Arguments are identical either way.\n"));
     }
     out.push_str(&format!(
-        "- `{run_tool}`: single command (`cmd`, optional `cwd`, `timeout_ms`, `compact`, `max_output_bytes`).\n"
+        "- `{run_tool}`: single command (`cmd`, optional `target`, `cwd`, `timeout_ms`, `compact`, `max_output_bytes`).\n"
     ));
     out.push_str(&format!(
         "- `{batch_tool}`: parallel lookups via `cwd` + `cmds: [...]`, or DAG chains via `jobs: [{{\"id\": \"a\", \"cmd\": \"...\"}}, {{\"id\": \"b\", \"cmd\": \"...\", \"after\": [\"a\"]}}]` (`$OUT_a` / `$FILE_a`).\n"
     ));
+    out.push_str(REMOTE_TARGET_RULE);
+    out.push_str("- Example `run` arguments for WSL and SSH are `{\"target\":\"wsl\",\"cmd\":\"echo ok\"}` and `{\"target\":\"ssh:user@host\",\"cmd\":\"echo ok\"}`.\n");
+    out.push_str("- Set `target` on the batch or override it per job in `jobs`. For shared shell state, set `target` on session start.\n");
     out.push_str(&format!(
         "- `{session_tool}`: background servers/REPLs — `action: \"start\"` with `wait_for: \"READY\"` or `\"port:3000\"`, then `read`, `write`, `kill`.\n\n"
     ));
@@ -873,6 +881,7 @@ fn render_rule_content(
     out.push_str(&format!(
         "- Use `fastsh` MCP ({tools_list}) instead of {native_list} for local code/file searches, log/JSON inspection, multi-step checks, git/build/test runs, and web fetches.\n"
     ));
+    out.push_str(REMOTE_TARGET_RULE);
     out.push_str(&format!(
         "- Batch independent lookups in 1 call with {batch_name} (`cwd` + `cmds: [...]`), or chain dependent steps via `jobs: [{{id, cmd, after: [\"prev\"]}}]` (`$OUT_prev` / `$FILE_prev`).\n"
     ));
@@ -2497,7 +2506,9 @@ pub fn run_install_opts(
     no_copy: bool,
     binary: Option<&str>,
 ) -> Result<String, String> {
-    run_install_opts_no_mcp(dry_run, root, with_rules, no_hooks, only, profile, no_copy, binary, false)
+    run_install_opts_no_mcp(
+        dry_run, root, false, false, with_rules, no_hooks, only, profile, no_copy, binary, false,
+    )
 }
 
 /// CLI entry point for `fastsh install`. `no_copy` (`--no-copy`) and `binary` (`--binary <PATH>`)
@@ -2506,6 +2517,8 @@ pub fn run_install_opts(
 pub fn run_install_opts_no_mcp(
     dry_run: bool,
     root: Option<&str>,
+    allow_wsl: bool,
+    allow_ssh: bool,
     with_rules: bool,
     no_hooks: bool,
     only: Option<&[String]>,
@@ -2544,6 +2557,8 @@ pub fn run_install_opts_no_mcp(
     let request = InstallRequest {
         dry_run,
         root: resolved_root.as_deref(),
+        allow_wsl,
+        allow_ssh,
         with_rules,
         no_hooks,
         only,
@@ -2617,6 +2632,8 @@ pub fn run_install_filtered(
 pub struct InstallRequest<'a> {
     pub dry_run: bool,
     pub root: Option<&'a str>,
+    pub allow_wsl: bool,
+    pub allow_ssh: bool,
     pub with_rules: bool,
     pub no_hooks: bool,
     pub only: Option<&'a [String]>,
@@ -2641,6 +2658,8 @@ pub fn run_install_with_mode(
     let request = InstallRequest {
         dry_run,
         root,
+        allow_wsl: false,
+        allow_ssh: false,
         with_rules,
         no_hooks,
         only,
@@ -2658,6 +2677,8 @@ pub fn run_install_request(
     let &InstallRequest {
         dry_run,
         root,
+        allow_wsl,
+        allow_ssh,
         with_rules,
         no_hooks,
         only,
@@ -2797,6 +2818,12 @@ pub fn run_install_request(
         args.push("--root".to_string());
         args.push(r.to_string());
     }
+    if allow_wsl {
+        args.push("--allow-wsl".to_string());
+    }
+    if allow_ssh {
+        args.push("--allow-ssh".to_string());
+    }
 
     let mut targets = detect_targets(homes);
     let mut detected_count = 0usize;
@@ -2842,8 +2869,12 @@ pub fn run_install_request(
             }
         };
         let kept_args = user_args_to_keep(&existing_args, &args);
-        let replaced_args =
-            root.is_none() && kept_args.is_none() && !existing_args.is_empty() && existing_args != args;
+        let replaced_args = root.is_none()
+            && !allow_wsl
+            && !allow_ssh
+            && kept_args.is_none()
+            && !existing_args.is_empty()
+            && existing_args != args;
         let args = kept_args.as_deref().unwrap_or(&args);
         if dry_run {
             if let Err(e) = preview(|| register_target(t, &config_exe, args)) {
@@ -3122,10 +3153,31 @@ pub fn run_install_request(
     Ok(out)
 }
 
-/// The arguments already registered, when a plain `fastsh install` would otherwise drop the ones
-/// the user added (such as a `--root` fence).
+/// The arguments to register when this install must not drop the ones already there: a plain
+/// `fastsh install` keeps them all (such as a `--root` fence), and a permission-only install
+/// (`--allow-wsl` / `--allow-ssh` without a new `--root`) adds its flags to them instead of
+/// replacing them — dropping `--root` there would silently lift the fence and, with it, unlock
+/// the transport the user did not authorize. An explicit `--root` reconfigures from scratch.
 fn user_args_to_keep(existing: &[String], requested: &[String]) -> Option<Vec<String>> {
-    (requested == ["mcp"] && existing.len() > 1 && existing[0] == "mcp").then(|| existing.to_vec())
+    if existing.len() <= 1 || existing[0] != "mcp" || requested.first().map(String::as_str) != Some("mcp") {
+        return None;
+    }
+    if requested == ["mcp"] {
+        return Some(existing.to_vec());
+    }
+    let permission_only = requested[1..]
+        .iter()
+        .all(|a| a == "--allow-wsl" || a == "--allow-ssh");
+    if !permission_only {
+        return None;
+    }
+    let mut merged = existing.to_vec();
+    for flag in &requested[1..] {
+        if !merged.contains(flag) {
+            merged.push(flag.clone());
+        }
+    }
+    Some(merged)
 }
 
 fn unreadable_entry(what: &str) -> String {
@@ -3762,6 +3814,12 @@ fn to_wide_z(s: &str) -> Vec<u16> {
         .collect()
 }
 
+// Parallel installer tests use separate homes but share Explorer's in-process
+// shell components. Overlapping ShellLink/COM teardown can fail fast in
+// Windows.FileExplorer.Common.dll. Keep the lock through COM guard drops.
+#[cfg(all(test, windows))]
+static SHORTCUT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[cfg(windows)]
 fn create_start_menu_shortcut(shortcut_path: &Path, target_exe: &Path) -> Result<(), String> {
     use std::ffi::c_void;
@@ -3866,6 +3924,8 @@ fn create_start_menu_shortcut(shortcut_path: &Path, target_exe: &Path) -> Result
     const CLSCTX_INPROC_SERVER: u32 = 0x1;
     const SW_SHOWMINNOACTIVE: i32 = 7;
 
+    #[cfg(test)]
+    let _shortcut = SHORTCUT_LOCK.lock().unwrap();
     let co_hr = unsafe { CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED) };
     let need_uninit = if co_hr == 0 || co_hr == 1 {
         true
@@ -3983,6 +4043,8 @@ fn remove_start_menu_shortcut(shortcut_path: &Path) -> Result<bool, String> {
     if !shortcut_path.is_file() {
         return Ok(false);
     }
+    #[cfg(test)]
+    let _shortcut = SHORTCUT_LOCK.lock().unwrap();
     fs::remove_file(shortcut_path)
         .map_err(|e| format!("failed to remove {}: {e}", shortcut_path.display()))?;
     if let Some(parent) = shortcut_path.parent() {
@@ -9258,6 +9320,7 @@ model:
         assert!(agents_txt.starts_with("# Existing Codex Rules\nKeep diffs focused."));
         assert!(has_marked_block(&agents_md, RULE_BLOCK_START));
         assert!(agents_txt.contains("Use `fastsh` MCP (`run`, `run_batch`, `session`)"));
+        assert!(agents_txt.contains(REMOTE_TARGET_RULE.trim()));
         assert!(!agents_txt.contains("# allow-shell"));
 
         // Re-running --with-rules is idempotent (only one marked block)
@@ -10155,6 +10218,8 @@ model:
             &InstallRequest {
                 dry_run,
                 root,
+                allow_wsl: false,
+                allow_ssh: false,
                 with_rules: true,
                 no_hooks: false,
                 only: Some(&only),
@@ -11464,6 +11529,22 @@ console.log("GUARD_TRUTH_TABLE_OK");
     }
 
     #[test]
+    fn rules_and_skills_route_remote_commands_through_the_mcp_pool() {
+        for naming in [
+            RuleNaming::Antigravity,
+            RuleNaming::DoubleUnderscore,
+            RuleNaming::Omp,
+            RuleNaming::Plain,
+        ] {
+            for text in [render_rule_content(true, naming, true), render_skill_content(naming, false)] {
+                for hint in ["`target`", "wsl:Ubuntu-22.04", "ssh:user@host", "connection pool", "wsl.exe", "ssh.exe"] {
+                    assert!(text.contains(hint), "missing {hint} in {naming:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn rules_templates_include_narrow_which_and_plain_get_fetch_guidance() {
         for naming in [
             RuleNaming::Antigravity,
@@ -11907,6 +11988,35 @@ console.log("GUARD_TRUTH_TABLE_OK");
     }
 
     #[test]
+    fn permission_only_install_keeps_existing_root() {
+        let args = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let fenced = args(&["mcp", "--root", "C:/repo"]);
+        // Adding one transport permission preserves the fence (and any earlier permission).
+        assert_eq!(
+            user_args_to_keep(&fenced, &args(&["mcp", "--allow-ssh"])),
+            Some(args(&["mcp", "--root", "C:/repo", "--allow-ssh"]))
+        );
+        assert_eq!(
+            user_args_to_keep(
+                &args(&["mcp", "--root", "C:/repo", "--allow-wsl"]),
+                &args(&["mcp", "--allow-wsl", "--allow-ssh"])
+            ),
+            Some(args(&["mcp", "--root", "C:/repo", "--allow-wsl", "--allow-ssh"]))
+        );
+        // An explicit new root reconfigures instead of merging.
+        assert_eq!(
+            user_args_to_keep(&fenced, &args(&["mcp", "--root", "D:/new", "--allow-wsl"])),
+            None
+        );
+        // Nothing to preserve without an existing `mcp` entry carrying arguments.
+        assert_eq!(user_args_to_keep(&args(&["mcp"]), &args(&["mcp", "--allow-wsl"])), None);
+        assert_eq!(
+            user_args_to_keep(&args(&["serve", "--root", "C:/repo"]), &args(&["mcp", "--allow-wsl"])),
+            None
+        );
+    }
+
+    #[test]
     fn reinstall_keeps_user_arguments_and_settings_in_every_format() {
         let (base, homes) = temp_homes("keep_args");
         let write = |path: PathBuf, text: &str| {
@@ -11951,6 +12061,27 @@ console.log("GUARD_TRUTH_TABLE_OK");
             for t in targets.iter().filter(|t| files.contains(&t.config_path)) {
                 assert_eq!(registered_args(t).unwrap().unwrap(), ["mcp", "--root", "C:/my repo"], "{}", t.name);
             }
+        }
+        // A permission-only install keeps the fence and adds just its flag: dropping
+        // `--root` here would unlock SSH too, which was never authorized.
+        let out = run_install_request(
+            &homes,
+            &exe,
+            &InstallRequest {
+                allow_wsl: true,
+                ..InstallRequest::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(out.matches("Kept your MCP arguments").count(), files.len(), "{out}");
+        let targets = detect_targets(&homes);
+        for t in targets.iter().filter(|t| files.contains(&t.config_path)) {
+            assert_eq!(
+                registered_args(t).unwrap().unwrap(),
+                ["mcp", "--root", "C:/my repo", "--allow-wsl"],
+                "{}",
+                t.name
+            );
         }
         // An explicit --root wins.
         run_install_with_opts(&homes, &exe, false, Some("D:/new"), false, false).unwrap();
