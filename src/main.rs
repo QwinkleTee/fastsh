@@ -15,6 +15,8 @@ mod memory;
 mod metrics;
 mod output;
 mod printf;
+mod remote;
+mod remote_pool;
 mod runner_win;
 mod session;
 mod shell;
@@ -49,13 +51,16 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Run a single POSIX/bash command in-process (or isolated external process)
+    /// Run a single POSIX/bash command in-process (or isolated external/WSL/SSH process)
     Run {
         /// Command string to execute
         cmd: String,
-        /// Working directory (accepts /f/..., F:/..., F:\...)
+        /// Working directory (accepts /f/..., F:/..., F:\..., or remote/WSL POSIX path)
         #[arg(long)]
         cwd: Option<String>,
+        /// Optional execution target: local (default), wsl, wsl:[user@]<distro>, or ssh:[user@]<host>[:port]
+        #[arg(long)]
+        target: Option<String>,
         /// Timeout in milliseconds
         #[arg(long)]
         timeout_ms: Option<u64>,
@@ -79,13 +84,16 @@ enum Commands {
         /// Default working directory for all jobs
         #[arg(long)]
         cwd: Option<String>,
+        /// Default execution target for all jobs: local (default), wsl, wsl:[user@]<distro>, or ssh:[user@]<host>[:port]
+        #[arg(long)]
+        target: Option<String>,
         /// Maximum parallel concurrency (default: CPU count, capped at 32)
         #[arg(long)]
         max_concurrency: Option<usize>,
         /// Default per-job timeout in milliseconds
         #[arg(long)]
         timeout_ms: Option<u64>,
-        /// Read JSON array of strings or {cmd, cwd?, timeout_ms?} objects from stdin
+        /// Read JSON array of strings or {cmd, cwd?, target?, timeout_ms?} objects from stdin
         #[arg(long)]
         stdin: bool,
         /// Print one JSON object with the result of every command
@@ -106,6 +114,12 @@ enum Commands {
         /// Optional safety fence directory passed as `--root` in generated MCP configs
         #[arg(long)]
         root: Option<String>,
+        /// Permit WSL execution (`target="wsl*"` and `wsl.exe`) under `--root` (WSL processes can access outside `--root`)
+        #[arg(long)]
+        allow_wsl: bool,
+        /// Permit OpenSSH execution (`target="ssh:*"` and `ssh`/`scp`/`sftp`) under `--root` (accesses remote hosts outside `--root`)
+        #[arg(long)]
+        allow_ssh: bool,
         /// Also write concise fastsh usage rules and enforcement hooks for detected agents
         #[arg(long)]
         with_rules: bool,
@@ -144,6 +158,12 @@ enum Commands {
         /// Restrict file mutations and cwd inside this root directory (also reads FASTSH_ROOT)
         #[arg(long)]
         root: Option<String>,
+        /// Permit WSL execution (`target="wsl*"` and `wsl.exe`) when `--root` is active (WSL processes can access outside `--root`)
+        #[arg(long)]
+        allow_wsl: bool,
+        /// Permit OpenSSH execution (`target="ssh:*"` and `ssh`/`scp`/`sftp`) when `--root` is active (accesses remote hosts outside `--root`)
+        #[arg(long)]
+        allow_ssh: bool,
     },
     /// Print instant measured efficiency & health summary from local usage history
     Stats {
@@ -193,6 +213,7 @@ enum StdinBatchItem {
     Obj {
         cmd: String,
         cwd: Option<String>,
+        target: Option<String>,
         timeout_ms: Option<u64>,
     },
 }
@@ -203,6 +224,8 @@ struct RunArgs {
     cmd: String,
     /// Optional working directory (accepts /f/..., F:/..., or F:\...)
     cwd: Option<String>,
+    /// Optional target: local, wsl, wsl:[user@]distro, ssh:[user@]host[:port]
+    target: Option<String>,
     /// Optional timeout in milliseconds for the command itself (the MCP client may end the call sooner; use `session` for work that may pass 2 minutes)
     timeout_ms: Option<u64>,
     /// Fold repetitive build/test chatter and duplicate lines (default false)
@@ -219,6 +242,8 @@ struct BatchJobArg {
     cmd: String,
     /// Optional working directory for this job (defaults to top-level `cwd`)
     cwd: Option<String>,
+    /// Optional target for this job (defaults to top-level `target`)
+    target: Option<String>,
     /// Optional timeout in milliseconds for this job (defaults to top-level `timeout_ms`)
     timeout_ms: Option<u64>,
     /// Wait for these job IDs to succeed (`exit 0`) before starting
@@ -240,6 +265,8 @@ struct RunBatchArgs {
     jobs: Option<Vec<BatchJobArg>>,
     /// Default working directory for all jobs in this batch
     cwd: Option<String>,
+    /// Default target for all jobs (local, wsl, wsl:[user@]distro, ssh:[user@]host[:port])
+    target: Option<String>,
     /// Default per-job timeout in milliseconds
     timeout_ms: Option<u64>,
     /// Maximum concurrent jobs (defaults to CPU count, up to 32)
@@ -271,6 +298,8 @@ struct SessionArgs {
     cmd: Option<String>,
     /// Optional working directory for "start"
     cwd: Option<String>,
+    /// Optional target for "start": local, wsl, wsl:[user@]distro, ssh:[user@]host[:port]
+    target: Option<String>,
     /// Text to send to stdin (required for "write")
     input: Option<String>,
     /// Optional wait time in milliseconds for "read" / "write" when buffer is empty (max 170000)
@@ -347,6 +376,7 @@ struct FastshMcp {
     sessions: Arc<SessionManager>,
     metrics_writer: Arc<metrics::MetricsWriter>,
     root: Option<PathBuf>,
+    remote_policy: remote::RemotePolicy,
     env_max_output_bytes: Option<usize>,
     client_name: Arc<OnceLock<String>>,
     budget_client_name: Arc<OnceLock<String>>,
@@ -354,16 +384,33 @@ struct FastshMcp {
 }
 
 impl FastshMcp {
+    #[allow(dead_code)]
     fn new(root: Option<PathBuf>) -> Self {
-        Self::with_metrics_writer(root, Arc::new(metrics::MetricsWriter::new()))
+        Self::new_with_policy(root, remote::RemotePolicy::default())
+    }
+
+    fn new_with_policy(root: Option<PathBuf>, remote_policy: remote::RemotePolicy) -> Self {
+        Self::with_metrics_writer_and_policy(
+            root,
+            remote_policy,
+            Arc::new(metrics::MetricsWriter::new()),
+        )
     }
 
     #[cfg(test)]
     fn with_metrics_path(root: Option<PathBuf>, metrics_path: PathBuf) -> Self {
-        Self::with_metrics_writer(root, Arc::new(metrics::MetricsWriter::with_path(metrics_path)))
+        Self::with_metrics_writer_and_policy(
+            root,
+            remote::RemotePolicy::default(),
+            Arc::new(metrics::MetricsWriter::with_path(metrics_path)),
+        )
     }
 
-    fn with_metrics_writer(root: Option<PathBuf>, metrics_writer: Arc<metrics::MetricsWriter>) -> Self {
+    fn with_metrics_writer_and_policy(
+        root: Option<PathBuf>,
+        remote_policy: remote::RemotePolicy,
+        metrics_writer: Arc<metrics::MetricsWriter>,
+    ) -> Self {
         let mut tool_router = Self::tool_router();
         let mut always_load = rmcp::model::JsonObject::new();
         always_load.insert(
@@ -379,9 +426,10 @@ impl FastshMcp {
         }
         Self {
             tool_router,
-            sessions: Arc::new(SessionManager::new()),
+            sessions: Arc::new(SessionManager::with_remote_policy(remote_policy)),
             metrics_writer,
             root,
+            remote_policy,
             env_max_output_bytes: output::env_max_output_bytes(),
             client_name: Arc::new(OnceLock::new()),
             budget_client_name: Arc::new(OnceLock::new()),
@@ -756,6 +804,9 @@ impl FastshMcp {
         let cap = args
             .max_output_bytes
             .unwrap_or_else(|| self.default_run_cap_for_cmd(&budget_client, &args.cmd));
+        let is_local_target = remote::TargetSpec::parse(args.target.as_deref())
+            .as_ref()
+            .is_ok_and(remote::TargetSpec::is_local);
         let (cancel, _guard) = link_mcp_cancel(&ctx);
         let _progress = start_progress_heartbeat(&ctx);
         let res = match self.host_deadline(&budget_client, t0) {
@@ -763,8 +814,10 @@ impl FastshMcp {
                 let job = handover::Job {
                     cmd: args.cmd.clone(),
                     cwd: args.cwd.clone(),
+                    target: args.target.clone(),
                     timeout_ms: args.timeout_ms,
                     root: self.root.clone(),
+                    remote_policy: self.remote_policy,
                     env: Default::default(),
                     allowed_read_files: Vec::new(),
                     keep: None,
@@ -772,11 +825,13 @@ impl FastshMcp {
                 handover::run(job, Some(&cancel), &host).await
             }
             None => {
-                shell::run_command_with_root_cancel(
+                shell::run_command_target_with_root_policy_cancel(
                     &args.cmd,
                     args.cwd.as_deref(),
+                    args.target.as_deref(),
                     args.timeout_ms,
                     self.root.as_deref(),
+                    self.remote_policy,
                     Some(cancel),
                 )
                 .await
@@ -788,7 +843,9 @@ impl FastshMcp {
                 if ctx.ct.is_cancelled() {
                     self.end_unannounced(session.iter().cloned().collect()).await;
                 }
-                metrics::attach_replaceable_hint(&mut out, &args.cmd);
+                if is_local_target {
+                    metrics::attach_replaceable_hint(&mut out, &args.cmd);
+                }
                 let still_running = session.as_deref().map(|id| {
                     let whose = format!(
                         "still running as session {id} after {:.1} s",
@@ -806,11 +863,12 @@ impl FastshMcp {
                 let measured = render_with_notice(cap, notice.as_deref(), |b| {
                     output::format_capped_run_measured_for_cmd(&out, Some(&args.cmd), b, compact)
                 });
-                let mut ev = metrics::build_run_event(
+                let mut ev = metrics::build_run_event_with_target(
                     &client,
                     "run",
                     &args.cmd,
                     args.cwd.as_deref(),
+                    args.target.as_deref(),
                     &out,
                     &measured,
                 );
@@ -852,11 +910,12 @@ impl FastshMcp {
                     sent_bytes: msg.len(),
                     spilled: false,
                 };
-                let mut ev = metrics::build_run_event(
+                let mut ev = metrics::build_run_event_with_target(
                     &client,
                     "run",
                     &args.cmd,
                     args.cwd.as_deref(),
+                    args.target.as_deref(),
                     &err_out,
                     &measured,
                 );
@@ -883,6 +942,7 @@ impl FastshMcp {
                     id: None,
                     cmd: c,
                     cwd: args.cwd.clone(),
+                    target: args.target.clone(),
                     timeout_ms: args.timeout_ms,
                     after: Vec::new(),
                     after_any: Vec::new(),
@@ -896,6 +956,7 @@ impl FastshMcp {
                     id: j.id,
                     cmd: j.cmd,
                     cwd: j.cwd.or_else(|| args.cwd.clone()),
+                    target: j.target.or_else(|| args.target.clone()),
                     timeout_ms: j.timeout_ms.or(args.timeout_ms),
                     after: j.after.unwrap_or_default(),
                     after_any: j.after_any.unwrap_or_default(),
@@ -919,10 +980,11 @@ impl FastshMcp {
         }
         let (cancel, _guard) = link_mcp_cancel(&ctx);
         let _progress = start_progress_heartbeat(&ctx);
-        let mut batch_out = shell::run_batch_with_opts_cancel(
+        let mut batch_out = shell::run_batch_with_opts_policy_cancel(
             jobs.clone(),
             args.max_concurrency,
             self.root.as_deref(),
+            self.remote_policy,
             fail_fast,
             Some(cancel),
             self.host_deadline(&budget_client, t0),
@@ -1008,9 +1070,10 @@ impl FastshMcp {
                         .cmd
                         .as_deref()
                         .ok_or_else(|| "session start requires `cmd`".to_string())?;
-                    sessions.start_with_root_opts_cancel_cap(
+                    sessions.start_target_with_root_opts_cancel_cap(
                         cmd,
                         args.cwd.as_deref(),
+                        args.target.as_deref(),
                         root.as_deref(),
                         args.wait_for.as_deref(),
                         args.timeout_ms.or(args.wait_ms),
@@ -1338,6 +1401,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         Commands::Run {
             cmd,
             cwd,
+            target,
             timeout_ms,
             quiet,
             json,
@@ -1350,24 +1414,30 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 shell::CliStdinMode::Disabled
             } else {
                 shell::CliStdinMode::Auto
-            };
+            } ;
             let resolved_root = resolve_cli_root(None)?;
-            let effective_cwd = if resolved_root.is_some() {
+            let is_local_target = remote::TargetSpec::parse(target.as_deref())
+                .as_ref()
+                .is_ok_and(remote::TargetSpec::is_local);
+            let effective_cwd = if resolved_root.is_some() && is_local_target {
                 let proc_cwd = std::env::current_dir()?;
                 resolve_cli_effective_cwd_from(cwd.as_deref(), resolved_root.as_deref(), &proc_cwd)
             } else {
                 cwd.clone()
             };
-            let mut out = shell::run_cli_command_with_root_and_stdin(
+            let mut out = shell::run_cli_command_target_with_root_and_stdin(
                 &cmd,
-                effective_cwd.as_deref().map(Path::new),
+                effective_cwd.as_deref(),
+                target.as_deref(),
                 resolved_root.as_deref(),
                 timeout_ms,
                 stdin_mode,
             )
             .await?;
             let raw_bytes = apply_cli_fetch_digest(&mut out);
-            metrics::attach_replaceable_hint(&mut out, &cmd);
+            if is_local_target {
+                metrics::attach_replaceable_hint(&mut out, &cmd);
+            }
             let mut stdout = std::io::stdout();
             let mut stderr = std::io::stderr();
             let suppress_footer = quiet || env_flag_truthy("FASTSH_QUIET");
@@ -1395,11 +1465,12 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                 sent_bytes,
                 spilled: false,
             };
-            metrics::record_event(&metrics::build_run_event(
+            metrics::record_event(&metrics::build_run_event_with_target(
                 "cli",
                 "cli",
                 &cmd,
                 cwd.as_deref(),
+                target.as_deref(),
                 &out,
                 &measured,
             ));
@@ -1410,6 +1481,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         Commands::Batch {
             cmds,
             cwd,
+            target,
             max_concurrency,
             timeout_ms,
             stdin,
@@ -1427,6 +1499,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                             id: None,
                             cmd: c,
                             cwd: cwd.clone(),
+                            target: target.clone(),
                             timeout_ms,
                             after: Vec::new(),
                             after_any: Vec::new(),
@@ -1435,11 +1508,13 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                         StdinBatchItem::Obj {
                             cmd,
                             cwd: item_cwd,
+                            target: item_target,
                             timeout_ms: item_timeout,
                         } => jobs.push(BatchJob {
                             id: None,
                             cmd,
                             cwd: item_cwd.or_else(|| cwd.clone()),
+                            target: item_target.or_else(|| target.clone()),
                             timeout_ms: item_timeout.or(timeout_ms),
                             after: Vec::new(),
                             after_any: Vec::new(),
@@ -1453,6 +1528,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
                     id: None,
                     cmd: c,
                     cwd: cwd.clone(),
+                    target: target.clone(),
                     timeout_ms,
                     after: Vec::new(),
                     after_any: Vec::new(),
@@ -1465,11 +1541,16 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             if resolved_root.is_some() {
                 let proc_cwd = std::env::current_dir()?;
                 for job in &mut jobs {
-                    job.cwd = resolve_cli_effective_cwd_from(
-                        job.cwd.as_deref(),
-                        resolved_root.as_deref(),
-                        &proc_cwd,
-                    );
+                    let is_local = remote::TargetSpec::parse(job.target.as_deref())
+                        .as_ref()
+                        .is_ok_and(remote::TargetSpec::is_local);
+                    if is_local {
+                        job.cwd = resolve_cli_effective_cwd_from(
+                            job.cwd.as_deref(),
+                            resolved_root.as_deref(),
+                            &proc_cwd,
+                        );
+                    }
                 }
             }
             let batch_out = shell::run_batch_with_root(jobs.clone(), max_concurrency, resolved_root.as_deref()).await;
@@ -1519,6 +1600,8 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         Commands::Install {
             dry_run,
             root,
+            allow_wsl,
+            allow_ssh,
             with_rules,
             no_hooks,
             only,
@@ -1529,6 +1612,8 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
         } => match install::run_install_opts_no_mcp(
             dry_run,
             root.as_deref(),
+            allow_wsl,
+            allow_ssh,
             with_rules,
             no_hooks,
             only.as_deref(),
@@ -1551,12 +1636,24 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             }
         },
         Commands::Hook { .. } => unreachable!("handled cleanly before runtime startup"),
-        Commands::Mcp { root } => {
+        Commands::Mcp {
+            root,
+            allow_wsl,
+            allow_ssh,
+        } => {
             let resolved_root = resolve_cli_root(root)?;
-            let mcp = FastshMcp::new(resolved_root);
+            let remote_policy = remote::RemotePolicy {
+                allow_wsl,
+                allow_ssh,
+            };
+            let mcp = FastshMcp::new_with_policy(resolved_root, remote_policy);
+            if !env_flag_truthy("FASTSH_NO_REMOTE_POOL") {
+                remote_pool::start();
+            }
             let metrics_writer = mcp.metrics_writer();
             let service = mcp.serve(rmcp::transport::stdio()).await?;
             let wait_res = service.waiting().await;
+            remote_pool::shutdown();
             let _ = tokio::task::spawn_blocking(move || {
                 metrics_writer.shutdown();
                 workspace_cache::global().flush_pending_index_writes();
@@ -2702,6 +2799,7 @@ mod tests {
                     id: Some("a".into()),
                     cmd: "echo hello".into(),
                     cwd: Some(root_s.clone()),
+                    target: None,
                     timeout_ms: Some(5_000),
                     after: vec![],
                     after_any: vec![],
@@ -2711,6 +2809,7 @@ mod tests {
                     id: Some("b".into()),
                     cmd: cmd_b.clone(),
                     cwd: Some(root_s.clone()),
+                    target: None,
                     timeout_ms: Some(5_000),
                     after: vec!["a".into()],
                     after_any: vec![],
@@ -2842,6 +2941,7 @@ mod tests {
                 id: None,
                 cmd: "cat long.txt".into(),
                 cwd: Some(cwd.clone()),
+                target: None,
                 timeout_ms: None,
                 after: vec![],
                 after_any: vec![],
@@ -3197,10 +3297,151 @@ mod tests {
         let batch = serde_json::from_value::<RunBatchArgs>(batch).unwrap();
         assert!(batch.cmds.is_none() && batch.jobs.unwrap()[0].after.is_none());
         let session =
-            json!({"action":"list","id":null,"wait_ms":null,"wait_for":null,"timeout_ms":null});
+            json!({"action":"list","id":null,"wait_ms":null,"wait_for":null,"timeout_ms":null,"target":null});
         assert!(serde_json::from_value::<SessionArgs>(session)
             .unwrap()
             .id
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn root_blocks_wsl_and_ssh_targets_and_direct_binaries_unless_explicitly_allowed() {
+        let root_dir =
+            std::env::temp_dir().join(format!("fastsh_remote_fence_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root_dir);
+        std::fs::create_dir_all(&root_dir).unwrap();
+
+        let locked = remote::RemotePolicy::default();
+
+        // 1. `target="wsl"` and `target="ssh:..."` blocked by default under --root
+        for tgt in ["wsl", "wsl:root@Ubuntu", "ssh:deploy@10.0.0.9:2222"] {
+            let out = shell::run_command_target_with_root_policy_cancel(
+                "echo hi",
+                None,
+                Some(tgt),
+                Some(5_000),
+                Some(&root_dir),
+                locked,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(out.exit_code, 1, "target={tgt}");
+            assert!(
+                out.stderr.contains("[blocked by --root:"),
+                "expected --root block for target={tgt}, got stderr: {}",
+                out.stderr
+            );
+        }
+
+        // 2. Direct `wsl` and `ssh` invocations inside local commands (direct, compound, env/xargs)
+        // are also blocked under --root when not allowed, preventing bypass via `target="local"`.
+        for direct_cmd in [
+            "wsl echo hi",
+            "echo x; wsl echo hi",
+            "env wsl echo hi",
+            "ssh example.invalid id",
+            "echo x; ssh example.invalid id",
+        ] {
+            let out = shell::run_command_target_with_root_policy_cancel(
+                direct_cmd,
+                None,
+                None,
+                Some(5_000),
+                Some(&root_dir),
+                locked,
+                None,
+            )
+            .await
+            .unwrap();
+            if !out.stderr.contains("command not found") {
+                assert_ne!(out.exit_code, 0, "cmd={direct_cmd}");
+                assert!(
+                    out.stderr.contains("[blocked by --root:"),
+                    "expected --root block for `{direct_cmd}`, got stderr: {}",
+                    out.stderr
+                );
+            }
+        }
+
+        // 3. `SessionManager` enforces the same `--root` policy and rejects `port:<N>` on SSH targets.
+        let mgr_locked = SessionManager::with_remote_policy(locked);
+        let err_wsl = mgr_locked
+            .start_target_with_root_opts_cancel_cap(
+                "echo hi",
+                None,
+                Some("wsl"),
+                Some(&root_dir),
+                None,
+                Some(2_000),
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert!(err_wsl.contains("blocked by --root"), "{err_wsl}");
+
+        let err_ssh_port = mgr_locked
+            .start_target_with_root_opts_cancel_cap(
+                "echo hi",
+                None,
+                Some("ssh:staging"),
+                None,
+                Some("port:8080"),
+                Some(2_000),
+                None,
+                None,
+            )
+            .unwrap_err();
+        assert!(err_ssh_port.contains("port:<N>"), "{err_ssh_port}");
+
+        // 4. CLI flags are strictly absent from `fastsh run` and `fastsh batch` (preventing PreToolUse hook bypass)
+        // while accepted on `fastsh mcp` and `fastsh install`.
+        assert!(Cli::try_parse_from(["fastsh", "run", "--allow-wsl", "echo hi"]).is_err());
+        assert!(Cli::try_parse_from(["fastsh", "run", "--allow-ssh", "echo hi"]).is_err());
+        assert!(Cli::try_parse_from(["fastsh", "batch", "--allow-wsl", "echo hi"]).is_err());
+        assert!(Cli::try_parse_from(["fastsh", "mcp", "--root", ".", "--allow-wsl", "--allow-ssh"]).is_ok());
+        assert!(Cli::try_parse_from(["fastsh", "install", "--dry-run", "--allow-wsl", "--allow-ssh"]).is_ok());
+
+        // 5. Metrics for SSH/WSL never record hostnames, usernames, IPs, or ports (zero PII).
+        let dummy_out = shell::RunOutput {
+            stdout: "ok\n".into(),
+            raw_stdout_bytes: None,
+            stderr: String::new(),
+            exit_code: 0,
+            elapsed_ms: 45,
+            elapsed_us: 45_000,
+            used_builtin: false,
+            used_external: true,
+            reaped_helpers: 0,
+            timed_out: false,
+            web_tag: None,
+            hint: Some("via SSH".into()),
+            source_ref: None,
+            web_raw_bytes: 0,
+            web_hits: 0,
+            web_cached_hits: 0,
+        };
+        let dummy_fmt = output::FormattedOutput {
+            text: "ok\n[45ms · external · via SSH]".into(),
+            raw_bytes: 30,
+            sent_bytes: 30,
+            spilled: false,
+        };
+        let ev = metrics::build_run_event_with_target(
+            "antigravity",
+            "run",
+            "uname -a",
+            Some("/home/secret_alice/my_service"),
+            Some("ssh:secret_alice@192.0.2.99:2222"),
+            &dummy_out,
+            &dummy_fmt,
+        );
+        let ev_json = serde_json::to_string(&ev).unwrap();
+        assert!(ev.ops.contains(&"ssh".to_string()), "{ev_json}");
+        assert!(!ev_json.contains("secret_alice"), "PII leaked in metric event: {ev_json}");
+        assert!(!ev_json.contains("192.0.2.99"), "IP leaked in metric event: {ev_json}");
+        assert!(!ev_json.contains("2222"), "Port leaked in metric event: {ev_json}");
+
+        let _ = std::fs::remove_dir_all(&root_dir);
     }
 }

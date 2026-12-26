@@ -61,7 +61,7 @@ fn system_temp() -> String {
     long.replace('\\', "/")
 }
 
-fn random_name(len: usize) -> Result<String, String> {
+pub(crate) fn random_name(len: usize) -> Result<String, String> {
     const CHARS: &[u8; 62] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     let mut name = String::with_capacity(len);
     let mut bytes = [0u8; 64];

@@ -426,6 +426,11 @@ fn advance_lex_state(state: &mut LexState, raw_word: &str) {
                     | "sha1sum"
                     | "sha512sum"
                     | "md5sum"
+                    | "wsl"
+                    | "wslconfig"
+                    | "ssh"
+                    | "scp"
+                    | "sftp"
             );
             state.role = match base.as_str() {
                 "sed" => CmdRole::Sed {
@@ -451,7 +456,16 @@ fn advance_lex_state(state: &mut LexState, raw_word: &str) {
                     next_arg: GrepNextArg::None,
                     end_of_opts: false,
                 },
-                "echo" | "printf" | "jq" | "basename" | "dirname" => CmdRole::LiteralArgs,
+                "echo"
+                | "printf"
+                | "jq"
+                | "basename"
+                | "dirname"
+                | "wsl"
+                | "wslconfig"
+                | "ssh"
+                | "scp"
+                | "sftp" => CmdRole::LiteralArgs,
                 _ => CmdRole::Other,
             };
         }
@@ -6082,6 +6096,9 @@ mod tests {
             ("ls /f/work", "ls F:/work"),
             (r"cat C:\dir\f.txt", "cat C:/dir/f.txt"),
             ("ls c:/x", "ls C:/x"),
+            ("wsl cat /dev/null /c/work 2>/dev/null", "wsl cat /dev/null /c/work 2>NUL"),
+            ("ssh myhost ls /dev/null /c/data > /dev/null", "ssh myhost ls /dev/null /c/data > NUL"),
+            ("scp /c/remote:/tmp/a /dev/null", "scp /c/remote:/tmp/a /dev/null"),
         ] {
             let out = preprocess_command_cow(cmd);
             assert!(matches!(out, Cow::Owned(_)), "{cmd:?}");

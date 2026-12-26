@@ -4859,9 +4859,12 @@ impl ShellCommand for ExternalWinCommand {
                         return runner_win::unresolved_status(&msg);
                     }
                 };
-                if let Some(msg) =
-                    refuse_program_outside_root(&command_name, &exe, ctx.root.as_deref())
-                {
+                if let Some(msg) = refuse_program_outside_root(
+                    &command_name,
+                    &exe,
+                    ctx.root.as_deref(),
+                    ctx.stats.remote_policy,
+                ) {
                     let _ = stderr.write_line(&msg);
                     return 1;
                 }
@@ -4988,7 +4991,7 @@ pub enum CliStdinMode {
 }
 
 /// Whether a read from this pipe would return at once. Anything but an open, empty pipe counts.
-pub(super) fn pipe_has_input_or_eof(reader: &ShellPipeReader) -> bool {
+pub(crate) fn pipe_has_input_or_eof(reader: &ShellPipeReader) -> bool {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::System::Pipes::PeekNamedPipe;
     let ShellPipeReader::OsPipe(pipe) = reader else {
@@ -5010,14 +5013,18 @@ pub(super) fn pipe_has_input_or_eof(reader: &ShellPipeReader) -> bool {
     ok == 0 || avail > 0
 }
 
-/// Refuses a program that was named by a path leading outside `--root`. Programs found on
-/// `PATH` are the user's tools and stay available.
+/// Refuses a program that was named by a path leading outside `--root`, or a WSL/SSH binary
+/// disallowed under `--root` by `policy`. Other programs found on `PATH` stay available.
 pub(crate) fn refuse_program_outside_root(
     name: &str,
     exe: &Path,
     root: Option<&Path>,
+    policy: crate::remote::RemotePolicy,
 ) -> Option<String> {
     let root = root?;
+    if let Some(blocked) = policy.check_direct_program(name, exe, Some(root)) {
+        return Some(blocked);
+    }
     if !name.contains(['/', '\\', ':']) {
         return None;
     }
@@ -5068,6 +5075,7 @@ fn forwarded_cli_stdin(mode: CliStdinMode) -> Option<ShellPipeReader> {
 }
 
 /// CLI `fastsh run` entry point with explicit stdin forwarding control.
+#[allow(dead_code)]
 pub async fn run_cli_command_with_root_and_stdin(
     cmd: &str,
     cwd: Option<&Path>,
@@ -5076,9 +5084,10 @@ pub async fn run_cli_command_with_root_and_stdin(
     stdin_mode: CliStdinMode,
 ) -> anyhow::Result<RunOutput> {
     let cwd_str = cwd.map(|p| p.to_string_lossy().into_owned());
-    run_cli_command_with_root_str_cwd_and_stdin(
+    run_cli_command_target_with_root_and_stdin(
         cmd,
         cwd_str.as_deref(),
+        None,
         root,
         timeout_ms,
         stdin_mode,
@@ -5086,23 +5095,26 @@ pub async fn run_cli_command_with_root_and_stdin(
     .await
 }
 
-async fn run_cli_command_with_root_str_cwd_and_stdin(
+/// CLI `fastsh run` entry point supporting `--target` (`local`, `wsl[:...]`, `ssh:...`).
+/// Under `FASTSH_ROOT`, CLI invocations always use strict `RemotePolicy::default()`.
+pub async fn run_cli_command_target_with_root_and_stdin(
     cmd: &str,
     cwd: Option<&str>,
+    target: Option<&str>,
     root: Option<&Path>,
     timeout_ms: Option<u64>,
     stdin_mode: CliStdinMode,
 ) -> anyhow::Result<RunOutput> {
     let stdin = forwarded_cli_stdin(stdin_mode);
-    // Agent harnesses often leave an open pipe attached that never carries anything. Whether to
-    // wait for it is decided when a command reads it, not here.
     let late_stdin = stdin_mode == CliStdinMode::Auto
         && stdin.as_ref().is_some_and(|r| !pipe_has_input_or_eof(r));
-    run_command_core(
+    run_command_core_with_target(
         cmd,
         cwd,
+        target,
         timeout_ms,
         root,
+        crate::remote::RemotePolicy::default(),
         None,
         Vec::new(),
         None,
@@ -5113,6 +5125,17 @@ async fn run_cli_command_with_root_str_cwd_and_stdin(
     .await
 }
 
+#[allow(dead_code)]
+async fn run_cli_command_with_root_str_cwd_and_stdin(
+    cmd: &str,
+    cwd: Option<&str>,
+    root: Option<&Path>,
+    timeout_ms: Option<u64>,
+    stdin_mode: CliStdinMode,
+) -> anyhow::Result<RunOutput> {
+    run_cli_command_target_with_root_and_stdin(cmd, cwd, None, root, timeout_ms, stdin_mode).await
+}
+
 /// Runs a single command string with optional `--root` fence and cooperative cancellation.
 pub async fn run_command_with_root_cancel(
     cmd: &str,
@@ -5121,11 +5144,35 @@ pub async fn run_command_with_root_cancel(
     root: Option<&Path>,
     cancel: Option<CancelHandle>,
 ) -> anyhow::Result<RunOutput> {
-    run_command_with_root_env_and_files_cancel(
+    run_command_target_with_root_policy_cancel(
         cmd,
         cwd,
+        None,
         timeout_ms,
         root,
+        crate::remote::RemotePolicy::default(),
+        cancel,
+    )
+    .await
+}
+
+/// Runs a single command string with optional `target`, `--root` fence, `RemotePolicy`, and cancellation.
+pub async fn run_command_target_with_root_policy_cancel(
+    cmd: &str,
+    cwd: Option<&str>,
+    target: Option<&str>,
+    timeout_ms: Option<u64>,
+    root: Option<&Path>,
+    remote_policy: crate::remote::RemotePolicy,
+    cancel: Option<CancelHandle>,
+) -> anyhow::Result<RunOutput> {
+    run_command_target_with_root_env_and_files_cancel(
+        cmd,
+        cwd,
+        target,
+        timeout_ms,
+        root,
+        remote_policy,
         None,
         Vec::new(),
         cancel,
@@ -5272,6 +5319,7 @@ async fn try_direct_external(
     simple: &(String, Vec<String>),
     cwd: &Path,
     root: Option<&Path>,
+    remote_policy: crate::remote::RemotePolicy,
     ephemeral: bool,
     start: Instant,
     timeout_ms: Option<u64>,
@@ -5296,7 +5344,7 @@ async fn try_direct_external(
         return Ok(None);
     }
 
-    let stats = Arc::new(ExecStats::for_request(cancel));
+    let stats = Arc::new(ExecStats::for_request_with_policy(cancel, remote_policy));
     stats.used_external.store(true, Ordering::Relaxed);
     #[cfg(test)]
     DIRECT_EXTERNAL_HITS.with(|hits| hits.set(hits.get() + 1));
@@ -5347,7 +5395,12 @@ async fn try_direct_external(
                 return (code, String::new(), format!("{msg}\n"));
             }
         };
-        if let Some(msg) = refuse_program_outside_root(&name_owned, &exe, root_owned.as_deref()) {
+        if let Some(msg) = refuse_program_outside_root(
+            &name_owned,
+            &exe,
+            root_owned.as_deref(),
+            remote_policy,
+        ) {
             return (1, String::new(), format!("{msg}\n"));
         }
         let launch =
@@ -5612,6 +5665,7 @@ async fn try_direct_builtin(
     list: &SequentialList,
     cwd: &Path,
     root: Option<&Path>,
+    remote_policy: crate::remote::RemotePolicy,
     allowed_read_files: &Arc<Vec<PathBuf>>,
     ephemeral: bool,
     start: Instant,
@@ -5636,6 +5690,7 @@ async fn try_direct_builtin(
     let mut stats_init = ExecStats::default();
     stats_init.used_builtin.store(true, Ordering::Relaxed);
     stats_init.ephemeral = ephemeral;
+    stats_init.remote_policy = remote_policy;
     let stats = Arc::new(stats_init);
     #[cfg(test)]
     DIRECT_BUILTIN_HITS.with(|hits| hits.set(hits.get() + 1));
@@ -5840,6 +5895,7 @@ async fn try_direct_builtin(
 /// `ms + 200` arithmetic.
 const MAX_TIMEOUT_MS: u64 = 365 * 24 * 60 * 60 * 1_000;
 
+#[allow(dead_code)]
 pub(crate) async fn run_command_with_root_env_and_files_cancel(
     cmd: &str,
     cwd: Option<&str>,
@@ -5849,14 +5905,44 @@ pub(crate) async fn run_command_with_root_env_and_files_cancel(
     allowed_read_files: Vec<PathBuf>,
     cancel: Option<CancelHandle>,
 ) -> anyhow::Result<RunOutput> {
-    run_command_with_root_env_and_files_cancel_opts(
+    run_command_target_with_root_env_and_files_cancel(
         cmd,
         cwd,
+        None,
         timeout_ms,
         root,
+        crate::remote::RemotePolicy::default(),
         extra_env,
         allowed_read_files,
         cancel,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_command_target_with_root_env_and_files_cancel(
+    cmd: &str,
+    cwd: Option<&str>,
+    target: Option<&str>,
+    timeout_ms: Option<u64>,
+    root: Option<&Path>,
+    remote_policy: crate::remote::RemotePolicy,
+    extra_env: Option<&HashMap<OsString, OsString>>,
+    allowed_read_files: Vec<PathBuf>,
+    cancel: Option<CancelHandle>,
+) -> anyhow::Result<RunOutput> {
+    run_command_core_with_target(
+        cmd,
+        cwd,
+        target,
+        timeout_ms,
+        root,
+        remote_policy,
+        extra_env,
+        allowed_read_files,
+        cancel,
+        false,
+        None,
         false,
     )
     .await
@@ -6196,6 +6282,7 @@ pub(super) fn run_leaf_for_plan(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 pub(super) async fn run_command_with_root_env_and_files_cancel_opts(
     cmd: &str,
     cwd: Option<&str>,
@@ -6246,6 +6333,7 @@ async fn run_script(
     script: &str,
     resolved_cwd: PathBuf,
     root_owned: Option<PathBuf>,
+    remote_policy: crate::remote::RemotePolicy,
     extra_env: Option<&HashMap<OsString, OsString>>,
     allowed_read_files: Vec<PathBuf>,
     timeout_ms: Option<u64>,
@@ -6276,7 +6364,10 @@ async fn run_script(
             env_vars.insert(k.clone(), v.clone());
         }
     }
-    let stats = Arc::new(ExecStats::for_request(cancel.as_ref()));
+    let stats = Arc::new(ExecStats::for_request_with_policy(
+        cancel.as_ref(),
+        remote_policy,
+    ));
     let abort_event = runner_win::create_manual_reset_event().ok().map(Arc::new);
     let cancel_bridge = cancel.as_ref().map(|c| {
         if c.is_cancelled() {
@@ -6378,6 +6469,7 @@ async fn run_script(
 /// Shared implementation of every `run_*` entry point. `stdin` is the reader the
 /// command sees (CLI forwarding); `None` connects `NUL`.
 #[allow(clippy::too_many_arguments)]
+#[allow(dead_code)]
 async fn run_command_core(
     cmd: &str,
     cwd: Option<&str>,
@@ -6390,10 +6482,67 @@ async fn run_command_core(
     stdin: Option<ShellPipeReader>,
     late_stdin: bool,
 ) -> anyhow::Result<RunOutput> {
+    run_command_core_with_target(
+        cmd,
+        cwd,
+        None,
+        timeout_ms,
+        root,
+        crate::remote::RemotePolicy::default(),
+        extra_env,
+        allowed_read_files,
+        cancel,
+        ephemeral_direct,
+        stdin,
+        late_stdin,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_command_core_with_target(
+    cmd: &str,
+    cwd: Option<&str>,
+    target: Option<&str>,
+    timeout_ms: Option<u64>,
+    root: Option<&Path>,
+    remote_policy: crate::remote::RemotePolicy,
+    extra_env: Option<&HashMap<OsString, OsString>>,
+    allowed_read_files: Vec<PathBuf>,
+    cancel: Option<CancelHandle>,
+    ephemeral_direct: bool,
+    stdin: Option<ShellPipeReader>,
+    late_stdin: bool,
+) -> anyhow::Result<RunOutput> {
+    let target_spec = crate::remote::TargetSpec::parse(target).map_err(anyhow::Error::msg)?;
+    let timeout_ms_clamped = timeout_ms.map(|ms| ms.min(MAX_TIMEOUT_MS));
+    if !target_spec.is_local() {
+        let root_owned = root
+            .map(|r| canonicalize_clean(r).map_err(|_| blocked_root_err()))
+            .transpose()
+            .map_err(anyhow::Error::msg)?;
+        // A late stdin is still a real stream: the remote side settles it (waits briefly
+        // for the first byte) and forwards it one-shot instead of discarding it.
+        return crate::remote::run_remote_command(
+            &target_spec,
+            cmd,
+            cwd,
+            timeout_ms_clamped,
+            root_owned.as_deref(),
+            remote_policy,
+            extra_env,
+            cancel,
+            stdin,
+            late_stdin,
+            ephemeral_direct,
+        )
+        .await;
+    }
+
     let script = cmd;
     let lowered = super::plan::lower_dollar_quotes(cmd);
     let cmd = &*lowered;
-    let timeout_ms = timeout_ms.map(|ms| ms.min(MAX_TIMEOUT_MS));
+    let timeout_ms = timeout_ms_clamped;
     let start = Instant::now();
     let root_owned = root
         .map(|r| canonicalize_clean(r).map_err(|_| blocked_root_err()))
@@ -6444,6 +6593,7 @@ async fn run_command_core(
             script,
             resolved_cwd,
             root_owned,
+            remote_policy,
             extra_env,
             allowed_read_files,
             timeout_ms,
@@ -6475,6 +6625,7 @@ async fn run_command_core(
                 script,
                 resolved_cwd,
                 root_owned,
+                remote_policy,
                 extra_env,
                 allowed_read_files,
                 timeout_ms,
@@ -6516,6 +6667,7 @@ async fn run_command_core(
             &list,
             &resolved_cwd,
             root_owned.as_deref(),
+            remote_policy,
             &allowed_read_files,
             ephemeral_direct,
             start,
@@ -6532,6 +6684,7 @@ async fn run_command_core(
                 &simple,
                 &resolved_cwd,
                 root_owned.as_deref(),
+                remote_policy,
                 ephemeral_direct,
                 start,
                 timeout_ms,
@@ -6550,6 +6703,7 @@ async fn run_command_core(
             script,
             resolved_cwd,
             root_owned,
+            remote_policy,
             extra_env,
             allowed_read_files,
             timeout_ms,
@@ -6574,7 +6728,10 @@ async fn run_command_core(
         append_fg_done_sentinel(&mut list);
     }
 
-    let stats = Arc::new(ExecStats::for_request(cancel.as_ref()));
+    let stats = Arc::new(ExecStats::for_request_with_policy(
+        cancel.as_ref(),
+        remote_policy,
+    ));
     if ast_info.has_builtin {
         stats.used_builtin.store(true, Ordering::Relaxed);
     }
@@ -7377,7 +7534,9 @@ fn dispatch_subcommand_inner(
             });
         }
     };
-    if let Some(msg) = refuse_program_outside_root(cmd_name, &exe, ctx.root.as_deref()) {
+    if let Some(msg) =
+        refuse_program_outside_root(cmd_name, &exe, ctx.root.as_deref(), ctx.stats.remote_policy)
+    {
         return DispatchCapture::Raw(SubcommandOutput {
             exit_code: 1,
             stderr: format!("{msg}\n").into_bytes(),
@@ -7385,9 +7544,16 @@ fn dispatch_subcommand_inner(
             ..SubcommandOutput::default()
         });
     }
+    let keep_posix = crate::remote::preserves_posix_args(cmd_name, &exe);
     let os_args: Vec<OsString> = args
         .iter()
-        .map(|a| OsString::from(&*super::preprocess::to_native_program_arg(a)))
+        .map(|a| {
+            if keep_posix {
+                OsString::from(a)
+            } else {
+                OsString::from(&*super::preprocess::to_native_program_arg(a))
+            }
+        })
         .collect();
     let (exe, os_args) = match runner_win::with_interpreter(cmd_name, exe, os_args, cwd, env) {
         Ok(launch) => launch,

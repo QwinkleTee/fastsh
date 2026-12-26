@@ -18,6 +18,7 @@ Instead of spawning a new Windows shell for every tool call, your AI agent sends
 - **59 built-in commands provided:** Common developer tools (`rg`, `fd`, `awk`, `jq`, `sed`, `diff`, `outline`, `slice`, `date`, `hostname`, `whoami`, `printenv`, `time`, `fetch`, …) execute directly inside `fastsh` with a live-invalidated **64 MB RAM cache** — zero child processes spawned. For example, `outline --match 'fn run_' src` lists matching Rust function declarations with their paths and line numbers.
 - **Instant command/tool completion:** As soon as a command exits, `fastsh` returns its output to the agent immediately. If an external command leaves background child pipes open, `fastsh` closes those handles after **150 ms** instead of waiting out a `25–60 s` timeout.
 - **Parallel batch execution:** Agents can send **10–15 independent commands in a single `run_batch` call**, returning all results together instead of spawning a shell per command and avoiding extra LLM round-trips.
+- **[WSL and SSH](#run-commands-in-wsl-and-over-ssh)** support lets agents run commands on Linux and reuse connections across MCP calls.
 - **Lower cost per task with `smart_digest`:** Suppose an agent only needs Chapter 6 of a research paper. Stock web fetches pull the entire page, exceed the inline cutoff (`10 KB` in Antigravity), write to a temp output file, and force the agent to read through it across multiple follow-up calls. `fastsh` returns a compact structural map under `8.8 KB` inline so the agent reads the exact section it needs directly.
 
 ![Antigravity and Claude Code side-by-side comparison with fastsh](docs/showcase.gif)
@@ -106,6 +107,56 @@ cargo test --locked
 cargo build --release --locked
 .\target\release\fastsh.exe doctor
 ```
+
+---
+
+## Run commands in WSL and over SSH
+
+Use `fastsh doctor` to check local WSL and OpenSSH availability. Use `wsl.exe --list --quiet` to find a distribution. For SSH, replace `buildbox` with a host or an alias from `~/.ssh/config`. Verify its host key and configure key or agent authentication first. fastsh uses Windows OpenSSH with `BatchMode=yes`, so SSH must work without prompting.
+
+```powershell
+fastsh run --target wsl "echo ok"
+fastsh run --target wsl:Ubuntu-22.04 --cwd /tmp "pwd"
+fastsh run --target ssh:buildbox "echo ok"
+fastsh batch --target ssh:dev@buildbox:2222 "pwd" "uname -s"
+```
+
+### MCP targets
+
+Pass `target` to `run`, `run_batch`, or `session` with `action="start"`. Omit it for local Windows execution. WSL accepts `wsl` for the default distribution or `wsl:[user@]distro`. SSH accepts `ssh:[user@]host[:port]`. Use a Linux path for a remote `cwd`. WSL also accepts Windows paths.
+
+For example, pass these arguments to `run_batch` to check the kernel on two machines. The second job overrides the batch target.
+
+```json
+{
+  "target": "wsl:Ubuntu-22.04",
+  "jobs": [
+    { "id": "linux", "cmd": "uname -r" },
+    { "id": "remote", "target": "ssh:buildbox", "cmd": "uname -r" }
+  ]
+}
+```
+
+### Connection pool
+
+A running `fastsh mcp` server opens Bash channels on demand and shares up to **32 channels** across WSL and SSH (up to **4 concurrent** per target, waiting briefly for a busy target slot before falling back). Each channel handles one command at a time. Repeated calls to the same target can reuse the Windows process and, for SSH, the authenticated connection. Parallel jobs across different hosts can each keep their own warm channel. Idle channels expire after 60 seconds.
+
+- Simple literal builtins such as `echo ok` and `pwd` run directly in the channel. Other scripts run in a fresh Bash process over that channel. Use `session` with `start`, `write` and `read` when commands need to share shell state.
+- Standalone CLI calls, forwarded stdin, WSL jobs that read `$FILE_<id>`, jobs beyond pool capacity after the brief wait, and targets without Bash use one-shot execution. Set `FASTSH_NO_REMOTE_POOL=1` in the MCP server environment and restart it to disable pooling.
+- A timeout or broken response retires the channel. If a connection drops after dispatch, check for side effects before retrying. fastsh never automatically resends that command.
+
+Under `--root` or `FASTSH_ROOT`, fastsh blocks WSL and SSH by default. To allow either transport to access resources outside the root, pass `--allow-wsl` or `--allow-ssh` to `fastsh mcp` or `fastsh install`.
+
+### Warm command latency
+
+Mean time per `echo ok` over 20 interleaved trials on one Windows machine. Each PowerShell trial launched a new process with `-NoProfile -NonInteractive`. The pooled MCP times include the local JSON-RPC round trip after connection setup.
+
+| Target | Windows PowerShell 5.1 | PowerShell 7 | fastsh MCP with pooling |
+| --- | ---: | ---: | ---: |
+| WSL Ubuntu-22.04 | 320.37 ms | 573.75 ms | **1.23 ms** |
+| SSH | 424.37 ms | 679.22 ms | **1.67 ms** |
+
+For scripts that start a fresh Bash over a warm channel, the same test with variable expansion averaged 6.64 ms on WSL and 7.44 ms over SSH. [See the benchmark setup, first connection times and one-shot results.](BENCHMARKS.md#4-wsl-and-ssh)
 
 ---
 

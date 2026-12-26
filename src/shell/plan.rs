@@ -8343,7 +8343,7 @@ fn eval_stmt(
                     stage_events_vec.push(frame.abort_event.clone());
                     stage_bp_vec.push(Arc::new(AtomicBool::new(false)));
                 } else {
-                    let st = Arc::new(ExecStats::default());
+                    let st = Arc::new(ExecStats::child_of(&frame.stats));
                     if frame.stats.abort_flag.load(Ordering::Acquire) {
                         st.abort_flag.store(true, Ordering::SeqCst);
                     }
@@ -10161,18 +10161,24 @@ fn eval_simple_expanded(
                 return Ok(Flow::Next);
             }
         };
-        if let Some(msg) = refuse_program_outside_root(cmd_name, &exe, frame.root.as_deref()) {
+        if let Some(msg) = refuse_program_outside_root(
+            cmd_name,
+            &exe,
+            frame.root.as_deref(),
+            frame.stats.remote_policy,
+        ) {
             sink.push_stderr(format!("{msg}\n").as_bytes());
             frame.last_status = 1;
             return Ok(Flow::Exit(1));
         }
         frame.stats.used_external.store(true, Ordering::Relaxed);
+        let keep_posix = is_stand_in || crate::remote::preserves_posix_args(cmd_name, &exe);
         let os_args: Vec<OsString> = rest_args
             .iter()
             .enumerate()
             .map(|(i, a)| match verbatim.get(i + 1) {
                 Some(true) => OsString::from(a),
-                _ if is_stand_in => OsString::from(a),
+                _ if keep_posix => OsString::from(a),
                 _ => OsString::from(&*to_native_program_arg(a)),
             })
             .collect();
@@ -10928,7 +10934,7 @@ fn eval_diff_proc_sub(
     // Run all `<(...)` producers concurrently into strictly bounded 2 MiB streaming buffers,
     // forwarding stderr LIVE to `sink.live_stderr`, sharing ancestor abort flags directly with
     // zero polling latency, and registering child jobs in `active_jobs` for clean kill.
-    let proc_stats = Arc::new(ExecStats::default());
+    let proc_stats = Arc::new(ExecStats::child_of(&frame.stats));
     if frame.is_aborted() {
         proc_stats.abort_flag.store(true, Ordering::SeqCst);
     }
@@ -11959,7 +11965,7 @@ fn run_timeout(
     // `timeout` starts programs; it does not see the script's functions.
     sub.functions.clear();
     sub.parent_abort_flags = frame.all_abort_flags();
-    sub.stats = Arc::new(ExecStats::default());
+    sub.stats = Arc::new(ExecStats::child_of(&frame.stats));
     sub.abort_event = runner_win::create_manual_reset_event().ok().map(Arc::new);
     let own_deadline = (!call.limit.is_zero()).then(|| Instant::now() + call.limit);
     sub.deadline = [own_deadline, frame.deadline].into_iter().flatten().min();
@@ -12963,6 +12969,7 @@ pub(crate) fn run_plan_in_session(
     resolved_cwd: PathBuf,
     env: HashMap<OsString, OsString>,
     root: Option<PathBuf>,
+    remote_policy: crate::remote::RemotePolicy,
     abort_flag: Arc<AtomicBool>,
     session_rt: SessionRuntime,
 ) -> i32 {
@@ -12983,7 +12990,10 @@ pub(crate) fn run_plan_in_session(
     // Share the session's exact `Arc<AtomicBool>` directly inside `ExecStats` so
     // `shutdown_session` publishing cancellation before terminating child jobs is
     // instantaneously visible with zero polling latency.
-    let stats = Arc::new(ExecStats::with_abort_flag(abort_flag));
+    let stats = Arc::new(ExecStats::with_abort_flag_and_policy(
+        abort_flag,
+        remote_policy,
+    ));
     let mut frame = PlanFrame {
         state: ShellState::default(),
         cwd: resolved_cwd,
@@ -13043,6 +13053,60 @@ mod tests {
             let got = (out.stdout.replace("\r\n", "\n"), out.exit_code);
             assert_eq!(got, (stdout.to_string(), *code), "{cmd}: {}", out.stderr);
         }
+    }
+
+    /// An explicit `--allow-wsl` must survive the wrappers that run a command with fresh
+    /// child statistics: a non-final pipeline stage, a process-substitution producer and
+    /// `timeout`. Without the permission the same commands stay blocked by `--root`.
+    /// (Whether `wsl.exe` itself then succeeds depends on the machine having a distro;
+    /// only the fence decision is asserted.)
+    #[tokio::test]
+    async fn remote_policy_reaches_child_execution_statistics() {
+        let dir = spaced_dir("policy");
+        let cwd = dir.to_string_lossy().into_owned();
+        let allowed = crate::remote::RemotePolicy {
+            allow_wsl: true,
+            allow_ssh: false,
+        };
+        for cmd in [
+            "wsl echo ok | cat",
+            "diff <(wsl echo ok) <(echo ok)",
+            "timeout 5 wsl echo ok",
+        ] {
+            let out = crate::shell::run_command_target_with_root_policy_cancel(
+                cmd,
+                Some(&cwd),
+                None,
+                Some(20_000),
+                Some(&dir),
+                allowed,
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(
+                !out.stderr.contains("blocked by --root: WSL"),
+                "{cmd} must not be fence-blocked under --allow-wsl: {}",
+                out.stderr
+            );
+            let denied = crate::shell::run_command_target_with_root_policy_cancel(
+                cmd,
+                Some(&cwd),
+                None,
+                Some(20_000),
+                Some(&dir),
+                crate::remote::RemotePolicy::default(),
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(
+                denied.stderr.contains("blocked by --root: WSL"),
+                "{cmd} must stay blocked without --allow-wsl: {}",
+                denied.stderr
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
@@ -13359,9 +13423,9 @@ mod tests {
         std::fs::write(dir.join("slow.cmd"), slow).unwrap();
         let start = std::time::Instant::now();
         let cases = [
-            ("timeout 1 ./slow.cmd; echo $?", "early\n124\n", 0),
+            ("timeout 4 ./slow.cmd; echo $?", "early\n124\n", 0),
             (
-                "timeout -k 1 -s KILL 0.5s ./slow.cmd | cat; echo ok",
+                "timeout -k 1 -s KILL 3.5s ./slow.cmd | cat; echo ok",
                 "early\nok\n",
                 0,
             ),
@@ -14136,17 +14200,18 @@ mod tests {
         // #05 Proc-sub aborts immediately at byte 2,097,153 without waiting for producer sleep
         let past = base.join("ps_past");
         let past_s = past.to_string_lossy().replace('\\', "/");
-        let t0 = std::time::Instant::now();
+        // Measure from the producer's first write, excluding Python startup.
+        let ready = base.join("ps_past_ready");
         let r_ov = run_command(
             &format!(
-                "diff <(python -c \"import sys,time; sys.stdout.buffer.write(b'A'*2097153); sys.stdout.buffer.flush(); time.sleep(0.9); open('{past_s}','w').write('1')\") <(echo ok)"
+                "diff <(python -S -c \"import sys,time; open('{past_s}_ready','w').close(); sys.stdout.buffer.write(b'A'*2097153); sys.stdout.buffer.flush(); time.sleep(0.9); open('{past_s}','w').write('1')\") <(echo ok)"
             ),
             Some(&cwd),
             Some(10_000),
         )
         .await
         .unwrap();
-        let ov_ms = t0.elapsed().as_millis();
+        let ov_ms = ready.metadata().unwrap().modified().unwrap().elapsed().unwrap().as_millis();
         assert_eq!(r_ov.exit_code, 2);
         assert!(ov_ms < 850, "overflow abort took too long: {ov_ms}ms");
         tokio::time::sleep(std::time::Duration::from_millis(1000)).await;

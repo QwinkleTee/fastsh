@@ -3,6 +3,7 @@ mod exec;
 pub(crate) mod fence;
 mod fs_ops;
 mod mktemp;
+pub(crate) use mktemp::random_name;
 #[cfg(test)]
 mod parity_tests;
 pub(crate) mod plan;
@@ -16,15 +17,19 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
-pub use batch::{run_batch, run_batch_with_opts_cancel, run_batch_with_root};
+pub use batch::{run_batch, run_batch_with_opts_policy_cancel, run_batch_with_root};
+#[allow(unused_imports)]
+pub use batch::run_batch_with_opts_cancel;
 #[allow(unused_imports)]
 pub use batch::run_batch_with_opts;
+pub(crate) use exec::run_command_target_with_root_env_and_files_cancel as run_job_target;
+#[allow(unused_imports)]
 pub(crate) use exec::run_command_with_root_env_and_files_cancel as run_job;
 pub(crate) use route_win::without_comments as cmd_without_comments;
 use crate::session::Stream;
 pub(crate) use exec::{
-    dispatch_subcommand_raw, lookup_env_ci, refuse_program_outside_root, write_pipes_async,
-    SubcommandOutput,
+    dispatch_subcommand_raw, lookup_env_ci, pipe_has_input_or_eof, refuse_program_outside_root,
+    write_pipes_async, SubcommandOutput,
 };
 #[allow(unused_imports)]
 pub use exec::run_command_with_root;
@@ -32,9 +37,11 @@ pub use exec::run_command_with_root;
 #[allow(unused_imports)]
 pub use exec::run_cli_command_with_root;
 pub use exec::{
-    is_builtin_name, run_cli_command_with_root_and_stdin, run_command,
-    run_command_with_root_cancel, CliStdinMode,
+    is_builtin_name, run_cli_command_target_with_root_and_stdin, run_command,
+    run_command_target_with_root_policy_cancel, CliStdinMode,
 };
+#[allow(unused_imports)]
+pub use exec::{run_cli_command_with_root_and_stdin, run_command_with_root_cancel};
 pub(crate) use fence::{
     check_path_within_clean_root, check_path_within_root_access, paths_equal_ci,
     raw_implies_dir_target, validate_safe_write_path_components, ExecCtx, PathAccess,
@@ -155,21 +162,51 @@ pub struct ExecStats {
     pub web_raw_bytes: AtomicUsize,
     pub web_hits: AtomicUsize,
     pub web_cached_hits: AtomicUsize,
+    pub remote_policy: crate::remote::RemotePolicy,
     /// Set on the outermost level only: nested captures reach it through their parent.
     pub(crate) tap: Option<OutputTap>,
 }
 
 impl ExecStats {
+    #[allow(dead_code)]
     pub(crate) fn for_request(cancel: Option<&CancelHandle>) -> Self {
+        Self::for_request_with_policy(cancel, crate::remote::RemotePolicy::default())
+    }
+
+    pub(crate) fn for_request_with_policy(
+        cancel: Option<&CancelHandle>,
+        remote_policy: crate::remote::RemotePolicy,
+    ) -> Self {
         Self {
+            remote_policy,
             tap: cancel.and_then(|c| c.tap.clone()),
             ..Self::default()
         }
     }
 
+    #[allow(dead_code)]
     pub fn with_abort_flag(abort_flag: Arc<AtomicBool>) -> Self {
+        Self::with_abort_flag_and_policy(abort_flag, crate::remote::RemotePolicy::default())
+    }
+
+    pub fn with_abort_flag_and_policy(
+        abort_flag: Arc<AtomicBool>,
+        remote_policy: crate::remote::RemotePolicy,
+    ) -> Self {
         Self {
             abort_flag,
+            remote_policy,
+            ..Self::default()
+        }
+    }
+
+    /// Fresh statistics for a child execution (pipeline stage, process-substitution
+    /// producer, `timeout` command): counters and abort state start clean, but the
+    /// request's remote policy carries over so an explicit `--allow-wsl` / `--allow-ssh`
+    /// is not silently revoked inside wrappers.
+    pub(crate) fn child_of(parent: &ExecStats) -> Self {
+        Self {
+            remote_policy: parent.remote_policy,
             ..Self::default()
         }
     }
@@ -213,7 +250,9 @@ impl RunOutput {
     }
 
     pub fn timing_footer(&self) -> String {
-        let time_str = if self.web_tag.is_some() && self.elapsed_us < 1000 {
+        let time_str = if self.used_external && self.elapsed_us < 1000 {
+            format!("{:.3}ms", self.elapsed_us as f64 / 1000.0)
+        } else if self.web_tag.is_some() && self.elapsed_us < 1000 {
             format!("{:.1}ms", self.elapsed_us as f64 / 1000.0)
         } else {
             format!("{}ms", self.elapsed_ms)
@@ -266,11 +305,12 @@ impl RunOutput {
 }
 
 /// Single job in a `run_batch` fan-out or DAG.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct BatchJob {
     pub id: Option<String>,
     pub cmd: String,
     pub cwd: Option<String>,
+    pub target: Option<String>,
     pub timeout_ms: Option<u64>,
     pub after: Vec<String>,
     pub after_any: Vec<String>,
@@ -293,6 +333,9 @@ impl BatchOutput {
                 Err(e) => serde_json::json!({ "error": e, "exit_code": 1 }),
             };
             item["cmd"] = job.cmd.as_str().into();
+            if let Some(ref target) = job.target {
+                item["target"] = target.as_str().into();
+            }
             item
         });
         serde_json::json!({
@@ -387,6 +430,7 @@ mod tests {
         let job = |cmd: &str| BatchJob {
             cmd: cmd.into(),
             cwd: None,
+            target: None,
             id: None,
             timeout_ms: None,
             after: vec![],
@@ -699,6 +743,7 @@ mod tests {
                 id: Some("step1".into()),
                 cmd: "echo payload_42".into(),
                 cwd: None,
+                target: None,
                 timeout_ms: None,
                 after: vec![],
                 after_any: vec![],
@@ -708,6 +753,7 @@ mod tests {
                 id: Some("step2".into()),
                 cmd: "echo got_$OUT_step1".into(),
                 cwd: None,
+                target: None,
                 timeout_ms: None,
                 after: vec!["step1".into()],
                 after_any: vec![],
@@ -717,6 +763,7 @@ mod tests {
                 id: Some("failer".into()),
                 cmd: "false".into(),
                 cwd: None,
+                target: None,
                 timeout_ms: None,
                 after: vec![],
                 after_any: vec![],
@@ -726,6 +773,7 @@ mod tests {
                 id: Some("skipped_dep".into()),
                 cmd: "echo should_not_run".into(),
                 cwd: None,
+                target: None,
                 timeout_ms: None,
                 after: vec!["failer".into()],
                 after_any: vec![],
@@ -1121,6 +1169,7 @@ mod tests {
             id: Some("bad-id".into()),
             cmd: "echo hi".into(),
             cwd: None,
+            target: None,
             timeout_ms: None,
             after: vec![],
             after_any: vec![],
@@ -1134,6 +1183,7 @@ mod tests {
                 id: Some("Foo".into()),
                 cmd: "echo 1".into(),
                 cwd: None,
+                target: None,
                 timeout_ms: None,
                 after: vec![],
                 after_any: vec![],
@@ -1143,6 +1193,7 @@ mod tests {
                 id: Some("foo".into()),
                 cmd: "echo 2".into(),
                 cwd: None,
+                target: None,
                 timeout_ms: None,
                 after: vec![],
                 after_any: vec![],
@@ -1157,6 +1208,7 @@ mod tests {
                 id: Some("bad".into()),
                 cmd: "false".into(),
                 cwd: None,
+                target: None,
                 timeout_ms: None,
                 after: vec![],
                 after_any: vec![],
@@ -1166,6 +1218,7 @@ mod tests {
                 id: Some("cleanup".into()),
                 cmd: "echo cleaned_up".into(),
                 cwd: None,
+                target: None,
                 timeout_ms: None,
                 after: vec![],
                 after_any: vec!["bad".into()],
@@ -1526,6 +1579,7 @@ mod tests {
                 id: Some("a".into()),
                 cmd: "echo tiny_payload".into(),
                 cwd: Some(cwd.clone()),
+                target: None,
                 timeout_ms: None,
                 after: vec![],
                 after_any: vec![],
@@ -1535,6 +1589,7 @@ mod tests {
                 id: Some("b".into()),
                 cmd: r#"echo PATH="$FILE_a"; cat "$FILE_a""#.into(),
                 cwd: Some(cwd.clone()),
+                target: None,
                 timeout_ms: None,
                 after: vec!["a".into()],
                 after_any: vec![],
@@ -1624,6 +1679,7 @@ mod tests {
                     id: Some("a".into()),
                     cmd: "echo ok".into(),
                     cwd: None,
+                    target: None,
                     timeout_ms: None,
                     after: vec![],
                     after_any: vec![],
@@ -1633,6 +1689,7 @@ mod tests {
                     id: Some("b".into()),
                     cmd: "out_a=bad; echo $out_a".into(),
                     cwd: None,
+                    target: None,
                     timeout_ms: None,
                     after: vec!["a".into()],
                     after_any: vec![],
@@ -4591,6 +4648,7 @@ mod tests {
                     id: Some("a".into()),
                     cmd: "echo payload_from_a".into(),
                     cwd: None,
+                    target: None,
                     after: vec![],
                     after_any: vec![],
                     reserve_output_bytes: None,
@@ -4600,6 +4658,7 @@ mod tests {
                     id: Some("b".into()),
                     cmd: "cat \"$file_a\" && exit 1".into(),
                     cwd: None,
+                    target: None,
                     after: vec!["a".into()],
                     after_any: vec![],
                     reserve_output_bytes: None,
@@ -4609,6 +4668,7 @@ mod tests {
                     id: Some("c".into()),
                     cmd: "echo should_skip".into(),
                     cwd: None,
+                    target: None,
                     after: vec!["b".into()],
                     after_any: vec![],
                     reserve_output_bytes: None,
@@ -4618,6 +4678,7 @@ mod tests {
                     id: Some("cleanup".into()),
                     cmd: "echo cleanup_ran".into(),
                     cwd: None,
+                    target: None,
                     after: vec![],
                     after_any: vec!["b".into()],
                     reserve_output_bytes: None,
