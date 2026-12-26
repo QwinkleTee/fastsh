@@ -66,7 +66,7 @@ const REPLACEABLE_HINT_INTERVAL_MS: u64 = 10 * 60 * 1_000;
 /// True when a call was ended by a time limit instead of finishing: a job hit its own timeout, or
 /// the call ran into Antigravity's 3-minute limit and its reply was lost.
 fn is_stopped_by_limit(e: &MetricEvent) -> bool {
-    e.timed_out > 0 || hit_antigravity_limit(e)
+    !e.cancelled && (e.timed_out > 0 || hit_antigravity_limit(e))
 }
 
 fn hit_antigravity_limit(e: &MetricEvent) -> bool {
@@ -128,6 +128,7 @@ impl MetricEvent {
     #[allow(dead_code)]
     pub fn mark_cancelled(&mut self) -> &mut Self {
         self.cancelled = true;
+        self.timed_out = 0;
         self
     }
 
@@ -135,6 +136,9 @@ impl MetricEvent {
     #[allow(dead_code)]
     pub fn with_cancelled(mut self, cancelled: bool) -> Self {
         self.cancelled = cancelled;
+        if cancelled {
+            self.timed_out = 0;
+        }
         self
     }
 }
@@ -3361,7 +3365,7 @@ fn aggregate_inner(
         totals.builtin_jobs += e.builtin as u64;
         totals.external_jobs += e.external as u64;
         totals.failed_jobs += e.failed as u64;
-        totals.timed_out_jobs += e.timed_out as u64;
+        totals.timed_out_jobs += if e.cancelled { 0 } else { e.timed_out as u64 };
         totals.cancelled += u64::from(e.cancelled);
         totals.reaped_helpers += e.reaped as u64;
         totals.web_hits += e.web_hits as u64;
@@ -4047,7 +4051,7 @@ fn best_failure_streak<'a>(list: &[&'a MetricEvent]) -> (usize, &'a MetricEvent)
 fn failures_by_sig<'a>(events: &[&'a MetricEvent]) -> HashMap<&'a str, Vec<&'a MetricEvent>> {
     let mut groups: HashMap<&str, Vec<&MetricEvent>> = HashMap::new();
     for e in events {
-        if e.failed > 0 && !e.op_sig.is_empty() {
+        if !e.cancelled && e.failed > 0 && !e.op_sig.is_empty() {
             groups.entry(e.op_sig.as_str()).or_default().push(e);
         }
     }
@@ -7139,6 +7143,32 @@ mod tests {
             !cli.to_ascii_lowercase().contains("tokens trimmed  [measured]"),
             "heuristic token counts must never be labeled measured:\n{cli}"
         );
+    }
+
+    #[test]
+    fn cancelled_events_do_not_trigger_time_limit_or_failure_loop_alerts() {
+        let now = 2_000_000_000_000u64;
+        let mut cancelled_events = Vec::new();
+        for i in 0..5u64 {
+            let mut ev = make_dated_event(now - (5 - i) * 10_000, "codex", "proj");
+            ev.op_sig = "hash123".to_string();
+            ev.ops = vec!["git".to_string()];
+            ev.failed = 1;
+            ev.timed_out = 1; // simulate historical row where both were set
+            ev.mark_cancelled(); // resets timed_out and marks cancelled
+            cancelled_events.push(ev);
+        }
+        let snap = snapshot_of(&cancelled_events, now, 0);
+        assert!(
+            snap.alerts.iter().all(|a| a.kind != "time_limit"),
+            "cancelled events should never generate time_limit alert"
+        );
+        assert!(
+            snap.alerts.iter().all(|a| a.kind != "failure_loop"),
+            "repeated cancelled calls should never generate failure_loop alert"
+        );
+        assert_eq!(snap.totals.timed_out_jobs, 0);
+        assert_eq!(snap.totals.cancelled, 5);
     }
 
     fn timed_event(client: &str, op: &str, ts: u64, ms: u64) -> MetricEvent {

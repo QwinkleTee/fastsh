@@ -351,6 +351,7 @@ struct FastshMcp {
     client_name: Arc<OnceLock<String>>,
     budget_client_name: Arc<OnceLock<String>>,
     host_limit: Option<Duration>,
+    generic_host_limit: Option<Duration>,
 }
 
 impl FastshMcp {
@@ -386,6 +387,9 @@ impl FastshMcp {
             client_name: Arc::new(OnceLock::new()),
             budget_client_name: Arc::new(OnceLock::new()),
             host_limit: parse_host_limit(std::env::var(HOST_LIMIT_ENV).ok().as_deref()),
+            generic_host_limit: parse_generic_host_limit(
+                std::env::var(GENERIC_HOST_LIMIT_ENV).ok().as_deref(),
+            ),
         }
     }
 
@@ -434,9 +438,12 @@ impl FastshMcp {
         .await;
     }
 
-    /// When a call that arrived at `t0` must be answered. Only a client that names itself
-    /// Antigravity, both on the connection and on the request, has a known limit.
+    /// When a call that arrived at `t0` must be answered. Gated on generic host limit if set,
+    /// or on Antigravity's known limit when connected to Antigravity.
     fn host_cutoff(&self, request_client: &str, t0: Instant) -> Option<Instant> {
+        if let Some(limit) = self.generic_host_limit {
+            return Some(t0 + limit - HOST_LIMIT_RESERVE);
+        }
         let limit = self.host_limit?;
         let connected = self.budget_client_name.get().map(String::as_str);
         (request_client == "antigravity" && connected == Some("antigravity"))
@@ -538,6 +545,8 @@ fn resolve_client_info(info: &rmcp::model::Implementation) -> String {
 /// The age in ms at which Antigravity drops a tool call and its output, when it differs from
 /// `ANTIGRAVITY_CALL_LIMIT`. `0` means no limit. Read once when the MCP server starts.
 const HOST_LIMIT_ENV: &str = "FASTSH_ANTIGRAVITY_CALL_LIMIT_MS";
+/// A client-neutral call deadline in ms for any MCP client (e.g. Codex, custom router hubs).
+const GENERIC_HOST_LIMIT_ENV: &str = "FASTSH_HOST_CALL_LIMIT_MS";
 /// Measured in December 2026: every call ends after exactly 3 minutes, with or without progress
 /// notifications.
 const ANTIGRAVITY_CALL_LIMIT: Duration = Duration::from_secs(180);
@@ -551,6 +560,16 @@ fn parse_host_limit(raw: Option<&str>) -> Option<Duration> {
         .and_then(|raw| raw.trim().parse().ok())
         .map_or(ANTIGRAVITY_CALL_LIMIT, Duration::from_millis);
     (limit > HOST_LIMIT_RESERVE).then_some(limit)
+}
+
+fn parse_generic_host_limit(raw: Option<&str>) -> Option<Duration> {
+    let raw = raw?.trim();
+    let ms: u64 = raw.parse().ok()?;
+    if ms == 0 {
+        return None;
+    }
+    let dur = Duration::from_millis(ms);
+    (dur > HOST_LIMIT_RESERVE).then_some(dur)
 }
 
 /// The timeout that makes a command end by `cutoff`, and whether the cutoff decides it rather
@@ -704,7 +723,7 @@ fn link_mcp_cancel(ctx: &rmcp::service::RequestContext<rmcp::RoleServer>) -> (sh
     (cancel, CancelBridgeGuard(Some(handle)))
 }
 
-/// How often a running `run`/`run_batch` call sends MCP progress notifications when the
+/// How often a running `run`/`run_batch`/`session` call sends MCP progress notifications when the
 /// request includes a `progressToken`. Clients with idle timeouts keep waiting while it ticks.
 const PROGRESS_HEARTBEAT: std::time::Duration = if cfg!(test) {
     std::time::Duration::from_millis(200)
@@ -970,6 +989,7 @@ impl FastshMcp {
         let session_cap = self.session_cap(&budget_client, args.max_output_bytes);
         let action_name = args.action.clone();
         let action_cwd = args.cwd.clone();
+        let _progress = start_progress_heartbeat(&ctx);
         if ctx.ct.is_cancelled() {
             let elapsed_ms = t0.elapsed().as_millis() as u64;
             let msg = output::cap_strict_envelope(
@@ -2914,6 +2934,18 @@ mod tests {
         }
         assert_eq!(
             parse_host_limit(Some("60000")),
+            Some(Duration::from_secs(60))
+        );
+
+        for raw in [None, Some(""), Some("-1"), Some("0"), Some("5000"), Some("abc")] {
+            assert_eq!(parse_generic_host_limit(raw), None, "{raw:?}");
+        }
+        assert_eq!(
+            parse_generic_host_limit(Some("300000")),
+            Some(Duration::from_secs(300))
+        );
+        assert_eq!(
+            parse_generic_host_limit(Some(" 60000 ")),
             Some(Duration::from_secs(60))
         );
 
