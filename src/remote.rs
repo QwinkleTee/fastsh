@@ -610,6 +610,22 @@ pub struct RemoteLaunchPlan {
     pub script_stdin: Option<Vec<u8>>,
 }
 
+/// Returns `true` only when a WSL command actually references a host-local `FILE_<id>` DAG
+/// variable, which requires a one-shot `wsl.exe` invocation with `WSLENV=.../p` path conversion.
+fn wsl_needs_file_env_bridge(
+    cmd: &str,
+    extra_env: Option<&HashMap<OsString, OsString>>,
+) -> bool {
+    let Some(extra) = extra_env.filter(|m| !m.is_empty()) else {
+        return false;
+    };
+    let cmd_upper = cmd.to_ascii_uppercase();
+    extra.keys().any(|k| {
+        let key = k.to_string_lossy().to_ascii_uppercase();
+        key.starts_with("FILE_") && cmd_upper.contains(&key)
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_remote_launch(
     spec: &TargetSpec,
@@ -627,8 +643,12 @@ pub fn prepare_remote_launch(
         TargetSpec::Wsl { distro, user } => {
             let program = resolve_wsl_exe(base_env)?;
             let (host_cwd, cd_arg, cd_prefix) = resolve_wsl_cwd(cwd, root)?;
-            let env = build_wsl_env(base_env, extra_env);
-            let full_script = build_remote_script_preamble(cd_prefix.as_deref(), None, cmd);
+            // Only bridge via WSLENV when the command actually reads a host-local `$FILE_<id>`.
+            // Otherwise export `$OUT_<id>` in the script preamble so WSL DAG chains reuse the pool.
+            let bridge_env = wsl_needs_file_env_bridge(cmd, extra_env);
+            let env = build_wsl_env(base_env, bridge_env.then_some(extra_env).flatten());
+            let preamble_env = (!bridge_env).then_some(extra_env).flatten();
+            let full_script = build_remote_script_preamble(cd_prefix.as_deref(), preamble_env, cmd);
 
             let mut args: Vec<OsString> = Vec::with_capacity(10);
             if let Some(d) = distro {
@@ -875,8 +895,8 @@ pub async fn run_remote_command(
     let stats_for_ext = stats.clone();
     let abort_ev_for_ext = abort_event.clone();
     let ssh = spec.is_ssh();
-    // WSLENV path conversion and DAG variables belong to a single process.
-    let poolable = !has_forwarded_stdin && (ssh || extra_env.is_none_or(HashMap::is_empty));
+    // Only WSL jobs that read a host-local `$FILE_<id>` need one-shot WSLENV path conversion.
+    let poolable = !has_forwarded_stdin && (ssh || !wsl_needs_file_env_bridge(cmd, extra_env));
     let target = spec.clone();
     let cmd = cmd.to_owned();
     let cwd = cwd.map(str::to_owned);
@@ -1271,5 +1291,57 @@ mod tests {
         assert!(script.contains("export OUT_a='val'\\''1'\n"));
         assert!(!script.contains("FILE_a"), "host temp path must not export over SSH");
         assert!(script.ends_with("echo \"$OUT_a\""));
+    }
+
+    #[test]
+    fn wsl_only_bridges_wslenv_when_command_references_file_var() {
+        let mut extra = HashMap::new();
+        extra.insert(OsString::from("OUT_prev"), OsString::from("ok"));
+        extra.insert(OsString::from("FILE_prev"), OsString::from(r"C:\Temp\a.txt"));
+
+        assert!(!wsl_needs_file_env_bridge("echo ok", Some(&extra)));
+        assert!(!wsl_needs_file_env_bridge("echo \"$OUT_prev\"", Some(&extra)));
+        assert!(wsl_needs_file_env_bridge("cat \"$FILE_prev\"", Some(&extra)));
+        assert!(wsl_needs_file_env_bridge("cat \"$file_prev\"", Some(&extra)));
+
+        let base = HashMap::new();
+        let spec = TargetSpec::Wsl {
+            distro: None,
+            user: None,
+        };
+        if resolve_wsl_exe(&base).is_ok() {
+            let pooled_plan = prepare_remote_launch(
+                &spec,
+                "echo \"$OUT_prev\"",
+                Some("/tmp"),
+                None,
+                RemotePolicy::default(),
+                &base,
+                Some(&extra),
+                false,
+            )
+            .unwrap();
+            assert!(get_env_ci(&pooled_plan.env, "WSLENV").is_none());
+            let body = String::from_utf8(pooled_plan.script_stdin.unwrap()).unwrap();
+            assert!(body.contains("export OUT_prev='ok'\n"));
+            assert!(!body.contains("FILE_prev"));
+
+            let bridged_plan = prepare_remote_launch(
+                &spec,
+                "cat \"$FILE_prev\"",
+                Some("/tmp"),
+                None,
+                RemotePolicy::default(),
+                &base,
+                Some(&extra),
+                false,
+            )
+            .unwrap();
+            let wslenv = get_env_ci(&bridged_plan.env, "WSLENV")
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+            assert!(wslenv.contains("FILE_prev/p"), "got WSLENV={wslenv}");
+        }
     }
 }

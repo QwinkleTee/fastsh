@@ -139,10 +139,10 @@ For example, pass these arguments to `run_batch` to check the kernel on two mach
 
 ### Connection pool
 
-A running `fastsh mcp` server opens Bash channels on demand and shares up to **8 channels** across WSL and SSH. Each channel handles one command at a time. Repeated calls to the same target can reuse the Windows process and, for SSH, the authenticated connection. Parallel jobs can open additional channels. Idle channels expire after 60 seconds.
+A running `fastsh mcp` server opens Bash channels on demand and shares up to **32 channels** across WSL and SSH (up to **4 concurrent** per target, waiting briefly for a busy target slot before falling back). Each channel handles one command at a time. Repeated calls to the same target can reuse the Windows process and, for SSH, the authenticated connection. Parallel jobs across different hosts can each keep their own warm channel. Idle channels expire after 60 seconds.
 
 - Simple literal builtins such as `echo ok` and `pwd` run directly in the channel. Other scripts run in a fresh Bash process over that channel. Use `session` with `start`, `write` and `read` when commands need to share shell state.
-- Standalone CLI calls, forwarded stdin, WSL jobs with dependency variables, jobs beyond pool capacity and targets without Bash use one-shot execution. Set `FASTSH_NO_REMOTE_POOL=1` in the MCP server environment and restart it to disable pooling.
+- Standalone CLI calls, forwarded stdin, WSL jobs that read `$FILE_<id>`, jobs beyond pool capacity after the brief wait, and targets without Bash use one-shot execution. Set `FASTSH_NO_REMOTE_POOL=1` in the MCP server environment and restart it to disable pooling.
 - A timeout or broken response retires the channel. If a connection drops after dispatch, check for side effects before retrying. fastsh never automatically resends that command.
 
 Under `--root` or `FASTSH_ROOT`, fastsh blocks WSL and SSH by default. To allow either transport to access resources outside the root, pass `--allow-wsl` or `--allow-ssh` to `fastsh mcp` or `fastsh install`.

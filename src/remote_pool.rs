@@ -1,11 +1,12 @@
 //! A stdio MCP server leases each WSL/SSH shell to one command at a time.
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 
 use crate::remote::{posix_single_quote, RemoteLaunchPlan};
 use crate::runner_win::{
@@ -14,15 +15,61 @@ use crate::runner_win::{
 use crate::session::Stream;
 use crate::shell::OutputTap;
 
-const MAX_WORKERS: usize = 8;
+/// Global warm channel limit across all WSL and SSH targets (aligned with `run_batch` max
+/// concurrency so sysadmin fleet inventory checks keep every target warm without thrashing).
+const MAX_WORKERS: usize = 32;
+/// Maximum concurrent channels leased to the same target key; prevents a burst against one SSH
+/// host from triggering OpenSSH `MaxStartups` drops while letting different hosts fan out freely.
+const MAX_PER_TARGET: usize = 4;
+/// Bounded wait for a busy target slot before falling back to one-shot execution.
+const WAIT_FOR_SLOT: Duration = Duration::from_secs(2);
 const IDLE: Duration = Duration::from_secs(60);
-static POOL: OnceLock<Mutex<Pool>> = OnceLock::new();
+
+struct PoolState {
+    mutex: Mutex<Pool>,
+    cv: Condvar,
+}
+
+impl Default for PoolState {
+    fn default() -> Self {
+        Self {
+            mutex: Mutex::new(Pool::default()),
+            cv: Condvar::new(),
+        }
+    }
+}
+
+static POOL: OnceLock<PoolState> = OnceLock::new();
+
+static STAT_REUSED: AtomicU64 = AtomicU64::new(0);
+static STAT_SPAWNED: AtomicU64 = AtomicU64::new(0);
+static STAT_WAITED: AtomicU64 = AtomicU64::new(0);
+static STAT_OVERFLOW: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Default)]
 struct Pool {
     idle: Vec<Worker>,
     busy: usize,
+    busy_by_key: HashMap<PoolKey, usize>,
     stopped: bool,
+}
+
+/// Identifies reusable channels for a target without retaining secrets or commands in metrics.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PoolKey {
+    program: PathBuf,
+    args: Vec<OsString>,
+    cwd: PathBuf,
+}
+
+impl PoolKey {
+    fn from_plan(plan: &RemoteLaunchPlan) -> Self {
+        Self {
+            program: plan.program.clone(),
+            args: plan.args.clone(),
+            cwd: plan.host_cwd.clone(),
+        }
+    }
 }
 
 pub(crate) fn start() {
@@ -30,20 +77,40 @@ pub(crate) fn start() {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(5)).await;
-            let mut pool = pool.lock();
-            if pool.stopped {
+            let mut state = pool.mutex.lock();
+            if state.stopped {
                 break;
             }
-            pool.idle.retain(Worker::healthy);
+            state.idle.retain(Worker::healthy);
         }
     });
 }
 
 pub(crate) fn shutdown() {
     if let Some(pool) = POOL.get() {
-        let mut pool = pool.lock();
-        pool.stopped = true;
-        pool.idle.clear();
+        let mut state = pool.mutex.lock();
+        state.stopped = true;
+        state.idle.clear();
+        pool.cv.notify_all();
+    }
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PoolStats {
+    reused: u64,
+    spawned: u64,
+    waited: u64,
+    overflow: u64,
+}
+
+#[cfg(test)]
+fn pool_stats() -> PoolStats {
+    PoolStats {
+        reused: STAT_REUSED.load(Ordering::Relaxed),
+        spawned: STAT_SPAWNED.load(Ordering::Relaxed),
+        waited: STAT_WAITED.load(Ordering::Relaxed),
+        overflow: STAT_OVERFLOW.load(Ordering::Relaxed),
     }
 }
 
@@ -153,9 +220,7 @@ enum Message {
 }
 
 struct Worker {
-    program: PathBuf,
-    args: Vec<OsString>,
-    cwd: PathBuf,
+    key: PoolKey,
     last_use: Instant,
     input: OwnedHandle,
     output: mpsc::Receiver<Message>,
@@ -176,8 +241,8 @@ impl Worker {
             && matches!(self.output.try_recv(), Err(mpsc::TryRecvError::Empty))
     }
 
-    fn matches(&self, plan: &RemoteLaunchPlan) -> bool {
-        self.program == plan.program && self.args == plan.args && self.cwd == plan.host_cwd
+    fn matches_key(&self, key: &PoolKey) -> bool {
+        &self.key == key
     }
 
     fn spawn(plan: &RemoteLaunchPlan, ssh: bool) -> Result<Self, String> {
@@ -236,9 +301,7 @@ impl Worker {
             })
             .map_err(|err| err.to_string())?;
         Ok(Self {
-            program: plan.program.clone(),
-            args: plan.args.clone(),
-            cwd: plan.host_cwd.clone(),
+            key: PoolKey::from_plan(plan),
             last_use: Instant::now(),
             input,
             output,
@@ -270,9 +333,11 @@ impl Worker {
                     }
                 }
                 Ok(Message::Exit(code)) => {
-                    stderr
-                        .sink
-                        .push(b"\nremote channel closed before response completed\n");
+                    if tag != "ready" {
+                        stderr
+                            .sink
+                            .push(b"\nremote channel closed before response completed\n");
+                    }
                     break (if code == 0 { 1 } else { code }, false);
                 }
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -313,18 +378,73 @@ impl Request<'_> {
 }
 
 struct Lease {
-    pool: &'static Mutex<Pool>,
+    pool: &'static PoolState,
+    key: PoolKey,
     worker: Option<Worker>,
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        let mut pool = self.pool.lock();
-        pool.busy -= 1;
-        if let Some(mut worker) = self.worker.take().filter(|_| !pool.stopped) {
-            worker.last_use = Instant::now();
-            pool.idle.push(worker);
+        let mut state = self.pool.mutex.lock();
+        state.busy -= 1;
+        if let Some(count) = state.busy_by_key.get_mut(&self.key) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                state.busy_by_key.remove(&self.key);
+            }
         }
+        if let Some(mut worker) = self.worker.take().filter(|_| !state.stopped) {
+            worker.last_use = Instant::now();
+            state.idle.push(worker);
+        }
+        self.pool.cv.notify_all();
+    }
+}
+
+/// Acquires either a warm matching worker or permission to spawn a new one while respecting
+/// global (`MAX_WORKERS`) and per-target (`MAX_PER_TARGET`) concurrency bounds.
+fn acquire_slot(
+    pool: &'static PoolState,
+    key: &PoolKey,
+    request: &Request<'_>,
+) -> Option<Option<Worker>> {
+    let wait_until = match request.deadline {
+        Some(d) => d.min(Instant::now() + WAIT_FOR_SLOT),
+        None => Instant::now() + WAIT_FOR_SLOT,
+    };
+    let mut waited = false;
+    let mut state = pool.mutex.lock();
+    loop {
+        if state.stopped || request.cancelled() {
+            return None;
+        }
+        state.idle.retain(Worker::healthy);
+        let key_busy = state.busy_by_key.get(key).copied().unwrap_or(0);
+        if state.busy < MAX_WORKERS && key_busy < MAX_PER_TARGET {
+            let existing = state
+                .idle
+                .iter()
+                .rposition(|w| w.matches_key(key))
+                .map(|i| state.idle.remove(i));
+            if existing.is_none() && state.busy + state.idle.len() >= MAX_WORKERS {
+                // Evict the oldest idle worker (LRU) to make room for this target.
+                state.idle.remove(0);
+            }
+            state.busy += 1;
+            *state.busy_by_key.entry(key.clone()).or_insert(0) += 1;
+            return Some(existing);
+        }
+        let now = Instant::now();
+        if now >= wait_until {
+            STAT_OVERFLOW.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        if !waited {
+            STAT_WAITED.fetch_add(1, Ordering::Relaxed);
+            waited = true;
+        }
+        let slice = (wait_until - now).min(Duration::from_millis(25));
+        pool.cv.wait_for(&mut state, slice);
     }
 }
 
@@ -343,24 +463,20 @@ pub(crate) fn try_run(
     if script.contains(&0) || request.cancelled() {
         return Ok(None);
     }
-    let existing = {
-        let mut state = pool.lock();
-        if state.stopped || state.busy >= MAX_WORKERS {
-            return Ok(None);
-        }
-        state.idle.retain(Worker::healthy);
-        let index = state.idle.iter().rposition(|w| w.matches(plan));
-        let existing = index.map(|i| state.idle.remove(i));
-        if state.busy + state.idle.len() >= MAX_WORKERS {
-            state.idle.remove(0);
-        }
-        state.busy += 1;
-        existing
+    let key = PoolKey::from_plan(plan);
+    let Some(existing) = acquire_slot(pool, &key, &request) else {
+        return Ok(None);
     };
-    let mut lease = Lease { pool, worker: None };
+    let mut lease = Lease {
+        pool,
+        key,
+        worker: None,
+    };
     let worker = if let Some(worker) = existing {
+        STAT_REUSED.fetch_add(1, Ordering::Relaxed);
         worker
     } else {
+        STAT_SPAWNED.fetch_add(1, Ordering::Relaxed);
         let worker = Worker::spawn(plan, request.ssh)?;
         let handshake_deadline = Instant::now() + Duration::from_secs(30);
         let handshake = Request {
@@ -508,15 +624,55 @@ mod tests {
         let after = execute("echo \"$PPID\"; pwd; test -z \"$LEAK\"", 10000);
         assert_eq!(after.stdout, before.stdout);
         assert_eq!(after.exit_code, 0);
-        assert_eq!(pool.lock().idle.len(), 1);
+        assert_eq!(pool.mutex.lock().idle.len(), 1);
         let timeout = execute("sleep 5", 100);
         assert!(timeout.timed_out);
         assert_eq!(timeout.exit_code, 124);
-        assert!(pool.lock().idle.is_empty());
+        assert!(pool.mutex.lock().idle.is_empty());
         assert_eq!(execute("echo recovered", 10000).stdout, b"recovered\n");
-        let mut guard = pool.lock();
+        let mut guard = pool.mutex.lock();
         guard.idle[0].last_use -= IDLE;
         guard.idle.retain(Worker::healthy);
         assert!(guard.idle.is_empty());
+        drop(guard);
+        assert!(pool_stats().reused > 0 && pool_stats().spawned > 0);
+    }
+
+    #[test]
+    fn handshake_exit_omits_mid_command_disconnect_message() {
+        let (sender, output) = mpsc::sync_channel(4);
+        sender
+            .send(Message::Data(
+                Stream::Stderr,
+                b"Permission denied (publickey).\n".to_vec(),
+            ))
+            .unwrap();
+        sender.send(Message::Exit(255)).unwrap();
+        drop(sender);
+        let dummy = runner_win::create_manual_reset_event().unwrap();
+        let worker = Worker {
+            key: PoolKey {
+                program: PathBuf::from("ssh.exe"),
+                args: vec![],
+                cwd: PathBuf::from("."),
+            },
+            last_use: Instant::now(),
+            input: runner_win::create_manual_reset_event().unwrap(),
+            output,
+            stop: Arc::new(AtomicBool::new(false)),
+            event: Arc::new(dummy),
+        };
+        let abort = AtomicBool::new(false);
+        let req = Request {
+            ssh: true,
+            deadline: Some(Instant::now() + Duration::from_secs(5)),
+            abort: &abort,
+            event: None,
+            tap: None,
+        };
+        let (ready, reusable) = worker.receive("ready", &req).unwrap();
+        assert!(!reusable);
+        assert_eq!(ready.exit_code, 255);
+        assert_eq!(ready.stderr, b"Permission denied (publickey).\n");
     }
 }
