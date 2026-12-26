@@ -597,6 +597,26 @@ f
 "#,
             1,
         ),
+        (
+            r#"printf '%s\n' '"C:\dir\file" "" end' a\"\"b | xargs printf '<%s>'; echo; printf 'a\0\0b\0\0' | xargs -0 printf '<%s>'; echo; printf '\0' | xargs -0 printf '<%s>'; echo; printf '%s\n' '  foo  ' '"a b"' 'a\ b' '   ' '""' | xargs -I{} echo '[{}]'; printf 'a\302\240b c\r\n' | xargs -n1 echo | wc -l; printf "x\nit's\n" | xargs -I{} echo '[{}]' 2>/dev/null; echo $?; printf "x\nit's\n" | xargs echo 2>/dev/null; echo $?; printf "a b c 'd\n" | xargs -n2 echo 2>/dev/null; echo $?"#,
+            r#"<C:\dir\file><><end><ab>
+<a><><b><>
+<>
+[foo  ]
+[a b]
+[a b]
+[]
+2
+[x]
+1
+x
+1
+a b
+c
+1
+"#,
+            0,
+        ),
     ];
     check("text_tools", &cases).await;
 }

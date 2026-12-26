@@ -890,68 +890,64 @@ impl ShellCommand for XargsCommand {
     }
 }
 
+/// The arguments in the input of `xargs`, and the error that ended the list early. With `-I`
+/// (`line_mode`) each line is one argument.
 fn split_xargs_items(
     bytes: &[u8],
     null_sep: bool,
     line_mode: bool,
     ctx: &ExecCtx,
-) -> Vec<String> {
+) -> (Vec<String>, Option<&'static str>) {
     let pref = ctx.fallback_preference();
     if null_sep {
-        return bytes
+        // The last NUL ends an argument, it does not start another one.
+        let list = bytes.strip_suffix(b"\0").unwrap_or(bytes);
+        if bytes.is_empty() {
+            return (Vec::new(), None);
+        }
+        let items = list
             .split(|&b| b == 0)
-            .filter(|seg| !seg.is_empty())
             .map(|seg| {
                 let dec = crate::encoding::decode_bytes_smart(seg, pref, true);
                 ctx.record_lossy_replacements(dec.invalid_sequences);
                 dec.text
             })
             .collect();
+        return (items, None);
     }
     let dec = crate::encoding::decode_bytes_smart(bytes, pref, true);
     ctx.record_lossy_replacements(dec.invalid_sequences);
-    let raw = dec.text;
-    if line_mode {
-        return raw
-            .lines()
-            .map(|l| l.trim_end_matches('\r'))
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| l.to_string())
-            .collect();
-    }
     let mut items = Vec::new();
-    let mut cur = String::new();
+    // `Some("")` is an empty argument that was quoted, `None` is no argument.
+    let mut cur: Option<String> = None;
     let mut quote: Option<char> = None;
-    let mut chars = raw.chars().peekable();
+    let mut chars = dec.text.chars().peekable();
     while let Some(ch) = chars.next() {
-        if let Some(q) = quote {
-            if ch == q {
-                quote = None;
-            } else if ch == '\\' && q == '"' {
-                if let Some(n) = chars.next() {
-                    cur.push(n);
-                }
-            } else {
-                cur.push(ch);
+        match (quote, ch) {
+            (Some(q), _) if ch == q => quote = None,
+            (Some(_), '\n') => break,
+            (Some(_), _) => cur.get_or_insert_default().push(ch),
+            (None, '\r') if matches!(chars.peek(), None | Some('\n')) => {}
+            (None, '\n') => items.extend(cur.take()),
+            (None, ' ' | '\t') if !line_mode => items.extend(cur.take()),
+            (None, ' ' | '\t') if cur.is_none() => {}
+            (None, '\'' | '"') => {
+                quote = Some(ch);
+                cur.get_or_insert_default();
             }
-        } else if ch == '\'' || ch == '"' {
-            quote = Some(ch);
-        } else if ch.is_whitespace() {
-            if !cur.is_empty() {
-                items.push(std::mem::take(&mut cur));
-            }
-        } else if ch == '\\' {
-            if let Some(n) = chars.next() {
-                cur.push(n);
-            }
-        } else {
-            cur.push(ch);
+            (None, '\\') => cur.get_or_insert_default().extend(chars.next()),
+            (None, _) => cur.get_or_insert_default().push(ch),
         }
     }
-    if !cur.is_empty() {
-        items.push(cur);
-    }
-    items
+    let error = match quote {
+        Some('"') => "xargs: unmatched double quote; use -0 for names with quotes",
+        Some(_) => "xargs: unmatched single quote; use -0 for names with quotes",
+        None => {
+            items.extend(cur);
+            return (items, None);
+        }
+    };
+    (items, Some(error))
 }
 
 /// The exit code of `xargs` after a command that ended with `code`.
@@ -1069,7 +1065,15 @@ pub(crate) fn run_xargs_sync(
     if ctx.stats.abort_flag.load(Ordering::Relaxed) {
         return 124;
     }
-    let mut items = split_xargs_items(&data, null_sep, replace_str.is_some(), ctx);
+    let (mut items, input_error) =
+        split_xargs_items(&data, null_sep, replace_str.is_some(), ctx);
+    if let Some(e) = input_error {
+        let _ = stderr.write_line(e);
+        // As with GNU xargs, the arguments before the error are still used.
+        if items.is_empty() {
+            return 1;
+        }
+    }
     // An argument cannot hold a NUL, so it ends there, as with the real `xargs`.
     for item in &mut items {
         item.truncate(item.find('\0').unwrap_or(item.len()));
@@ -1127,7 +1131,7 @@ pub(crate) fn run_xargs_sync(
             .collect()
     };
 
-    let mut overall_code = 0;
+    let mut overall_code = i32::from(input_error.is_some());
     if max_procs <= 1 || invocations.len() <= 1 {
         for (inv_cmd, inv_args) in invocations {
             if ctx.stats.abort_flag.load(Ordering::Relaxed) {
