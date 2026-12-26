@@ -443,6 +443,18 @@ nx
 "#,
             0,
         ),
+        (
+            r#"echo x >a; ln a b; cp a c; mkdir d; ln a d/a; [ a -ef b ]; echo $?; [[ a -ef d/a ]]; echo $?; test a -ef ./a; echo $?; [ a -ef c ]; echo $?; [ d -ef d/. ]; echo $?; [ a -ef no ]; echo $?; [ no -ef no ]; echo $?"#,
+            r#"0
+0
+0
+1
+0
+1
+1
+"#,
+            0,
+        ),
     ];
     check("files", &cases).await;
 }
@@ -567,6 +579,78 @@ f
  3
 +4
 \ No newline at end of file
+"#,
+            0,
+        ),
+        (
+            r#"d() { printf "$1" >p; printf "$2" >q; diff -b p q >/dev/null; echo $?; }; d 'a\n' '  a\n'; d ' a\n' '\t\ta\n'; d 'a\n' 'a  \n'; d 'a b\n' 'a \t b\n'; d 'ab\n' 'a b\n'; d ' \n' '\n'; diff -bq p q; printf 'if x:\n    a()\n    b()\n' >p; printf 'if x:\n    a()\nb()\n' >q; diff -b --normal p q"#,
+            r#"1
+0
+0
+0
+1
+0
+3c3
+<     b()
+---
+> b()
+"#,
+            1,
+        ),
+        (
+            r#"printf '%s\n' '"C:\dir\file" "" end' a\"\"b | xargs printf '<%s>'; echo; printf 'a\0\0b\0\0' | xargs -0 printf '<%s>'; echo; printf '\0' | xargs -0 printf '<%s>'; echo; printf '%s\n' '  foo  ' '"a b"' 'a\ b' '   ' '""' | xargs -I{} echo '[{}]'; printf 'a\302\240b c\r\n' | xargs -n1 echo | wc -l; printf "x\nit's\n" | xargs -I{} echo '[{}]' 2>/dev/null; echo $?; printf "x\nit's\n" | xargs echo 2>/dev/null; echo $?; printf "a b c 'd\n" | xargs -n2 echo 2>/dev/null; echo $?"#,
+            r#"<C:\dir\file><><end><ab>
+<a><><b><>
+<>
+[foo  ]
+[a b]
+[a b]
+[]
+2
+[x]
+1
+x
+1
+a b
+c
+1
+"#,
+            0,
+        ),
+        (
+            r#"awk 'BEGIN { x = "a0"; sub(/a/, "", x); y = "a01"; gsub(/a/, "", y); z[1] = "b01"; sub(/b/, "", z[1]); print (x ? "T" : "F"), (y == 1), (z[1] == 1), y + 1 }'; echo a0 b01 | awk '{ sub(/a/, "", $1); gsub(/b/, "", $2); print ($1 ? "T" : "F"), ($2 == 1), $2 + 1, $0 }'; echo a0 | awk '{ sub(/a/, ""); print ($0 ? "T" : "F"), ($1 ? "T" : "F") }'; echo 01 | awk '{ sub(/x/, "", $1); print ($1 == 1) }' "#,
+            r#"T 0 0 2
+T 0 2 0 01
+T F
+1
+"#,
+            0,
+        ),
+        (
+            r#"printf 'a\0b\0c\n' >f; cut -d '' -f2 f; cut -d '' -f1,3 f | tr '\0' :; cut -d '' --complement -f1 f | tr '\0' :; printf 'a\tb\n' | cut -d '' -f1; printf 'a\tb\n' | cut -f1"#,
+            r#"b
+a:c
+b:c
+a	b
+a
+"#,
+            0,
+        ),
+        (
+            r#"q() { seq -s ' ' "$@"; }; q -w 1 2 10; q -w 01 3; q -w 1 1 003; q -w 10 -3 1; q -w -01 1; q -w 1 -1 -1; q -w 08 1.5 11; q -w 1 3.00; q -w .5 2; q -w +1 3; q -w 1 0.5 10; q -5 5 10; q 01 3"#,
+            r#"01 03 05 07 09
+01 02 03
+001 002 003
+10 07 04 01
+-01 000 001
+01 00 -1
+08.0 09.5 11.0
+1 2 3
+0.5 1.5
+1 2 3
+01.0 01.5 02.0 02.5 03.0 03.5 04.0 04.5 05.0 05.5 06.0 06.5 07.0 07.5 08.0 08.5 09.0 09.5 10.0
+-5 0 5 10
+1 2 3
 "#,
             0,
         ),

@@ -17,10 +17,28 @@ pub enum WhitespaceMode {
     IgnoreAllSpace,
 }
 
+/// Each run of blanks becomes one space and the run at the end goes, as for `diff -b`. A run at
+/// the start stays: whether a line is indented at all is a real difference.
+fn collapse_blanks(s: &str) -> String {
+    let is_blank = |c: char| c.is_ascii_whitespace() || c == '\x0b';
+    let mut out = String::with_capacity(s.len());
+    let mut in_run = false;
+    for c in s.trim_end_matches(is_blank).chars() {
+        let blank = is_blank(c);
+        if !blank {
+            out.push(c);
+        } else if !in_run {
+            out.push(' ');
+        }
+        in_run = blank;
+    }
+    out
+}
+
 pub fn normalize_diff_line_with_mode(s: &str, ignore_case: bool, ws_mode: WhitespaceMode) -> String {
     let mut res = match ws_mode {
         WhitespaceMode::Exact => s.to_string(),
-        WhitespaceMode::IgnoreSpaceChange => s.split_whitespace().collect::<Vec<_>>().join(" "),
+        WhitespaceMode::IgnoreSpaceChange => collapse_blanks(s),
         WhitespaceMode::IgnoreAllSpace => s.chars().filter(|c| !c.is_whitespace()).collect(),
     };
     if ignore_case {
@@ -625,7 +643,7 @@ mod tests {
     #[test]
     fn myers_ignore_case_and_ws_across_large_inputs() {
         let a: Vec<String> = (0..120).map(|i| format!("  Line   {i}  ")).collect();
-        let mut b: Vec<String> = (0..120).map(|i| format!("line {i}")).collect();
+        let mut b: Vec<String> = (0..120).map(|i| format!(" line {i}")).collect();
         b[50] = "DIFFERENT".to_string();
 
         let ops = compute_diff_ops(&a, &b, true, true);
