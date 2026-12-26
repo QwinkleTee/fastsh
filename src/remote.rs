@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{Cursor, Read};
 use std::path::{Component, Path, PathBuf, Prefix};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -100,7 +100,7 @@ impl TargetSpec {
                 user: None,
             });
         }
-        if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("wsl:") {
+        if trimmed.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("wsl:")) {
             let rest = &trimmed[4..];
             if rest.is_empty() {
                 return Err(
@@ -144,7 +144,7 @@ impl TargetSpec {
                 user: user_opt.map(str::to_string),
             });
         }
-        if trimmed.len() >= 4 && trimmed[..4].eq_ignore_ascii_case("ssh:") {
+        if trimmed.get(..4).is_some_and(|p| p.eq_ignore_ascii_case("ssh:")) {
             let rest = &trimmed[4..];
             if rest.is_empty() {
                 return Err(
@@ -749,17 +749,76 @@ pub fn ssh_diagnostic_hint(exit_code: i32, stderr: &str) -> Option<&'static str>
     }
 }
 
-struct PipeAdapter(ShellPipeReader);
+/// How long a forwarded CLI pipe that was still idle at launch gets to produce its first
+/// byte before it is treated as empty — the same settle window the local evaluator uses
+/// (`LATE_STDIN_WAIT` in `shell::plan`), so a delayed producer is not timing-dependent.
+const LATE_STDIN_SETTLE: Duration = Duration::from_secs(10);
 
-impl Read for PipeAdapter {
+/// The CLI's forwarded stdin for a one-shot remote launch. When `settle` is set the pipe was
+/// open but empty at launch: the first read waits for input or EOF instead of reporting the
+/// stream as disconnected, then forwards normally. Only a pipe that stays idle for the whole
+/// settle window reads as empty, and `settled_empty` records that for the caller's notice.
+struct ForwardedStdin {
+    reader: ShellPipeReader,
+    settle: Option<Duration>,
+    abort: Arc<AtomicBool>,
+    settled_empty: Arc<AtomicBool>,
+    eof: bool,
+}
+
+impl ForwardedStdin {
+    fn new(
+        reader: ShellPipeReader,
+        late: bool,
+        abort: Arc<AtomicBool>,
+        settled_empty: Arc<AtomicBool>,
+    ) -> Self {
+        Self {
+            reader,
+            settle: late.then_some(LATE_STDIN_SETTLE),
+            abort,
+            settled_empty,
+            eof: false,
+        }
+    }
+
+    fn wait_for_first_byte(&self, limit: Duration) -> bool {
+        let start = Instant::now();
+        let mut pause = Duration::from_millis(1);
+        loop {
+            if shell::pipe_has_input_or_eof(&self.reader) {
+                return true;
+            }
+            if start.elapsed() >= limit || self.abort.load(Ordering::Acquire) {
+                return false;
+            }
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(Duration::from_millis(20));
+        }
+    }
+}
+
+impl Read for ForwardedStdin {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        self.0.read(buf)
+        if self.eof {
+            return Ok(0);
+        }
+        if let Some(limit) = self.settle.take() {
+            if !self.wait_for_first_byte(limit) {
+                if !self.abort.load(Ordering::Acquire) {
+                    self.settled_empty.store(true, Ordering::Release);
+                }
+                self.eof = true;
+                return Ok(0);
+            }
+        }
+        self.reader.read(buf)
     }
 }
 
 enum RemoteStdin {
     Script(Cursor<Vec<u8>>),
-    Forwarded(PipeAdapter),
+    Forwarded(ForwardedStdin),
 }
 
 impl Read for RemoteStdin {
@@ -828,6 +887,7 @@ pub async fn run_remote_command(
     extra_env: Option<&HashMap<OsString, OsString>>,
     cancel: Option<CancelHandle>,
     forwarded_stdin: Option<ShellPipeReader>,
+    late_stdin: bool,
     preserve_binary_stdout: bool,
 ) -> anyhow::Result<RunOutput> {
     let start = Instant::now();
@@ -893,6 +953,8 @@ pub async fn run_remote_command(
     };
     let deadline = timeout_ms.map(|ms| start + Duration::from_millis(ms));
     let stats_for_ext = stats.clone();
+    let settled_empty = Arc::new(AtomicBool::new(false));
+    let settled_empty_for_ext = settled_empty.clone();
     let abort_ev_for_ext = abort_event.clone();
     let ssh = spec.is_ssh();
     // Only WSL jobs that read a host-local `$FILE_<id>` need one-shot WSLENV path conversion.
@@ -934,7 +996,12 @@ pub async fn run_remote_command(
                 return Ok(result);
             }
             let stdin_reader = match (forwarded_stdin, plan.script_stdin) {
-                (Some(pipe), _) => Some(RemoteStdin::Forwarded(PipeAdapter(pipe))),
+                (Some(pipe), _) => Some(RemoteStdin::Forwarded(ForwardedStdin::new(
+                    pipe,
+                    late_stdin,
+                    stats_for_ext.abort_flag.clone(),
+                    settled_empty_for_ext.clone(),
+                ))),
                 (None, Some(bytes)) => Some(RemoteStdin::Script(Cursor::new(bytes))),
                 (None, None) => None,
             };
@@ -1039,6 +1106,16 @@ pub async fn run_remote_command(
         }
     };
 
+    let mut stderr = stderr;
+    if settled_empty.load(Ordering::Acquire) {
+        if !stderr.is_empty() && !stderr.ends_with('\n') {
+            stderr.push('\n');
+        }
+        stderr.push_str(&format!(
+            "[fastsh: no input arrived on stdin within {} s, so it was treated as empty; use --stdin to wait for as long as it takes or --no-stdin to skip waiting]\n",
+            LATE_STDIN_SETTLE.as_secs()
+        ));
+    }
     let timed_out = stats.timed_out.load(Ordering::Relaxed);
     let exit_code = if timed_out || stats.abort_flag.load(Ordering::Relaxed) {
         124
@@ -1193,12 +1270,59 @@ mod tests {
             "ssh:user@host with space",
             "ssh:::1:2222",
             "docker:alpine",
+            // Non-ASCII input must return the invalid-target error, never panic on a
+            // byte-index slice through a multi-byte character.
+            "日本",
+            "a💻",
+            "wsl💻",
+            "ssh💻",
         ] {
             assert!(
                 TargetSpec::parse(Some(bad)).is_err(),
                 "expected '{bad}' to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn late_forwarded_stdin_waits_for_a_delayed_producer() {
+        use std::io::Write;
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        let settled_empty = Arc::new(AtomicBool::new(false));
+        let mut forwarded = ForwardedStdin {
+            reader: ShellPipeReader::from_raw(reader),
+            settle: Some(Duration::from_secs(5)),
+            abort: Arc::new(AtomicBool::new(false)),
+            settled_empty: settled_empty.clone(),
+            eof: false,
+        };
+        // The pipe is open but empty at launch; the producer writes only later.
+        let producer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            writer.write_all(b"delayed\n").unwrap();
+        });
+        let mut out = String::new();
+        forwarded.read_to_string(&mut out).unwrap();
+        producer.join().unwrap();
+        assert_eq!(out, "delayed\n");
+        assert!(!settled_empty.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn late_forwarded_stdin_settles_empty_after_the_window() {
+        let (reader, writer) = std::io::pipe().unwrap();
+        let settled_empty = Arc::new(AtomicBool::new(false));
+        let mut forwarded = ForwardedStdin {
+            reader: ShellPipeReader::from_raw(reader),
+            settle: Some(Duration::from_millis(50)),
+            abort: Arc::new(AtomicBool::new(false)),
+            settled_empty: settled_empty.clone(),
+            eof: false,
+        };
+        let mut buf = [0u8; 16];
+        assert_eq!(forwarded.read(&mut buf).unwrap(), 0);
+        assert!(settled_empty.load(Ordering::Acquire));
+        drop(writer);
     }
 
     #[test]

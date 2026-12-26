@@ -3153,10 +3153,31 @@ pub fn run_install_request(
     Ok(out)
 }
 
-/// The arguments already registered, when a plain `fastsh install` would otherwise drop the ones
-/// the user added (such as a `--root` fence).
+/// The arguments to register when this install must not drop the ones already there: a plain
+/// `fastsh install` keeps them all (such as a `--root` fence), and a permission-only install
+/// (`--allow-wsl` / `--allow-ssh` without a new `--root`) adds its flags to them instead of
+/// replacing them — dropping `--root` there would silently lift the fence and, with it, unlock
+/// the transport the user did not authorize. An explicit `--root` reconfigures from scratch.
 fn user_args_to_keep(existing: &[String], requested: &[String]) -> Option<Vec<String>> {
-    (requested == ["mcp"] && existing.len() > 1 && existing[0] == "mcp").then(|| existing.to_vec())
+    if existing.len() <= 1 || existing[0] != "mcp" || requested.first().map(String::as_str) != Some("mcp") {
+        return None;
+    }
+    if requested == ["mcp"] {
+        return Some(existing.to_vec());
+    }
+    let permission_only = requested[1..]
+        .iter()
+        .all(|a| a == "--allow-wsl" || a == "--allow-ssh");
+    if !permission_only {
+        return None;
+    }
+    let mut merged = existing.to_vec();
+    for flag in &requested[1..] {
+        if !merged.contains(flag) {
+            merged.push(flag.clone());
+        }
+    }
+    Some(merged)
 }
 
 fn unreadable_entry(what: &str) -> String {
@@ -11967,6 +11988,35 @@ console.log("GUARD_TRUTH_TABLE_OK");
     }
 
     #[test]
+    fn permission_only_install_keeps_existing_root() {
+        let args = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let fenced = args(&["mcp", "--root", "C:/repo"]);
+        // Adding one transport permission preserves the fence (and any earlier permission).
+        assert_eq!(
+            user_args_to_keep(&fenced, &args(&["mcp", "--allow-ssh"])),
+            Some(args(&["mcp", "--root", "C:/repo", "--allow-ssh"]))
+        );
+        assert_eq!(
+            user_args_to_keep(
+                &args(&["mcp", "--root", "C:/repo", "--allow-wsl"]),
+                &args(&["mcp", "--allow-wsl", "--allow-ssh"])
+            ),
+            Some(args(&["mcp", "--root", "C:/repo", "--allow-wsl", "--allow-ssh"]))
+        );
+        // An explicit new root reconfigures instead of merging.
+        assert_eq!(
+            user_args_to_keep(&fenced, &args(&["mcp", "--root", "D:/new", "--allow-wsl"])),
+            None
+        );
+        // Nothing to preserve without an existing `mcp` entry carrying arguments.
+        assert_eq!(user_args_to_keep(&args(&["mcp"]), &args(&["mcp", "--allow-wsl"])), None);
+        assert_eq!(
+            user_args_to_keep(&args(&["serve", "--root", "C:/repo"]), &args(&["mcp", "--allow-wsl"])),
+            None
+        );
+    }
+
+    #[test]
     fn reinstall_keeps_user_arguments_and_settings_in_every_format() {
         let (base, homes) = temp_homes("keep_args");
         let write = |path: PathBuf, text: &str| {
@@ -12011,6 +12061,27 @@ console.log("GUARD_TRUTH_TABLE_OK");
             for t in targets.iter().filter(|t| files.contains(&t.config_path)) {
                 assert_eq!(registered_args(t).unwrap().unwrap(), ["mcp", "--root", "C:/my repo"], "{}", t.name);
             }
+        }
+        // A permission-only install keeps the fence and adds just its flag: dropping
+        // `--root` here would unlock SSH too, which was never authorized.
+        let out = run_install_request(
+            &homes,
+            &exe,
+            &InstallRequest {
+                allow_wsl: true,
+                ..InstallRequest::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(out.matches("Kept your MCP arguments").count(), files.len(), "{out}");
+        let targets = detect_targets(&homes);
+        for t in targets.iter().filter(|t| files.contains(&t.config_path)) {
+            assert_eq!(
+                registered_args(t).unwrap().unwrap(),
+                ["mcp", "--root", "C:/my repo", "--allow-wsl"],
+                "{}",
+                t.name
+            );
         }
         // An explicit --root wins.
         run_install_with_opts(&homes, &exe, false, Some("D:/new"), false, false).unwrap();

@@ -8343,7 +8343,7 @@ fn eval_stmt(
                     stage_events_vec.push(frame.abort_event.clone());
                     stage_bp_vec.push(Arc::new(AtomicBool::new(false)));
                 } else {
-                    let st = Arc::new(ExecStats::default());
+                    let st = Arc::new(ExecStats::child_of(&frame.stats));
                     if frame.stats.abort_flag.load(Ordering::Acquire) {
                         st.abort_flag.store(true, Ordering::SeqCst);
                     }
@@ -10934,7 +10934,7 @@ fn eval_diff_proc_sub(
     // Run all `<(...)` producers concurrently into strictly bounded 2 MiB streaming buffers,
     // forwarding stderr LIVE to `sink.live_stderr`, sharing ancestor abort flags directly with
     // zero polling latency, and registering child jobs in `active_jobs` for clean kill.
-    let proc_stats = Arc::new(ExecStats::default());
+    let proc_stats = Arc::new(ExecStats::child_of(&frame.stats));
     if frame.is_aborted() {
         proc_stats.abort_flag.store(true, Ordering::SeqCst);
     }
@@ -11965,7 +11965,7 @@ fn run_timeout(
     // `timeout` starts programs; it does not see the script's functions.
     sub.functions.clear();
     sub.parent_abort_flags = frame.all_abort_flags();
-    sub.stats = Arc::new(ExecStats::default());
+    sub.stats = Arc::new(ExecStats::child_of(&frame.stats));
     sub.abort_event = runner_win::create_manual_reset_event().ok().map(Arc::new);
     let own_deadline = (!call.limit.is_zero()).then(|| Instant::now() + call.limit);
     sub.deadline = [own_deadline, frame.deadline].into_iter().flatten().min();
@@ -13053,6 +13053,60 @@ mod tests {
             let got = (out.stdout.replace("\r\n", "\n"), out.exit_code);
             assert_eq!(got, (stdout.to_string(), *code), "{cmd}: {}", out.stderr);
         }
+    }
+
+    /// An explicit `--allow-wsl` must survive the wrappers that run a command with fresh
+    /// child statistics: a non-final pipeline stage, a process-substitution producer and
+    /// `timeout`. Without the permission the same commands stay blocked by `--root`.
+    /// (Whether `wsl.exe` itself then succeeds depends on the machine having a distro;
+    /// only the fence decision is asserted.)
+    #[tokio::test]
+    async fn remote_policy_reaches_child_execution_statistics() {
+        let dir = spaced_dir("policy");
+        let cwd = dir.to_string_lossy().into_owned();
+        let allowed = crate::remote::RemotePolicy {
+            allow_wsl: true,
+            allow_ssh: false,
+        };
+        for cmd in [
+            "wsl echo ok | cat",
+            "diff <(wsl echo ok) <(echo ok)",
+            "timeout 5 wsl echo ok",
+        ] {
+            let out = crate::shell::run_command_target_with_root_policy_cancel(
+                cmd,
+                Some(&cwd),
+                None,
+                Some(20_000),
+                Some(&dir),
+                allowed,
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(
+                !out.stderr.contains("blocked by --root: WSL"),
+                "{cmd} must not be fence-blocked under --allow-wsl: {}",
+                out.stderr
+            );
+            let denied = crate::shell::run_command_target_with_root_policy_cancel(
+                cmd,
+                Some(&cwd),
+                None,
+                Some(20_000),
+                Some(&dir),
+                crate::remote::RemotePolicy::default(),
+                None,
+            )
+            .await
+            .unwrap();
+            assert!(
+                denied.stderr.contains("blocked by --root: WSL"),
+                "{cmd} must stay blocked without --allow-wsl: {}",
+                denied.stderr
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]

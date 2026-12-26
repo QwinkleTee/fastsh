@@ -4991,7 +4991,7 @@ pub enum CliStdinMode {
 }
 
 /// Whether a read from this pipe would return at once. Anything but an open, empty pipe counts.
-pub(super) fn pipe_has_input_or_eof(reader: &ShellPipeReader) -> bool {
+pub(crate) fn pipe_has_input_or_eof(reader: &ShellPipeReader) -> bool {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::System::Pipes::PeekNamedPipe;
     let ShellPipeReader::OsPipe(pipe) = reader else {
@@ -6521,7 +6521,8 @@ async fn run_command_core_with_target(
             .map(|r| canonicalize_clean(r).map_err(|_| blocked_root_err()))
             .transpose()
             .map_err(anyhow::Error::msg)?;
-        let forwarded_stdin = if late_stdin { None } else { stdin };
+        // A late stdin is still a real stream: the remote side settles it (waits briefly
+        // for the first byte) and forwards it one-shot instead of discarding it.
         return crate::remote::run_remote_command(
             &target_spec,
             cmd,
@@ -6531,7 +6532,8 @@ async fn run_command_core_with_target(
             remote_policy,
             extra_env,
             cancel,
-            forwarded_stdin,
+            stdin,
+            late_stdin,
             ephemeral_direct,
         )
         .await;

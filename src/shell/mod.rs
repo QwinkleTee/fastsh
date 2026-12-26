@@ -28,8 +28,8 @@ pub(crate) use exec::run_command_with_root_env_and_files_cancel as run_job;
 pub(crate) use route_win::without_comments as cmd_without_comments;
 use crate::session::Stream;
 pub(crate) use exec::{
-    dispatch_subcommand_raw, lookup_env_ci, refuse_program_outside_root, write_pipes_async,
-    SubcommandOutput,
+    dispatch_subcommand_raw, lookup_env_ci, pipe_has_input_or_eof, refuse_program_outside_root,
+    write_pipes_async, SubcommandOutput,
 };
 #[allow(unused_imports)]
 pub use exec::run_command_with_root;
@@ -196,6 +196,17 @@ impl ExecStats {
         Self {
             abort_flag,
             remote_policy,
+            ..Self::default()
+        }
+    }
+
+    /// Fresh statistics for a child execution (pipeline stage, process-substitution
+    /// producer, `timeout` command): counters and abort state start clean, but the
+    /// request's remote policy carries over so an explicit `--allow-wsl` / `--allow-ssh`
+    /// is not silently revoked inside wrappers.
+    pub(crate) fn child_of(parent: &ExecStats) -> Self {
+        Self {
+            remote_policy: parent.remote_policy,
             ..Self::default()
         }
     }

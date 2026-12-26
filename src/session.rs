@@ -2654,6 +2654,56 @@ fn try_session_args(words: &[Word], env: &HashMap<OsString, OsString>) -> Option
     Some(out)
 }
 
+/// Which of the simple command's words were written single-quoted, aligned with its parsed
+/// arguments. The parser's `WordPart::Quoted` does not distinguish `'...'` from `"..."`, so
+/// the mask is recovered from the raw text the same way the plan evaluator defines it: a
+/// word starting with `'` is verbatim and its value must reach the program byte-exact
+/// (`'/dev/null'` stays `/dev/null`, never remapped to `NUL`). `env_count` leading
+/// assignment words are skipped. Any token-count mismatch yields an all-false mask.
+fn session_verbatim_mask(normalized: &str, env_count: usize, arg_count: usize) -> Vec<bool> {
+    let mut starts: Vec<bool> = Vec::new();
+    let bytes = normalized.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        starts.push(bytes[i] == b'\'');
+        // Consume one raw word: quotes and escapes keep embedded whitespace inside it.
+        while i < bytes.len() {
+            match bytes[i] {
+                b' ' | b'\t' | b'\n' | b'\r' => break,
+                b'\'' => {
+                    i += 1;
+                    while i < bytes.len() && bytes[i] != b'\'' {
+                        i += 1;
+                    }
+                    i = (i + 1).min(bytes.len());
+                }
+                b'"' => {
+                    i += 1;
+                    while i < bytes.len() && bytes[i] != b'"' {
+                        if bytes[i] == b'\\' {
+                            i += 1;
+                        }
+                        i = (i + 1).min(bytes.len());
+                    }
+                    i = (i + 1).min(bytes.len());
+                }
+                b'\\' => i = (i + 2).min(bytes.len()),
+                _ => i += 1,
+            }
+        }
+    }
+    match starts.get(env_count..env_count + arg_count) {
+        Some(mask) => mask.to_vec(),
+        None => vec![false; arg_count],
+    }
+}
+
 fn is_valid_env_key(key: &str) -> bool {
     !key.is_empty()
         && !key.bytes().next().is_some_and(|b| b.is_ascii_digit())
@@ -2721,6 +2771,11 @@ fn resolve_session_command_with_policy(
                                         }
                                         if env_eval_ok {
                                             if let Some(mut parts) = try_session_args(&s.args, &eff_env) {
+                                                let mut verbatim = session_verbatim_mask(
+                                                    &normalized,
+                                                    s.env_vars.len(),
+                                                    parts.len(),
+                                                );
                                                 if parts[0].eq_ignore_ascii_case("env")
                                                     && parts.len() > 1
                                                     && parts[1]
@@ -2750,6 +2805,7 @@ fn resolve_session_command_with_policy(
                                                         );
                                                     }
                                                     parts.drain(..idx);
+                                                    verbatim.drain(..idx);
                                                 }
                                                 let found = runner_win::resolve_executable(
                                                     OsStr::new(&parts[0]),
@@ -2781,9 +2837,10 @@ fn resolve_session_command_with_policy(
                                                     crate::remote::preserves_posix_args(&parts[0], &prog);
                                                 let args: Vec<OsString> = parts
                                                     .into_iter()
+                                                    .zip(verbatim)
                                                     .skip(1)
-                                                    .map(|a| {
-                                                        if keep_posix {
+                                                    .map(|(a, verbatim)| {
+                                                        if keep_posix || verbatim {
                                                             OsString::from(a)
                                                         } else {
                                                             OsString::from(&*shell::to_native_program_arg(&a))
@@ -4875,6 +4932,55 @@ mod tests {
             let said = session_says(cmd, &root, true);
             assert!(said.contains(want), "{cmd}: {said}");
         }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn session_direct_launch_keeps_single_quoted_arguments_verbatim() {
+        let base = std::env::temp_dir().join(format!(
+            "fastsh_session_verbatim_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("npm.cmd"), "@echo off\r\necho %*\r\n").unwrap();
+        let mut env = runner_win::cached_process_env();
+        let orig_path = get_env_case_insensitive(&env, "PATH").unwrap_or_default();
+        set_env_case_insensitive(&mut env, "PATH", &format!("{};{orig_path}", base.display()));
+
+        // The single-quoted '/dev/null' is the byte-exact escape hatch; the unquoted and
+        // double-quoted spellings still remap to the Windows device name.
+        match resolve_session_command(
+            "npm '/dev/null' /dev/null \"/dev/null\" 'a b' \"c d\"",
+            &base,
+            &env,
+            None,
+        )
+        .unwrap()
+        {
+            SessionLaunch::Direct(_, args, _) => assert_eq!(
+                args,
+                vec![
+                    OsString::from("/dev/null"),
+                    OsString::from("NUL"),
+                    OsString::from("NUL"),
+                    OsString::from("a b"),
+                    OsString::from("c d"),
+                ]
+            ),
+            SessionLaunch::Plan(raw) | SessionLaunch::CmdRaw(raw) => {
+                panic!("npm launch must route via Direct: {raw}");
+            }
+        }
+        // The mask stays aligned across env-assignment prefixes.
+        assert_eq!(
+            session_verbatim_mask("A='x y' B=2 npm '/dev/null' /dev/null", 2, 3),
+            vec![false, true, false]
+        );
         let _ = std::fs::remove_dir_all(&base);
     }
 
