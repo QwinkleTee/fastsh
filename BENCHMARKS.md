@@ -1,8 +1,8 @@
 # fastsh Benchmarks
 
-Reproducible Windows 11 benchmarks comparing stock AI agent tooling against `fastsh`, plus `smart_digest` web distillation and local microbenchmarks.
+Reproducible Windows benchmarks comparing stock AI agent tooling against `fastsh`, plus `smart_digest` web distillation, local microbenchmarks and [WSL and SSH latency](#4-wsl-and-ssh).
 
-- **Machine:** Windows 11 (`x86_64`, build `26300`), AMD Ryzen 9 9950X3D (`16C/32T`), statically linked release build (`+crt-static`).
+- **Machine for sections 1–3** — Windows 11 (`x86_64`, build `26300`), AMD Ryzen 9 9950X3D (`16C/32T`), statically linked release build (`+crt-static`).
 - **Build scope:** Section 1 preserves the recorded 22-check end-to-end AI agent runs (`v1.1.0`); Sections 2 and 3 were re-measured on `v1.4.0+` (`main`, with 16-way sharded CLOCK cache, singleflight cold walk, SIMD fast-reject, zero-syscall watched cache hits, and zero-syscall cold-walk cache commits).
 - **Defaults:** `run` cap `16,384 B`, `run_batch` cap `8,800 B`. Run `fastsh doctor` locally to compare against PowerShell 5.1 on your own machine.
 
@@ -81,6 +81,58 @@ fastsh doctor
 fastsh batch "rg --counts -F -e 'fn ' -e 'struct ' src" "fd -t f . src | wc -l"
 fastsh run "fetch --fresh https://doc.rust-lang.org/std/string/struct.String.html"
 ```
+
+---
+
+## 4. WSL and SSH
+
+This run used a Windows machine with 12 logical processors, a Release build of fastsh at `7392f9d`, WSL Ubuntu-22.04 and one SSH host reached through Windows OpenSSH. See [WSL and SSH setup](README.md#run-commands-in-wsl-and-over-ssh) for target syntax and authentication.
+
+### Cost per command
+
+Each cell shows **mean / median** elapsed milliseconds for 20 successful `echo ok` calls. The client rotated the order of the methods and ran one command at a time after warm-up.
+
+| Launch method | WSL (ms) | SSH (ms) |
+| --- | ---: | ---: |
+| New Windows PowerShell 5.1 process | 320.37 / 316.12 | 424.37 / 420.76 |
+| New PowerShell 7.6.9 process | 573.75 / 570.69 | 679.22 / 678.83 |
+| Direct `wsl.exe` or `ssh.exe` | 113.27 / 111.84 | 222.14 / 217.89 |
+| New `fastsh run --target …` process | 162.68 / 160.93 | 280.08 / 266.31 |
+| Persistent MCP server, pool disabled | 139.56 / 140.89 | 249.49 / 245.27 |
+| Persistent MCP server, warm pool | **1.23 / 1.22** | **1.67 / 1.64** |
+
+With both MCP servers already running, pooling reduced mean latency by a factor of **113× on WSL** and **150× over SSH**. Relative to launching PowerShell for each command, the ratios were **260× and 255×** for Windows PowerShell 5.1 and **465× and 408×** for PowerShell 7, respectively. Ratios use unrounded means.
+
+### Connection setup and script execution
+
+The first pooled `echo ok` took **85.54 ms on WSL** and **238.82 ms over SSH** with the OS and tools already warm. The pool reuses up to eight Bash channels per MCP server, one command per channel at a time. Reuse avoids starting `wsl.exe` or establishing a new SSH connection for each request. After 60 seconds idle, a channel expires and the next request may pay setup costs again.
+
+The command matters. A literal `echo ok` runs in the channel itself. The script `v=ok; printf "%s\n" "$v"` starts an isolated Bash over the same channel and averaged **6.64 ms on WSL** and **7.44 ms over SSH** in the interleaved trials. In a separate burst of 20 consecutive pooled `echo ok` calls, the mean MCP round trip was **0.83 ms on WSL** and **1.13 ms over SSH**.
+
+### Reproduce the comparison
+
+1. Check `fastsh doctor` and confirm the SSH host accepts noninteractive logins. Substitute your distribution and SSH alias for `Ubuntu-22.04` and `buildbox`.
+2. Use one parent process with a monotonic clock. For each line below, start timing **before** launching the executable and stop after collecting output and process exit. Check for exit code zero and output `ok`. The direct commands measure the cost with an existing caller. The PowerShell rows include a fresh shell for every request.
+
+```powershell
+wsl.exe -d Ubuntu-22.04 -e echo ok
+ssh.exe -T -o BatchMode=yes -o ConnectTimeout=10 buildbox "echo ok"
+powershell.exe -NoProfile -NonInteractive -Command 'wsl.exe -d Ubuntu-22.04 -e echo ok'
+powershell.exe -NoProfile -NonInteractive -Command 'ssh.exe -T -o BatchMode=yes -o ConnectTimeout=10 buildbox echo ok'
+pwsh.exe -NoProfile -NonInteractive -Command 'wsl.exe -d Ubuntu-22.04 -e echo ok'
+pwsh.exe -NoProfile -NonInteractive -Command 'ssh.exe -T -o BatchMode=yes -o ConnectTimeout=10 buildbox echo ok'
+fastsh run --target wsl:Ubuntu-22.04 --timeout-ms 15000 "echo ok"
+fastsh run --target ssh:buildbox --timeout-ms 15000 "echo ok"
+```
+
+3. Start two `fastsh mcp` processes over stdio, one with the default pool and one with `FASTSH_NO_REMOTE_POOL=1`. Initialize each once. Call the `run` tool with the following arguments, then repeat with `"target": "ssh:buildbox"`. Measure from request serialization through parsing the matching JSON-RPC response. The timer excludes server startup, agent scheduling and model time.
+
+```json
+{ "target": "wsl:Ubuntu-22.04", "cmd": "echo ok", "timeout_ms": 15000 }
+```
+
+4. Warm up each method once, recording the first pooled call separately. For the burst measurement, run 20 consecutive pooled calls per target.
+5. For the main table, collect 20 more samples per target and method, rotating the order each round. Include the variable-expansion script as a separate pooled workload. Keep both MCP processes alive and the interval between calls to each pooled target below 60 seconds. SSH results depend on network latency and authentication settings.
 
 ---
 
