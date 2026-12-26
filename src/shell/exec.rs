@@ -44,10 +44,10 @@ use super::fence::{
     DirTargetPolicy, ExecCtx, NullDevicePolicy, PathAccess, ResolvedWriteTarget,
 };
 use super::fs_ops::{
-    arg_strings, run_cat_sync, run_cp_sync, run_head_or_tail_sync, run_ls_sync, run_mkdir_sync,
-    run_mv_sync, run_rm_sync, run_wc_sync, stdin_is_connected, CatCommand, GuardedCdCommand,
-    GuardedCpCommand, GuardedMkdirCommand, GuardedMvCommand, GuardedRmCommand, HeadCommand,
-    LsCommand, PipeReadAdapter, TailCommand, WcCommand,
+    arg_strings, is_same_file, run_cat_sync, run_cp_sync, run_head_or_tail_sync, run_ls_sync,
+    run_mkdir_sync, run_mv_sync, run_rm_sync, run_wc_sync, stdin_is_connected, CatCommand,
+    GuardedCdCommand, GuardedCpCommand, GuardedMkdirCommand, GuardedMvCommand, GuardedRmCommand,
+    HeadCommand, LsCommand, PipeReadAdapter, TailCommand, WcCommand,
 };
 use super::preprocess::{
     collect_ast_commands, decode_param_payload, eval_arith_expr, extract_heredocs,
@@ -3889,7 +3889,8 @@ pub(super) fn test_binary(
     let b = ctx.resolve_path(cwd, rhs, PathAccess::Read)?;
     if op == "-ef" {
         return Ok(match (canonicalize_clean(&a), canonicalize_clean(&b)) {
-            (Ok(a), Ok(b)) => a == b,
+            // Hard links are one file under several paths.
+            (Ok(real_a), Ok(real_b)) => real_a == real_b || is_same_file(&a, &b),
             _ => false,
         });
     }

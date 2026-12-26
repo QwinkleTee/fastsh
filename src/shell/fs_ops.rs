@@ -2825,7 +2825,7 @@ fn file_id(path: &Path) -> Option<((u32, u64), u32)> {
     Some(((details.device, details.inode), details.links))
 }
 
-fn is_same_file(a: &Path, b: &Path) -> bool {
+pub(super) fn is_same_file(a: &Path, b: &Path) -> bool {
     file_id(a).is_some_and(|a| file_id(b).is_some_and(|b| a.0 == b.0))
 }
 

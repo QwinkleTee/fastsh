@@ -443,6 +443,18 @@ nx
 "#,
             0,
         ),
+        (
+            r#"echo x >a; ln a b; cp a c; mkdir d; ln a d/a; [ a -ef b ]; echo $?; [[ a -ef d/a ]]; echo $?; test a -ef ./a; echo $?; [ a -ef c ]; echo $?; [ d -ef d/. ]; echo $?; [ a -ef no ]; echo $?; [ no -ef no ]; echo $?"#,
+            r#"0
+0
+0
+1
+0
+1
+1
+"#,
+            0,
+        ),
     ];
     check("files", &cases).await;
 }
