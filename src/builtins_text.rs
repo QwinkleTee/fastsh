@@ -5157,9 +5157,20 @@ impl AwkVm {
             let sink = self.open_out_sink(name, append)?;
             self.io.writers.insert(name.to_string(), sink);
         }
+        const MAX_AWK_OUT_BYTES: usize = 32 * 1024 * 1024;
         match self.io.writers.get_mut(name) {
-            Some(AwkOutSink::Stdout) => self.out.push_str(text),
-            Some(AwkOutSink::Stderr) => self.err_out.push_str(text),
+            Some(AwkOutSink::Stdout) => {
+                if self.out.len().saturating_add(text.len()) > MAX_AWK_OUT_BYTES {
+                    return Err("awk: stdout buffer exceeds maximum size (33554432 bytes)".into());
+                }
+                self.out.push_str(text);
+            }
+            Some(AwkOutSink::Stderr) => {
+                if self.err_out.len().saturating_add(text.len()) > MAX_AWK_OUT_BYTES {
+                    return Err("awk: stderr buffer exceeds maximum size (33554432 bytes)".into());
+                }
+                self.err_out.push_str(text);
+            }
             Some(AwkOutSink::File(f)) => f
                 .write(text.as_bytes())
                 .map_err(|e| format!("awk: {name}: {e}"))?,
@@ -5272,6 +5283,10 @@ impl AwkVm {
         };
         match redirect {
             None => {
+                const MAX_AWK_OUT_BYTES: usize = 32 * 1024 * 1024;
+                if self.out.len().saturating_add(text.len()) > MAX_AWK_OUT_BYTES {
+                    return Err("awk: stdout buffer exceeds maximum size (33554432 bytes)".into());
+                }
                 self.out.push_str(&text);
                 Ok(())
             }
@@ -5730,7 +5745,7 @@ impl AwkVm {
             AwkBinOp::Concat => {
                 let l = self.eval_expr(lhs, depth + 1)?.to_awk_str().into_owned();
                 let r = self.eval_expr(rhs, depth + 1)?.to_awk_str().into_owned();
-                self.room_for(l.len() + r.len())?;
+                self.room_for(l.len().saturating_add(r.len()))?;
                 Ok(AwkVal::Str(format!("{l}{r}")))
             }
             AwkBinOp::Lt | AwkBinOp::Le | AwkBinOp::Eq | AwkBinOp::Ne | AwkBinOp::Ge | AwkBinOp::Gt => {

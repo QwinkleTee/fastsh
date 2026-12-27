@@ -124,11 +124,14 @@ impl SafeAtomicFile {
             let tmp_name = format!("{base_prefix}.tmp.{pid}-{ms}-{seq}");
             let tmp_path = resolved_dst.with_file_name(tmp_name);
 
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)
+            let mut opts = OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
             {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(&tmp_path) {
                 Ok(file) => {
                     return Ok(Self {
                         dst_path: resolved_dst,
@@ -181,6 +184,22 @@ impl SafeAtomicFile {
                 file.sync_all()?;
             } else {
                 drop(writer);
+            }
+        }
+        if let Some(parent) = self.dst_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                if let Ok(meta) = fs::symlink_metadata(parent) {
+                    if crate::shell::fence::is_reparse_or_symlink(&meta) {
+                        let _ = fs::remove_file(&self.tmp_path);
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            format!(
+                                "refusing atomic rename under symlink/reparse parent '{}'",
+                                parent.display()
+                            ),
+                        ));
+                    }
+                }
             }
         }
         rename_with_backoff(&self.tmp_path, &self.dst_path)?;

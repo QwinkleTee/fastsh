@@ -66,6 +66,7 @@ struct MemCacheEntry {
     final_url: String,
     x_markdown_tokens: Option<String>,
     is_link_hub: bool,
+    ssrf_strict: bool,
     cache_path: PathBuf,
     body: Arc<String>,
     /// Link-stripped display text of `body` (non-raw Markdown only),
@@ -638,7 +639,6 @@ impl reqwest::dns::Resolve for SsrfSafeResolver {
 struct WebRuntime {
     strict_client: Client,
     loopback_client: Client,
-    provider_client: Client,
     proxy_clients: Mutex<HashMap<String, Client>>,
     cache_dir: PathBuf,
     mem_cache: Mutex<HashMap<String, MemCacheEntry>>,
@@ -738,13 +738,10 @@ fn web_runtime() -> Result<&'static WebRuntime, String> {
                 }),
                 None,
             )?;
-            let provider_client = build_http_client(None, None)?;
-
             let cache_dir = default_cache_dir();
             Ok(WebRuntime {
                 strict_client,
                 loopback_client,
-                provider_client,
                 proxy_clients: Mutex::new(HashMap::new()),
                 cache_dir,
                 mem_cache: Mutex::new(HashMap::new()),
@@ -807,6 +804,8 @@ struct CacheMeta {
     x_markdown_tokens: Option<String>,
     #[serde(default)]
     is_link_hub: bool,
+    #[serde(default)]
+    ssrf_strict: bool,
     /// Sidecar bookkeeping (all empty/0 when no sidecars were written).
     #[serde(default)]
     sidecars: SidecarMeta,
@@ -843,6 +842,7 @@ struct CachedRecord {
     etag: Option<String>,
     x_markdown_tokens: Option<String>,
     is_link_hub: bool,
+    ssrf_strict: bool,
     cache_path: PathBuf,
     display_body: Option<Arc<String>>,
     structure: Option<Arc<digest::CachedStructure>>,
@@ -906,6 +906,7 @@ fn read_cache_status(rt: &WebRuntime, url: &str, raw: bool) -> CacheLookup {
                     etag: None,
                     x_markdown_tokens: hit.x_markdown_tokens.clone(),
                     is_link_hub: hit.is_link_hub,
+                    ssrf_strict: hit.ssrf_strict,
                     cache_path: hit.cache_path.clone(),
                     display_body: hit.display_body.clone(),
                     structure: hit.structure.clone(),
@@ -957,6 +958,7 @@ fn read_cache_status(rt: &WebRuntime, url: &str, raw: bool) -> CacheLookup {
         etag: meta.etag,
         x_markdown_tokens: meta.x_markdown_tokens.clone(),
         is_link_hub: meta.is_link_hub,
+        ssrf_strict: meta.ssrf_strict,
         cache_path: body_path.clone(),
         display_body: display_body.clone(),
         structure: structure.clone(),
@@ -973,6 +975,7 @@ fn read_cache_status(rt: &WebRuntime, url: &str, raw: bool) -> CacheLookup {
                 final_url,
                 x_markdown_tokens: meta.x_markdown_tokens,
                 is_link_hub: meta.is_link_hub,
+                ssrf_strict: meta.ssrf_strict,
                 cache_path: body_path,
                 body,
                 display_body,
@@ -1164,6 +1167,7 @@ fn write_cache(
     etag: Option<String>,
     x_markdown_tokens: Option<String>,
     is_link_hub: bool,
+    ssrf_strict: bool,
     body: Arc<String>,
 ) -> PathBuf {
     let key = cache_key(url, raw);
@@ -1184,6 +1188,7 @@ fn write_cache(
             final_url: final_url.to_string(),
             x_markdown_tokens: x_markdown_tokens.clone(),
             is_link_hub,
+            ssrf_strict,
             cache_path: body_path.clone(),
             body: Arc::clone(&body),
             display_body: extras.0.clone(),
@@ -1211,6 +1216,7 @@ fn write_cache(
             etag,
             x_markdown_tokens,
             is_link_hub,
+            ssrf_strict,
             sidecars,
         };
         if let Ok(meta_json) = serde_json::to_string(&meta) {
@@ -1235,6 +1241,7 @@ fn refresh_cache_meta_only(
     etag: Option<String>,
     x_markdown_tokens: Option<String>,
     is_link_hub: bool,
+    ssrf_strict: bool,
     body: Arc<String>,
     extras: OwnedCacheExtras,
 ) -> PathBuf {
@@ -1264,6 +1271,7 @@ fn refresh_cache_meta_only(
             final_url: final_url.to_string(),
             x_markdown_tokens: x_markdown_tokens.clone(),
             is_link_hub,
+            ssrf_strict,
             cache_path: body_path.clone(),
             body: Arc::clone(&body),
             display_body: extras.0,
@@ -1283,6 +1291,7 @@ fn refresh_cache_meta_only(
             etag,
             x_markdown_tokens,
             is_link_hub,
+            ssrf_strict,
             sidecars,
         };
         if let Ok(meta_json) = serde_json::to_string(&meta) {
@@ -1522,10 +1531,14 @@ fn is_ip_allowed_with_allowlist(ip: IpAddr, policy: SsrfPolicy, allow_cidrs: &[I
         IpAddr::V4(Ipv4Addr::new(169, 254, 170, 2)),
         IpAddr::V6(Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254)),
     ];
+    let canonical = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        v4 => v4,
+    };
     is_ip_allowed(ip, policy)
         || allow_cidrs
             .iter()
-            .any(|c| c.contains(ip) && (c.is_one_address() || !CREDENTIALS.contains(&ip)))
+            .any(|c| c.contains(ip) && (c.is_one_address() || !CREDENTIALS.contains(&canonical)))
 }
 
 fn is_ip_allowed(ip: IpAddr, policy: SsrfPolicy) -> bool {
@@ -1574,11 +1587,18 @@ fn is_ip_allowed(ip: IpAddr, policy: SsrfPolicy) -> bool {
                 && seg[3] == 0
                 && seg[4] == 0
                 && seg[5] == 0;
+            // RFC 2765 SIIT IPv4-translated prefix ::ffff:0:0:0/96
+            let is_v4_translated = seg[0] == 0
+                && seg[1] == 0
+                && seg[2] == 0
+                && seg[3] == 0
+                && seg[4] == 0xffff
+                && seg[5] == 0;
             let blocked_common = v6.is_unspecified()
                 || v6.is_multicast()
                 || is_v4_mapped // ::ffff:0:0/96
                 || is_v4_compat // ::/96
-                || (seg[..4] == [0; 4] && seg[4] == 0xffff && seg[5] == 0) // IPv4-translated ::ffff:0:0:0/96
+                || is_v4_translated // IPv4-translated ::ffff:0:0:0/96
                 || (seg[0] == 0x0064 && seg[1] == 0xff9b) // NAT64 64:ff9b::/96 & 64:ff9b:1::/48
                 || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0) // 100::/64 discard
                 || (seg[0] == 0x2001 && seg[1] == 0) // Teredo 2001::/32
@@ -2009,7 +2029,15 @@ async fn fetch_url_internal(
         }
     }
 
-    if !opts.url.starts_with("http://") && !opts.url.starts_with("https://") {
+    let scheme_ok = opts
+        .url
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("http://"))
+        || opts
+            .url
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case("https://"));
+    if !scheme_ok {
         return fail_fetch(
             start,
             format!("fetch: invalid URL '{}' (expected http:// or https://)", opts.url),
@@ -2024,6 +2052,11 @@ async fn fetch_url_internal(
     } else {
         SsrfPolicy::Strict
     };
+    let has_custom_route = !proxy_cfg.allow_cidrs.is_empty()
+        || proxy_cfg.http_proxy.is_some()
+        || proxy_cfg.https_proxy.is_some()
+        || proxy_cfg.all_proxy.is_some();
+    let is_strict_cache_entry = initial_policy == SsrfPolicy::Strict && !has_custom_route;
     // Synchronous guards (scheme / hostname / IP literal / proxy routing)
     // always run first. The DNS SSRF check runs later, inside the timeout
     // budget, and only on a cache miss: a fresh cached body was fully
@@ -2045,7 +2078,7 @@ async fn fetch_url_internal(
             }
         }
         match cached {
-            CacheLookup::Fresh(rec) => {
+            CacheLookup::Fresh(rec) if !is_strict_cache_entry || rec.ssrf_strict => {
                 let kind = display_kind(&rec.kind, opts.raw, rec.body.as_str(), &rec.final_url);
                 let is_md = !opts.raw && kind == "md";
                 let src_ref = build_source_ref(&opts, rec.cache_path.clone(), &kind);
@@ -2074,6 +2107,7 @@ async fn fetch_url_internal(
                     Err((code, msg)) => fail_fetch(start, msg, code, "web · filter error"),
                 };
             }
+            CacheLookup::Fresh(_) => {}
             CacheLookup::Expired(rec) => {
                 expired_cached = Some(rec);
             }
@@ -2230,6 +2264,7 @@ async fn fetch_url_internal(
                 final_etag,
                 tokens.clone(),
                 rec.is_link_hub,
+                rec.ssrf_strict && is_strict_cache_entry,
                 Arc::clone(&rec.body),
                 extras.clone(),
             );
@@ -2369,7 +2404,10 @@ async fn fetch_url_internal(
         loop {
             match resp.chunk().await {
                 Ok(Some(chunk)) => {
-                    if total_written + chunk.len() > MAX_BINARY_SAVE_BYTES {
+                    if total_written
+                        .checked_add(chunk.len())
+                        .is_none_or(|n| n > MAX_BINARY_SAVE_BYTES)
+                    {
                         drop(atomic);
                         return fail_fetch(
                             start,
@@ -2544,6 +2582,7 @@ async fn fetch_url_internal(
                     resp_etag.clone(),
                     resp_md_tokens.clone(),
                     hub,
+                    is_strict_cache_entry,
                     Arc::clone(&canonical_arc),
                 );
 
@@ -2629,6 +2668,7 @@ async fn fetch_url_internal(
             resp_etag,
             resp_md_tokens.clone(),
             hub,
+            is_strict_cache_entry,
             Arc::clone(&text_arc),
         );
 
@@ -4196,8 +4236,9 @@ pub async fn run_websearch_with_env(
         let mut out = String::from("[untrusted web results]\n");
         for (idx, hit) in hits.iter().enumerate() {
             let title = collapse_whitespace_single_line(&hit.title);
+            let url = collapse_whitespace_single_line(&hit.url);
             let snip = collapse_whitespace_single_line(&hit.snippet);
-            out.push_str(&format!("{}. {} | {} | {}\n", idx + 1, title, hit.url, snip));
+            out.push_str(&format!("{}. {} | {} | {}\n", idx + 1, title, url, snip));
         }
         return SearchOutcome {
             stdout: out,
@@ -4389,10 +4430,10 @@ async fn query_provider(
                 }
                 get_or_build_proxy_client(rt, p_uri)?
             } else {
-                rt.provider_client.clone()
+                rt.loopback_client.clone()
             };
             client
-                .get(url)
+                .get(parsed)
                 .query(&[("q", query), ("format", "json")])
                 .header(ACCEPT, "application/json")
                 .timeout(timeout)
@@ -4434,7 +4475,11 @@ async fn query_provider(
         .await
         .map_err(|e| format!("read error: {}", e.without_url()))?
     {
-        if raw_json.len() + chunk.len() > MAX_TEXT_BODY_BYTES {
+        if raw_json
+            .len()
+            .checked_add(chunk.len())
+            .is_none_or(|n| n > MAX_TEXT_BODY_BYTES)
+        {
             return Err("search provider response exceeded 2MB cap".to_string());
         }
         raw_json.extend_from_slice(&chunk);
@@ -4895,7 +4940,6 @@ mod tests {
         let rt = WebRuntime {
             strict_client: Client::new(),
             loopback_client: Client::new(),
-            provider_client: Client::new(),
             proxy_clients: Mutex::new(HashMap::new()),
             cache_dir: tmp.clone(),
             mem_cache: Mutex::new(HashMap::new()),
@@ -4917,6 +4961,7 @@ mod tests {
             Some("\"v1\"".into()),
             Some("420".into()),
             false,
+            true,
             Arc::new(body_text.to_string()),
         );
         assert!(body_path.ends_with(format!("{key}.txt")));
@@ -5058,6 +5103,7 @@ mod tests {
             Some("\"v1\"".into()),
             None,
             false,
+            true,
             Arc::new("# Cached Original Body\n".to_string()),
         );
         // Backdate cached_at_secs to 1 so conditional If-None-Match triggers 304
@@ -5893,7 +5939,6 @@ mod tests {
         let rt = WebRuntime {
             strict_client: Client::new(),
             loopback_client: Client::new(),
-            provider_client: Client::new(),
             proxy_clients: Mutex::new(HashMap::new()),
             cache_dir: tmp,
             mem_cache: Mutex::new(HashMap::new()),
@@ -5912,6 +5957,7 @@ mod tests {
                     final_url: format!("https://ex/{i}"),
                     x_markdown_tokens: None,
                     is_link_hub: false,
+                    ssrf_strict: true,
                     cache_path: PathBuf::new(),
                     body: Arc::new(format!("body {i}")),
                     display_body: None,
@@ -5932,7 +5978,6 @@ mod tests {
         let rt = WebRuntime {
             strict_client: Client::new(),
             loopback_client: Client::new(),
-            provider_client: Client::new(),
             proxy_clients: Mutex::new(HashMap::new()),
             cache_dir: dir.clone(),
             mem_cache: Mutex::new(HashMap::new()),
@@ -5962,7 +6007,7 @@ mod tests {
         let (rt, dir) = sidecar_test_runtime("sidecar_rt");
         let url = "https://docs.example.test/page";
         let canonical = "# Title\n\nSee [local](https://docs.example.test/other) and [ext](https://other.example/x).\n\n## Sec\nBody gizmo text.\n";
-        write_cache(&rt, url, url, false, 200, 512, "md", None, None, false, Arc::new(canonical.to_string()));
+        write_cache(&rt, url, url, false, 200, 512, "md", None, None, false, true, Arc::new(canonical.to_string()));
         let key = cache_key(url, false);
         let display_path = display_sidecar_path(&dir, &key);
         assert!(display_path.exists());
@@ -6018,13 +6063,13 @@ mod tests {
         let (rt, dir) = sidecar_test_runtime("sidecar_raw");
         let url = "https://docs.example.test/rawdoc";
         let body = "# T\n\n[same](https://docs.example.test/a) text\n";
-        write_cache(&rt, url, url, true, 200, 64, "md", None, None, false, Arc::new(body.to_string()));
+        write_cache(&rt, url, url, true, 200, 64, "md", None, None, false, true, Arc::new(body.to_string()));
         let raw_key = cache_key(url, true);
         assert!(!display_sidecar_path(&dir, &raw_key).exists(), "raw entries get no sidecars");
         assert!(!struct_sidecar_path(&dir, &raw_key).exists());
 
         // --links with cached extras available must still format the raw body.
-        write_cache(&rt, url, url, false, 200, 64, "md", None, None, false, Arc::new(body.to_string()));
+        write_cache(&rt, url, url, false, 200, 64, "md", None, None, false, true, Arc::new(body.to_string()));
         let rec = match read_cache_status(&rt, url, false) {
             CacheLookup::Fresh(rec) => rec,
             _ => panic!("expected Fresh hit"),
@@ -6051,7 +6096,7 @@ mod tests {
         let (rt, dir) = sidecar_test_runtime("sidecar_corrupt");
         let url = "https://docs.example.test/corrupt";
         let canonical = "# Title\n\nIntro gizmo prose here.\n\n## Sec\nBody gizmo text follows here.\n";
-        write_cache(&rt, url, url, false, 200, 512, "md", None, None, false, Arc::new(canonical.to_string()));
+        write_cache(&rt, url, url, false, 200, 512, "md", None, None, false, true, Arc::new(canonical.to_string()));
         let key = cache_key(url, false);
         let struct_path = struct_sidecar_path(&dir, &key);
         let json = fs::read_to_string(&struct_path).unwrap();
@@ -6097,6 +6142,7 @@ mod tests {
                 final_url: url.into(),
                 x_markdown_tokens: None,
                 is_link_hub: false,
+                ssrf_strict: true,
                 cache_path: PathBuf::new(),
                 body: Arc::new(canonical.to_string()),
                 display_body: Some(Arc::new(canonical.to_string())),
@@ -6155,7 +6201,7 @@ mod tests {
         let rt = web_runtime().expect("runtime");
         let url = format!("http://fastsh-offline-{}.invalid/doc.md", std::process::id());
         let body = "# Offline\n\nWarm cached marker text.\n";
-        write_cache(rt, &url, &url, false, 200, body.len(), "md", None, None, false, Arc::new(body.to_string()));
+        write_cache(rt, &url, &url, false, 200, body.len(), "md", None, None, false, true, Arc::new(body.to_string()));
         let res = fetch_url(sidecar_opts(&url)).await;
         assert_eq!(res.exit_code, 0, "{res:?}");
         assert!(res.stdout.contains("Warm cached marker text."), "{}", res.stdout);
@@ -6538,7 +6584,7 @@ MIT
         let body = Arc::new(canonicalize_md_links("[next](b)", &page));
         assert_eq!(*body, "[next](http://h.test/docs/b)");
         for (url, final_url) in [(page.as_str(), "http://h.test/"), ("http://h.test/", page.as_str())] {
-            write_cache(&rt, url, final_url, false, 200, 9, "md", None, None, false, Arc::clone(&body));
+            write_cache(&rt, url, final_url, false, 200, 9, "md", None, None, false, true, Arc::clone(&body));
             assert_eq!(fs::read_dir(&dir).unwrap().count(), 0, "{url} was written to disk");
             assert!(matches!(read_cache_status(&rt, url, false), CacheLookup::Fresh(_)));
         }
@@ -6590,6 +6636,7 @@ MIT
                 final_url: "http://127.0.0.1:9/".into(),
                 x_markdown_tokens: None,
                 is_link_hub: false,
+                ssrf_strict: false,
                 cache_path: PathBuf::new(),
                 body: Arc::new("SECRET".into()),
                 display_body: None,

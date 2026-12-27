@@ -1563,7 +1563,11 @@ fn write_encoded_ascii_fallback<W: Write>(
             EncoderResult::InputEmpty => return Ok(()),
             EncoderResult::OutputFull => {
                 if read == 0 && written == 0 {
-                    out_buf.resize(out_buf.len() * 2, 0);
+                    const MAX_ENC_BUF: usize = 64 * 1024 * 1024;
+                    if out_buf.len() >= MAX_ENC_BUF {
+                        return Err("iconv: encoder buffer exceeded 64 MiB limit".to_string());
+                    }
+                    out_buf.resize(out_buf.len().saturating_mul(2).min(MAX_ENC_BUF), 0);
                 }
             }
             EncoderResult::Unmappable(_) => return Ok(()),
@@ -1625,7 +1629,11 @@ fn encode_utf8_chunk<W: Write>(
             EncoderResult::InputEmpty => return Ok(()),
             EncoderResult::OutputFull => {
                 if read == 0 && written == 0 {
-                    out_buf.resize(out_buf.len() * 2, 0);
+                    const MAX_ENC_BUF: usize = 64 * 1024 * 1024;
+                    if out_buf.len() >= MAX_ENC_BUF {
+                        return Err("iconv: encoder buffer exceeded 64 MiB limit".to_string());
+                    }
+                    out_buf.resize(out_buf.len().saturating_mul(2).min(MAX_ENC_BUF), 0);
                 }
             }
             EncoderResult::Unmappable(ch) => {
