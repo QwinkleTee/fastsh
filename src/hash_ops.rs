@@ -231,6 +231,17 @@ fn hash_file_with_alg(
     hash_reader(alg, algo, file, abort_flag)
 }
 
+/// Computes lowercase hex SHA-256 of an already-open reader (avoids close/reopen TOCTOU).
+#[allow(dead_code)]
+pub(crate) fn sha256_reader(reader: impl Read) -> io::Result<String> {
+    let alg = AlgHandle::open(HashAlgo::Sha256)?;
+    match hash_reader(&alg, HashAlgo::Sha256, reader, None) {
+        Ok(hex) => Ok(hex),
+        Err(StreamHashErr::Io(e)) => Err(e),
+        Err(StreamHashErr::Aborted) => Err(io::Error::new(io::ErrorKind::Interrupted, "aborted")),
+    }
+}
+
 /// Computes lowercase hex SHA-256 of a file using native Windows CNG (`bcrypt.dll`).
 #[allow(dead_code)]
 pub(crate) fn sha256_file(path: &Path) -> io::Result<String> {
@@ -388,6 +399,7 @@ fn run_check_mode(
     warn: bool,
     strict: bool,
     ignore_missing: bool,
+    zero_term: bool,
 ) -> (i32, String, String) {
     let cmd = algo.cmd_name();
     let inputs: Vec<String> = if files.is_empty() {
@@ -401,45 +413,100 @@ fn run_check_mode(
     let mut overall_fail = false;
 
     for list_src in &inputs {
-        let mut raw_list = Vec::new();
-        let read_res: Result<(), String> = if list_src == "-" {
+        let reader: Box<dyn Read> = if list_src == "-" {
             if let Some(st) = stdin.take() {
-                PipeReader(st)
-                    .read_to_end(&mut raw_list)
-                    .map(|_| ())
-                    .map_err(|e| format!("{cmd}: -: {e}"))
+                Box::new(PipeReader(st))
             } else {
-                Ok(())
+                Box::new(io::empty())
             }
         } else {
             match ctx.resolve_path(cwd, list_src, PathAccess::Read) {
-                Ok(resolved) => std::fs::read(&resolved)
-                    .map(|b| raw_list = b)
-                    .map_err(|e| format!("{cmd}: {list_src}: {e}")),
-                Err(msg) => Err(msg),
+                Ok(resolved) => match File::open(&resolved) {
+                    Ok(f) => Box::new(f),
+                    Err(e) => {
+                        if !status_only {
+                            err.push_str(&format!("{cmd}: {list_src}: {e}\n"));
+                        }
+                        overall_fail = true;
+                        continue;
+                    }
+                },
+                Err(msg) => {
+                    if !status_only {
+                        err.push_str(&msg);
+                        err.push('\n');
+                    }
+                    overall_fail = true;
+                    continue;
+                }
             }
         };
-        if let Err(msg) = read_res {
-            if !status_only {
-                err.push_str(&msg);
-                err.push('\n');
-            }
-            overall_fail = true;
-            continue;
-        }
 
-        let text = String::from_utf8_lossy(&raw_list);
+        let mut buf_reader = io::BufReader::with_capacity(64 * 1024, reader);
         let mut valid_lines = 0usize;
         let mut matched_lines = 0usize;
         let mut bad_lines = 0usize;
         let mut failed_reads = 0usize;
         let mut failed_checksums = 0usize;
+        let delim = if zero_term { b'\0' } else { b'\n' };
+        let mut raw_line = Vec::with_capacity(512);
+        const MAX_CHECKSUM_LINE_BYTES: usize = 1024 * 1024;
 
-        for (idx, line) in text.lines().enumerate() {
+        let mut idx = 0usize;
+        loop {
             if ctx.stats.abort_flag.load(Ordering::Relaxed) {
                 return (124, out, err);
             }
-            let stripped = line.strip_suffix('\r').unwrap_or(line);
+            raw_line.clear();
+            let mut overflowed = false;
+            loop {
+                let avail = match io::BufRead::fill_buf(&mut buf_reader) {
+                    Ok([]) => break,
+                    Ok(b) => b,
+                    Err(e) => {
+                        if !status_only {
+                            err.push_str(&format!("{cmd}: {list_src}: {e}\n"));
+                        }
+                        overall_fail = true;
+                        break;
+                    }
+                };
+                if let Some(pos) = memchr::memchr(delim, avail) {
+                    let take_len = pos + 1;
+                    if raw_line.len().saturating_add(take_len) > MAX_CHECKSUM_LINE_BYTES {
+                        overflowed = true;
+                    } else {
+                        raw_line.extend_from_slice(&avail[..take_len]);
+                    }
+                    io::BufRead::consume(&mut buf_reader, take_len);
+                    break;
+                } else {
+                    let len = avail.len();
+                    if raw_line.len().saturating_add(len) > MAX_CHECKSUM_LINE_BYTES {
+                        overflowed = true;
+                    } else {
+                        raw_line.extend_from_slice(avail);
+                    }
+                    io::BufRead::consume(&mut buf_reader, len);
+                }
+            }
+            if raw_line.is_empty() && !overflowed {
+                break;
+            }
+            idx += 1;
+            if overflowed {
+                bad_lines += 1;
+                continue;
+            }
+            if raw_line.last() == Some(&delim) {
+                raw_line.pop();
+            }
+            let text_line = String::from_utf8_lossy(&raw_line);
+            let stripped = if zero_term {
+                text_line.as_ref()
+            } else {
+                text_line.strip_suffix('\r').unwrap_or(&text_line)
+            };
             if stripped.trim().is_empty() || stripped.starts_with('#') {
                 continue;
             }
@@ -603,6 +670,7 @@ pub(crate) fn run_hash_sync(
             warn,
             strict,
             ignore_missing,
+            zero,
         );
     }
 

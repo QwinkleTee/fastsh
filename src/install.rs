@@ -231,6 +231,7 @@ fn resolve_omp_agent_home(
                 && *s != ".."
                 && !s.contains('/')
                 && !s.contains('\\')
+                && !s.contains(':')
         })
         .unwrap_or(".omp");
 
@@ -4978,18 +4979,25 @@ fn write_json_pretty(path: &Path, val: &Value) -> Result<bool, String> {
 }
 
 fn antigravity_hook_command(target_exe: &Path) -> String {
-    let exe = target_exe.to_string_lossy();
+    // `cmd.exe` expands `%VAR%` even inside double quotes; escape `%` and strip `"`.
+    let exe = target_exe
+        .to_string_lossy()
+        .replace('%', "%%")
+        .replace('"', "");
     format!("\"{exe}\" hook antigravity")
 }
 
 fn claude_code_hook_command(target_exe: &Path) -> String {
     // Claude Code passes the command through a shell. Double quotes still expand
-    // dollar expressions and backticks, both legal in Windows file names.
+    // dollar expressions, backticks, `!`, `"`, and `%` on Windows cmd.exe.
     let fwd = target_exe
         .to_string_lossy()
         .replace('\\', "/")
+        .replace('"', "\\\"")
         .replace('$', "\\$")
-        .replace('`', "\\`");
+        .replace('`', "\\`")
+        .replace('!', "\\!")
+        .replace('%', "%%");
     format!("\"{fwd}\" hook claude-code")
 }
 
@@ -5378,7 +5386,27 @@ fn remove_json_hook(path: &Path, kind: JsonHookKind) -> Result<bool, String> {
 }
 
 fn yaml_single_quote(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "''"))
+    if s.chars().any(|c| c < ' ' || c == '\x7f') {
+        let mut out = String::with_capacity(s.len() + 4);
+        out.push('"');
+        for ch in s.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 || c == '\x7f' => {
+                    out.push_str(&format!("\\u{:04X}", c as u32));
+                }
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+        out
+    } else {
+        format!("'{}'", s.replace('\'', "''"))
+    }
 }
 
 fn strip_marked_lines(
@@ -6825,7 +6853,7 @@ fn strip_codex_fastsh_section(toml: &str) -> (String, bool) {
 }
 
 fn toml_string(s: &str) -> String {
-    if !s.contains('\'') && !s.chars().any(|c| c < ' ') {
+    if !s.contains('\'') && !s.chars().any(|c| c < ' ' || c == '\x7f') {
         format!("'{s}'")
     } else {
         let mut out = String::with_capacity(s.len() + 4);
@@ -6837,7 +6865,9 @@ fn toml_string(s: &str) -> String {
                 '\n' => out.push_str("\\n"),
                 '\r' => out.push_str("\\r"),
                 '\t' => out.push_str("\\t"),
-                c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04X}", c as u32)),
+                c if (c as u32) < 0x20 || c == '\x7f' => {
+                    out.push_str(&format!("\\u{:04X}", c as u32));
+                }
                 c => out.push(c),
             }
         }

@@ -1200,7 +1200,10 @@ fn parse_heredoc_redirect(bytes: &[u8], lt: usize) -> HeredocRedirect {
                 quoted = true;
                 j += 1;
                 while j < bytes.len() && bytes[j] != b'"' {
-                    if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                    if bytes[j] == b'\\'
+                        && j + 1 < bytes.len()
+                        && matches!(bytes[j + 1], b'$' | b'`' | b'"' | b'\\' | b'\n')
+                    {
                         j += 1;
                     }
                     delim.push(bytes[j]);
@@ -1542,7 +1545,7 @@ fn mr_skip_dq(s: &str, start: usize) -> usize {
             continue;
         }
         if matches!(b, b'$' | b'`') {
-            if let Some(end) = mr_atom_end(s, i) {
+            if let Some(end) = mr_atom_end_in(s, i, true) {
                 i = end;
                 continue;
             }
@@ -1553,6 +1556,10 @@ fn mr_skip_dq(s: &str, start: usize) -> usize {
 }
 
 fn mr_atom_end(s: &str, i: usize) -> Option<usize> {
+    mr_atom_end_in(s, i, false)
+}
+
+fn mr_atom_end_in(s: &str, i: usize, in_dq: bool) -> Option<usize> {
     let bytes = s.as_bytes();
     match bytes[i] {
         b'\'' => Some(mr_skip_sq(s, i)),
@@ -1562,7 +1569,7 @@ fn mr_atom_end(s: &str, i: usize) -> Option<usize> {
             if bytes[i..].starts_with(b"$((") {
                 Some(find_arith_close(s, i).unwrap_or(s.len()))
             } else if bytes[i..].starts_with(b"${") {
-                Some(find_param_close(s, i, false).unwrap_or(s.len()))
+                Some(find_param_close(s, i, in_dq).unwrap_or(s.len()))
             } else if bytes[i..].starts_with(b"$(") {
                 Some(find_cmd_subst_close(s, i + 1).unwrap_or(s.len()))
             } else {
@@ -2102,13 +2109,13 @@ fn mr_process_segment(seg: &str, table: &RewriteTable) -> Result<String, String>
         return Ok(seg.to_string());
     };
     let has_here = scan.redirs.iter().any(|r| r.here_idx.is_some());
-    if has_here && scan.redirs.len() > MAX_MULTI_REDIRECTS {
+    if scan.redirs.len() > MAX_MULTI_REDIRECTS {
         return Err(format!(
             "shell parse error: more than {MAX_MULTI_REDIRECTS} redirects on one command"
         ));
     }
     // Heredocs/herestrings always need the rewrite: deno has no grammar for them.
-    if !has_here && (scan.redirs.len() <= 1 || scan.redirs.len() > MAX_MULTI_REDIRECTS) {
+    if !has_here && scan.redirs.len() <= 1 {
         return Ok(seg.to_string());
     }
     if let Some(err) = scan.redirs.iter().find_map(|r| r.unsupported.clone()) {
@@ -2429,7 +2436,7 @@ pub(super) fn extract_heredocs<'a>(
             }
             b'<' if bytes[i..].starts_with(b"<<") => {
                 let hd = parse_heredoc_redirect(bytes, i);
-                if hd.delim.is_empty() {
+                if hd.delim.is_empty() && !hd.quoted {
                     return Err(
                         "shell parse error: heredoc `<<` needs a delimiter word".to_string()
                     );
@@ -5335,8 +5342,14 @@ fn check_export_pwd_under_root(
     for arg_w in args.iter().skip(1) {
         if let Some(raw) = literal_word_text(arg_w) {
             let var_name = raw.split('=').next().unwrap_or("");
-            if var_name.eq_ignore_ascii_case("PWD") {
-                return Err("[blocked by --root: cannot export PWD under --root]".to_string());
+            if var_name.eq_ignore_ascii_case("PWD")
+                || var_name.eq_ignore_ascii_case("PATH")
+                || var_name.eq_ignore_ascii_case("PATHEXT")
+                || var_name.eq_ignore_ascii_case("COMSPEC")
+            {
+                return Err(format!(
+                    "[blocked by --root: cannot export {var_name} under --root]"
+                ));
             }
         } else {
             info.sim_cwd = None;

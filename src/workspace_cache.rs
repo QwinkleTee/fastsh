@@ -503,6 +503,11 @@ impl ContentLru {
         }
         let clean = prefix.trim_end_matches('\\');
         if clean.is_empty() {
+            if prefix.starts_with('\\') {
+                self.map.clear();
+                self.total_bytes = 0;
+                self.compact_if_needed();
+            }
             return;
         }
         let slash_prefix = format!("{clean}\\");
@@ -804,16 +809,19 @@ thread_local! { static LRU_KEY_SCRATCH: std::cell::RefCell<String> = const { std
 fn lru_key_into(p: &Path, buf: &mut String) {
     buf.clear();
     let s = p.to_string_lossy();
-    let (prefix, raw) = if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
-        ("\\\\", unc)
-    } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
+    let s_ref = s.as_ref();
+    let (prefix, raw) = if s_ref.get(..8).is_some_and(|p| {
+        p.eq_ignore_ascii_case(r"\\?\UNC\") || p.eq_ignore_ascii_case(r"\\.\UNC\")
+    }) {
+        ("\\\\", &s_ref[8..])
+    } else if let Some(stripped) = s_ref.strip_prefix(r"\\?\").or_else(|| s_ref.strip_prefix(r"\\.\")) {
         ("", stripped)
-    } else if let Some(unc) = s.strip_prefix(r"\\").or_else(|| s.strip_prefix("//")) {
+    } else if let Some(unc) = s_ref.strip_prefix(r"\\").or_else(|| s_ref.strip_prefix("//")) {
         ("\\\\", unc)
-    } else if let Some(rooted) = s.strip_prefix('\\').or_else(|| s.strip_prefix('/')) {
+    } else if let Some(rooted) = s_ref.strip_prefix('\\').or_else(|| s_ref.strip_prefix('/')) {
         ("\\", rooted)
     } else {
-        ("", s.as_ref())
+        ("", s_ref)
     };
     buf.push_str(prefix);
     let mut first = true;
@@ -825,7 +833,11 @@ fn lru_key_into(p: &Path, buf: &mut String) {
             buf.push('\\');
         }
         first = false;
-        buf.extend(seg.chars().map(|c| c.to_ascii_lowercase()));
+        if seg.is_ascii() {
+            buf.extend(seg.bytes().map(|b| b.to_ascii_lowercase() as char));
+        } else {
+            buf.push_str(&seg.to_lowercase());
+        }
     }
     if prefix.is_empty() && buf.len() == 2 && buf.as_bytes()[1] == b':' {
         buf.push('\\');

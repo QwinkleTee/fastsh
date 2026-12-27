@@ -242,8 +242,9 @@ impl NaiveDate {
     }
 
     pub fn add_days(self, delta: i64) -> Self {
+        let max_z = i64::MAX - 719_468;
         let z = days_from_civil(self.year, self.month, self.day).saturating_add(delta);
-        civil_from_days(z.max(0))
+        civil_from_days(z.clamp(0, max_z))
     }
 
     pub fn local_start_ms(self) -> u64 {
@@ -1085,6 +1086,11 @@ fn append_bytes_and_maybe_rotate(path: &Path, bytes: &[u8], count: u64) {
     let Some(_lock) = acquire_ledger_lock(path, true) else {
         return;
     };
+    let is_symlink = fs::symlink_metadata(path)
+        .is_ok_and(|m| m.file_type().is_symlink());
+    if is_symlink {
+        return;
+    }
     let opened = match OpenOptions::new().create(true).append(true).open(path) {
         Ok(f) => Ok(f),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -1198,9 +1204,32 @@ fn maybe_rotate_ledger(path: &Path) {
     if meta.len() <= MAX_LEDGER_BYTES {
         return;
     }
-    let Ok(raw) = fs::read(path) else {
+    let Ok(mut f) = File::open(path) else {
         return;
     };
+    const MAX_ROTATE_TAIL_BYTES: u64 = 16 * 1024 * 1024;
+    let file_len = meta.len();
+    let start_off = file_len.saturating_sub(MAX_ROTATE_TAIL_BYTES);
+    if start_off > 0 && std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(start_off)).is_err() {
+        return;
+    }
+    let mut raw = Vec::new();
+    if std::io::Read::read_to_end(
+        &mut std::io::Read::take(&mut f, MAX_ROTATE_TAIL_BYTES),
+        &mut raw,
+    )
+    .is_err()
+    {
+        return;
+    }
+    // If we seeked mid-file, discard the partial first line.
+    if start_off > 0 {
+        if let Some(nl) = memchr::memchr(b'\n', &raw) {
+            raw.drain(..=nl);
+        } else {
+            return;
+        }
+    }
     let mut end = raw.len();
     let mut kept_rev: Vec<&[u8]> = Vec::with_capacity(ROTATE_KEEP_LINES);
     let mut kept_bytes = 0usize;
@@ -1217,8 +1246,9 @@ fn maybe_rotate_ledger(path: &Path) {
         }
         if let Ok(line_str) = std::str::from_utf8(trimmed) {
             if serde_json::from_str::<MetricEvent>(line_str).is_ok() {
-                if kept_rev.len() < ROTATE_KEEP_LINES {
-                    kept_bytes = kept_bytes.saturating_add(trimmed.len() + 1);
+                let next_bytes = kept_bytes.saturating_add(trimmed.len() + 1);
+                if kept_rev.len() < ROTATE_KEEP_LINES && next_bytes <= MAX_LEDGER_BYTES as usize {
+                    kept_bytes = next_bytes;
                     kept_rev.push(trimmed);
                 } else {
                     saw_earlier_valid = true;
@@ -1333,11 +1363,31 @@ pub fn read_events_from_path_window(path: &Path, min_ts: u64) -> LedgerWindowRea
     };
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     let mut raw: Vec<u8> = Vec::with_capacity(512);
+    const MAX_METRICS_LINE_BYTES: usize = 1024 * 1024;
     loop {
         raw.clear();
-        match reader.read_until(b'\n', &mut raw) {
+        let mut take = std::io::Read::take(&mut reader, (MAX_METRICS_LINE_BYTES + 1) as u64);
+        match take.read_until(b'\n', &mut raw) {
             Ok(0) | Err(_) => break,
             Ok(_) => {}
+        }
+        if raw.len() > MAX_METRICS_LINE_BYTES {
+            // Drain remainder of oversized line so the next read starts right after '\n'.
+            if !raw.ends_with(b"\n") {
+                loop {
+                    let avail = match reader.fill_buf() {
+                        Ok([]) | Err(_) => break,
+                        Ok(b) => b,
+                    };
+                    if let Some(pos) = memchr::memchr(b'\n', avail) {
+                        reader.consume(pos + 1);
+                        break;
+                    }
+                    let len = avail.len();
+                    reader.consume(len);
+                }
+            }
+            continue;
         }
         // Same trim as `read_events_from_path` (`str::lines` + `str::trim`).
         let Ok(line) = std::str::from_utf8(&raw) else {

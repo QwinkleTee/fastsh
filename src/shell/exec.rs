@@ -1637,12 +1637,14 @@ async fn expand_unquoted_glob(
     }
 
     let mut current_text = String::new();
+    let mut literal_fallback = String::new();
     for part in text_parts {
         match part {
             EvalTextPart::Quoted(text) => {
                 let s = text
                     .to_str()
                     .ok_or_else(|| "glob: pattern part was not valid utf-8".to_string())?;
+                literal_fallback.push_str(s);
                 for c in s.chars() {
                     if matches!(c, '?' | '*' | '[' | ']') {
                         current_text.push('[');
@@ -1657,6 +1659,7 @@ async fn expand_unquoted_glob(
                 let s = text
                     .to_str()
                     .ok_or_else(|| "glob: pattern part was not valid utf-8".to_string())?;
+                literal_fallback.push_str(s);
                 current_text.push_str(s);
             }
         }
@@ -1666,7 +1669,7 @@ async fn expand_unquoted_glob(
     let options = state.shell_options();
     let root = root.map(Path::to_path_buf);
     tokio::task::spawn_blocking(move || {
-        glob_expand_blocking(current_text, &cwd, options, root.as_deref())
+        glob_expand_blocking(current_text, literal_fallback, &cwd, options, root.as_deref())
     })
     .await
     .map_err(|e| format!("glob: expansion task failed: {e}"))?
@@ -1696,21 +1699,41 @@ fn check_glob_pattern_within_root(
     check_path_within_clean_root(clean_root, &base, PathAccess::Read).map(|_| ())
 }
 
+fn normalize_msys_glob_pattern(pattern: &str) -> std::borrow::Cow<'_, str> {
+    let b = pattern.as_bytes();
+    if b.len() >= 3
+        && b[0] == b'/'
+        && b[1].is_ascii_alphabetic()
+        && (b[2] == b'/' || b[2] == b'\\')
+    {
+        let drive = (b[1] as char).to_ascii_uppercase();
+        let mut s = String::with_capacity(pattern.len() + 1);
+        s.push(drive);
+        s.push(':');
+        s.push_str(&pattern[2..]);
+        std::borrow::Cow::Owned(s)
+    } else {
+        std::borrow::Cow::Borrowed(pattern)
+    }
+}
+
 fn glob_expand_blocking(
     current_text: String,
+    literal_fallback: String,
     cwd: &Path,
     options: ShellOptions,
     root: Option<&Path>,
 ) -> Result<Vec<OsString>, String> {
-    let is_abs = Path::new(&current_text).is_absolute();
-    let pattern_text = if !options.contains(ShellOptions::GLOBSTAR) && current_text.contains("**") {
-        let mut res = current_text.clone();
+    let normalized_text = normalize_msys_glob_pattern(&current_text);
+    let is_abs = Path::new(normalized_text.as_ref()).is_absolute();
+    let pattern_text = if !options.contains(ShellOptions::GLOBSTAR) && normalized_text.contains("**") {
+        let mut res = normalized_text.into_owned();
         while res.contains("**") {
             res = res.replace("**", "*");
         }
         res
     } else {
-        current_text.clone()
+        normalized_text.into_owned()
     };
     let mut has_glob_seg = false;
     let mut all_glob_segs_dot = true;
@@ -1763,7 +1786,7 @@ fn glob_expand_blocking(
                 } else if options.contains(ShellOptions::NULLGLOB) {
                     Ok(Vec::new())
                 } else {
-                    Ok(vec![current_text.into()])
+                    Ok(vec![literal_fallback.into()])
                 }
             } else if is_abs {
                 Ok(paths.into_iter().map(|p| p.into_os_string()).collect())
@@ -1790,7 +1813,7 @@ fn glob_expand_blocking(
             } else if options.contains(ShellOptions::NULLGLOB) {
                 Ok(Vec::new())
             } else {
-                Ok(vec![current_text.into()])
+                Ok(vec![literal_fallback.into()])
             }
         }
     }
@@ -4819,6 +4842,29 @@ pub(super) fn is_readonly_external(cmd_name: &str, args: &[OsString]) -> bool {
     }
 }
 
+fn resolve_executable_with_root(
+    name: &str,
+    cwd: &Path,
+    env: &HashMap<OsString, OsString>,
+    root: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let is_qualified = name.contains('/') || name.contains('\\') || name.contains(':');
+    if let Some(r) = root {
+        if is_qualified {
+            let p = super::normalize_windows_path(name);
+            let candidate = if p.is_absolute() { p } else { cwd.join(p) };
+            super::check_path_within_root_access(r, &candidate, PathAccess::Read)?;
+        }
+    }
+    let exe = runner_win::resolve_executable(OsStr::new(name), cwd, env)?;
+    if let Some(r) = root {
+        if is_qualified {
+            super::check_path_within_root_access(r, &exe, PathAccess::Read)?;
+        }
+    }
+    Ok(exe)
+}
+
 impl ShellCommand for ExternalWinCommand {
     fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
         self.ctx.stats.used_external.store(true, Ordering::Relaxed);
@@ -4846,10 +4892,29 @@ impl ShellCommand for ExternalWinCommand {
 
             let stats_for_ext = ctx.stats.clone();
             let abort_ev = ctx.abort_event.clone();
+            let root_for_ext = ctx.root.clone();
             let code = tokio::task::spawn_blocking(move || {
                 let resolved = match resolved_exe {
-                    Some(p) => Ok(p),
-                    None => runner_win::resolve_executable(OsStr::new(&command_name), &cwd, &env),
+                    Some(p) => {
+                        if let Some(ref r) = root_for_ext {
+                            if command_name.contains('/')
+                                || command_name.contains('\\')
+                                || command_name.contains(':')
+                            {
+                                super::check_path_within_root_access(r, &p, PathAccess::Read)
+                            } else {
+                                Ok(p)
+                            }
+                        } else {
+                            Ok(p)
+                        }
+                    }
+                    None => resolve_executable_with_root(
+                        &command_name,
+                        &cwd,
+                        &env,
+                        root_for_ext.as_deref(),
+                    ),
                 };
                 let exe = match resolved {
                     Ok(p) => p,
@@ -5332,6 +5397,7 @@ async fn try_direct_external(
     let os_args: Vec<OsString> = args.iter().map(OsString::from).collect();
     let cwd_owned = cwd.to_path_buf();
     let inv_root = root.map(|p| p.to_path_buf()).unwrap_or_else(|| cwd.to_path_buf());
+    let root_for_ext = root.map(Path::to_path_buf);
     let stats_for_ext = stats.clone();
     let abort_ev_for_ext = abort_event.clone();
     let proc_env = runner_win::cached_process_env_ref();
@@ -5339,7 +5405,12 @@ async fn try_direct_external(
     let root_owned = root.map(Path::to_path_buf);
 
     let mut handle = tokio::task::spawn_blocking(move || -> (i32, String, String) {
-        let exe = match runner_win::resolve_executable(OsStr::new(&name_owned), &cwd_owned, proc_env) {
+        let exe = match resolve_executable_with_root(
+            &name_owned,
+            &cwd_owned,
+            proc_env,
+            root_for_ext.as_deref(),
+        ) {
             Ok(p) => p,
             Err(msg) => {
                 let code = runner_win::unresolved_status(&msg);
@@ -7017,6 +7088,7 @@ struct CappedWriter {
 }
 
 impl CappedWriter {
+    #[cfg(test)]
     fn new(cap: usize) -> Self {
         Self::with_mode(cap, false)
     }
@@ -7086,7 +7158,7 @@ fn pipe_to_tapped_vec_handle(
     tap: Option<(super::OutputTap, Stream)>,
 ) -> tokio::task::JoinHandle<(Vec<u8>, u64)> {
     tokio::task::spawn_blocking(move || {
-        let mut writer = CappedWriter::new(cap);
+        let mut writer = CappedWriter::with_mode(cap, true);
         writer.tap = tap;
         let _ = reader.pipe_to(&mut writer);
         writer.into_vec_with_dropped()
@@ -7365,7 +7437,7 @@ fn dispatch_subcommand_inner(
         }
     }
 
-    let exe = match runner_win::resolve_executable(OsStr::new(cmd_name), cwd, env) {
+    let exe = match resolve_executable_with_root(cmd_name, cwd, env, ctx.root.as_deref()) {
         Ok(p) => p,
         Err(msg) => {
             return DispatchCapture::Raw(SubcommandOutput {
@@ -7947,13 +8019,13 @@ mod tests {
         let root = canonicalize_clean(&dir.join("in")).unwrap();
         let outer = canonicalize_clean(&dir).unwrap();
         let opts = ShellOptions::default();
-        let hits = glob_expand_blocking("*.txt".to_string(), &root, opts, Some(&root)).unwrap();
+        let hits = glob_expand_blocking("*.txt".to_string(), "*.txt".to_string(), &root, opts, Some(&root)).unwrap();
         assert_eq!(hits, vec![OsString::from("a.txt")]);
         // The absolute pattern's static prefix is the parent dir: refused up front.
         let abs = format!("{}/*.txt", outer.display());
-        assert!(glob_expand_blocking(abs.clone(), &root, opts, Some(&root)).is_err());
+        assert!(glob_expand_blocking(abs.clone(), abs.clone(), &root, opts, Some(&root)).is_err());
         // Without --root the same pattern still expands normally.
-        let free = glob_expand_blocking(abs, &root, opts, None).unwrap();
+        let free = glob_expand_blocking(abs.clone(), abs, &root, opts, None).unwrap();
         assert_eq!(free.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
