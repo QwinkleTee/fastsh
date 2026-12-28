@@ -39,6 +39,8 @@ pub enum HomeBase {
     CopilotHome,
     CodeBuddyHome,
     QoderHome,
+    /// Qoder CN desktop directory: `QODER_CN_CONFIG_DIR` if set, else `%USERPROFILE%\.qoder-cn`.
+    QoderCnHome,
     /// Strata home directory: `STRATA_HOME` if set, else `%USERPROFILE%\.strata`.
     /// Its embedded DSH harness home lives at `<strata_home>\data\agent\home`.
     StrataHome,
@@ -212,9 +214,9 @@ const DEVIN_BASE: HomeBase = if cfg!(windows) {
     HomeBase::XdgConfig
 };
 
-/// Canonical registry of all 24 supported coding agents.
+/// Canonical registry of all 25 supported coding agents.
 /// Ordering matters: `claude-code` MUST precede `claude-desktop`, `devin` MUST precede `windsurf`,
-/// and `oh-my-pi` MUST precede `pi`.
+/// `oh-my-pi` MUST precede `pi`, and `qoder-cn` MUST precede `qoder-cli`.
 pub const AGENTS: &[AgentSpec] = &[
     // 1. Antigravity
     AgentSpec {
@@ -939,7 +941,44 @@ pub const AGENTS: &[AgentSpec] = &[
         }],
         hook: None,
     },
-    // 21. Qoder CLI
+    // 21. Qoder CN desktop (`~/.qoder-cn/mcp.json` and `~/.qoder-cn/AGENTS.md`)
+    AgentSpec {
+        id: "qoder-cn",
+        display_name: "Qoder CN",
+        default_preset: None,
+        client_matchers: &[
+            ClientMatcher::Contains("qoder-cn"),
+            ClientMatcher::Contains("qoder_cn"),
+            ClientMatcher::Contains("qoder cn"),
+            ClientMatcher::Exact("qodercn"),
+        ],
+        runtime_env_rules: &[RuntimeEnvRule::RuntimePrefix("QODER_CN_")],
+        config: AgentConfigSpec {
+            label: "Qoder CN",
+            base: HomeBase::QoderCnHome,
+            rel_dir: &[],
+            detect_rel_dir: None,
+            file_name: "mcp.json",
+            preferred_alt_file_name: None,
+            legacy_file_name: None,
+            detect_mode: DetectMode::FileOrDir,
+            kind: ConfigKindSpec::JsonServers {
+                path: MCP_SERVERS_PATH,
+                shape: JsonServerShape::Standard,
+                ensure_schema_version: None,
+            },
+        },
+        rules: &[AgentRuleSpec {
+            base: HomeBase::QoderCnHome,
+            rel_path: &["AGENTS.md"],
+            format: RuleFormat::MarkedBlock {
+                naming: RuleNaming::Plain,
+            },
+            requires_dir: None,
+        }],
+        hook: None,
+    },
+    // 22. Qoder CLI
     AgentSpec {
         id: "qoder-cli",
         display_name: "Qoder CLI",
@@ -1449,8 +1488,8 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn registry_has_24_unique_agents_in_canonical_order() {
-        assert_eq!(AGENTS.len(), 24);
+    fn registry_has_25_unique_agents_in_canonical_order() {
+        assert_eq!(AGENTS.len(), 25);
         let ids: Vec<&str> = AGENTS.iter().map(|a| a.id).collect();
         assert_eq!(
             ids,
@@ -1475,6 +1514,7 @@ mod tests {
                 "kimi-code",
                 "copilot-cli",
                 "codebuddy",
+                "qoder-cn",
                 "qoder-cli",
                 "strata",
                 "atomcode",
@@ -1483,10 +1523,10 @@ mod tests {
         );
 
         let unique_ids: HashSet<&str> = ids.iter().copied().collect();
-        assert_eq!(unique_ids.len(), 24);
+        assert_eq!(unique_ids.len(), 25);
 
         let unique_names: HashSet<&str> = AGENTS.iter().map(|a| a.display_name).collect();
-        assert_eq!(unique_names.len(), 24);
+        assert_eq!(unique_names.len(), 25);
     }
 
     #[test]
@@ -1537,6 +1577,7 @@ mod tests {
             ("WORKBUDDY_CONFIG_DIR".to_string(), "C:\\workbuddy".to_string()),
             ("CODEBUDDY_CONFIG_DIR".to_string(), "C:\\codebuddy".to_string()),
             ("QODER_CONFIG_DIR".to_string(), "C:\\qoder".to_string()),
+            ("QODER_CN_CONFIG_DIR".to_string(), "C:\\qoder-cn".to_string()),
             ("STRATA_HOME".to_string(), "C:\\strata".to_string()),
             ("STRATA_HARNESS_DIR".to_string(), "C:\\strata\\harness".to_string()),
             ("STRATA_UPDATE_PAUSE_FILE".to_string(), "C:\\strata\\pause".to_string()),
@@ -1561,6 +1602,7 @@ mod tests {
             ("COPILOT_SESSION_ID", "copilot-cli"),
             ("WORKBUDDY_SESSION_ID", "codebuddy"),
             ("CODEBUDDY_SESSION_ID", "codebuddy"),
+            ("QODER_CN_SESSION_ID", "qoder-cn"),
             ("QODER_SESSION_ID", "qoder-cli"),
             ("STRATA_SESSION_ID", "strata"),
             ("STRATA_MEMORY_API", "strata"),
@@ -1667,6 +1709,9 @@ mod tests {
         assert_eq!(normalize_client("MiniMax Agent"), "minimax-agent");
         assert_eq!(normalize_client("WorkBuddy"), "codebuddy");
         assert_eq!(normalize_client("CodeBuddy"), "codebuddy");
+        assert_eq!(normalize_client("Qoder CN"), "qoder-cn");
+        assert_eq!(normalize_client("qoder-cn"), "qoder-cn");
+        assert_eq!(normalize_client("qodercn"), "qoder-cn");
         assert_eq!(normalize_client("qodercli"), "qoder-cli");
         assert_eq!(normalize_client("Qoder CLI"), "qoder-cli");
         assert_eq!(normalize_client("Strata"), "strata");
@@ -1696,6 +1741,7 @@ mod tests {
         assert_eq!(display_name("kimi-code"), "Kimi Code");
         assert_eq!(display_name("copilot-cli"), "Copilot CLI");
         assert_eq!(display_name("codebuddy"), "CodeBuddy");
+        assert_eq!(display_name("qoder-cn"), "Qoder CN");
         assert_eq!(display_name("qoder-cli"), "Qoder CLI");
         assert_eq!(display_name("strata"), "Strata");
         assert_eq!(display_name("atomcode"), "AtomCode");
