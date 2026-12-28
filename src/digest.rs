@@ -1279,7 +1279,7 @@ pub(crate) fn tokenize_bm25(text: &str) -> Vec<String> {
     tokens
 }
 
-fn query_terms(query: &str) -> Vec<String> {
+pub(crate) fn query_terms(query: &str) -> Vec<String> {
     let raw = tokenize_bm25(query);
     let filtered: Vec<String> = raw
         .iter()

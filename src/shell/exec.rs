@@ -982,12 +982,12 @@ fn d_fetch(
 fn d_websearch(
     _n: &str,
     args: &[String],
-    _cwd: &Path,
+    cwd: &Path,
     env: &HashMap<OsString, OsString>,
     ctx: &ExecCtx,
     _stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    let opts = match parse_websearch_args(args) {
+    let opts = match parse_websearch_args(args, cwd, ctx) {
         Ok(Some(o)) => o,
         Ok(None) => return (0, WEBSEARCH_USAGE.to_string(), String::new()),
         Err(msg) => return (2, String::new(), format!("{msg}\n")),
@@ -1064,7 +1064,7 @@ static BUILTIN_REGISTRY: &[BuiltinSpec] = &[
         false,
         false,
     ),
-    BuiltinSpec::full("websearch", Some(|c, _, _| Some(Rc::new(WebsearchCommand { stats: c.stats.clone() }))), d_websearch, DirectTier::None, false, false),
+    BuiltinSpec::full("websearch", Some(|c, _, _| Some(Rc::new(WebsearchCommand { ctx: c.clone() }))), d_websearch, DirectTier::None, false, false),
     BuiltinSpec::full("mkdir", Some(|c, _, _| Some(Rc::new(GuardedMkdirCommand { ctx: c.clone() }))), d_mkdir, DirectTier::None, false, false),
     BuiltinSpec::full("rm", Some(|c, _, _| Some(Rc::new(GuardedRmCommand { ctx: c.clone() }))), d_rm, DirectTier::None, false, false),
     BuiltinSpec::full("cp", Some(|c, _, _| Some(Rc::new(GuardedCpCommand { ctx: c.clone() }))), d_cp, DirectTier::None, false, false),
@@ -4418,6 +4418,10 @@ Usage: websearch <query>... [OPTIONS]
 Options:
   -n, --limit N      Maximum search results (default 8)
   --fetch N          Fetch and digest top N result pages
+  --first K          Return after K successful nonempty pages (requires --fetch)
+  --prefetch N       Warm 1-4 pages after a search (persistent host, no --fetch)
+  --rank             Rank fetched pages and reference repeated paragraphs
+  --npm NAME         Add NAME@version from the current package-lock.json
   --max-chars N      Maximum output characters per page
   --fresh            Bypass search/page cache
   --timeout MS       Request timeout in milliseconds
@@ -4428,25 +4432,34 @@ const WEBSEARCH_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("fresh", None, Some("fresh")),
     FlagSpec::usize_range("limit", Some('n'), Some("limit"), 0, usize::MAX),
     FlagSpec::usize_range("fetch", None, Some("fetch"), 0, usize::MAX),
+    FlagSpec::usize_range("first", None, Some("first"), 1, 12),
+    FlagSpec::usize_range("prefetch", None, Some("prefetch"), 1, 4),
+    FlagSpec::flag("rank", None, Some("rank")),
+    FlagSpec::str("npm", None, Some("npm")),
     FlagSpec::usize_range("max_chars", None, Some("max-chars"), 0, usize::MAX),
     FlagSpec::u64_range("timeout", None, Some("timeout"), 0, u64::MAX),
 ];
 
 struct WebsearchCommand {
-    stats: Arc<ExecStats>,
+    ctx: ExecCtx,
 }
 
 impl ShellCommand for WebsearchCommand {
     fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
-        self.stats.used_builtin.store(true, Ordering::Relaxed);
-        let stats = self.stats.clone();
+        let ctx = self.ctx.clone();
+        let stats = ctx.stats.clone();
+        stats.used_builtin.store(true, Ordering::Relaxed);
         async move {
             let args = arg_strings(&context.args);
             let stdout = context.stdout;
             let stderr = context.stderr;
 
             let env = context.state.env_vars().clone();
-            let opts = match parse_websearch_args(&args) {
+            let cwd = context.state.cwd().clone();
+            let parsed = tokio::task::spawn_blocking(move || parse_websearch_args(&args, &cwd, &ctx))
+                .await
+                .unwrap_or_else(|_| Err("websearch: argument worker failed".into()));
+            let opts = match parsed {
                 Ok(Some(o)) => o,
                 Ok(None) => {
                     write_pipes_async(stdout, stderr, WEBSEARCH_USAGE.as_bytes().to_vec(), Vec::new()).await;
@@ -4475,13 +4488,25 @@ impl ShellCommand for WebsearchCommand {
     }
 }
 
-fn parse_websearch_args(args: &[String]) -> Result<Option<web::SearchOptions>, String> {
+fn parse_websearch_args(args: &[String], cwd: &Path, ctx: &ExecCtx) -> Result<Option<web::SearchOptions>, String> {
     let parsed = PosixArgParser::parse("websearch", WEBSEARCH_FLAGS, args, ParseOptions::default())?;
     if parsed.has("help") {
         return Ok(None);
     }
     let limit = parsed.last_usize("limit").unwrap_or(8);
     let fetch_count = parsed.last_usize("fetch").unwrap_or(0);
+    let first = parsed.last_usize("first");
+    let rank = parsed.has("rank");
+    if rank && fetch_count == 0 {
+        return Err("websearch: --rank requires --fetch N".into());
+    }
+    let prefetch = parsed.last_usize("prefetch").unwrap_or(0);
+    if prefetch > 0 && (fetch_count > 0 || parsed.has("fresh")) {
+        return Err("websearch: --prefetch cannot be combined with --fetch or --fresh".into());
+    }
+    if first.is_some_and(|k| k > fetch_count) {
+        return Err("websearch: --first K requires --fetch N with N >= K".into());
+    }
     let query_parts = parsed.positionals();
     if query_parts.is_empty() {
         return Err(
@@ -4489,11 +4514,19 @@ fn parse_websearch_args(args: &[String]) -> Result<Option<web::SearchOptions>, S
                 .to_string(),
         );
     }
-    let effective_limit = limit.max(fetch_count).max(1);
+    let effective_limit = limit.max(fetch_count).max(prefetch).max(1);
+    let query = query_parts.join(" ");
+    let query = match parsed.last_str("npm") {
+        Some(name) => super::npm_query::query(ctx, cwd, name, &query)?,
+        None => query,
+    };
     Ok(Some(web::SearchOptions {
-        query: query_parts.join(" "),
+        query,
         limit: effective_limit,
         fetch_count,
+        first,
+        prefetch,
+        rank,
         max_chars: parsed.last_usize("max_chars"),
         fresh: parsed.has("fresh"),
         timeout_ms: parsed.last_u64("timeout"),
@@ -7575,6 +7608,47 @@ mod tests {
 
     fn strings(xs: &[&str]) -> Vec<String> {
         xs.iter().map(|x| (*x).to_string()).collect()
+    }
+
+    #[test]
+    fn websearch_new_flags_are_opt_in_and_validate_combinations() {
+        let ctx = plain_ctx(None);
+        let parse = |xs: &[&str]| parse_websearch_args(&strings(xs), Path::new("."), &ctx);
+        let base = parse(&["api"]).unwrap().unwrap();
+        assert_eq!((base.first, base.prefetch, base.rank), (None, 0, false));
+        assert_eq!(base.query, "api");
+        for invalid in [
+            &["api", "--fetch", "1", "--first", "2"][..],
+            &["api", "--first", "1"],
+            &["api", "--rank"],
+            &["api", "--prefetch", "5"],
+            &["api", "--prefetch", "1", "--fresh"],
+            &["api", "--prefetch", "1", "--fetch", "2"],
+        ] {
+            assert!(parse(invalid).is_err(), "{invalid:?}");
+        }
+        let opt = parse(&["api", "--fetch", "4", "--first", "2", "--rank"]).unwrap().unwrap();
+        assert!(opt.rank && opt.first == Some(2));
+        assert_eq!(parse(&["api","--prefetch","2"]).unwrap().unwrap().prefetch, 2);
+    }
+
+    #[test]
+    fn websearch_npm_uses_explicit_locked_version_and_honors_root() {
+        let dir = wave1_dir("npm_query");
+        let ctx = plain_ctx(Some(dir.clone()));
+        let parse = |cwd: &Path, name: &str| {
+            parse_websearch_args(&strings(&["hook", "--npm", name]), cwd, &ctx)
+        };
+        let lock = dir.join("package-lock.json");
+        std::fs::write(&lock, r#"{"packages":{"node_modules/@demo/pkg":{"version":"2.1.0","resolved":"private"}}}"#).unwrap();
+        assert_eq!(parse(&dir, "@demo/pkg").unwrap().unwrap().query, "@demo/pkg@2.1.0 documentation hook");
+        assert!(parse(&dir,"missing").is_err());
+        assert!(parse(&dir,"../pkg").is_err());
+        assert!(parse(dir.parent().unwrap(),"pkg").unwrap_err().contains("--root"));
+        std::fs::write(&lock, r#"{"dependencies":{"pkg":{"version":"1.0.0-beta.2"}}}"#).unwrap();
+        assert_eq!(parse(&dir, "pkg").unwrap().unwrap().query, "pkg@1.0.0-beta.2 documentation hook");
+        std::fs::remove_file(lock).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     fn wave1_dir(tag: &str) -> PathBuf {

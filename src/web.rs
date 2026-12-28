@@ -9,7 +9,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use futures::future::join_all;
+mod flight;
+mod prefetch;
+mod rank;
+mod schedule;
 use htmd::element_handler::{ElementHandler, HandlerResult, Handlers};
 use htmd::node::{Node, NodeType};
 use htmd::{Element, HtmlToMarkdown};
@@ -191,7 +194,7 @@ fn is_fake_ip_candidate(ip: IpAddr) -> bool {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Hash, PartialEq, Eq)]
 struct ProxyConfig {
     http_proxy: Option<String>,
     https_proxy: Option<String>,
@@ -2032,6 +2035,21 @@ async fn fetch_url_internal(
         return fail_fetch(start, msg, 2, "web · blocked");
     }
 
+    // A waiter must still use its own cache policy, filters and SSRF checks.
+    // Never merge explicit refreshes, writes or URLs with credentials.
+    let timeout = Duration::from_millis(opts.timeout_ms.unwrap_or(DEFAULT_TOTAL_TIMEOUT_MS).max(100));
+    let timed_out_msg = || format!("fetch: {}: timed out after {}ms", opts.url, timeout.as_millis());
+    let flight = (!opts.fresh && opts.out_file.is_none() && hide_logins(&opts.url) == opts.url)
+        .then(|| flight::Flight::register(&opts.url, opts.raw, initial_policy, &proxy_cfg));
+    let _permit = if let Some(flight) = &flight {
+        match tokio::time::timeout(timeout, flight.enter()).await {
+            Ok(guard) => Some(guard),
+            Err(_) => return fail_fetch(start, timed_out_msg(), 124, "web · timed out"),
+        }
+    } else {
+        None
+    };
+
     // Fast path: in-memory + local TTL disk cache (< 1 ms)
     let mut expired_cached: Option<CachedRecord> = None;
     if !opts.fresh && opts.out_file.is_none() {
@@ -2081,9 +2099,7 @@ async fn fetch_url_internal(
         }
     }
 
-    let timeout = Duration::from_millis(opts.timeout_ms.unwrap_or(DEFAULT_TOTAL_TIMEOUT_MS).max(100));
-    let deadline = Instant::now() + timeout;
-    let timed_out_msg = || format!("fetch: {}: timed out after {}ms", opts.url, timeout.as_millis());
+    let deadline = start + timeout;
     let (initial_url, mut cur_route) = match tokio::time::timeout(
         deadline.saturating_duration_since(Instant::now()),
         validate_hop_and_route(&opts.url, initial_policy, &proxy_cfg),
@@ -4097,6 +4113,9 @@ pub struct SearchOptions {
     pub query: String,
     pub limit: usize,
     pub fetch_count: usize,
+    pub first: Option<usize>,
+    pub prefetch: usize,
+    pub rank: bool,
     pub max_chars: Option<usize>,
     pub fresh: bool,
     pub timeout_ms: Option<u64>,
@@ -4193,11 +4212,15 @@ pub async fn run_websearch_with_env(
     }
 
     if opts.fetch_count == 0 {
+        let warming = prefetch::start(&hits, &opts, env);
         let mut out = String::from("[untrusted web results]\n");
         for (idx, hit) in hits.iter().enumerate() {
             let title = collapse_whitespace_single_line(&hit.title);
             let snip = collapse_whitespace_single_line(&hit.snippet);
             out.push_str(&format!("{}. {} | {} | {}\n", idx + 1, title, hit.url, snip));
+        }
+        if opts.prefetch > 0 {
+            out.push_str(&format!("[prefetch: scheduled {warming} background requests]\n"));
         }
         return SearchOutcome {
             stdout: out,
@@ -4233,8 +4256,21 @@ pub async fn run_websearch_with_env(
             Some(env),
         )
     });
-    let fetched = join_all(futs).await;
-    assemble_websearch_outcome(provider.name(), &hits[..n_fetch], &fetched)
+    let mut pages = schedule::collect_pages(futs, opts.first).await;
+    if opts.rank {
+        rank::reorder(&hits, &mut pages, &opts.query);
+    }
+    let skipped = n_fetch - pages.len();
+    let (selected, fetched): (Vec<_>, Vec<_>) = pages
+        .into_iter()
+        .map(|(index, page)| (hits[index].clone(), page))
+        .unzip();
+    let mut outcome = assemble_websearch_outcome(provider.name(), &selected, &fetched);
+    if skipped > 0 {
+        outcome.stdout.push_str(&format!("\n[partial: stopped early, {skipped} pending pages omitted]\n"));
+        outcome.web_tag.push_str(&format!(" · {skipped} omitted"));
+    }
+    outcome
 }
 
 /// Builds the websearch report from the fetched pages. A failed page keeps

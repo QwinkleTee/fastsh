@@ -1,5 +1,6 @@
 mod batch;
 mod exec;
+mod npm_query;
 pub(crate) mod fence;
 mod fs_ops;
 mod mktemp;

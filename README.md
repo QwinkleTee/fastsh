@@ -83,6 +83,22 @@ See [`BENCHMARKS.md`](BENCHMARKS.md) for reproducible commands, recorded video r
 
 ---
 
+### Control search latency
+
+Use a configured search provider. The default `websearch --fetch N` still waits for all requested pages in provider order.
+
+```sh
+websearch "watch compiler API" --npm typescript --fetch 6 --first 3 --rank
+websearch "Tokio task cancellation" --prefetch 2
+```
+
+- `--first K` stops waiting once K page fetches succeed with nonempty output. It cancels pending page futures, marks partial results, and does not assess correctness. A slow authoritative page might be missing. Failed requests and snippets do not count. Use K from 1 through min(N, 12).
+- `--rank` ranks completed digests by query term coverage, then references identical long paragraphs in earlier sources. Source URLs stay attached. Require `--fetch N` for this option.
+- `--prefetch N` returns search results and schedules up to four distinct background GETs for the existing cache. Use a persistent MCP host. Exiting a CLI process cancels unfinished work. The strict search network policy applies. Speculative traffic is opt-in and cannot be combined with `--fresh` or `--fetch`.
+- `--npm NAME` reads up to 16 MiB from the working directory's `package-lock.json` (root entries only). It sends the selected package name and locked version as additional search terms. Avoid this flag for private package names. Verify the version on the retrieved page.
+
+Concurrent ordinary reads of one URL with matching representation and route policy share a cache fill within the process. Each caller retains its own formatting. Explicit refreshes, file output and URLs containing login information skip coalescing.
+
 ## 5-Second Install (Previewable & Reversible)
 
 Download `fastsh-windows-x86_64.exe` (Intel/AMD) or `fastsh-windows-arm64.exe` (Snapdragon / Windows on ARM) from [GitHub Releases](../../releases), verify `SHA256SUMS.txt`, and run:
