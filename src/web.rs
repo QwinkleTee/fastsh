@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use futures::future::join_all;
+mod schedule;
 use htmd::element_handler::{ElementHandler, HandlerResult, Handlers};
 use htmd::node::{Node, NodeType};
 use htmd::{Element, HtmlToMarkdown};
@@ -4097,6 +4097,7 @@ pub struct SearchOptions {
     pub query: String,
     pub limit: usize,
     pub fetch_count: usize,
+    pub first: Option<usize>,
     pub max_chars: Option<usize>,
     pub fresh: bool,
     pub timeout_ms: Option<u64>,
@@ -4233,8 +4234,18 @@ pub async fn run_websearch_with_env(
             Some(env),
         )
     });
-    let fetched = join_all(futs).await;
-    assemble_websearch_outcome(provider.name(), &hits[..n_fetch], &fetched)
+    let pages = schedule::collect_pages(futs, opts.first).await;
+    let skipped = n_fetch - pages.len();
+    let (selected, fetched): (Vec<_>, Vec<_>) = pages
+        .into_iter()
+        .map(|(index, page)| (hits[index].clone(), page))
+        .unzip();
+    let mut outcome = assemble_websearch_outcome(provider.name(), &selected, &fetched);
+    if skipped > 0 {
+        outcome.stdout.push_str(&format!("\n[partial: stopped early, {skipped} pending pages omitted]\n"));
+        outcome.web_tag.push_str(&format!(" · {skipped} omitted"));
+    }
+    outcome
 }
 
 /// Builds the websearch report from the fetched pages. A failed page keeps

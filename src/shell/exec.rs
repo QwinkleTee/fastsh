@@ -4418,6 +4418,7 @@ Usage: websearch <query>... [OPTIONS]
 Options:
   -n, --limit N      Maximum search results (default 8)
   --fetch N          Fetch and digest top N result pages
+  --first K          Return after K successful nonempty pages (requires --fetch)
   --max-chars N      Maximum output characters per page
   --fresh            Bypass search/page cache
   --timeout MS       Request timeout in milliseconds
@@ -4428,6 +4429,7 @@ const WEBSEARCH_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("fresh", None, Some("fresh")),
     FlagSpec::usize_range("limit", Some('n'), Some("limit"), 0, usize::MAX),
     FlagSpec::usize_range("fetch", None, Some("fetch"), 0, usize::MAX),
+    FlagSpec::usize_range("first", None, Some("first"), 1, 12),
     FlagSpec::usize_range("max_chars", None, Some("max-chars"), 0, usize::MAX),
     FlagSpec::u64_range("timeout", None, Some("timeout"), 0, u64::MAX),
 ];
@@ -4482,6 +4484,10 @@ fn parse_websearch_args(args: &[String]) -> Result<Option<web::SearchOptions>, S
     }
     let limit = parsed.last_usize("limit").unwrap_or(8);
     let fetch_count = parsed.last_usize("fetch").unwrap_or(0);
+    let first = parsed.last_usize("first");
+    if first.is_some_and(|k| k > fetch_count) {
+        return Err("websearch: --first K requires --fetch N with N >= K".into());
+    }
     let query_parts = parsed.positionals();
     if query_parts.is_empty() {
         return Err(
@@ -4494,6 +4500,7 @@ fn parse_websearch_args(args: &[String]) -> Result<Option<web::SearchOptions>, S
         query: query_parts.join(" "),
         limit: effective_limit,
         fetch_count,
+        first,
         max_chars: parsed.last_usize("max_chars"),
         fresh: parsed.has("fresh"),
         timeout_ms: parsed.last_u64("timeout"),
