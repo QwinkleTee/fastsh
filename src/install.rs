@@ -88,6 +88,8 @@ pub struct HomePaths {
     pub codebuddy_home: PathBuf,
     /// Qoder CLI directory: `QODER_CONFIG_DIR` (with `~` expansion), else `%USERPROFILE%\.qoder`.
     pub qoder_home: PathBuf,
+    /// Qoder CN desktop directory: `QODER_CN_CONFIG_DIR` (with `~` expansion), else `%USERPROFILE%\.qoder-cn`.
+    pub qoder_cn_home: PathBuf,
     /// Strata home directory: `STRATA_HOME` (with `~` expansion), else `%USERPROFILE%\.strata`.
     /// Its embedded DSH harness home lives at `<strata_home>\data\agent\home`.
     pub strata_home: PathBuf,
@@ -437,6 +439,11 @@ impl HomePaths {
             std::env::var("QODER_CONFIG_DIR").ok().as_deref(),
             ".qoder",
         );
+        let qoder_cn_home = resolve_env_home(
+            &user_profile,
+            std::env::var("QODER_CN_CONFIG_DIR").ok().as_deref(),
+            ".qoder-cn",
+        );
         let strata_home = resolve_env_home(
             &user_profile,
             std::env::var("STRATA_HOME").ok().as_deref(),
@@ -478,6 +485,7 @@ impl HomePaths {
             copilot_home,
             codebuddy_home,
             qoder_home,
+            qoder_cn_home,
             strata_home,
             atomcode_home,
             crush_home,
@@ -504,6 +512,7 @@ impl HomePaths {
             HomeBase::CopilotHome => &self.copilot_home,
             HomeBase::CodeBuddyHome => &self.codebuddy_home,
             HomeBase::QoderHome => &self.qoder_home,
+            HomeBase::QoderCnHome => &self.qoder_cn_home,
             HomeBase::StrataHome => &self.strata_home,
             HomeBase::AtomCodeHome => &self.atomcode_home,
             HomeBase::CrushHome => &self.crush_home,
@@ -7532,6 +7541,7 @@ mod tests {
                 copilot_home: up.join(".copilot"),
                 codebuddy_home: up.join(".codebuddy"),
                 qoder_home: up.join(".qoder"),
+                qoder_cn_home: up.join(".qoder-cn"),
                 strata_home: up.join(".strata"),
                 atomcode_home: up.join(".atomcode"),
                 crush_home: up.join(".config").join("crush"),
@@ -10271,6 +10281,40 @@ model:
         let out = install_crush(&homes, &exe, false, None);
         assert!(out.contains("already has an `mcp.fastsh` entry"), "{out}");
         assert!(!crushrc.exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn qoder_cn_install_and_uninstall_stay_separate_from_qoder_cli_issue300() {
+        let (base, homes) = temp_homes("qoder_cn");
+        fs::create_dir_all(&homes.qoder_cn_home).unwrap();
+        let cn_cfg = homes.qoder_cn_home.join("mcp.json");
+        let cn_rules = homes.qoder_cn_home.join("AGENTS.md");
+        fs::write(&cn_cfg, r#"{"mcpServers":{"other":{"command":"x","args":[]}}}"#).unwrap();
+        let cli_cfg = homes.qoder_home.join("settings.json");
+        let cli_rules = homes.qoder_home.join("AGENTS.md");
+        let exe = std::env::current_exe().unwrap();
+
+        let only_cn = ["qoder-cn".to_string()];
+        let out = run_install_filtered(&homes, &exe, false, None, true, false, Some(&only_cn))
+            .unwrap();
+        assert!(out.contains("Qoder CN"), "out: {out}");
+        assert!(!cli_cfg.exists(), "must not touch Qoder CLI settings.json");
+        assert!(!cli_rules.exists(), "must not touch Qoder CLI AGENTS.md");
+
+        let cn_val: Value =
+            serde_json::from_str(&fs::read_to_string(&cn_cfg).unwrap()).unwrap();
+        assert_eq!(cn_val["mcpServers"]["other"]["command"], "x");
+        assert_eq!(cn_val["mcpServers"]["fastsh"]["args"], json!(["mcp"]));
+        assert!(has_marked_block(&cn_rules, RULE_BLOCK_START));
+
+        run_uninstall_with_paths(&homes, false).unwrap();
+        let cn_after: Value =
+            serde_json::from_str(&fs::read_to_string(&cn_cfg).unwrap()).unwrap();
+        assert_eq!(cn_after["mcpServers"]["other"]["command"], "x");
+        assert!(cn_after["mcpServers"].get("fastsh").is_none());
+        assert!(!has_marked_block(&cn_rules, RULE_BLOCK_START));
+
         let _ = fs::remove_dir_all(&base);
     }
 
