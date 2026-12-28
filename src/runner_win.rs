@@ -2516,6 +2516,19 @@ mod cmd_lookup {
         #[test]
         fn cmd_finds_programs_on_path_first_and_project_scripts_still_run() {
             let f = fixture("run");
+            // cmd.exe localizes its diagnostic. Get the exact message from
+            // the same interpreter in a directory that has no build.bat.
+            let missing = std::process::Command::new(CMD)
+                .current_dir(&f.base)
+                .env_clear()
+                .envs(&f.env)
+                .args(["/d", "/c", "build.bat"])
+                .output()
+                .unwrap();
+            assert!(!missing.status.success());
+            let message = String::from_utf8_lossy(&missing.stderr);
+            assert!(message.contains("build.bat"), "{message}");
+            let path_only = format!("TOOL-PATH\r\n{}", message.trim());
             for (args, want) in [
                 (vec!["/d", "/c", "tool"], "TOOL-PATH"),
                 (vec!["/d", "/c", "tool & echo x"], "TOOL-PATH\r\nx"),
@@ -2527,7 +2540,7 @@ mod cmd_lookup {
                 (vec!["/d", "/c", "echo x& call build.bat 1"], "x\r\nBUILD 1"),
                 (vec!["/d", "/c", "cmd", "/d", "/c", "build.bat", "1"], "BUILD 1"),
                 (vec!["/d", "/c", "cmd", "/d", "/c", "tool"], "TOOL-PATH"),
-                (vec!["/d", "/c", "tool & build.bat"], "TOOL-PATH\r\n'build.bat' is not recognized as an internal or external command,\r\noperable program or batch file."),
+                (vec!["/d", "/c", "tool & build.bat"], path_only.as_str()),
                 (vec!["/d", "/c", "if exist build.bat build 1"], "BUILD 1"),
                 (vec!["/d", "/c", "cd sub dir&& inner"], "INNER"),
             ] {
