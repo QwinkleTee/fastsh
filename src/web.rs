@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod flight;
 mod schedule;
 use htmd::element_handler::{ElementHandler, HandlerResult, Handlers};
 use htmd::node::{Node, NodeType};
@@ -191,7 +192,7 @@ fn is_fake_ip_candidate(ip: IpAddr) -> bool {
     }
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Hash, PartialEq, Eq)]
 struct ProxyConfig {
     http_proxy: Option<String>,
     https_proxy: Option<String>,
@@ -2032,6 +2033,21 @@ async fn fetch_url_internal(
         return fail_fetch(start, msg, 2, "web · blocked");
     }
 
+    // A waiter must still use its own cache policy, filters and SSRF checks.
+    // Never merge explicit refreshes, writes or URLs with credentials.
+    let timeout = Duration::from_millis(opts.timeout_ms.unwrap_or(DEFAULT_TOTAL_TIMEOUT_MS).max(100));
+    let timed_out_msg = || format!("fetch: {}: timed out after {}ms", opts.url, timeout.as_millis());
+    let flight = (!opts.fresh && opts.out_file.is_none() && hide_logins(&opts.url) == opts.url)
+        .then(|| flight::Flight::register(&opts.url, opts.raw, initial_policy, &proxy_cfg));
+    let _permit = if let Some(flight) = &flight {
+        match tokio::time::timeout(timeout, flight.enter()).await {
+            Ok(guard) => Some(guard),
+            Err(_) => return fail_fetch(start, timed_out_msg(), 124, "web · timed out"),
+        }
+    } else {
+        None
+    };
+
     // Fast path: in-memory + local TTL disk cache (< 1 ms)
     let mut expired_cached: Option<CachedRecord> = None;
     if !opts.fresh && opts.out_file.is_none() {
@@ -2081,9 +2097,7 @@ async fn fetch_url_internal(
         }
     }
 
-    let timeout = Duration::from_millis(opts.timeout_ms.unwrap_or(DEFAULT_TOTAL_TIMEOUT_MS).max(100));
-    let deadline = Instant::now() + timeout;
-    let timed_out_msg = || format!("fetch: {}: timed out after {}ms", opts.url, timeout.as_millis());
+    let deadline = start + timeout;
     let (initial_url, mut cur_route) = match tokio::time::timeout(
         deadline.saturating_duration_since(Instant::now()),
         validate_hop_and_route(&opts.url, initial_policy, &proxy_cfg),
