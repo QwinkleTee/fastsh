@@ -23,6 +23,8 @@ Strictly **3 tools** (zero `anyOf`/`oneOf`):
 
 ---
 
+For partial web results use `websearch "terms" --fetch 5 --first 2 --rank`. Omit `--first` for complete coverage. In a persistent host, `--prefetch 2` schedules speculative downloads without waiting. `--npm NAME` includes the locked package name and version in the external query. Use only for public packages.
+
 ## 2. Source Architecture (`x86_64-pc-windows-msvc`, `+crt-static`)
 
 | Path | Responsibility |
