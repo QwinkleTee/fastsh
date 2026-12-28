@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod flight;
 mod prefetch;
+mod rank;
 mod schedule;
 use htmd::element_handler::{ElementHandler, HandlerResult, Handlers};
 use htmd::node::{Node, NodeType};
@@ -4114,6 +4115,7 @@ pub struct SearchOptions {
     pub fetch_count: usize,
     pub first: Option<usize>,
     pub prefetch: usize,
+    pub rank: bool,
     pub max_chars: Option<usize>,
     pub fresh: bool,
     pub timeout_ms: Option<u64>,
@@ -4254,7 +4256,10 @@ pub async fn run_websearch_with_env(
             Some(env),
         )
     });
-    let pages = schedule::collect_pages(futs, opts.first).await;
+    let mut pages = schedule::collect_pages(futs, opts.first).await;
+    if opts.rank {
+        rank::reorder(&hits, &mut pages, &opts.query);
+    }
     let skipped = n_fetch - pages.len();
     let (selected, fetched): (Vec<_>, Vec<_>) = pages
         .into_iter()
