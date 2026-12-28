@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod flight;
+mod prefetch;
 mod schedule;
 use htmd::element_handler::{ElementHandler, HandlerResult, Handlers};
 use htmd::node::{Node, NodeType};
@@ -4112,6 +4113,7 @@ pub struct SearchOptions {
     pub limit: usize,
     pub fetch_count: usize,
     pub first: Option<usize>,
+    pub prefetch: usize,
     pub max_chars: Option<usize>,
     pub fresh: bool,
     pub timeout_ms: Option<u64>,
@@ -4208,11 +4210,15 @@ pub async fn run_websearch_with_env(
     }
 
     if opts.fetch_count == 0 {
+        let warming = prefetch::start(&hits, &opts, env);
         let mut out = String::from("[untrusted web results]\n");
         for (idx, hit) in hits.iter().enumerate() {
             let title = collapse_whitespace_single_line(&hit.title);
             let snip = collapse_whitespace_single_line(&hit.snippet);
             out.push_str(&format!("{}. {} | {} | {}\n", idx + 1, title, hit.url, snip));
+        }
+        if opts.prefetch > 0 {
+            out.push_str(&format!("[prefetch: scheduled {warming} background requests]\n"));
         }
         return SearchOutcome {
             stdout: out,
