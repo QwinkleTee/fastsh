@@ -6420,7 +6420,7 @@ async fn run_command_core(
         }
         (None, _) => resolve_cwd(cwd)?,
     };
-    if root_owned.is_some() && !resolved_cwd.is_dir() {
+    if !resolved_cwd.is_dir() {
         return Ok(quick_error_output(
             start,
             &format!("cwd is not an existing directory: {}", resolved_cwd.display()),
@@ -8329,6 +8329,34 @@ mod tests {
             "40-10", "40:10", "0-5", "0:5", "0", "5:", ":5", "a:b", "1:2:3",
         ] {
             assert!(parse_fetch_line_range(text).is_err(), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_cwd_fails_clearly_for_builtins_and_externals() {
+        let missing = std::env::temp_dir().join(format!(
+            "fastsh_missing_cwd_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&missing);
+        let cwd = missing.to_string_lossy().into_owned();
+        for cmd in ["echo ok", "pwd", "cmd.exe /d /c echo hi"] {
+            let out = run_command(cmd, Some(&cwd), Some(10_000)).await.unwrap();
+            assert_eq!(out.exit_code, 1, "{cmd}: stdout={:?} stderr={:?}", out.stdout, out.stderr);
+            assert!(
+                out.stderr.contains("cwd is not an existing directory"),
+                "{cmd}: {:?}",
+                out.stderr
+            );
+            assert!(
+                !out.stderr.contains("OS error 267"),
+                "{cmd}: {:?}",
+                out.stderr
+            );
         }
     }
 }
