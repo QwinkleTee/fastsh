@@ -10167,7 +10167,7 @@ fn eval_simple_expanded(
             return Ok(Flow::Exit(1));
         }
         frame.stats.used_external.store(true, Ordering::Relaxed);
-        let os_args: Vec<OsString> = rest_args
+        let mut os_args: Vec<OsString> = rest_args
             .iter()
             .enumerate()
             .map(|(i, a)| match verbatim.get(i + 1) {
@@ -10176,6 +10176,13 @@ fn eval_simple_expanded(
                 _ => OsString::from(&*to_native_program_arg(a)),
             })
             .collect();
+        if is_stand_in {
+            if let Some(patched) =
+                super::exec::with_fd_fallback_path_separator(&cmd_name.to_ascii_lowercase(), &os_args)
+            {
+                os_args = patched;
+            }
+        }
         let launch = runner_win::with_interpreter(cmd_name, exe, os_args, &frame.cwd, &child_env);
         let (exe, os_args) = match launch {
             Ok(launch) => launch,

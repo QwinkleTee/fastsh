@@ -1208,6 +1208,31 @@ struct OptOutBuiltinCommand {
     deadline: Option<Instant>,
 }
 
+/// Keep forward-slash paths when falling back from built-in `fd` to the real `fd`
+/// binary on Windows so downstream `xargs`/POSIX stages do not eat backslashes (#306).
+pub(super) fn with_fd_fallback_path_separator(
+    lower: &str,
+    args: &[OsString],
+) -> Option<Vec<OsString>> {
+    if lower != "fd" {
+        return None;
+    }
+    let has_explicit = args
+        .iter()
+        .take_while(|a| a.to_string_lossy() != "--")
+        .any(|a| {
+            let s = a.to_string_lossy();
+            s == "--path-separator" || s.starts_with("--path-separator=")
+        });
+    if has_explicit {
+        return None;
+    }
+    let mut out = Vec::with_capacity(args.len() + 1);
+    out.push(OsString::from("--path-separator=/"));
+    out.extend(args.iter().cloned());
+    Some(out)
+}
+
 pub(super) fn check_unsupported_flag_for_fallback(name: &str, args: &[String]) -> Option<String> {
     if name == "find" {
         return super::search::check_find_unsupported_expr(args);
@@ -4848,6 +4873,7 @@ impl ShellCommand for ExternalWinCommand {
             let stats_for_ext = ctx.stats.clone();
             let abort_ev = ctx.abort_event.clone();
             let code = tokio::task::spawn_blocking(move || {
+                let is_fallback = resolved_exe.is_some();
                 let resolved = match resolved_exe {
                     Some(p) => Ok(p),
                     None => runner_win::resolve_executable(OsStr::new(&command_name), &cwd, &env),
@@ -4865,6 +4891,12 @@ impl ShellCommand for ExternalWinCommand {
                     let _ = stderr.write_line(&msg);
                     return 1;
                 }
+                let args = if is_fallback {
+                    with_fd_fallback_path_separator(&command_name.to_ascii_lowercase(), &args)
+                        .unwrap_or(args)
+                } else {
+                    args
+                };
                 let launch = runner_win::with_interpreter(&command_name, exe, args, &cwd, &env);
                 let (exe, args) = match launch {
                     Ok(launch) => launch,
@@ -5486,7 +5518,10 @@ async fn run_direct_external_fallback(
     stdin: Option<ShellPipeReader>,
 ) -> anyhow::Result<(i32, String, String)> {
     let stats = &ctx.stats;
-    let os_args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
+    let mut os_args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
+    if let Some(patched) = with_fd_fallback_path_separator(lower, &os_args) {
+        os_args = patched;
+    }
     let readonly_ext = is_readonly_external(lower, &os_args);
     let invalidate_root = ctx.root.as_deref().unwrap_or(cwd).to_path_buf();
     let watch = cancel.is_some() || timeout_ms.is_some();
@@ -7321,13 +7356,15 @@ fn dispatch_subcommand_inner(
     stdin_opt: Option<ShellPipeReader>,
 ) -> DispatchCapture {
     let lower = cmd_name.to_ascii_lowercase();
+    let mut is_fallback = false;
     if let Some(spec) = BUILTIN_REGISTRY.iter().find(|b| b.name == lower) {
         if !is_builtin_opted_out_env(spec, Some(env), ctx.root.is_some()) {
             if let Some(dispatch) = spec.direct_dispatch {
                 // One PATH probe, only for an invocation the built-in would reject.
                 let probe = check_unsupported_flag_for_fallback(&lower, args)
                     .map(|_| resolve_safe_external_fallback(&lower, cwd, env, ctx));
-                if !matches!(probe, Some(Ok(_))) {
+                is_fallback = matches!(probe, Some(Ok(_)));
+                if !is_fallback {
                     let note = match probe {
                         Some(Err(why)) => fallback_reason_note(&lower, why),
                         _ => String::new(),
@@ -7385,10 +7422,15 @@ fn dispatch_subcommand_inner(
             ..SubcommandOutput::default()
         });
     }
-    let os_args: Vec<OsString> = args
+    let mut os_args: Vec<OsString> = args
         .iter()
         .map(|a| OsString::from(&*super::preprocess::to_native_program_arg(a)))
         .collect();
+    if is_fallback {
+        if let Some(patched) = with_fd_fallback_path_separator(&lower, &os_args) {
+            os_args = patched;
+        }
+    }
     let (exe, os_args) = match runner_win::with_interpreter(cmd_name, exe, os_args, cwd, env) {
         Ok(launch) => launch,
         Err(msg) => {
@@ -8330,5 +8372,27 @@ mod tests {
         ] {
             assert!(parse_fetch_line_range(text).is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn fd_fallback_injects_forward_slash_separator_unless_explicit() {
+        let os = |xs: &[&str]| xs.iter().map(OsString::from).collect::<Vec<_>>();
+        assert_eq!(
+            with_fd_fallback_path_separator("fd", &os(&["-t", "f", "-S", "+1b", ".", "."])),
+            Some(os(&["--path-separator=/", "-t", "f", "-S", "+1b", ".", "."]))
+        );
+        assert_eq!(
+            with_fd_fallback_path_separator("fd", &os(&["--", "--path-separator", "\\", "."])),
+            Some(os(&["--path-separator=/", "--", "--path-separator", "\\", "."]))
+        );
+        assert_eq!(
+            with_fd_fallback_path_separator("fd", &os(&["--path-separator", "\\", "."])),
+            None
+        );
+        assert_eq!(
+            with_fd_fallback_path_separator("fd", &os(&["--path-separator=\\", "."])),
+            None
+        );
+        assert_eq!(with_fd_fallback_path_separator("rg", &os(&["-S", "pat"])), None);
     }
 }
