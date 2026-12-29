@@ -1377,6 +1377,30 @@ fn add_hint(stats: &ExecStats, note: String) {
     });
 }
 
+/// Pass `--path-separator=/` when falling back to the real `fd` so its output matches
+/// the built-in's `/` separators instead of breaking POSIX `xargs` with `\`.
+fn inject_fd_path_separator(name: &str, args: &mut Vec<OsString>) {
+    if !name.eq_ignore_ascii_case("fd") {
+        return;
+    }
+    for arg in args.iter() {
+        let s = arg.to_string_lossy();
+        if s == "--" {
+            break;
+        }
+        if s == "--path-separator"
+            || s.starts_with("--path-separator=")
+            || s == "-h"
+            || s == "--help"
+            || s == "-V"
+            || s == "--version"
+        {
+            return;
+        }
+    }
+    args.insert(0, OsString::from("--path-separator=/"));
+}
+
 fn resolve_safe_external_fallback(
     name: &str,
     cwd: &Path,
@@ -4835,7 +4859,10 @@ impl ShellCommand for ExternalWinCommand {
             }
             let cwd = context.state.cwd().clone();
             let env = context.state.env_vars().clone();
-            let args = context.args;
+            let mut args = context.args;
+            if resolved_exe.is_some() {
+                inject_fd_path_separator(&command_name, &mut args);
+            }
             let has_stdin = stdin_is_connected(&context.stdin);
             let stdin_opt = if has_stdin {
                 Some(PipeReadAdapter(context.stdin))
@@ -5486,7 +5513,8 @@ async fn run_direct_external_fallback(
     stdin: Option<ShellPipeReader>,
 ) -> anyhow::Result<(i32, String, String)> {
     let stats = &ctx.stats;
-    let os_args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
+    let mut os_args: Vec<OsString> = args.into_iter().map(OsString::from).collect();
+    inject_fd_path_separator(lower, &mut os_args);
     let readonly_ext = is_readonly_external(lower, &os_args);
     let invalidate_root = ctx.root.as_deref().unwrap_or(cwd).to_path_buf();
     let watch = cancel.is_some() || timeout_ms.is_some();
@@ -7321,13 +7349,16 @@ fn dispatch_subcommand_inner(
     stdin_opt: Option<ShellPipeReader>,
 ) -> DispatchCapture {
     let lower = cmd_name.to_ascii_lowercase();
+    let mut is_fd_fallback = false;
     if let Some(spec) = BUILTIN_REGISTRY.iter().find(|b| b.name == lower) {
         if !is_builtin_opted_out_env(spec, Some(env), ctx.root.is_some()) {
             if let Some(dispatch) = spec.direct_dispatch {
                 // One PATH probe, only for an invocation the built-in would reject.
                 let probe = check_unsupported_flag_for_fallback(&lower, args)
                     .map(|_| resolve_safe_external_fallback(&lower, cwd, env, ctx));
-                if !matches!(probe, Some(Ok(_))) {
+                if matches!(probe, Some(Ok(_))) {
+                    is_fd_fallback = lower == "fd";
+                } else {
                     let note = match probe {
                         Some(Err(why)) => fallback_reason_note(&lower, why),
                         _ => String::new(),
@@ -7385,10 +7416,13 @@ fn dispatch_subcommand_inner(
             ..SubcommandOutput::default()
         });
     }
-    let os_args: Vec<OsString> = args
+    let mut os_args: Vec<OsString> = args
         .iter()
         .map(|a| OsString::from(&*super::preprocess::to_native_program_arg(a)))
         .collect();
+    if is_fd_fallback {
+        inject_fd_path_separator(&lower, &mut os_args);
+    }
     let (exe, os_args) = match runner_win::with_interpreter(cmd_name, exe, os_args, cwd, env) {
         Ok(launch) => launch,
         Err(msg) => {
@@ -8330,5 +8364,49 @@ mod tests {
         ] {
             assert!(parse_fetch_line_range(text).is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn fd_fallback_injects_forward_slash_separator() {
+        let mut args: Vec<OsString> = ["-t", "f", "-S", "+1b", ".", "."]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        inject_fd_path_separator("fd", &mut args);
+        assert_eq!(args[0], OsString::from("--path-separator=/"));
+        assert_eq!(args.len(), 7);
+
+        // Preserve explicit caller separator, -- terminator, and help/version flags.
+        let mut explicit: Vec<OsString> = ["--path-separator=\\", ".", "."]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        inject_fd_path_separator("fd", &mut explicit);
+        assert_eq!(explicit[0], OsString::from("--path-separator=\\"));
+        assert_eq!(explicit.len(), 3);
+
+        let mut split_flag: Vec<OsString> = ["--path-separator", "\\", "."]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        inject_fd_path_separator("fd", &mut split_flag);
+        assert_eq!(split_flag[0], OsString::from("--path-separator"));
+
+        let mut help: Vec<OsString> = ["--help"].into_iter().map(OsString::from).collect();
+        inject_fd_path_separator("fd", &mut help);
+        assert_eq!(help, vec![OsString::from("--help")]);
+
+        // Only applies to `fd`.
+        let mut rg: Vec<OsString> = ["-u", "foo"].into_iter().map(OsString::from).collect();
+        inject_fd_path_separator("rg", &mut rg);
+        assert_eq!(rg[0], OsString::from("-u"));
+
+        // `--` stops scanning: `--path-separator` after `--` is a pattern, not a flag.
+        let mut after_sep: Vec<OsString> = ["--", "--path-separator"]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        inject_fd_path_separator("fd", &mut after_sep);
+        assert_eq!(after_sep[0], OsString::from("--path-separator=/"));
     }
 }
