@@ -3225,8 +3225,13 @@ fn spawn_into_job_with_stdio(
     drop(stderr_write);
 
     if ok == 0 {
+        let hint = if create_err == 267 {
+            format!(" (working directory does not exist or is invalid: {})", cwd.display())
+        } else {
+            String::new()
+        };
         return Err(format!(
-            "CreateProcessW('{}') failed: OS error {create_err}",
+            "CreateProcessW('{}') failed: OS error {create_err}{hint}",
             actual_prog.display(),
         ));
     }
