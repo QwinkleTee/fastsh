@@ -3970,6 +3970,14 @@ impl<'a> Preflight<'a> {
                 _ => return self.report(format!("`{name} {flag}`")),
             }
         }
+        if name == "time" {
+            while args
+                .get(at)
+                .is_some_and(|a| crate::builtins_text::split_env_assignment(a).is_some())
+            {
+                at += 1;
+            }
+        }
         let Some(word) = words.get(at) else {
             if name == "exec" {
                 self.report("`exec` with redirections; redirect a `{ ...; }` group instead");

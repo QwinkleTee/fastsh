@@ -3825,6 +3825,19 @@ const TIME_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
+pub(crate) fn split_env_assignment(word: &str) -> Option<(&str, &str)> {
+    let (name, value) = word.split_once('=')?;
+    let mut chars = name.chars();
+    let first = chars.next()?;
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return None;
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    Some((name, value))
+}
+
 pub(crate) fn run_time_sync(
     args: &[String],
     cwd: &Path,
@@ -3865,8 +3878,38 @@ pub(crate) fn run_time_sync(
         pipe_bytes(stdout, stderr, b"", b"time: missing command\n");
         return 2;
     }
+    let mut assigns = Vec::new();
+    let mut cmd_idx = rest.len();
+    for (idx, word) in rest.iter().enumerate() {
+        if let Some((k, v)) = split_env_assignment(word) {
+            assigns.push((k, v));
+        } else {
+            cmd_idx = idx;
+            break;
+        }
+    }
     let start = Instant::now();
-    let out = dispatch_nested_raw("time", &rest[0], &rest[1..], cwd, env, ctx, stdin);
+    let out = if cmd_idx == rest.len() {
+        SubcommandOutput::default()
+    } else if assigns.is_empty() {
+        dispatch_nested_raw("time", &rest[cmd_idx], &rest[cmd_idx + 1..], cwd, env, ctx, stdin)
+    } else {
+        let mut env_map = env.clone();
+        for (k, v) in assigns {
+            env_map.retain(|ek, _| !ek.to_string_lossy().eq_ignore_ascii_case(k));
+            let v = crate::shell::to_native_env_value(k, v).into_owned();
+            env_map.insert(k.into(), v.into());
+        }
+        dispatch_nested_raw(
+            "time",
+            &rest[cmd_idx],
+            &rest[cmd_idx + 1..],
+            cwd,
+            &env_map,
+            ctx,
+            stdin,
+        )
+    };
     let elapsed = start.elapsed();
     let timing = if posix {
         format!("real {:.3}\nuser 0.000\nsys 0.000\n", elapsed.as_secs_f64())
@@ -9519,6 +9562,39 @@ mod tests {
         assert_eq!(r_time_ext.exit_code, 0, "{}", r_time_ext.stderr);
         assert!(r_time_ext.used_external, "external cmd under time must set used_external");
         assert_eq!(r_time_ext.stdout.trim(), "ext_ok");
+
+        let r_time_env_builtin = crate::shell::run_command("time FOO=1 echo hi", None, None)
+            .await
+            .unwrap();
+        assert_eq!(r_time_env_builtin.exit_code, 0, "{}", r_time_env_builtin.stderr);
+        assert_eq!(r_time_env_builtin.stdout, "hi\n");
+        assert!(r_time_env_builtin.stderr.contains("real\t"), "{}", r_time_env_builtin.stderr);
+
+        let r_time_env_scoped =
+            crate::shell::run_command("time -p FOO=hello printenv FOO; echo \"after=[$FOO]\"", None, None)
+                .await
+                .unwrap();
+        assert_eq!(r_time_env_scoped.exit_code, 0, "{}", r_time_env_scoped.stderr);
+        assert_eq!(r_time_env_scoped.stdout, "hello\nafter=[]\n");
+        assert!(r_time_env_scoped.stderr.contains("real "), "{}", r_time_env_scoped.stderr);
+
+        let r_time_env_ext =
+            crate::shell::run_command("time FOO=world cmd /d /c echo %FOO%", None, None)
+                .await
+                .unwrap();
+        assert_eq!(r_time_env_ext.exit_code, 0, "{}", r_time_env_ext.stderr);
+        assert!(r_time_env_ext.used_external);
+        assert_eq!(r_time_env_ext.stdout.trim(), "world");
+
+        let r_time_env_only = crate::shell::run_command("time FOO=1", None, None).await.unwrap();
+        assert_eq!(r_time_env_only.exit_code, 0, "{}", r_time_env_only.stderr);
+        assert!(r_time_env_only.stdout.is_empty());
+        assert!(r_time_env_only.stderr.contains("real\t"), "{}", r_time_env_only.stderr);
+
+        let r_time_bad_assign = crate::shell::run_command("time =notvar", None, None)
+            .await
+            .unwrap();
+        assert_eq!(r_time_bad_assign.exit_code, 127);
 
         // 5. --help works on all five new built-ins
         for help_cmd in [
