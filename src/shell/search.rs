@@ -2162,22 +2162,10 @@ fn split_sunk_line(raw: &[u8], keep_eol: bool) -> (&[u8], &'static str) {
 
 impl SearchSink<'_> {
     /// Prints a `-U` match, which can span lines, one line at a time.
-    fn print_block(&mut self, mat: &SinkMatch<'_>) {
-        let block = mat.bytes();
-        let mut lines: Vec<(usize, &[u8])> = Vec::new();
-        if self.only_matching {
-            let _ = self.matcher.find_iter(block, |m| {
-                let before = block[..m.start()].iter().filter(|b| **b == b'\n').count();
-                let parts = block[m].split(|b| *b == b'\n').enumerate();
-                // Like ripgrep, a matched newline alone prints nothing.
-                lines.extend(parts.filter(|(_, part)| !part.is_empty()).map(|(i, part)| (before + i, part)));
-                true
-            });
-        } else {
-            lines.extend(mat.lines().enumerate());
-        }
+    fn print_block(&mut self, mat: &SinkMatch<'_>) -> bool {
         let first = mat.line_number().unwrap_or(0);
-        for (i, line) in lines {
+        let aborted = || self.abort_flag.is_some_and(|f| f.load(Ordering::Relaxed));
+        let mut print = |i: usize, line: &[u8]| {
             let text = String::from_utf8_lossy(trim_crlf_bytes(line));
             let number = first + i as u64;
             let _ = match (self.prefix_name, self.line_nums) {
@@ -2186,7 +2174,42 @@ impl SearchSink<'_> {
                 (None, true) => writeln!(self.out, "{number}:{text}"),
                 (None, false) => writeln!(self.out, "{text}"),
             };
+        };
+        if !self.only_matching {
+            for (i, line) in mat.lines().enumerate() {
+                if aborted() {
+                    return false;
+                }
+                print(i, line);
+            }
+            return !aborted();
         }
+
+        let block = mat.bytes();
+        let mut previous = 0;
+        let mut before = 0;
+        let _ = self.matcher.find_iter(block, |m| {
+            if aborted() {
+                return false;
+            }
+            // Match starts are ordered. Count each newline once, including those
+            // inside the previous match, and skip the scan entirely without -n.
+            if self.line_nums {
+                before += memchr::memchr_iter(b'\n', &block[previous..m.start()]).count();
+                previous = m.start();
+            }
+            for (i, part) in block[m].split(|b| *b == b'\n').enumerate() {
+                if aborted() {
+                    return false;
+                }
+                // Like ripgrep, a matched newline alone prints nothing.
+                if !part.is_empty() {
+                    print(before + i, part);
+                }
+            }
+            true
+        });
+        !aborted()
     }
 
     fn hits(&self, line: &[u8]) -> u64 {
@@ -2218,8 +2241,7 @@ impl Sink for SearchSink<'_> {
             return Ok(false);
         }
         if searcher.multi_line_with_matcher(self.matcher) {
-            self.print_block(mat);
-            return Ok(true);
+            return Ok(self.print_block(mat));
         }
         let match_line = || {
             if self.matcher.line_terminator() == Some(grep_matcher::LineTerminator::byte(b'\n')) {
@@ -7616,6 +7638,20 @@ mod tests {
         let (code, out, err) = search(true, &["-l", foo, "-t", "nosuchtype", "needle"], &dir);
         assert_eq!((code, out.as_str(), err.as_str()), (1, "", ""));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rg_multiline_only_matching_tracks_lines_across_adjacent_matches() {
+        let cwd = Path::new(".");
+        let input = "skip\nα α b\r\nc α\n\nα".as_bytes();
+        let pattern = r"α|b\r?\nc|\n";
+        for (flags, expected) in [
+            ("-Uno", "2:α\n2:α\n2:b\n3:c\n3:α\n5:α\n"),
+            ("-Uo", "α\nα\nb\nc\nα\nα\n"),
+        ] {
+            let (code, out, err) = search_stdin(true, &[flags, pattern], cwd, input);
+            assert_eq!((code, out.as_str(), err.as_str()), (0, expected, ""));
+        }
     }
 
     #[tokio::test]
