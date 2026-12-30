@@ -2095,6 +2095,7 @@ struct SearchSink<'a> {
     found_any: Option<&'a AtomicBool>,
     abort_flag: Option<&'a AtomicBool>,
     binary_offset: Option<u64>,
+    can_stop_at_head: bool,
     line_output: LineOutput<'a>,
 }
 
@@ -2114,6 +2115,7 @@ struct LineOutput<'a> {
     count_matches: bool,
     /// GNU `grep`: `-o` skips empty matches, prints nothing under `-v` and still separates groups.
     gnu: bool,
+    head_lines: Option<u64>,
 }
 
 const OMITTED_MATCHING_LINE: &str = "[Omitted long matching line]";
@@ -2209,6 +2211,10 @@ impl Sink for SearchSink<'_> {
     ) -> Result<bool, Self::Error> {
         if self.abort_flag.is_some_and(|f| f.load(Ordering::Relaxed)) {
             return Ok(false);
+        }
+        // Streams must still be read for late I/O errors and binary markers.
+        if self.line_output.head_lines.is_some_and(|n| self.count >= n) {
+            return Ok(true);
         }
         self.count += 1;
         if let Some(flag) = self.found_any {
@@ -2320,7 +2326,7 @@ impl Sink for SearchSink<'_> {
                 (None, false) => write!(self.out, "{text}{eol}"),
             };
         }
-        Ok(true)
+        Ok(!(self.can_stop_at_head && self.line_output.head_lines == Some(self.count)))
     }
 
     fn context(
@@ -2403,6 +2409,7 @@ fn search_slice_matches(
         found_any: None,
         abort_flag: None,
         binary_offset: None,
+        can_stop_at_head: false,
         line_output,
     };
     searcher
@@ -2698,6 +2705,7 @@ fn search_one_file(
         found_any: Some(found_any),
         abort_flag: Some(abort_flag),
         binary_offset: None,
+        can_stop_at_head: false,
         line_output,
     };
 
@@ -2738,6 +2746,10 @@ fn search_one_file(
         } else {
             active_searcher
         };
+        // No more I/O can fail on an in-memory slice. An explicit binary file
+        // can replace all output with a notice even when its first N lines match.
+        sink.can_stop_at_head = line_output.head_lines.is_some()
+            && (!is_explicit || text_mode || !bytes.contains(&0));
         s.search_slice(matcher, &bytes, &mut sink)?;
     } else {
         let use_fb = encoding_mode == EncodingMode::Auto
@@ -2851,6 +2863,7 @@ pub(super) fn run_search_sync(
         max_columns: parsed.last_usize("max_columns").filter(|&n| n > 0),
         keep_eol: !is_rg || replace.is_some(),
         count_matches: is_rg && only_matching,
+        head_lines: None,
         gnu: !is_rg,
     };
     let text_mode = parsed.last_of(&["text", "ignore_binary"]) == Some("text");
@@ -3224,6 +3237,22 @@ pub(super) fn run_search_sync(
     let show_prefix = force_heading.unwrap_or(!single_file);
     let line_nums = show_line_numbers.unwrap_or(is_rg);
 
+    // Files are sorted after the parallel walk. No single file can contribute
+    // more than N lines to the first N, regardless of which worker finishes first.
+    let mut line_output = line_output;
+    if is_rg
+        && !multiline
+        && !only_matching
+        && !count_only
+        && !files_with_matches
+        && !quiet
+        && !search_stdin
+        && replace.is_none()
+        && before_ctx == 0
+        && after_ctx == 0
+    {
+        line_output.head_lines = stats.rg_head_lines;
+    }
     let prefixes = OperandPrefixes::new(&roots, &real_path_args, !is_rg && files_with_matches);
     let walk_cfg = WalkConfig {
         roots: &roots,
@@ -3620,6 +3649,7 @@ pub(super) fn search_cached_tree(
                                 max_columns: None,
                                 keep_eol: !is_rg,
                                 count_matches: false,
+                                head_lines: None,
                                 gnu: !is_rg,
                             },
                         ) {
@@ -7544,6 +7574,31 @@ mod tests {
             assert_eq!(String::from_utf8(ran.unwrap().stdout).unwrap(), stdout, "{expr}");
         }
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rg_head_bounds_each_file_but_preserves_counts_context_and_binary_notices() {
+        let dir = temp_dir("rg_head");
+        fs::write(dir.join("a"), "x1\nx2\nx3\n").unwrap();
+        fs::write(dir.join("b"), "x4\nx5\n").unwrap();
+        fs::write(dir.join("bin"), b"x1\nx2\nx3\n\0").unwrap();
+        let mut ctx = test_ctx();
+        Arc::get_mut(&mut ctx.stats).unwrap().rg_head_lines = Some(1);
+        let limited = |args: &[&str]| {
+            run_search_sync(true, &argv(args), &dir, false, None, None, &ctx).unwrap()
+        };
+        assert_eq!(limited(&["-n", "x", "b", "a"]).1, "a:1:x1\nb:1:x4\n");
+        for args in [
+            &["-c", "x", "a"][..],
+            &["-C1", "x", "a"],
+            &["-o", "x", "a"],
+            &["-U", r"x\d\n", "a"],
+            &["-n", "x", "bin"],
+            &["-n", "missing", "a"],
+        ] {
+            assert_eq!(limited(args), search(true, args, &dir), "{args:?}");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

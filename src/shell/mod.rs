@@ -150,6 +150,8 @@ pub struct ExecStats {
     pub abort_flag: Arc<AtomicBool>,
     pub(crate) arith_failed: AtomicBool,
     pub(crate) ephemeral: bool,
+    /// Positive line count of a literal, built-in head immediately after this rg stage.
+    pub(crate) rg_head_lines: Option<u64>,
     pub(crate) meta: parking_lot::Mutex<ExecMeta>,
     pub(crate) lossy_replacements: AtomicUsize,
     pub web_raw_bytes: AtomicUsize,

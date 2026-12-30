@@ -1057,7 +1057,10 @@ pub(super) fn parse_slice_line_count(is_head: bool, v: &str) -> Result<SliceCoun
 }
 
 /// How much `head` or `tail` shows. The last of several counts is the one that counts.
-fn slice_count(parsed: &crate::args::ParsedArgs, is_head: bool) -> Result<SliceCount, String> {
+pub(super) fn slice_count(
+    parsed: &crate::args::ParsedArgs,
+    is_head: bool,
+) -> Result<SliceCount, String> {
     let mut count = SliceCount::Lines(10);
     if let Some(num) = parsed.dash_number() {
         count = match num.parse::<usize>() {

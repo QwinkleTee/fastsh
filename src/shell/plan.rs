@@ -4213,6 +4213,8 @@ enum Flow {
 /// Shell state that starts empty for every script.
 #[derive(Clone, Default)]
 struct ShellState {
+    /// Consumed by the first stage of a standalone rg | head pipeline.
+    rg_head_lines: Option<u64>,
     /// Variables declared with `-i`: what is assigned to them is calculated.
     integers: HashSet<String>,
     /// Associative arrays, in insertion order.
@@ -8343,7 +8345,10 @@ fn eval_stmt(
                     stage_events_vec.push(frame.abort_event.clone());
                     stage_bp_vec.push(Arc::new(AtomicBool::new(false)));
                 } else {
-                    let st = Arc::new(ExecStats::default());
+                    let st = Arc::new(ExecStats {
+                        rg_head_lines: frame.state.rg_head_lines.take(),
+                        ..ExecStats::default()
+                    });
                     if frame.stats.abort_flag.load(Ordering::Acquire) {
                         st.abort_flag.store(true, Ordering::SeqCst);
                     }
@@ -12413,6 +12418,52 @@ fn never_ends(stage: &Stmt) -> bool {
     }
 }
 
+/// Limit only a whole script of the form `rg ... | head -n N`. A later statement
+/// could inspect PIPESTATUS, and redirections or substitutions can change the consumer.
+fn rg_head_lines(stmts: &[Stmt]) -> Option<u64> {
+    let [Stmt::Pipeline { stages, .. }] = stmts else {
+        return None;
+    };
+    let [Stmt::Simple(rg), Stmt::Simple(head)] = stages.as_slice() else {
+        return None;
+    };
+    if !rg.redirects.is_empty()
+        || !head.redirects.is_empty()
+        || !matches!(rg.items.first(), Some(SimpleItem::Word(w)) if w == "rg")
+        || !matches!(head.items.first(), Some(SimpleItem::Word(w)) if w == "head")
+        || !rg.items.iter().all(
+            |i| matches!(i, SimpleItem::Word(w) if unquote_static_literal(w).is_some()),
+        )
+    {
+        return None;
+    }
+    let args = head.items[1..]
+        .iter()
+        .map(|i| match i {
+            SimpleItem::Word(w) => unquote_static_literal(w),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let parsed = PosixArgParser::parse(
+        "head",
+        HEAD_TAIL_FLAGS,
+        &args,
+        ParseOptions {
+            allow_dash_number: true,
+            ..Default::default()
+        },
+    )
+    .ok()?;
+    let count = super::fs_ops::slice_count(&parsed, true).ok()?;
+    if !parsed.into_positionals().is_empty() {
+        return None;
+    }
+    match count {
+        super::fs_ops::SliceCount::Lines(n) if n > 0 => Some(n as u64),
+        _ => None,
+    }
+}
+
 /// `head` and `tail` only shorten what the reader sees, unless the script defines its own.
 fn only_shortens(stage: &Stmt, functions: &HashMap<String, Vec<Stmt>>) -> bool {
     matches!(stage, Stmt::Simple(cmd) if cmd.redirects.is_empty()
@@ -12934,6 +12985,9 @@ fn run_route(
 ) -> Result<(), String> {
     match route {
         Route::Native(stmts) => {
+            frame.state.rg_head_lines = rg_head_lines(&stmts).filter(|_| {
+                !is_builtin_opted_out_name("head", &frame.env, frame.root.is_some())
+            });
             let flow = eval_stmt_list(&stmts, frame, stdin, sink)?;
             frame.finish_with(&flow);
             run_exit_trap(frame, sink)
@@ -13024,6 +13078,44 @@ pub(crate) fn run_plan_in_session(
 #[cfg(test)]
 mod tests {
     use crate::shell::run_command;
+
+    #[test]
+    fn rg_head_only_limits_a_standalone_line_preview() {
+        let limit = |s| super::rg_head_lines(&super::parse_script(s).unwrap());
+        assert_eq!(limit("rg x . | head"), Some(10));
+        assert_eq!(limit("rg -n 'a b' . | head -2"), Some(2));
+        assert_eq!(limit("rg x . | head -n 5"), Some(5));
+        for script in [
+            "rg x . | head -n -3",
+            "rg x . | head -c 20",
+            "rg x . | head -n 0",
+            "rg x . | head -n $n",
+            "rg x . | head file",
+            "rg x . > out | head",
+            "rg x . | head | wc -l",
+            "rg x . | head; echo $PIPESTATUS",
+            "set -o pipefail; rg x . | head",
+            "head() { cat; }; rg x . | head",
+            "rg $(rg x .) . | head",
+        ] {
+            assert_eq!(limit(script), None, "{script}");
+        }
+    }
+
+    #[tokio::test]
+    async fn rg_head_keeps_sorted_output_and_reports_later_missing_files() {
+        let dir = spaced_dir("rg_head");
+        std::fs::write(dir.join("b"), "hit b\n".repeat(5000)).unwrap();
+        std::fs::write(dir.join("a"), "hit a\n").unwrap();
+        let cwd = dir.to_string_lossy();
+        let r = run_command("rg -n hit . | head -n 2", Some(&cwd), None).await.unwrap();
+        assert_eq!(r.exit_code, 0);
+        assert_eq!(r.stdout, "a:1:hit a\nb:1:hit b\n");
+        let r = run_command("rg hit b absent | head -1", Some(&cwd), None).await.unwrap();
+        assert_eq!(r.exit_code, 0);
+        assert!(r.stderr.contains("absent"), "{r:?}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     /// A fresh folder whose name has two spaces, like many Windows home folders.
     fn spaced_dir(tag: &str) -> std::path::PathBuf {
