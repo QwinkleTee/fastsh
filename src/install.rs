@@ -359,16 +359,37 @@ impl HomePaths {
             .or_else(|| std::env::var_os("HOME"))
             .map(PathBuf::from)
             .ok_or_else(|| "cannot determine USERPROFILE".to_string())?;
-        let appdata = std::env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| user_profile.join("AppData").join("Roaming"));
-        let local_appdata = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| user_profile.join("AppData").join("Local"));
         let xdg_config = std::env::var("XDG_CONFIG_HOME")
             .ok()
             .and_then(|v| expand_tilde_env(&v, &user_profile))
             .unwrap_or_else(|| user_profile.join(".config"));
+        let appdata = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                #[cfg(windows)]
+                {
+                    user_profile.join("AppData").join("Roaming")
+                }
+                #[cfg(not(windows))]
+                {
+                    xdg_config.clone()
+                }
+            });
+        let local_appdata = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                #[cfg(windows)]
+                {
+                    user_profile.join("AppData").join("Local")
+                }
+                #[cfg(not(windows))]
+                {
+                    std::env::var("XDG_DATA_HOME")
+                        .ok()
+                        .and_then(|v| expand_tilde_env(&v, &user_profile))
+                        .unwrap_or_else(|| user_profile.join(".local").join("share"))
+                }
+            });
         let hermes_home = std::env::var("HERMES_HOME")
             .ok()
             .and_then(|v| expand_tilde_env(&v, &user_profile))
@@ -941,6 +962,7 @@ export function apply(ctx) {
       low.includes('fastsh_allow_shell') ||
       low.includes('fastsh.exe') ||
       low.includes('fastsh-windows') ||
+      low.includes('fastsh-linux') ||
       low.includes('fastsh install') ||
       low.includes('fastsh uninstall')
     ) {
@@ -2456,15 +2478,28 @@ fn resolve_explicit_binary_path(raw: &str, user_profile: &Path, cwd: &Path) -> R
 fn is_fastsh_exe_name(path: &Path) -> bool {
     path.file_name()
         .map(|n| n.to_string_lossy().to_ascii_lowercase())
-        .is_some_and(|n| n.ends_with(".exe") && n.contains("fastsh"))
+        .is_some_and(|n| {
+            #[cfg(windows)]
+            {
+                n.ends_with(".exe") && n.contains("fastsh")
+            }
+            #[cfg(not(windows))]
+            {
+                n.contains("fastsh")
+            }
+        })
 }
 
 fn validate_in_place_exe_name(path: &Path, flag: &str) -> Result<(), String> {
     if is_fastsh_exe_name(path) {
         return Ok(());
     }
+    #[cfg(windows)]
+    let expected = "an .exe whose file name contains \"fastsh\" (e.g. fastsh.exe)";
+    #[cfg(not(windows))]
+    let expected = "a binary whose file name contains \"fastsh\" (e.g. fastsh)";
     Err(format!(
-        "{flag} '{}' must be an .exe whose file name contains \"fastsh\" (e.g. fastsh.exe): \
+        "{flag} '{}' must be {expected}: \
          PreToolUse hooks and `fastsh uninstall` identify fastsh entries by that name",
         path.display()
     ))
@@ -2676,7 +2711,10 @@ pub fn run_install_request(
     }
     let allowed = |id: &str| only.is_none_or(|ids| ids.iter().any(|x| x == id));
     let start = Instant::now();
+    #[cfg(windows)]
     let appdata_exe = homes.local_appdata.join("fastsh").join("fastsh.exe");
+    #[cfg(not(windows))]
+    let appdata_exe = homes.user_profile.join(".local").join("bin").join("fastsh");
 
     let mut out = String::new();
     if dry_run {
@@ -2769,6 +2807,7 @@ pub fn run_install_request(
         ));
     }
 
+    #[cfg(windows)]
     if let Some(reason) = in_place_reason.or_else(|| no_mcp.then(|| "--no-mcp".to_string())) {
         out.push_str(&format!("Start Menu: skipped ({reason})\n\n"));
     } else {
@@ -2790,6 +2829,11 @@ pub fn run_install_request(
                 )),
             }
         }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (in_place_reason, no_mcp);
+        out.push('\n');
     }
 
     let mut args = vec!["mcp".to_string()];

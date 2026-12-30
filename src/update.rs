@@ -44,14 +44,32 @@ struct GithubAsset {
 }
 
 fn current_asset_name() -> Result<&'static str, String> {
-    if cfg!(target_arch = "x86_64") {
-        Ok("fastsh-windows-x86_64.exe")
-    } else if cfg!(target_arch = "aarch64") {
-        Ok("fastsh-windows-arm64.exe")
+    if cfg!(target_os = "windows") {
+        if cfg!(target_arch = "x86_64") {
+            Ok("fastsh-windows-x86_64.exe")
+        } else if cfg!(target_arch = "aarch64") {
+            Ok("fastsh-windows-arm64.exe")
+        } else {
+            Err(format!(
+                "unsupported CPU architecture '{}' for prebuilt Windows release assets",
+                std::env::consts::ARCH
+            ))
+        }
+    } else if cfg!(target_os = "linux") {
+        if cfg!(target_arch = "x86_64") {
+            Ok("fastsh-linux-x86_64")
+        } else if cfg!(target_arch = "aarch64") {
+            Ok("fastsh-linux-arm64")
+        } else {
+            Err(format!(
+                "unsupported CPU architecture '{}' for prebuilt Linux release assets",
+                std::env::consts::ARCH
+            ))
+        }
     } else {
         Err(format!(
-            "unsupported CPU architecture '{}' for prebuilt Windows release assets",
-            std::env::consts::ARCH
+            "unsupported OS '{}' for prebuilt fastsh release assets",
+            std::env::consts::OS
         ))
     }
 }
@@ -363,6 +381,14 @@ async fn stream_download_to_file(
 }
 
 fn replace_exe_atomic(tmp_exe: &Path, target_exe: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = fs::Permissions::from_mode(0o755);
+        fs::set_permissions(tmp_exe, perms).map_err(|e| {
+            format!("failed setting executable bit on '{}': {e}", tmp_exe.display())
+        })?;
+    }
     // One installer at a time, with a checked rollback: a failed swap must never leave no fastsh.exe.
     let _lock = crate::install::lock_binary_dir(target_exe)?;
     if let Some(old_exe) = crate::install::swap_binary(tmp_exe, target_exe)? {

@@ -15,6 +15,10 @@ mod memory;
 mod metrics;
 mod output;
 mod printf;
+#[cfg(windows)]
+mod runner_win;
+#[cfg(unix)]
+#[path = "runner_unix.rs"]
 mod runner_win;
 mod session;
 mod shell;

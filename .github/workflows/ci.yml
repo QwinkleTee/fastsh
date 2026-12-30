@@ -47,3 +47,28 @@ jobs:
       - name: Verify release binary, PE metadata, doctor & live MCP
         shell: pwsh
         run: pwsh -NoProfile -ExecutionPolicy Bypass -File scripts/verify-release.ps1 -ExePath .\target\release\fastsh.exe -ExpectedArch ${{ matrix.arch }}
+
+  linux-ci:
+    name: Linux Ubuntu x86_64 Build & Smoke Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system TLS headers
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libssl-dev
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          targets: x86_64-unknown-linux-gnu
+          components: clippy
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Smoke test CLI & MCP
+        run: |
+          ./target/release/fastsh --version
+          ./target/release/fastsh run "echo ok && uname -s && sha256sum Cargo.toml"
+          ./target/release/fastsh batch --cwd . "echo one" "echo two" "wc -l Cargo.toml"

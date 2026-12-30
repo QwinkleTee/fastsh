@@ -3,15 +3,18 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io;
+#[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
 use deno_task_shell::{ExecuteResult, ShellCommand, ShellCommandContext, ShellPipeReader};
 use futures::future::LocalBoxFuture;
+#[cfg(windows)]
 use windows_sys::Win32::Security::Cryptography::{
     BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
 };
+#[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
 
 use super::{arg_strings, lookup_env_ci, validate_safe_write_path_components, ExecCtx, PathAccess};
@@ -48,6 +51,7 @@ impl ShellCommand for Mktemp {
 fn system_temp() -> String {
     let path = std::env::temp_dir();
     let long = path.to_string_lossy();
+    #[cfg(windows)]
     if long.contains(char::is_whitespace) {
         let wide: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         let mut buf = vec![0u16; wide.len()];
@@ -61,23 +65,38 @@ fn system_temp() -> String {
     long.replace('\\', "/")
 }
 
+#[cfg(windows)]
+fn fill_random(bytes: &mut [u8]) -> Result<(), String> {
+    // SAFETY: the system provider needs no handle and bytes is writable for the given size.
+    if unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            bytes.as_mut_ptr(),
+            bytes.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    } < 0
+    {
+        return Err("random number generation failed".into());
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn fill_random(bytes: &mut [u8]) -> Result<(), String> {
+    use std::io::Read as _;
+    let mut f = fs::File::open("/dev/urandom")
+        .map_err(|_| "random number generation failed".to_string())?;
+    f.read_exact(bytes)
+        .map_err(|_| "random number generation failed".to_string())
+}
+
 fn random_name(len: usize) -> Result<String, String> {
     const CHARS: &[u8; 62] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
     let mut name = String::with_capacity(len);
     let mut bytes = [0u8; 64];
     while name.len() < len {
-        // SAFETY: the system provider needs no handle and bytes is writable for the given size.
-        if unsafe {
-            BCryptGenRandom(
-                std::ptr::null_mut(),
-                bytes.as_mut_ptr(),
-                bytes.len() as u32,
-                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-            )
-        } < 0
-        {
-            return Err("random number generation failed".into());
-        }
+        fill_random(&mut bytes)?;
         // Reject the two unused indices to keep all letters and digits equally likely.
         name.extend(
             bytes

@@ -982,6 +982,7 @@ impl Drop for ScriptFile {
 
 /// The Windows system folder from the system itself, so neither the environment nor the current
 /// folder can substitute another `cmd.exe` or `powershell.exe`.
+#[cfg(windows)]
 fn system_dir() -> PathBuf {
     use std::os::windows::ffi::OsStringExt as _;
     #[link(name = "kernel32")]
@@ -995,6 +996,11 @@ fn system_dir() -> PathBuf {
         return PathBuf::from(r"C:\Windows\System32");
     }
     PathBuf::from(OsString::from_wide(&buf[..len]))
+}
+
+#[cfg(unix)]
+fn system_dir() -> PathBuf {
+    PathBuf::from("/bin")
 }
 
 /// An installed PowerShell 7: its standard folder first, then absolute `PATH` entries other than

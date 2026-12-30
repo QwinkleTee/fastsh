@@ -909,6 +909,7 @@ mod tests {
         fs::remove_dir(&base).unwrap();
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn rg_reports_unreadable_files_by_name() {
         use std::os::windows::fs::OpenOptionsExt;

@@ -94,7 +94,10 @@ pub(super) fn root_has_gitignore(roots: &[PathBuf]) -> bool {
 /// `.gitignore` / `.git/info/exclude` chain stops at the first directory that holds `.git`,
 /// counted from `root` itself upward (that directory's own files are still read).
 fn ancestor_ignore_files(root: &Path, ctx: Option<&ExecCtx>) -> Option<Vec<(PathBuf, u64)>> {
+    #[cfg(windows)]
     use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_DIRECTORY;
+    #[cfg(not(windows))]
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
     let mut files = Vec::new();
     let mut git_chain_open = true;
     let mut add = |file: PathBuf| {
@@ -154,6 +157,7 @@ fn worktree_exclude(ctx: &ExecCtx, dir: &Path, git: &Path, size: u64) -> Option<
 type FileStamp = (u64, u32);
 
 /// Reads a file's stamp without opening it: this runs for every ancestor on every search.
+#[cfg(windows)]
 fn file_stamp(path: &Path) -> Option<FileStamp> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -173,6 +177,13 @@ fn file_stamp(path: &Path) -> Option<FileStamp> {
         (u64::from(data.nFileSizeHigh) << 32) | u64::from(data.nFileSizeLow),
         data.dwFileAttributes,
     ))
+}
+
+#[cfg(unix)]
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = fs::metadata(path).ok()?;
+    let attrs = if meta.is_dir() { 0x10 } else { 0 };
+    Some((meta.len(), attrs))
 }
 
 #[cfg(test)]
@@ -4149,6 +4160,7 @@ fn parse_civil_time(s: &str) -> Result<(CivilTime, Option<i64>), String> {
 /// Converts a local wall-clock time to Unix seconds through the active Windows time zone,
 /// using the daylight-saving rule in force on that date. `None` when Windows rejects the
 /// conversion or returns something that is not a date.
+#[cfg(windows)]
 fn local_civil_to_unix_secs(local: &CivilTime) -> Option<i64> {
     use windows_sys::Win32::Foundation::SYSTEMTIME;
     use windows_sys::Win32::System::Time::TzSpecificLocalTimeToSystemTime;
@@ -4181,6 +4193,20 @@ fn local_civil_to_unix_secs(local: &CivilTime) -> Option<i64> {
         second: u32::from(utc_st.wSecond),
     };
     utc.validate().ok().map(|()| utc.unix_secs_as_utc())
+}
+
+#[cfg(unix)]
+fn local_civil_to_unix_secs(local: &CivilTime) -> Option<i64> {
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    tm.tm_year = i32::try_from(local.year.checked_sub(1900)?).ok()?;
+    tm.tm_mon = i32::try_from(local.month).ok()?.checked_sub(1)?;
+    tm.tm_mday = i32::try_from(local.day).ok()?;
+    tm.tm_hour = i32::try_from(local.hour).ok()?;
+    tm.tm_min = i32::try_from(local.minute).ok()?;
+    tm.tm_sec = i32::try_from(local.second).ok()?;
+    tm.tm_isdst = -1;
+    let t = unsafe { libc::mktime(&mut tm) };
+    (t != -1).then_some(t as i64)
 }
 
 fn system_time_from_unix_secs(secs: i64) -> Option<SystemTime> {

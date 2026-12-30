@@ -5,12 +5,14 @@
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
+#[cfg(windows)]
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use deno_task_shell::{ExecuteResult, ShellCommand, ShellCommandContext, ShellPipeReader};
 use futures::future::LocalBoxFuture;
 use futures::FutureExt;
+#[cfg(windows)]
 use windows_sys::Win32::Security::Cryptography::{
     BCryptCloseAlgorithmProvider, BCryptCreateHash, BCryptDestroyHash, BCryptFinishHash,
     BCryptHashData, BCryptOpenAlgorithmProvider, BCRYPT_ALG_HANDLE, BCRYPT_HASH_HANDLE,
@@ -88,6 +90,7 @@ impl HashAlgo {
         }
     }
 
+    #[cfg(windows)]
     fn bcrypt_id(self) -> windows_sys::core::PCWSTR {
         match self {
             Self::Md5 => BCRYPT_MD5_ALGORITHM,
@@ -99,8 +102,10 @@ impl HashAlgo {
     }
 }
 
+#[cfg(windows)]
 struct AlgHandle(BCRYPT_ALG_HANDLE);
 
+#[cfg(windows)]
 impl AlgHandle {
     fn open(algo: HashAlgo) -> io::Result<Self> {
         let mut h: BCRYPT_ALG_HANDLE = null_mut();
@@ -116,6 +121,7 @@ impl AlgHandle {
     }
 }
 
+#[cfg(windows)]
 impl Drop for AlgHandle {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -126,8 +132,10 @@ impl Drop for AlgHandle {
     }
 }
 
+#[cfg(windows)]
 struct HashHandle(BCRYPT_HASH_HANDLE);
 
+#[cfg(windows)]
 impl HashHandle {
     fn create(alg: &AlgHandle) -> io::Result<Self> {
         let mut h: BCRYPT_HASH_HANDLE = null_mut();
@@ -171,6 +179,7 @@ impl HashHandle {
     }
 }
 
+#[cfg(windows)]
 impl Drop for HashHandle {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -178,6 +187,64 @@ impl Drop for HashHandle {
                 BCryptDestroyHash(self.0);
             }
         }
+    }
+}
+
+#[cfg(unix)]
+struct AlgHandle(HashAlgo);
+
+#[cfg(unix)]
+impl AlgHandle {
+    fn open(algo: HashAlgo) -> io::Result<Self> {
+        Ok(Self(algo))
+    }
+}
+
+#[cfg(unix)]
+enum HashHandle {
+    Md5(md5::Md5),
+    Sha1(sha1::Sha1),
+    Sha256(sha2::Sha256),
+    Sha384(sha2::Sha384),
+    Sha512(sha2::Sha512),
+}
+
+#[cfg(unix)]
+impl HashHandle {
+    fn create(alg: &AlgHandle) -> io::Result<Self> {
+        use sha2::Digest as _;
+        Ok(match alg.0 {
+            HashAlgo::Md5 => Self::Md5(md5::Md5::new()),
+            HashAlgo::Sha1 => Self::Sha1(sha1::Sha1::new()),
+            HashAlgo::Sha256 => Self::Sha256(sha2::Sha256::new()),
+            HashAlgo::Sha384 => Self::Sha384(sha2::Sha384::new()),
+            HashAlgo::Sha512 => Self::Sha512(sha2::Sha512::new()),
+        })
+    }
+
+    fn update(&mut self, data: &[u8]) -> io::Result<()> {
+        use sha2::Digest as _;
+        match self {
+            Self::Md5(h) => h.update(data),
+            Self::Sha1(h) => h.update(data),
+            Self::Sha256(h) => h.update(data),
+            Self::Sha384(h) => h.update(data),
+            Self::Sha512(h) => h.update(data),
+        }
+        Ok(())
+    }
+
+    fn finish(self, digest_len: usize) -> io::Result<String> {
+        use sha2::Digest as _;
+        let mut out = [0u8; MAX_DIGEST_BYTES];
+        match self {
+            Self::Md5(h) => out[..16].copy_from_slice(&h.finalize()),
+            Self::Sha1(h) => out[..20].copy_from_slice(&h.finalize()),
+            Self::Sha256(h) => out[..32].copy_from_slice(&h.finalize()),
+            Self::Sha384(h) => out[..48].copy_from_slice(&h.finalize()),
+            Self::Sha512(h) => out[..64].copy_from_slice(&h.finalize()),
+        }
+        Ok(encode_hex_lower(&out[..digest_len]))
     }
 }
 

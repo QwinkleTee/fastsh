@@ -2467,6 +2467,7 @@ pub(super) fn run_rm_sync(args: &[String], cwd: &Path, ctx: &ExecCtx) -> (i32, S
             Ok(m) => m,
             // An unmatched wildcard remains literal after shell expansion.
             // Windows reports an invalid name for it, rather than NotFound.
+            #[cfg(windows)]
             Err(e)
                 if force
                     && e.raw_os_error()
@@ -2555,6 +2556,7 @@ pub(super) const CP_FLAGS: &[FlagSpec] = &[
 ];
 
 /// Sets times of a file or folder, a read-only one too.
+#[cfg(windows)]
 pub(crate) fn set_file_times(path: &Path, times: fs::FileTimes) -> io::Result<()> {
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES};
@@ -2564,6 +2566,11 @@ pub(crate) fn set_file_times(path: &Path, times: fs::FileTimes) -> io::Result<()
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)?
         .set_times(times)
+}
+
+#[cfg(unix)]
+pub(crate) fn set_file_times(path: &Path, times: fs::FileTimes) -> io::Result<()> {
+    fs::OpenOptions::new().write(true).open(path)?.set_times(times)
 }
 
 fn clear_readonly(path: &Path, mut perms: fs::Permissions) {
@@ -3102,6 +3109,7 @@ pub(super) const MV_FLAGS: &[FlagSpec] = &[
 
 /// Let the filesystem enforce -n. Checking first and then calling fs::rename
 /// would overwrite a file another process created after the check.
+#[cfg(windows)]
 fn rename_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
@@ -3121,6 +3129,18 @@ fn rename_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+#[cfg(unix)]
+fn rename_no_replace(src: &Path, dst: &Path) -> io::Result<()> {
+    fs::hard_link(src, dst)?;
+    match fs::remove_file(src) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let _ = fs::remove_file(dst);
+            Err(err)
+        }
+    }
 }
 
 const ERROR_NOT_SAME_DEVICE: i32 = 17;
