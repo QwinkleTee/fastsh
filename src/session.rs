@@ -2791,7 +2791,13 @@ pub async fn run_doctor(json: bool) -> String {
     report.push_str("fastsh doctor\n");
     report.push_str("=============\n");
     report.push_str(&format!("Binary:   {exe_path}\n"));
-    report.push_str(&format!("OS / CPU: Windows · {cpus} logical threads\n"));
+    #[cfg(windows)]
+    let os_label = "Windows";
+    #[cfg(target_os = "linux")]
+    let os_label = "Linux";
+    #[cfg(all(unix, not(target_os = "linux")))]
+    let os_label = std::env::consts::OS;
+    report.push_str(&format!("OS / CPU: {os_label} · {cpus} logical threads\n"));
     report.push_str(&format!("CWD:      {}\n", cwd.display()));
     report.push_str(&format!("Web search: {}\n", crate::web::search_provider_status()));
 
@@ -2801,9 +2807,12 @@ pub async fn run_doctor(json: bool) -> String {
                 "Storage:  {root} ({fs_name} Dev Drive — optimal for fast builds & Defender async scan)\n"
             ));
         } else {
+            #[cfg(windows)]
             report.push_str(&format!(
                 "Storage:  {root} ({fs_name} — tip: a Windows 11 ReFS Dev Drive or Defender folder exclusion cuts antivirus scan pauses on tiny spawns)\n"
             ));
+            #[cfg(not(windows))]
+            report.push_str(&format!("Storage:  {root} ({fs_name})\n"));
         }
     }
 
@@ -2871,7 +2880,11 @@ pub async fn run_doctor(json: bool) -> String {
     let mut ext_ok = true;
     for _ in 0..5 {
         let t = Instant::now();
-        ext_ok &= passed(&shell::run_command("cmd /c exit 0", temp_cwd_ref, None).await);
+        #[cfg(windows)]
+        let ext_cmd = "cmd /c exit 0";
+        #[cfg(not(windows))]
+        let ext_cmd = "/bin/sh -c true";
+        ext_ok &= passed(&shell::run_command(ext_cmd, temp_cwd_ref, None).await);
         ext_samples.push(t.elapsed().as_secs_f64() * 1000.0);
     }
     ext_samples.sort_by(|a, b| a.total_cmp(b));
@@ -2957,8 +2970,16 @@ pub async fn run_doctor(json: bool) -> String {
         "  piped `| rg` self-test:            {}\n",
         if pipe_ok { "PASS" } else { "FAIL" }
     ));
-    report.push_str(&format!("  external (cmd /c exit, median 5):  {ext_med:.2} ms\n"));
-    report.push_str(&format!("  powershell 5.1 (-NoProfile):       {ps_note}\n"));
+    #[cfg(windows)]
+    {
+        report.push_str(&format!("  external (cmd /c exit, median 5):  {ext_med:.2} ms\n"));
+        report.push_str(&format!("  powershell 5.1 (-NoProfile):       {ps_note}\n"));
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = ps_note;
+        report.push_str(&format!("  external (/bin/sh -c true, med 5): {ext_med:.2} ms\n"));
+    }
     report.push_str(&format!(
         "  workspace cache:                   enabled={} (trees={}, entries={}, lru={}KB, hits={}, misses={})\n",
         workspace_cache::global().is_enabled(),

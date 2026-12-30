@@ -681,8 +681,11 @@ impl Ping {
 pub struct DirWatcher {
     root: PathBuf,
     directory_id: Option<DirectoryId>,
+    #[cfg_attr(not(windows), allow(dead_code))]
     io_event: Option<Arc<OwnedHandle>>,
+    #[cfg_attr(not(windows), allow(dead_code))]
     ping: Option<Arc<Ping>>,
+    #[cfg_attr(not(windows), allow(dead_code))]
     rearming: Arc<AtomicBool>,
     pub(crate) id: u64,
     active: Arc<AtomicBool>,
@@ -3064,6 +3067,7 @@ fn remove_content_under_shards(shards: &[ContentShard; CACHE_SHARD_COUNT], prefi
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn apply_invalidation_batch_shards(
     shards: &[ContentShard; CACHE_SHARD_COUNT],
     files: &[String],
@@ -3085,6 +3089,7 @@ fn apply_invalidation_batch_shards(
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 struct WatcherExitGuard {
     active: Arc<AtomicBool>,
     reset_ep: Arc<AtomicU64>,

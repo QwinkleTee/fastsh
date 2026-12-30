@@ -2833,7 +2833,21 @@ pub fn run_install_request(
     #[cfg(not(windows))]
     {
         let _ = (in_place_reason, no_mcp);
-        out.push('\n');
+        if let Some(bin_dir) = config_exe.parent() {
+            let on_path = std::env::var_os("PATH")
+                .is_some_and(|p| std::env::split_paths(&p).any(|d| d == bin_dir));
+            if !on_path {
+                out.push_str(&format!(
+                    "PATH: add {} to your PATH (e.g. export PATH=\"{}:$PATH\")\n\n",
+                    bin_dir.display(),
+                    bin_dir.display()
+                ));
+            } else {
+                out.push('\n');
+            }
+        } else {
+            out.push('\n');
+        }
     }
 
     let mut args = vec!["mcp".to_string()];
@@ -4004,6 +4018,7 @@ fn create_start_menu_shortcut(shortcut_path: &Path, target_exe: &Path) -> Result
 }
 
 #[cfg(not(windows))]
+#[allow(dead_code)]
 fn create_start_menu_shortcut(_shortcut_path: &Path, _target_exe: &Path) -> Result<(), String> {
     Ok(())
 }
