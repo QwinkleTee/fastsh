@@ -2651,6 +2651,23 @@ impl CaseMode {
     }
 }
 
+/// A file with no matches never calls SearchSink::matched. Check cancellation
+/// between buffer fills as well, so a timeout need not wait for EOF (#307).
+struct SearchReader<'a, R> {
+    inner: R,
+    abort_flag: &'a AtomicBool,
+}
+
+impl<R: Read> Read for SearchReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.abort_flag.load(Ordering::Relaxed) {
+            // Interrupted may be retried, and EOF would search a partial line.
+            return Err(io::Error::other("search cancelled"));
+        }
+        self.inner.read(buf)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn search_one_file(
     path: &Path,
@@ -2747,7 +2764,21 @@ fn search_one_file(
         } else {
             active_searcher
         };
-        s.search_path(matcher, path, &mut sink)?;
+        if s.multi_line_with_matcher(matcher) {
+            // Keep grep-searcher's file-size preallocation for whole-file searches.
+            s.search_path(matcher, path, &mut sink)?;
+        } else {
+            let reader = SearchReader {
+                inner: File::open(path)?,
+                abort_flag,
+            };
+            let result = s.search_reader(matcher, reader, &mut sink);
+            if abort_flag.load(Ordering::Relaxed) {
+                // The walk reports cancellation separately from file errors.
+                return Ok(None);
+            }
+            result?;
+        }
     }
 
     let count = sink.count;
@@ -6191,6 +6222,31 @@ mod tests {
             Ok(done) => done,
             Err((code, message)) => (code, String::new(), message),
         }
+    }
+
+    #[test]
+    fn search_stops_between_reads_even_without_matches() {
+        struct CancelOnRead<'a>(&'a AtomicBool);
+        impl Read for CancelOnRead<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                assert!(!self.0.swap(true, Ordering::Relaxed), "read after cancellation");
+                (&b"no hit\n"[..]).read(buf)
+            }
+        }
+
+        let abort_flag = AtomicBool::new(false);
+        let reader = SearchReader {
+            inner: CancelOnRead(&abort_flag),
+            abort_flag: &abort_flag,
+        };
+        let matcher = RegexMatcherBuilder::new().build("needle").unwrap();
+        let result = SearcherBuilder::new().build().search_reader(
+            &matcher,
+            reader,
+            grep_searcher::sinks::UTF8(|_, _| panic!("unexpected match")),
+        );
+        assert!(abort_flag.load(Ordering::Relaxed));
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Other);
     }
 
     #[test]
