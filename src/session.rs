@@ -2992,6 +2992,24 @@ pub async fn run_doctor(json: bool) -> String {
 
     report.push_str("\nTools on PATH:\n");
     for tool in tool_names {
+        if tool == "python" {
+            let candidates: &[&str] = if cfg!(windows) {
+                &["python", "python3", "py"]
+            } else {
+                &["python", "python3", "py3", "py"]
+            };
+            let found = candidates
+                .iter()
+                .find_map(|cand| which::which(cand).ok().map(|p| (*cand, p)));
+            match found {
+                Some(("python", p)) => report.push_str(&format!("  {tool:<7} -> {}\n", p.display())),
+                Some((cand, p)) => {
+                    report.push_str(&format!("  {tool:<7} -> {} (as {cand})\n", p.display()))
+                }
+                None => report.push_str(&format!("  {tool:<7} -> not found\n")),
+            }
+            continue;
+        }
         match which::which(tool) {
             Ok(p) => report.push_str(&format!("  {tool:<7} -> {}\n", p.display())),
             Err(_) => report.push_str(&format!("  {tool:<7} -> not found\n")),
