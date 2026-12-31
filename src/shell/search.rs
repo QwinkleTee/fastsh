@@ -1956,6 +1956,7 @@ pub(super) const RG_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("recursive", Some('r'), Some("recursive")),
     FlagSpec::flag("recursive", Some('R'), None),
     FlagSpec::flag("extended_regexp", None, Some("extended-regexp")),
+    FlagSpec::flag("heading", None, Some("heading")),
     FlagSpec::flag("no_heading", None, Some("no-heading")),
     FlagSpec::opt_str("color", None, Some("color")),
     FlagSpec::str("glob", Some('g'), Some("glob")),
@@ -2106,6 +2107,8 @@ struct LineOutput<'a> {
     /// `rg -M N`: a line, its line ending included (or, under `-o`, a match), longer than `N`
     /// bytes is replaced by a short notice. `None` means no limit.
     max_columns: Option<usize>,
+    /// Print a visible file name once before its first match or context line.
+    heading: bool,
     /// GNU `grep`: end every printed line the way its source line ended, so a `\r\n` file
     /// is echoed as `\r\n` and a `\n` file as `\n`. `rg` normalizes to `\n`, except with
     /// `--replace`, whose output often becomes the new file.
@@ -2161,6 +2164,18 @@ fn split_sunk_line(raw: &[u8], keep_eol: bool) -> (&[u8], &'static str) {
 }
 
 impl SearchSink<'_> {
+    // Consume the prefix once. A leading context line may arrive before matched().
+    fn write_heading(&mut self) {
+        if self.line_output.heading && self.out.is_empty() {
+            // Keep the separator with the following group. Binary notices replace
+            // the whole group and, like ripgrep, have no leading blank line.
+            self.out.push('\n');
+            if let Some(name) = self.prefix_name.take() {
+                let _ = writeln!(self.out, "{name}");
+            }
+        }
+    }
+
     /// Prints a `-U` match, which can span lines, one line at a time.
     fn print_block(&mut self, mat: &SinkMatch<'_>) {
         let block = mat.bytes();
@@ -2217,6 +2232,7 @@ impl Sink for SearchSink<'_> {
         if self.quiet || self.files_with_matches {
             return Ok(false);
         }
+        self.write_heading();
         if searcher.multi_line_with_matcher(self.matcher) {
             self.print_block(mat);
             return Ok(true);
@@ -2334,6 +2350,7 @@ impl Sink for SearchSink<'_> {
         if !matches!(ctx.kind(), SinkContextKind::Before | SinkContextKind::After) {
             return Ok(true);
         }
+        self.write_heading();
         let (line_bytes, mut eol) = split_sunk_line(ctx.bytes(), self.line_output.keep_eol);
         let max_columns = self.line_output.max_columns;
         let text = if max_columns.is_some_and(|max| ctx.bytes().len() > max) {
@@ -2845,7 +2862,10 @@ pub(super) fn run_search_sync(
     let only_matching = parsed.has("only_matching");
     let line_regexp = parsed.has("line_regexp");
     let replace = parsed.last_str("replace").map(str::to_string);
+    let heading = is_rg && !count_only && !files_with_matches
+        && parsed.last_of(&["heading", "no_heading"]) == Some("heading");
     let line_output = LineOutput {
+        heading,
         replace: replace.as_deref(),
         // `-M 0` means "no limit", as in ripgrep.
         max_columns: parsed.last_usize("max_columns").filter(|&n| n > 0),
@@ -3202,10 +3222,14 @@ pub(super) fn run_search_sync(
             };
         } else if !text_mode && match_count > 0 {
             if let Some(off) = binary_offset {
-                out = format!("binary file matches (found \"\\0\" byte around offset {off})\n");
+                let prefix = if heading && show_label { "<stdin>: " } else { "" };
+                out = format!("{prefix}binary file matches (found \"\\0\" byte around offset {off})\n");
             }
         }
         if path_args.is_empty() {
+            if heading && out.starts_with('\n') {
+                out.remove(0);
+            }
             return Ok((if match_count > 0 { 0 } else { 1 }, out, String::new()));
         }
         stdin_result = Some((match_count, out));
@@ -3458,17 +3482,21 @@ pub(super) fn run_search_sync(
         collected.insert(at, (stdin_rank, String::new(), chunk));
     }
     let shows_lines = !count_only && !files_with_matches;
-    let between = match shows_lines && before_ctx + after_ctx > 0 {
+    let between = match shows_lines && !heading && before_ctx + after_ctx > 0 {
         true => "--\n",
         false => "",
     };
     let total_len: usize = collected.iter().map(|(_, _, chunk)| chunk.len() + between.len()).sum();
     let mut out = String::with_capacity(total_len);
     for (_, _, chunk) in collected.iter().filter(|(_, _, chunk)| !chunk.is_empty()) {
-        if !out.is_empty() {
-            out.push_str(between);
+        if heading && out.is_empty() {
+            out.push_str(chunk.strip_prefix('\n').unwrap_or(chunk));
+        } else {
+            if !out.is_empty() {
+                out.push_str(between);
+            }
+            out.push_str(chunk);
         }
-        out.push_str(chunk);
     }
 
     Ok((code, out, err_out))
@@ -3619,6 +3647,7 @@ pub(super) fn search_cached_tree(
                                 replace: None,
                                 max_columns: None,
                                 keep_eol: !is_rg,
+                                heading: false,
                                 count_matches: false,
                                 gnu: !is_rg,
                             },
@@ -7616,6 +7645,49 @@ mod tests {
         let (code, out, err) = search(true, &["-l", foo, "-t", "nosuchtype", "needle"], &dir);
         assert_eq!((code, out.as_str(), err.as_str()), (1, "", ""));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn rg_heading_groups_only_matching_files_and_keeps_the_pipeline_builtin() {
+        let dir = canonical_temp_dir("rg_heading");
+        write_file(&dir, "a.txt", "before\nhit 1\nhit 2\n");
+        write_file(&dir, "skip.txt", "absent\n");
+        write_file(&dir, "z.txt", "hit 3\n");
+
+        let run = |flags: &[&str]| {
+            let mut args = vec!["--heading", "-n"];
+            args.extend_from_slice(flags);
+            args.extend(["hit", "a.txt", "skip.txt", "z.txt"]);
+            let (code, out, err) = search(true, &args, &dir);
+            assert_eq!(code, 0, "{args:?}: {err}");
+            out
+        };
+        let grouped = "a.txt\n2:hit 1\n3:hit 2\n\nz.txt\n1:hit 3\n";
+        assert_eq!(run(&[]), grouped);
+        assert_eq!(run(&["--no-heading", "--heading"]), grouped);
+        assert_eq!(run(&["--no-heading"]), "a.txt:2:hit 1\na.txt:3:hit 2\nz.txt:1:hit 3\n");
+        assert_eq!(run(&["-I"]), "2:hit 1\n3:hit 2\n\n1:hit 3\n");
+        assert_eq!(run(&["-B1"]), "a.txt\n1-before\n2:hit 1\n3:hit 2\n\nz.txt\n1:hit 3\n");
+        assert_eq!(run(&["-o"]), "a.txt\n2:hit\n3:hit\n\nz.txt\n1:hit\n");
+        assert_eq!(run(&["-c"]), "a.txt:2\nz.txt:1\n");
+        assert_eq!(run(&["-l"]), "a.txt\nz.txt\n");
+        assert_eq!(run(&["-q"]), "");
+        assert_eq!(search(true, &["--heading", "-N", "hit", "z.txt"], &dir).1, "hit 3\n");
+        assert_eq!(search(true, &["--heading", "-HU", r"hit 1\nhit", "a.txt"], &dir).1,
+            "a.txt\n2:hit 1\n3:hit 2\n");
+        assert_eq!(search_stdin(true, &["--heading", "-Hn", "hit"], &dir, b"hit\n").1,
+            "<stdin>\n1:hit\n");
+
+        std::fs::write(dir.join("zz.bin"), b"hit\n\0").unwrap();
+        let mixed = search(true, &["--heading", "-n", "hit", "z.txt", "zz.bin"], &dir).1;
+        assert!(mixed.starts_with("z.txt\n1:hit 3\nzz.bin: binary file matches"), "{mixed}");
+
+        let result = run_command("rg --heading -n hit a.txt z.txt | head -n 2", Some(&dir.to_string_lossy()), None)
+            .await
+            .unwrap();
+        assert!(!result.used_external, "{}", result.stderr);
+        assert_eq!(result.stdout, "a.txt\n2:hit 1\n");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
