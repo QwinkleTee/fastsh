@@ -2454,7 +2454,7 @@ mod cmd_lookup {
 
     #[cfg(test)]
     mod tests {
-        use super::super::run_external;
+        use super::super::{ExternalResult, run_external};
         use super::*;
         use std::sync::atomic::AtomicBool;
 
@@ -2492,9 +2492,9 @@ mod cmd_lookup {
         }
 
         impl Fixture {
-            fn run(&self, program: &Path, args: &[&str]) -> String {
+            fn run_raw(&self, program: &Path, args: &[&str]) -> ExternalResult {
                 let args: Vec<OsString> = args.iter().map(OsString::from).collect();
-                let res = run_external(
+                run_external(
                     program,
                     &args,
                     &self.cwd,
@@ -2504,7 +2504,11 @@ mod cmd_lookup {
                     &AtomicBool::new(false),
                     None,
                 )
-                .unwrap();
+                .unwrap()
+            }
+
+            fn run(&self, program: &Path, args: &[&str]) -> String {
+                let res = self.run_raw(program, args);
                 String::from_utf8_lossy(&[res.stdout, res.stderr].concat())
                     .trim()
                     .to_string()
@@ -2527,12 +2531,18 @@ mod cmd_lookup {
                 (vec!["/d", "/c", "echo x& call build.bat 1"], "x\r\nBUILD 1"),
                 (vec!["/d", "/c", "cmd", "/d", "/c", "build.bat", "1"], "BUILD 1"),
                 (vec!["/d", "/c", "cmd", "/d", "/c", "tool"], "TOOL-PATH"),
-                (vec!["/d", "/c", "tool & build.bat"], "TOOL-PATH\r\n'build.bat' is not recognized as an internal or external command,\r\noperable program or batch file."),
                 (vec!["/d", "/c", "if exist build.bat build 1"], "BUILD 1"),
                 (vec!["/d", "/c", "cd sub dir&& inner"], "INNER"),
             ] {
                 assert_eq!(f.run(Path::new(CMD), &args), want, "{args:?}");
             }
+            // The PATH command runs, but cmd must not resolve the trailing project
+            // script. The diagnostic text and its encoding depend on the locale.
+            let missing = f.run_raw(Path::new(CMD), &["/d", "/c", "tool & build.bat"]);
+            assert_eq!(missing.stdout, b"TOOL-PATH\r\n");
+            assert_ne!(missing.exit_code, 0);
+            assert!(String::from_utf8_lossy(&missing.stderr).contains("build.bat"));
+
             // A wrapper on PATH started without a typed `cmd`, and a batch file of the project.
             assert_eq!(f.run(&f.base.join(r"bin\shim.cmd"), &[]), "TOOL-PATH");
             std::fs::write(f.cwd.join("uses.bat"), "@call build.bat 2\r\n").unwrap();
