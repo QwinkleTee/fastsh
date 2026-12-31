@@ -85,7 +85,19 @@ See [`BENCHMARKS.md`](BENCHMARKS.md) for reproducible commands, recorded video r
 
 ## 5-Second Install (Previewable & Reversible)
 
-Download `fastsh-windows-x86_64.exe` (Intel/AMD) or `fastsh-windows-arm64.exe` (Snapdragon / Windows on ARM) from [GitHub Releases](../../releases), verify `SHA256SUMS.txt`, and run:
+**Linux / Ubuntu (`x86_64` & `ARM64`):** Download `fastsh-linux-x86_64` (or `fastsh-linux-arm64`) from [GitHub Releases](../../releases), verify `SHA256SUMS.txt`, and run:
+
+```bash
+chmod +x ./fastsh-linux-x86_64
+grep fastsh-linux-x86_64 SHA256SUMS.txt | sha256sum -c -
+./fastsh-linux-x86_64 install --dry-run
+./fastsh-linux-x86_64 install --with-rules
+
+# Optional: add ~/.local/bin to your terminal PATH so `fastsh` works everywhere
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc && source ~/.bashrc
+```
+
+**Windows 10/11 (`x86_64` & `ARM64`):** Download `fastsh-windows-x86_64.exe` (Intel/AMD) or `fastsh-windows-arm64.exe` (Snapdragon / Windows on ARM) from [GitHub Releases](../../releases), verify `SHA256SUMS.txt`, and run:
 
 ```powershell
 Get-FileHash .\fastsh-windows-x86_64.exe -Algorithm SHA256

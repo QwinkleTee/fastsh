@@ -221,6 +221,9 @@ jobs:
             grep fastsh-linux-x86_64 SHA256SUMS.txt | sha256sum -c -
             ./fastsh-linux-x86_64 install --dry-run
             ./fastsh-linux-x86_64 install --with-rules
+
+            # Optional: add ~/.local/bin to your terminal PATH so `fastsh` works everywhere
+            echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc && source ~/.bashrc
             ```
 
             **Windows 10/11 (`x86_64` & `ARM64`):**
