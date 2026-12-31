@@ -4988,6 +4988,7 @@ pub enum CliStdinMode {
 }
 
 /// Whether a read from this pipe would return at once. Anything but an open, empty pipe counts.
+#[cfg(windows)]
 pub(super) fn pipe_has_input_or_eof(reader: &ShellPipeReader) -> bool {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::System::Pipes::PeekNamedPipe;
@@ -5010,6 +5011,21 @@ pub(super) fn pipe_has_input_or_eof(reader: &ShellPipeReader) -> bool {
     ok == 0 || avail > 0
 }
 
+#[cfg(unix)]
+pub(super) fn pipe_has_input_or_eof(reader: &ShellPipeReader) -> bool {
+    use std::os::unix::io::AsRawFd;
+    let ShellPipeReader::OsPipe(pipe) = reader else {
+        return true;
+    };
+    let mut pfd = libc::pollfd {
+        fd: pipe.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+    rc < 0 || (pfd.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL)) != 0
+}
+
 /// Refuses a program that was named by a path leading outside `--root`. Programs found on
 /// `PATH` are the user's tools and stay available.
 pub(crate) fn refuse_program_outside_root(
@@ -5030,6 +5046,7 @@ pub(crate) fn refuse_program_outside_root(
 /// Duplicates this process's stdin as a `ShellPipeReader` when `mode` allows it. Fallible
 /// end to end: a NULL / invalid / failing-to-duplicate handle yields `None` (never panics
 /// like `ShellPipeReader::stdin()`), and nothing is read or waited for here.
+#[cfg(windows)]
 fn forwarded_cli_stdin(mode: CliStdinMode) -> Option<ShellPipeReader> {
     use std::os::windows::io::{AsRawHandle, BorrowedHandle};
     use windows_sys::Win32::Storage::FileSystem::{
@@ -5063,6 +5080,41 @@ fn forwarded_cli_stdin(mode: CliStdinMode) -> Option<ShellPipeReader> {
         Some(ShellPipeReader::from_std(File::from(owned)))
     } else {
         // Pipes (and forced character devices) read like an OS pipe.
+        Some(ShellPipeReader::from_raw(std::io::PipeReader::from(owned)))
+    }
+}
+
+#[cfg(unix)]
+fn forwarded_cli_stdin(mode: CliStdinMode) -> Option<ShellPipeReader> {
+    use std::os::unix::io::{AsRawFd, BorrowedFd};
+    if mode == CliStdinMode::Disabled {
+        return None;
+    }
+    let raw = std::io::stdin().as_raw_fd();
+    if raw < 0 {
+        return None;
+    }
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(raw, &mut st) } != 0 {
+        return None;
+    }
+    let kind = st.st_mode & libc::S_IFMT;
+    let is_disk = kind == libc::S_IFREG;
+    let is_pipe = kind == libc::S_IFIFO || kind == libc::S_IFSOCK;
+    let forward = match mode {
+        CliStdinMode::Auto => is_disk || is_pipe,
+        CliStdinMode::Force => true,
+        CliStdinMode::Disabled => false,
+    };
+    if !forward {
+        return None;
+    }
+    let owned = unsafe { BorrowedFd::borrow_raw(raw) }
+        .try_clone_to_owned()
+        .ok()?;
+    if is_disk {
+        Some(ShellPipeReader::from_std(File::from(owned)))
+    } else {
         Some(ShellPipeReader::from_raw(std::io::PipeReader::from(owned)))
     }
 }

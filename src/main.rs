@@ -15,6 +15,10 @@ mod memory;
 mod metrics;
 mod output;
 mod printf;
+#[cfg(windows)]
+mod runner_win;
+#[cfg(unix)]
+#[path = "runner_unix.rs"]
 mod runner_win;
 mod session;
 mod shell;
@@ -41,7 +45,7 @@ use session::SessionManager;
 use shell::BatchJob;
 
 #[derive(Parser)]
-#[command(name = "fastsh", version, about = "Fast native Windows 11 command runner & MCP server")]
+#[command(name = "fastsh", version, about = "Fast native Windows 10/11 & Linux command runner & MCP server")]
 struct Cli {
     #[command(subcommand)]
     command: Option<Commands>,
@@ -92,7 +96,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Run 1-second latency profiler and Windows 11 Dev Drive check
+    /// Run 1-second latency profiler and environment check
     Doctor {
         /// Output structured JSON instead of human-readable text (omits personal paths)
         #[arg(long)]

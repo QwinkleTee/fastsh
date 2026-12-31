@@ -2,22 +2,33 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::fs;
 use std::io::Read;
+#[cfg(windows)]
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+#[cfg(windows)]
 use std::os::windows::fs::MetadataExt;
+#[cfg(windows)]
 use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, PathBuf};
+#[cfg(windows)]
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{mpsc, Arc, OnceLock};
+#[cfg(windows)]
+use std::sync::mpsc;
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[cfg(windows)]
 use crate::runner_win::{create_manual_reset_event, signal_event, OwnedHandle};
+#[cfg(not(windows))]
+use crate::runner_win::{signal_event, OwnedHandle};
 use parking_lot::{Condvar, Mutex, RwLock};
+#[cfg(windows)]
 use windows_sys::Win32::Foundation::{
     GetLastError, ERROR_IO_PENDING, ERROR_NOTIFY_ENUM_DIR, HANDLE, INVALID_HANDLE_VALUE,
     WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
+#[cfg(windows)]
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FileCaseSensitiveInfo, FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo,
     GetFileInformationByHandle, GetFileInformationByHandleEx, ReadDirectoryChangesW,
@@ -28,11 +39,25 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_NOTIFY_CHANGE_SIZE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
     FILE_SHARE_WRITE, OPEN_EXISTING,
 };
+#[cfg(windows)]
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+#[cfg(windows)]
 use windows_sys::Win32::System::Threading::{
     GetCurrentThread, ResetEvent, SetThreadPriority, WaitForMultipleObjects, WaitForSingleObject,
     INFINITE, THREAD_PRIORITY_ABOVE_NORMAL,
 };
+
+#[cfg(windows)]
+#[inline]
+fn is_reparse_meta(meta: &fs::Metadata) -> bool {
+    (meta.file_attributes() & 0x0400) != 0
+}
+
+#[cfg(not(windows))]
+#[inline]
+fn is_reparse_meta(_meta: &fs::Metadata) -> bool {
+    false
+}
 
 const MAX_CACHE_CONTENT_BYTES: usize = 64 * 1024 * 1024;
 pub(crate) const MAX_SINGLE_CACHED_FILE_BYTES: usize = 512 * 1024;
@@ -577,6 +602,7 @@ static NEXT_WATCHER_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct DirectoryId(pub u64, pub u128);
 
+#[cfg(windows)]
 impl DirectoryId {
     fn from_handle(handle: HANDLE) -> Option<Self> {
         use windows_sys::Win32::Storage::FileSystem::{FileIdInfo, FILE_ID_INFO};
@@ -605,6 +631,15 @@ impl DirectoryId {
     }
 }
 
+#[cfg(unix)]
+impl DirectoryId {
+    pub(crate) fn at(path: &Path) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::metadata(path).ok()?;
+        Some(Self(meta.dev(), u128::from(meta.ino())))
+    }
+}
+
 /// A question to the watcher thread: "have you seen every change that is already finished?"
 ///
 /// Windows signals a finished `ReadDirectoryChangesW` from an APC on the thread that issued it, so
@@ -628,6 +663,7 @@ impl Ping {
     }
 
     /// Watcher thread only. Leaves the question open while a change waits to be handled.
+    #[cfg(windows)]
     fn answer_unless_changed(&self, io_event: HANDLE) {
         // SAFETY: both handles stay open for as long as the watcher thread runs.
         unsafe { ResetEvent(self.event.raw()) };
@@ -645,8 +681,11 @@ impl Ping {
 pub struct DirWatcher {
     root: PathBuf,
     directory_id: Option<DirectoryId>,
+    #[cfg_attr(not(windows), allow(dead_code))]
     io_event: Option<Arc<OwnedHandle>>,
+    #[cfg_attr(not(windows), allow(dead_code))]
     ping: Option<Arc<Ping>>,
+    #[cfg_attr(not(windows), allow(dead_code))]
     rearming: Arc<AtomicBool>,
     pub(crate) id: u64,
     active: Arc<AtomicBool>,
@@ -668,6 +707,7 @@ impl DirWatcher {
 
     // The manual-reset event stays signalled from kernel completion through
     // invalidation. Cover the brief reset/reissue interval as well.
+    #[cfg(windows)]
     fn pending(&self) -> bool {
         self.rearming.load(Ordering::Acquire)
             || self.io_event.as_ref().is_none_or(|event| {
@@ -675,6 +715,11 @@ impl DirWatcher {
                 unsafe { WaitForSingleObject(event.raw(), 0) != WAIT_TIMEOUT }
             })
             || self.rearming.load(Ordering::Acquire)
+    }
+
+    #[cfg(not(windows))]
+    fn pending(&self) -> bool {
+        false
     }
 
     /// Whether the watcher has ended or its folder was replaced. A busy one is not gone.
@@ -742,9 +787,16 @@ impl DirWatcher {
             if h.thread().id() == thread::current().id() {
                 return;
             }
-            // SAFETY: the handle is open for as long as `h` lives.
-            let ended = unsafe { WaitForSingleObject(h.as_raw_handle() as HANDLE, 50) };
-            if ended != WAIT_TIMEOUT {
+            #[cfg(windows)]
+            {
+                // SAFETY: the handle is open for as long as `h` lives.
+                let ended = unsafe { WaitForSingleObject(h.as_raw_handle() as HANDLE, 50) };
+                if ended != WAIT_TIMEOUT {
+                    let _ = h.join();
+                }
+            }
+            #[cfg(not(windows))]
+            {
                 let _ = h.join();
             }
         }
@@ -928,11 +980,8 @@ fn canonical_key(p: &Path) -> PathBuf {
 }
 
 fn is_symlink_or_reparse(p: &Path) -> bool {
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
     match fs::symlink_metadata(p) {
-        Ok(m) => {
-            m.file_type().is_symlink() || (m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-        }
+        Ok(m) => m.file_type().is_symlink() || is_reparse_meta(&m),
         Err(_) => false,
     }
 }
@@ -987,6 +1036,7 @@ pub(crate) fn now_unix_ns() -> u128 {
 /// Returns the NTFS link count (`nNumberOfLinks`) for an already-open file handle (zero extra
 /// opens). Multiply-linked files (`> 1`) can be mutated through external hard links without
 /// updating this directory entry's cached metadata, so we exclude them from `.fidx`/content caching.
+#[cfg(windows)]
 pub(crate) fn file_link_count(file: &fs::File) -> u32 {
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
     let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) };
@@ -998,10 +1048,20 @@ pub(crate) fn file_link_count(file: &fs::File) -> u32 {
     }
 }
 
+#[cfg(unix)]
+pub(crate) fn file_link_count(file: &fs::File) -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    file.metadata()
+        .map(|m| u32::try_from(m.nlink()).unwrap_or(2))
+        .unwrap_or(2)
+}
+
 /// Win32 `winnt.h` flag for `FILE_CASE_SENSITIVE_INFO.Flags`.
+#[cfg(windows)]
 const FILE_CS_FLAG_CASE_SENSITIVE_DIR: u32 = 0x0000_0001;
 
 /// Checks `FILE_CS_FLAG_CASE_SENSITIVE_DIR` on an already-open directory handle (0 extra opens).
+#[cfg(windows)]
 fn handle_is_case_sensitive(handle: HANDLE) -> bool {
     let mut flags: u32 = 0;
     let ok = unsafe {
@@ -1016,6 +1076,7 @@ fn handle_is_case_sensitive(handle: HANDLE) -> bool {
 }
 
 /// Queries whether `dir` has NTFS per-directory case sensitivity enabled.
+#[cfg(windows)]
 pub(crate) fn is_dir_case_sensitive(dir: &Path) -> bool {
     let wide: Vec<u16> = dir
         .as_os_str()
@@ -1038,6 +1099,11 @@ pub(crate) fn is_dir_case_sensitive(dir: &Path) -> bool {
     }
     let handle = OwnedHandle(raw);
     handle_is_case_sensitive(handle.0)
+}
+
+#[cfg(unix)]
+pub(crate) fn is_dir_case_sensitive(_dir: &Path) -> bool {
+    true
 }
 
 /// Walks `dir` and its ancestors fresh to detect whether any component is case-sensitive.
@@ -1204,6 +1270,19 @@ impl<'a> DirMetaCache<'a> {
 
 /// Populates `out` with `(ChangeTime, FileId)` for all regular non-reparse files in `dir`,
 /// and returns `true` iff `dir` has `FILE_CS_FLAG_CASE_SENSITIVE_DIR` enabled.
+#[cfg(unix)]
+fn query_dir_change_times_into(
+    _dir: &Path,
+    _buf: &mut [u64],
+    _wide_dir: &mut Vec<u16>,
+    _wide_name: &mut Vec<u16>,
+    out: &mut HashMap<OsString, (i64, u64)>,
+) -> bool {
+    out.clear();
+    true
+}
+
+#[cfg(windows)]
 fn query_dir_change_times_into(
     dir: &Path,
     buf: &mut [u64],
@@ -2230,10 +2309,7 @@ impl WorkspaceCache {
             Lookup::VerifyUnwatched(key, size, mtime_ns, bytes) => {
                 // Unwatched entry (watcher_id == 0): never serve unchecked; verify disk metadata outside lock.
                 let meta = fs::symlink_metadata(&canon).ok()?;
-                if meta.file_type().is_symlink()
-                    || (meta.file_attributes() & 0x0400) != 0
-                    || !meta.is_file()
-                {
+                if meta.file_type().is_symlink() || is_reparse_meta(&meta) || !meta.is_file() {
                     return None;
                 }
                 let shard = self.content_shard(&key);
@@ -2258,8 +2334,7 @@ impl WorkspaceCache {
             return Ok(hit);
         }
         let raw_meta = fs::symlink_metadata(path)?;
-        let raw_is_link = raw_meta.file_type().is_symlink()
-            || (raw_meta.file_attributes() & 0x0400) != 0;
+        let raw_is_link = raw_meta.file_type().is_symlink() || is_reparse_meta(&raw_meta);
         if !raw_is_link && raw_meta.is_file() && !self.path_has_case_sensitive_component(path) {
             let (raw_size, raw_mtime_ns) = metadata_sig(&raw_meta);
             if raw_size <= MAX_SINGLE_CACHED_FILE_BYTES as u64 {
@@ -2284,9 +2359,7 @@ impl WorkspaceCache {
             raw_meta
         } else {
             let canon_meta = fs::symlink_metadata(&canon)?;
-            if canon_meta.file_type().is_symlink()
-                || (canon_meta.file_attributes() & 0x0400) != 0
-            {
+            if canon_meta.file_type().is_symlink() || is_reparse_meta(&canon_meta) {
                 return fs::read(&canon).map(Arc::new);
             }
             canon_meta
@@ -2583,7 +2656,7 @@ impl WorkspaceCache {
         watchers_snap: &[(String, String, Arc<DirWatcher>, u64, u64)],
     ) -> Option<(usize, String, Arc<DirWatcher>, u64, u64)> {
         let raw_meta = fs::symlink_metadata(p).ok()?;
-        if raw_meta.file_type().is_symlink() || (raw_meta.file_attributes() & 0x0400) != 0 {
+        if raw_meta.file_type().is_symlink() || is_reparse_meta(&raw_meta) {
             return None;
         }
         let canon = canonical_key(p);
@@ -2593,7 +2666,7 @@ impl WorkspaceCache {
             fs::symlink_metadata(&canon).ok()?
         };
         if meta.file_type().is_symlink()
-            || (meta.file_attributes() & 0x0400) != 0
+            || is_reparse_meta(&meta)
             || !meta.is_file()
             || metadata_sig(&meta) != (size, mtime_ns)
         {
@@ -2994,6 +3067,7 @@ fn remove_content_under_shards(shards: &[ContentShard; CACHE_SHARD_COUNT], prefi
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 fn apply_invalidation_batch_shards(
     shards: &[ContentShard; CACHE_SHARD_COUNT],
     files: &[String],
@@ -3015,6 +3089,7 @@ fn apply_invalidation_batch_shards(
     }
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 struct WatcherExitGuard {
     active: Arc<AtomicBool>,
     reset_ep: Arc<AtomicU64>,
@@ -3036,6 +3111,7 @@ impl Drop for WatcherExitGuard {
     }
 }
 
+#[cfg(windows)]
 struct OverlappedIoGuard<'a> {
     dir: HANDLE,
     ov: Box<OVERLAPPED>,
@@ -3043,6 +3119,7 @@ struct OverlappedIoGuard<'a> {
     pending: bool,
 }
 
+#[cfg(windows)]
 impl<'a> OverlappedIoGuard<'a> {
     fn new(dir: HANDLE, event: HANDLE, buf: &'a mut [u32]) -> Self {
         let mut ov: Box<OVERLAPPED> = Box::new(unsafe { std::mem::zeroed() });
@@ -3063,6 +3140,7 @@ impl<'a> OverlappedIoGuard<'a> {
     }
 }
 
+#[cfg(windows)]
 impl Drop for OverlappedIoGuard<'_> {
     fn drop(&mut self) {
         if self.pending {
@@ -3091,6 +3169,32 @@ fn mark_trees_dirty_for_keys(
     }
 }
 
+#[cfg(unix)]
+fn spawn_dir_watcher(
+    root: PathBuf,
+    _contents: Arc<[ContentShard; CACHE_SHARD_COUNT]>,
+    _trees_map: Arc<RwLock<HashMap<TreeKey, Arc<TreeRecord>>>>,
+) -> Arc<DirWatcher> {
+    let id = NEXT_WATCHER_ID.fetch_add(1, Ordering::Relaxed);
+    Arc::new(DirWatcher {
+        root,
+        directory_id: None,
+        io_event: None,
+        ping: None,
+        rearming: Arc::new(AtomicBool::new(false)),
+        id,
+        active: Arc::new(AtomicBool::new(false)),
+        stop: Arc::new(AtomicBool::new(false)),
+        tree_epoch: Arc::new(AtomicU64::new(1)),
+        reset_epoch: Arc::new(AtomicU64::new(1)),
+        mutation_seq: Arc::new(AtomicU64::new(1)),
+        settled_seq: Arc::new(AtomicU64::new(1)),
+        stop_event: None,
+        thread_handle: Mutex::new(None),
+    })
+}
+
+#[cfg(windows)]
 fn spawn_dir_watcher(
     root: PathBuf,
     contents: Arc<[ContentShard; CACHE_SHARD_COUNT]>,
@@ -4630,6 +4734,7 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
+    #[cfg(windows)]
     #[test]
     fn case_sensitive_dir_bypasses_lowercased_cache() {
         use windows_sys::Win32::Storage::FileSystem::{

@@ -359,16 +359,37 @@ impl HomePaths {
             .or_else(|| std::env::var_os("HOME"))
             .map(PathBuf::from)
             .ok_or_else(|| "cannot determine USERPROFILE".to_string())?;
-        let appdata = std::env::var_os("APPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| user_profile.join("AppData").join("Roaming"));
-        let local_appdata = std::env::var_os("LOCALAPPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| user_profile.join("AppData").join("Local"));
         let xdg_config = std::env::var("XDG_CONFIG_HOME")
             .ok()
             .and_then(|v| expand_tilde_env(&v, &user_profile))
             .unwrap_or_else(|| user_profile.join(".config"));
+        let appdata = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                #[cfg(windows)]
+                {
+                    user_profile.join("AppData").join("Roaming")
+                }
+                #[cfg(not(windows))]
+                {
+                    xdg_config.clone()
+                }
+            });
+        let local_appdata = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                #[cfg(windows)]
+                {
+                    user_profile.join("AppData").join("Local")
+                }
+                #[cfg(not(windows))]
+                {
+                    std::env::var("XDG_DATA_HOME")
+                        .ok()
+                        .and_then(|v| expand_tilde_env(&v, &user_profile))
+                        .unwrap_or_else(|| user_profile.join(".local").join("share"))
+                }
+            });
         let hermes_home = std::env::var("HERMES_HOME")
             .ok()
             .and_then(|v| expand_tilde_env(&v, &user_profile))
@@ -718,17 +739,30 @@ const FASTSH_CLI_FALLBACK: &str = "run `fastsh run \"<cmd>\"` or `fastsh batch -
 const ANTIGRAVITY_TOOL_ROUTE: &str = "call `mcp_fastsh_run`, `mcp_fastsh_run_batch`, or `mcp_fastsh_session` when they are listed; otherwise use `call_mcp_tool` with `ServerName: \"fastsh\"` and `ToolName: \"run\" | \"run_batch\" | \"session\"`";
 
 /// What agents may type. Shared by every rule and skill so the texts cannot drift apart.
+#[cfg(windows)]
 const SHELL_SUPPORT: &str = "Write normal Bash, multi-line if needed (loops, functions, `[[ ]]`, heredocs). What fastsh cannot run itself goes whole to Git Bash, PowerShell (`Get-ChildItem ...`) or cmd before anything executes, or is refused with `shell parse error`. If a built-in reports `unsupported flag`, use `FASTSH_NO_BUILTIN=<tool>`; built-in `ls` omits `total` header lines";
+#[cfg(not(windows))]
+const SHELL_SUPPORT: &str = "Write normal Bash, multi-line if needed (loops, functions, `[[ ]]`, heredocs). If a built-in reports `unsupported flag`, use `FASTSH_NO_BUILTIN=<tool>`; built-in `ls` omits `total` header lines";
 
 /// Header of the content Antigravity rules/workflows were rendered with; used to recognize the
 /// legacy `~/.gemini/antigravity/global_workflows/fastsh.md` as fastsh-owned before removing it.
+#[cfg(windows)]
 const RULE_CONTENT_HEADING: &str = "# fastsh Usage (Windows)";
+#[cfg(target_os = "linux")]
+const RULE_CONTENT_HEADING: &str = "# fastsh Usage (Linux)";
+#[cfg(all(unix, not(target_os = "linux")))]
+const RULE_CONTENT_HEADING: &str = "# fastsh Usage (Unix)";
 
 fn render_antigravity_always_on_rule(always_on_frontmatter: bool, include_allow_shell: bool) -> String {
     let mut out = String::new();
     if always_on_frontmatter {
+        #[cfg(windows)]
         out.push_str(
             "---\ntrigger: always_on\ndescription: \"Route Windows shell, search, and web doc tasks to fastsh MCP.\"\n---\n\n",
+        );
+        #[cfg(not(windows))]
+        out.push_str(
+            "---\ntrigger: always_on\ndescription: \"Route Linux shell, search, and web doc tasks to fastsh MCP.\"\n---\n\n",
         );
     }
     out.push_str(RULE_CONTENT_HEADING);
@@ -739,8 +773,13 @@ fn render_antigravity_always_on_rule(always_on_frontmatter: bool, include_allow_
     out.push_str(
         "- Batch independent lookups in 1 `run_batch` call; pass `compact: true` or `max_output_bytes`, and narrow reads with `outline`/`slice`/`rg --counts`.\n",
     );
+    #[cfg(windows)]
     out.push_str(
         "- Prefer built-in `which` over `where`, and `fetch` over `curl`/`Invoke-WebRequest` for plain HTTP GETs only (POST, custom headers, auth, and binary downloads still use `curl`).\n",
+    );
+    #[cfg(not(windows))]
+    out.push_str(
+        "- Prefer built-in `fetch` over `curl` for plain HTTP GETs only (POST, custom headers, auth, and binary downloads still use `curl`).\n",
     );
     out.push_str(&format!(
         "- Subagents & `/swarm` workers: set `EnableMCPTools: true` (or `TypeName: \"self\"`) and use `call_mcp_tool` (`ServerName: \"fastsh\"`); without MCP tools, {FASTSH_CLI_FALLBACK}.\n"
@@ -778,10 +817,20 @@ fn render_skill_content(naming: RuleNaming, include_allow_shell: bool) -> String
     let (run_tool, batch_tool, session_tool) = rule_tool_names(naming);
     let antigravity = naming == RuleNaming::Antigravity;
     let mut out = String::new();
-    out.push_str(
-        "---\nname: fastsh\ndescription: Windows command execution, built-in code/file search, DAG batching, 2-step web doc cache queries, and background sessions via fastsh MCP. Use for `/fastsh` or multi-step shell, search, and doc tasks.\n---\n\n",
-    );
-    out.push_str("# fastsh Skill (Windows)\n\n");
+    #[cfg(windows)]
+    {
+        out.push_str(
+            "---\nname: fastsh\ndescription: Windows command execution, built-in code/file search, DAG batching, 2-step web doc cache queries, and background sessions via fastsh MCP. Use for `/fastsh` or multi-step shell, search, and doc tasks.\n---\n\n",
+        );
+        out.push_str("# fastsh Skill (Windows)\n\n");
+    }
+    #[cfg(not(windows))]
+    {
+        out.push_str(
+            "---\nname: fastsh\ndescription: Linux command execution, built-in code/file search, DAG batching, 2-step web doc cache queries, and background sessions via fastsh MCP. Use for `/fastsh` or multi-step shell, search, and doc tasks.\n---\n\n",
+        );
+        out.push_str("# fastsh Skill (Linux)\n\n");
+    }
     out.push_str("## MCP Tools\n");
     if antigravity {
         out.push_str(&format!("- Route: {ANTIGRAVITY_TOOL_ROUTE}. Arguments are identical either way.\n"));
@@ -843,8 +892,13 @@ fn render_rule_content(
     }
     let mut out = String::new();
     if always_on_frontmatter {
+        #[cfg(windows)]
         out.push_str(
             "---\ntrigger: always_on\ndescription: \"Task-based Windows command, search, and web doc routing via fastsh MCP.\"\n---\n\n",
+        );
+        #[cfg(not(windows))]
+        out.push_str(
+            "---\ntrigger: always_on\ndescription: \"Task-based Linux command, search, and web doc routing via fastsh MCP.\"\n---\n\n",
         );
     }
     let (tools_list, batch_name, session_name, native_list) = match naming {
@@ -853,7 +907,11 @@ fn render_rule_content(
             "`mcp__fastsh__run`, `mcp__fastsh__run_batch`, `mcp__fastsh__session`",
             "`mcp__fastsh__run_batch`",
             "`mcp__fastsh__session(action=\"start\", wait_for=\"READY\"|\"port:3000\")`",
-            "built-in `bash`/`powershell`/`pwsh`",
+            if cfg!(windows) {
+                "built-in `bash`/`powershell`/`pwsh`"
+            } else {
+                "built-in `bash`/`sh`"
+            },
         ),
         RuleNaming::Omp => (
             "`mcp__fastsh_run`, `mcp__fastsh_run_batch`, `mcp__fastsh_session`",
@@ -865,7 +923,11 @@ fn render_rule_content(
             "`run`, `run_batch`, `session`",
             "`fastsh/run_batch`",
             "`session(action=\"start\", wait_for=\"READY\"|\"port:3000\")`",
-            "PowerShell or Bash",
+            if cfg!(windows) {
+                "PowerShell or Bash"
+            } else {
+                "Bash"
+            },
         ),
     };
     out.push_str(RULE_CONTENT_HEADING);
@@ -879,14 +941,20 @@ fn render_rule_content(
     out.push_str(
         "- Built-ins (0ms spawn, 64 MB cached): `rg --counts -F -e pat1 -e pat2`, `fd -e py . | xargs wc -l | grep -v ' total$' | sort -rn | head -n 5`, `awk`, `jq`, `cut`, `tr`, `outline`, `slice a:1-80 b:20-90`, `diff`.\n",
     );
+    #[cfg(windows)]
     out.push_str(
         "- PowerShell habits: `Get-Content` -> `cat`/`slice`, `Get-ChildItem` -> `fd`/`ls`, `Select-String` -> `rg`. Whole PowerShell scripts (`Get-CimInstance`, `Get-Service`, registry) run as they are; do not mix them with Bash.\n",
     );
     out.push_str(
         "- Web docs: `fetch <url>` then drill from 1h cache via `--query`, `--find`, `--section`, or `--lines A-B`.\n",
     );
+    #[cfg(windows)]
     out.push_str(
         "- Prefer built-in `which` over `where`, and `fetch` over `curl`/`Invoke-WebRequest` for plain HTTP GETs only (POST, custom headers, auth, and binary downloads still use `curl`).\n",
+    );
+    #[cfg(not(windows))]
+    out.push_str(
+        "- Prefer built-in `fetch` over `curl` for plain HTTP GETs only (POST, custom headers, auth, and binary downloads still use `curl`).\n",
     );
     out.push_str(
         "- Keep payloads under context budgets: pass `compact: true` for builds/tests/logs/diffs, set explicit `max_output_bytes` (e.g. `4000`–`8000`) on large reads, and narrow reads with `outline --match`, `slice file:a-b`, or `rg --counts`.\n",
@@ -941,6 +1009,7 @@ export function apply(ctx) {
       low.includes('fastsh_allow_shell') ||
       low.includes('fastsh.exe') ||
       low.includes('fastsh-windows') ||
+      low.includes('fastsh-linux') ||
       low.includes('fastsh install') ||
       low.includes('fastsh uninstall')
     ) {
@@ -2456,15 +2525,28 @@ fn resolve_explicit_binary_path(raw: &str, user_profile: &Path, cwd: &Path) -> R
 fn is_fastsh_exe_name(path: &Path) -> bool {
     path.file_name()
         .map(|n| n.to_string_lossy().to_ascii_lowercase())
-        .is_some_and(|n| n.ends_with(".exe") && n.contains("fastsh"))
+        .is_some_and(|n| {
+            #[cfg(windows)]
+            {
+                n.ends_with(".exe") && n.contains("fastsh")
+            }
+            #[cfg(not(windows))]
+            {
+                n.contains("fastsh")
+            }
+        })
 }
 
 fn validate_in_place_exe_name(path: &Path, flag: &str) -> Result<(), String> {
     if is_fastsh_exe_name(path) {
         return Ok(());
     }
+    #[cfg(windows)]
+    let expected = "an .exe whose file name contains \"fastsh\" (e.g. fastsh.exe)";
+    #[cfg(not(windows))]
+    let expected = "a binary whose file name contains \"fastsh\" (e.g. fastsh)";
     Err(format!(
-        "{flag} '{}' must be an .exe whose file name contains \"fastsh\" (e.g. fastsh.exe): \
+        "{flag} '{}' must be {expected}: \
          PreToolUse hooks and `fastsh uninstall` identify fastsh entries by that name",
         path.display()
     ))
@@ -2676,7 +2758,10 @@ pub fn run_install_request(
     }
     let allowed = |id: &str| only.is_none_or(|ids| ids.iter().any(|x| x == id));
     let start = Instant::now();
+    #[cfg(windows)]
     let appdata_exe = homes.local_appdata.join("fastsh").join("fastsh.exe");
+    #[cfg(not(windows))]
+    let appdata_exe = homes.user_profile.join(".local").join("bin").join("fastsh");
 
     let mut out = String::new();
     if dry_run {
@@ -2769,6 +2854,7 @@ pub fn run_install_request(
         ));
     }
 
+    #[cfg(windows)]
     if let Some(reason) = in_place_reason.or_else(|| no_mcp.then(|| "--no-mcp".to_string())) {
         out.push_str(&format!("Start Menu: skipped ({reason})\n\n"));
     } else {
@@ -2789,6 +2875,25 @@ pub fn run_install_request(
                     shortcut_path.display()
                 )),
             }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (in_place_reason, no_mcp);
+        if let Some(bin_dir) = config_exe.parent() {
+            let on_path = std::env::var_os("PATH")
+                .is_some_and(|p| std::env::split_paths(&p).any(|d| d == bin_dir));
+            if !on_path {
+                out.push_str(&format!(
+                    "PATH: add {} to your PATH (e.g. export PATH=\"{}:$PATH\")\n\n",
+                    bin_dir.display(),
+                    bin_dir.display()
+                ));
+            } else {
+                out.push('\n');
+            }
+        } else {
+            out.push('\n');
         }
     }
 
@@ -3960,6 +4065,7 @@ fn create_start_menu_shortcut(shortcut_path: &Path, target_exe: &Path) -> Result
 }
 
 #[cfg(not(windows))]
+#[allow(dead_code)]
 fn create_start_menu_shortcut(_shortcut_path: &Path, _target_exe: &Path) -> Result<(), String> {
     Ok(())
 }

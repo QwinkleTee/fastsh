@@ -77,7 +77,10 @@ impl ExecCtx {
         }
         // The null device is neither inside nor outside `--root`: never join it onto `cwd`.
         if is_null_device(raw) {
+            #[cfg(windows)]
             return Ok(PathBuf::from("NUL"));
+            #[cfg(not(windows))]
+            return Ok(PathBuf::from("/dev/null"));
         }
         if crate::ledger::classify_spill_token(raw).is_some() && !local_entry_exists(cwd, raw) {
             if let Some(spill) = resolve_spill_operand(raw, access) {
@@ -147,6 +150,12 @@ impl ExecCtx {
 /// Passes surrounding whitespace through verbatim: quoting decides the filename,
 /// while directory entry points (`resolve_cwd`, CLI `--cwd`, `SessionManager`) trim explicitly.
 pub fn normalize_windows_path(raw: &str) -> PathBuf {
+    #[cfg(unix)]
+    {
+        return PathBuf::from(raw);
+    }
+    #[cfg(not(unix))]
+    {
     let bytes = raw.as_bytes();
     if bytes.len() >= 2 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() {
         if bytes.len() == 2 {
@@ -186,6 +195,7 @@ pub fn normalize_windows_path(raw: &str) -> PathBuf {
         PathBuf::from(raw.replace('/', "\\"))
     } else {
         PathBuf::from(raw)
+    }
     }
 }
 
@@ -790,7 +800,10 @@ pub fn resolve_cwd(cwd: Option<&str>) -> anyhow::Result<PathBuf> {
 
 pub(crate) fn resolve_arg_path(cwd: &Path, raw: &str) -> PathBuf {
     if is_null_device(raw) {
+        #[cfg(windows)]
         return PathBuf::from("NUL");
+        #[cfg(not(windows))]
+        return PathBuf::from("/dev/null");
     }
     let p = normalize_windows_path(raw);
     if p.is_absolute() {

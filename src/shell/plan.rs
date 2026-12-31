@@ -7,7 +7,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(windows)]
 use std::os::windows::io::OwnedHandle as OwnedHandleStd;
+#[cfg(unix)]
+use std::os::unix::io::OwnedFd as OwnedHandleStd;
 
 use deno_task_shell::ShellPipeReader;
 use grep_matcher::{Captures as _, Matcher as _};
@@ -4096,7 +4099,9 @@ fn run_in_git_bash(
     stdin: Option<&mut StdinCursor>,
     sink: &mut OutputBuf,
 ) -> Result<i32, String> {
+    #[cfg(windows)]
     use std::os::windows::fs::OpenOptionsExt as _;
+    #[cfg(windows)]
     use windows_sys::Win32::Storage::FileSystem::{
         FILE_FLAG_DELETE_ON_CLOSE, FILE_SHARE_DELETE, FILE_SHARE_READ,
     };
@@ -4115,12 +4120,12 @@ fn run_in_git_bash(
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
             // Windows removes the file when this handle closes, even if fastsh is killed.
-            match std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
-                .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
-                .open(&candidate)
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(windows)]
+            opts.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+                .custom_flags(FILE_FLAG_DELETE_ON_CLOSE);
+            match opts.open(&candidate)
             {
                 Ok(f) => {
                     created = Some((candidate, f));
@@ -4958,6 +4963,7 @@ impl OutputBuf {
     }
 }
 
+#[cfg(windows)]
 fn file_identity(file: &std::fs::File) -> Option<(u32, u64)> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
@@ -4970,6 +4976,13 @@ fn file_identity(file: &std::fs::File) -> Option<(u32, u64)> {
     }
     let idx = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
     Some((info.dwVolumeSerialNumber, idx))
+}
+
+#[cfg(unix)]
+fn file_identity(file: &std::fs::File) -> Option<(u32, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = file.metadata().ok()?;
+    Some((meta.dev() as u32, meta.ino()))
 }
 
 enum ReadLineRes {
@@ -15190,6 +15203,7 @@ mod tests {
         // across `cat`, `wc`, `python`, and `read`.
         let locked_file = base.join("locked_big");
         std::fs::write(&locked_file, vec![b'B'; 196_608]).unwrap();
+        #[cfg(windows)]
         {
             use std::os::windows::io::AsRawHandle;
             use windows_sys::Win32::Storage::FileSystem::{
@@ -15466,6 +15480,7 @@ mod tests {
         let dst = base.join("dst");
         std::fs::write(&src, vec![b'S'; 196_608]).unwrap();
         std::fs::write(&dst, b"").unwrap();
+        #[cfg(windows)]
         {
             use std::os::windows::io::AsRawHandle;
             use windows_sys::Win32::Storage::FileSystem::{LockFileEx, UnlockFileEx, LOCKFILE_EXCLUSIVE_LOCK};
@@ -15807,6 +15822,7 @@ mod tests {
         let dst = base.join("dst");
         std::fs::write(&src, vec![b'S'; 196_608]).unwrap();
         std::fs::write(&dst, b"").unwrap();
+        #[cfg(windows)]
         {
             use std::os::windows::io::AsRawHandle;
             use windows_sys::Win32::Storage::FileSystem::{LockFileEx, UnlockFileEx, LOCKFILE_EXCLUSIVE_LOCK};
@@ -16053,6 +16069,7 @@ mod tests {
         let dst = base.join("dst");
         std::fs::write(&src, vec![b'S'; 196_608]).unwrap();
         std::fs::write(&dst, b"").unwrap();
+        #[cfg(windows)]
         {
             use std::os::windows::io::AsRawHandle;
             use windows_sys::Win32::Storage::FileSystem::{LockFileEx, UnlockFileEx, LOCKFILE_EXCLUSIVE_LOCK};

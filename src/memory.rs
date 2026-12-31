@@ -6,8 +6,11 @@
 
 use std::cell::Cell;
 
+#[cfg(windows)]
 use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+#[cfg(windows)]
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+#[cfg(windows)]
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
 
 /// The most a single value may take, and the most fastsh may grow while one script runs.
@@ -52,7 +55,8 @@ impl MemoryWatch {
     }
 }
 
-/// Memory the process has asked Windows for, or 0 when Windows does not say.
+/// Memory the process has asked the OS for, or 0 when unavailable.
+#[cfg(windows)]
 fn used() -> u64 {
     // SAFETY: the struct is plain data and `cb` is its real size.
     unsafe {
@@ -65,7 +69,27 @@ fn used() -> u64 {
     }
 }
 
+/// Memory the process currently holds resident (RSS) on Unix, or 0 when unavailable.
+#[cfg(unix)]
+fn used() -> u64 {
+    let Ok(statm) = std::fs::read_to_string("/proc/self/statm") else {
+        return 0;
+    };
+    let rss_pages: u64 = statm
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    // SAFETY: sysconf(_SC_PAGESIZE) takes no pointers and is thread-safe.
+    let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    if page_size <= 0 {
+        return 0;
+    }
+    rss_pages.saturating_mul(page_size as u64)
+}
+
 /// Memory Windows can still hand out (free RAM and page file).
+#[cfg(windows)]
 fn available() -> Option<u64> {
     // SAFETY: the struct is plain data and `dwLength` is its real size.
     unsafe {
@@ -73,6 +97,19 @@ fn available() -> Option<u64> {
         status.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
         (GlobalMemoryStatusEx(&mut status) != 0).then_some(status.ullAvailPageFile)
     }
+}
+
+/// Available memory reported by `/proc/meminfo` on Linux.
+#[cfg(unix)]
+fn available() -> Option<u64> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    for line in meminfo.lines() {
+        if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            let kb: u64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb.saturating_mul(1024));
+        }
+    }
+    None
 }
 
 #[cfg(test)]

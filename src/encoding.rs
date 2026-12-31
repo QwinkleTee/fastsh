@@ -249,6 +249,7 @@ extern "system" {
 }
 
 /// Maps a Windows code page identifier to its corresponding `encoding_rs` encoding.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn windows_codepage_to_encoding(cp: u32) -> Option<&'static Encoding> {
     match cp {
         866 => Some(encoding_rs::IBM866),
@@ -277,6 +278,7 @@ pub(crate) fn windows_codepage_to_encoding(cp: u32) -> Option<&'static Encoding>
 /// - Detached MCP stdio (`console_cp == 0`) or UTF-8 consoles (`65001`) fall back to a mapped
 ///   OEM code page (`932`/`936`/`949`/`950`/`866`/`874`) or a CJK MBCS ANSI code page, avoiding
 ///   blindly treating invalid UTF-8 as single-byte Windows-1252 on Western CP437/65001 hosts.
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) fn detect_windows_codepage_encoding(
     console_cp: u32,
     oem_cp: u32,

@@ -50,7 +50,10 @@ pub(crate) use fs_ops::{
     utc_ymdhms_from_secs,
 };
 pub use preprocess::preprocess_command;
+#[cfg(windows)]
 pub(crate) use preprocess::{to_native_env_value, to_native_program_arg};
+#[cfg(not(windows))]
+pub(crate) use preprocess::to_native_env_value;
 pub(crate) use text_ops::{
     read_stdin, read_text_inputs_with_eol, read_text_records, sed_pattern_is_exact, RUN_TIME_ARG,
     RegexClassMode, RegexClassState, LINE_RECORD, MAX_STDIN,
@@ -909,6 +912,7 @@ mod tests {
         fs::remove_dir(&base).unwrap();
     }
 
+    #[cfg(windows)]
     #[tokio::test]
     async fn rg_reports_unreadable_files_by_name() {
         use std::os::windows::fs::OpenOptionsExt;
