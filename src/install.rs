@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime};
 
@@ -1235,10 +1236,39 @@ struct BlockedCall<'a> {
     cwd: Option<&'a str>,
     /// The host runs this tool in PowerShell rather than Bash.
     powershell: bool,
+    /// The caller has no MCP tool access (e.g. an Antigravity swarm worker).
+    cli_only: bool,
+}
+
+struct RunTarget {
+    cmd: String,
+    /// `true` when `cmd` is the actual command text rather than a placeholder.
+    literal: bool,
+    cwd: Option<String>,
 }
 
 /// Longest command repeated back to the agent inside the suggested call.
 const MAX_ECHOED_CMD: usize = 600;
+
+/// Detects Antigravity swarm worker transcripts from line 1 only (never reads the full file).
+fn is_antigravity_swarm_transcript(path: &Path) -> bool {
+    let Ok(file) = fs::File::open(path) else {
+        return false;
+    };
+    let mut buf = Vec::new();
+    if file.take(4096).read_to_end(&mut buf).is_err() {
+        return false;
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let first_line = text.split('\n').next().unwrap_or("");
+    let is_user_input = first_line.contains("\"type\":\"USER_INPUT\"")
+        || first_line.contains("\"type\": \"USER_INPUT\"");
+    let is_system_message = first_line.contains("\"type\":\"SYSTEM_MESSAGE\"")
+        || first_line.contains("\"type\": \"SYSTEM_MESSAGE\"");
+    !is_user_input
+        && is_system_message
+        && first_line.contains("Your assignment (recorded on the board as #")
+}
 
 fn deny_json(host: HookHost, call: &BlockedCall) -> String {
     let reason = deny_reason(host, call);
@@ -1259,13 +1289,25 @@ fn deny_json(host: HookHost, call: &BlockedCall) -> String {
 
 /// Two lines at most: the call to make next, then the way out when fastsh cannot do it.
 fn deny_reason(host: HookHost, call: &BlockedCall) -> String {
-    let Some(next) = equivalent_run_call(call) else {
+    let Some(target) = equivalent_run_target(call) else {
         return "Blocked by fastsh hook. This PowerShell script needs the native shell: send it again unchanged with `# allow-shell` on its own last line.".to_string();
     };
+    if host == HookHost::Antigravity && call.cli_only {
+        return match equivalent_cli_call(call, &target) {
+            Some(cli) => format!(
+                "Blocked by fastsh hook (swarm worker has no MCP). Run `{cli}` (or `fastsh batch --stdin` for multiple commands).\nFor `shell parse error` or a live terminal/window, send the command again with `# allow-shell` on its own last line."
+            ),
+            None => "Blocked by fastsh hook (swarm worker has no MCP). Run via `fastsh run` or `fastsh batch --stdin` instead of raw shell.\nFor `shell parse error` or a live terminal/window, send the command again with `# allow-shell` on its own last line.".to_string(),
+        };
+    }
+    let next = format_run_target(&target);
+    if host == HookHost::Antigravity {
+        return format!(
+            "Blocked by fastsh hook. Call `call_mcp_tool` with ServerName \"fastsh\", ToolName \"run\", Arguments {next}.\nWithout MCP tools (subagent/swarm), use `fastsh run` or `fastsh batch --stdin`; for `shell parse error` or a live TTY/window, retry with `# allow-shell` on its own last line."
+        );
+    }
     let route = match host {
-        HookHost::Antigravity => format!(
-            "`call_mcp_tool` with ServerName \"fastsh\", ToolName \"run\", Arguments {next}"
-        ),
+        HookHost::Antigravity => unreachable!(),
         HookHost::ClaudeCode | HookHost::AtomCode => format!("`mcp__fastsh__run` with {next}"),
         HookHost::Zcode | HookHost::OpenCode => format!("the fastsh `run` tool with {next}"),
     };
@@ -1274,9 +1316,19 @@ fn deny_reason(host: HookHost, call: &BlockedCall) -> String {
     )
 }
 
-/// JSON arguments of the `run` call that does the same work, or `None` when only the native
-/// shell can run it (a multi-line PowerShell script).
-fn equivalent_run_call(call: &BlockedCall) -> Option<String> {
+fn format_run_target(target: &RunTarget) -> String {
+    let shown = if target.literal {
+        Value::String(target.cmd.clone()).to_string()
+    } else {
+        target.cmd.clone()
+    };
+    match target.cwd.as_deref() {
+        Some(dir) => format!("{{\"cmd\": {shown}, \"cwd\": {}}}", Value::String(dir.to_string())),
+        None => format!("{{\"cmd\": {shown}}}"),
+    }
+}
+
+fn equivalent_run_target(call: &BlockedCall) -> Option<RunTarget> {
     let whole = call.cmd.trim();
     let mut cwd = call.cwd.map(str::to_string);
     let mut cmd = whole;
@@ -1312,17 +1364,68 @@ fn equivalent_run_call(call: &BlockedCall) -> Option<String> {
     } else {
         cmd.to_string()
     };
-    let shown = if translated.len() <= MAX_ECHOED_CMD {
-        Value::String(translated).to_string()
+    let (cmd, literal) = if translated.len() <= MAX_ECHOED_CMD {
+        (translated, true)
     } else if moved_cd {
-        "<the same command text without the leading cd>".to_string()
+        ("<the same command text without the leading cd>".to_string(), false)
     } else {
-        "<the same command text>".to_string()
+        ("<the same command text>".to_string(), false)
     };
-    Some(match cwd.filter(|dir| !dir.trim().is_empty()) {
-        Some(dir) => format!("{{\"cmd\": {shown}, \"cwd\": {}}}", Value::String(dir)),
-        None => format!("{{\"cmd\": {shown}}}"),
+    Some(RunTarget {
+        cmd,
+        literal,
+        cwd: cwd.filter(|dir| !dir.trim().is_empty()),
     })
+}
+
+/// JSON arguments of the `run` call that does the same work, or `None` when only the native
+/// shell can run it (a multi-line PowerShell script).
+#[cfg_attr(not(test), allow(dead_code))]
+fn equivalent_run_call(call: &BlockedCall) -> Option<String> {
+    equivalent_run_target(call).map(|target| format_run_target(&target))
+}
+
+fn ps_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
+}
+
+/// Direct `fastsh` CLI invocation for callers without MCP tools, guarded against the hook's own
+/// allow-list so every suggested command runs immediately without another block.
+fn equivalent_cli_call(call: &BlockedCall, target: &RunTarget) -> Option<String> {
+    if !target.literal {
+        return None;
+    }
+    let candidate = if !call.powershell {
+        match target.cwd.as_deref() {
+            Some(dir) => format!("fastsh run --cwd {} {}", posix_quote(dir), posix_quote(&target.cmd)),
+            None => format!("fastsh run {}", posix_quote(&target.cmd)),
+        }
+    } else if !target.cmd.contains(['"', '\r', '\n', '\0'])
+        && target.cwd.as_deref().is_none_or(|d| !d.contains(['\r', '\n', '\0']))
+    {
+        match target.cwd.as_deref() {
+            Some(dir) => format!(
+                "fastsh run --cwd {} {}",
+                ps_single_quote(dir),
+                ps_single_quote(&target.cmd)
+            ),
+            None => format!("fastsh run {}", ps_single_quote(&target.cmd)),
+        }
+    } else {
+        // Windows PowerShell 5.1 strips/mangles `"` in native-command argv, and
+        // `is_clean_fastsh_cli_rhs` rejects newlines: pass JSON over stdin to `fastsh batch`.
+        let payload = match target.cwd.as_deref() {
+            Some(dir) => json!([{ "cmd": target.cmd, "cwd": dir }]),
+            None => json!([target.cmd]),
+        };
+        let json_str = serde_json::to_string(&payload).ok()?;
+        format!("{} | fastsh batch --stdin", ps_single_quote(&json_str))
+    };
+    if candidate.len() > MAX_ECHOED_CMD + 120 {
+        return None;
+    }
+    should_allow_native_shell_for_host(HookHost::Antigravity, &candidate, false)
+        .then_some(candidate)
 }
 
 fn posix_quote(s: &str) -> String {
@@ -2064,6 +2167,11 @@ fn evaluate_pre_tool_use_hook_with_homes(
         ),
         _ => None,
     };
+    let cli_only = host == HookHost::Antigravity
+        && val
+            .get("transcriptPath")
+            .and_then(Value::as_str)
+            .is_some_and(|p| is_antigravity_swarm_transcript(Path::new(p)));
     let call = BlockedCall {
         cmd,
         cwd: own_cwd
@@ -2072,6 +2180,7 @@ fn evaluate_pre_tool_use_hook_with_homes(
             .or(session_cwd.as_deref()),
         powershell: cfg!(windows) && host == HookHost::Antigravity
             || tool_name == Some("PowerShell"),
+        cli_only,
     };
     deny_json(host, &call)
 }
@@ -9499,10 +9608,12 @@ model:
         assert!(!omp_rule.contains("mcp__fastsh__"), "{omp_rule}");
         assert!(omp_rule.contains("built-in `bash` tool"), "{omp_rule}");
 
-        let blocked = BlockedCall { cmd: "git status", cwd: None, powershell: true };
+        let blocked = BlockedCall { cmd: "git status", cwd: None, powershell: true, cli_only: false };
         let deny = deny_json(HookHost::Antigravity, &blocked);
         assert!(deny.contains("call_mcp_tool"), "{deny}");
         assert!(deny.contains("git status"), "{deny}");
+        assert!(deny.contains("fastsh run"), "{deny}");
+        assert!(deny.contains("fastsh batch --stdin"), "{deny}");
         assert!(deny.contains("# allow-shell"), "{deny}");
         assert!(!deny.contains("LOCALAPPDATA"), "{deny}");
 
@@ -11607,7 +11718,13 @@ console.log("GUARD_TRUTH_TABLE_OK");
     #[test]
     fn blocked_calls_name_the_equivalent_fastsh_call() {
         let call = |cmd: &str, powershell: bool| {
-            equivalent_run_call(&BlockedCall { cmd, cwd: Some(r"C:\repo"), powershell }).map(|c| {
+            equivalent_run_call(&BlockedCall {
+                cmd,
+                cwd: Some(r"C:\repo"),
+                powershell,
+                cli_only: false,
+            })
+            .map(|c| {
                 let v: Value = serde_json::from_str(&c).unwrap();
                 (v["cmd"].as_str().unwrap().to_string(), v["cwd"].as_str().unwrap().to_string())
             })
@@ -11652,7 +11769,10 @@ console.log("GUARD_TRUTH_TABLE_OK");
             HookHost::AtomCode,
             HookHost::OpenCode,
         ] {
-                let reason = deny_reason(host, &BlockedCall { cmd, cwd: None, powershell: true });
+                let reason = deny_reason(
+                    host,
+                    &BlockedCall { cmd, cwd: None, powershell: true, cli_only: false },
+                );
                 assert!(reason.lines().count() <= 2 && reason.len() < 1000, "{reason}");
                 assert!(reason.contains("`# allow-shell`"), "{reason}");
             }
@@ -12061,6 +12181,118 @@ console.log("GUARD_TRUTH_TABLE_OK");
             json!({"command":r"D:\mine\fastsh.exe","args":["mcp","--root","C:/r"]})
         );
         assert!(repair_known_bad_configs_in(&homes).is_empty());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn antigravity_swarm_workers_are_steered_to_fastsh_cli() {
+        let (base, homes, _) = agy_home("swarm_cli_fallback", r#"{"command":"fastsh.exe"}"#);
+        let swarm_transcript = base.join("swarm.jsonl");
+        fs::write(
+            &swarm_transcript,
+            concat!(
+                r#"{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","content":"Your assignment (recorded on the board as #29 for @worker):\nDo work."}"#,
+                "\n",
+                r#"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE"}"#,
+                "\n"
+            ),
+        )
+        .unwrap();
+        let user_transcript = base.join("user.jsonl");
+        fs::write(
+            &user_transcript,
+            r#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"Your assignment (recorded on the board as #29 for @worker)"}"#,
+        )
+        .unwrap();
+        let invalid_transcript = base.join("invalid.jsonl");
+        fs::write(&invalid_transcript, "not json at all\n").unwrap();
+        let missing_transcript = base.join("missing.jsonl");
+
+        let eval = |cmd: &str, cwd: &str, transcript: &Path| -> Value {
+            let payload = json!({
+                "toolCall": {
+                    "name": "run_command",
+                    "args": { "CommandLine": cmd, "Cwd": cwd }
+                },
+                "transcriptPath": transcript.to_string_lossy()
+            });
+            let out = evaluate_pre_tool_use_hook_with_homes(
+                HookHost::Antigravity,
+                &payload.to_string(),
+                Some(&homes),
+            );
+            serde_json::from_str(&out).unwrap()
+        };
+
+        let extract_tick = |reason: &str, prefix: &str| -> String {
+            let start = reason.find(prefix).unwrap_or_else(|| panic!("{prefix} not in {reason}"))
+                + prefix.len();
+            let end = reason[start..].find('`').unwrap() + start;
+            reason[start..end].to_string()
+        };
+
+        // Simple command: routed straight to `fastsh run`, no `call_mcp_tool`.
+        let simple = eval("git status -sb", r"D:\repo", &swarm_transcript);
+        let reason = simple["reason"].as_str().unwrap();
+        assert_eq!(simple["decision"], "deny", "{simple}");
+        assert!(!reason.contains("call_mcp_tool"), "{reason}");
+        assert!(reason.lines().count() <= 2 && reason.len() < 1000, "{reason}");
+        let cli = extract_tick(reason, "Run `");
+        assert_eq!(cli, r"fastsh run --cwd 'D:\repo' 'git status -sb'", "{reason}");
+        assert!(should_allow_native_shell_for_host(HookHost::Antigravity, &cli, false), "{cli}");
+
+        // Double-quoted command: routed to `fastsh batch --stdin` so PS 5.1 does not strip `"`.
+        let quoted = eval(r#"rg "hello world" src"#, r"D:\repo", &swarm_transcript);
+        let qreason = quoted["reason"].as_str().unwrap();
+        assert_eq!(quoted["decision"], "deny", "{quoted}");
+        assert!(!qreason.contains("call_mcp_tool"), "{qreason}");
+        assert!(qreason.lines().count() <= 2 && qreason.len() < 1000, "{qreason}");
+        let qcli = extract_tick(qreason, "Run `");
+        if cfg!(windows) {
+            assert_eq!(
+                qcli,
+                r#"'[{"cmd":"rg \"hello world\" src","cwd":"D:\\repo"}]' | fastsh batch --stdin"#,
+                "{qreason}"
+            );
+        } else {
+            assert!(qcli.starts_with("fastsh run --cwd "), "{qreason}");
+        }
+        assert!(should_allow_native_shell_for_host(HookHost::Antigravity, &qcli, false), "{qcli}");
+
+        // Single-quoted command: escapes `'` as `''` on PowerShell and passes hook allow-list.
+        let squoted = eval("rg 'foo bar' src", r"D:\repo", &swarm_transcript);
+        let sreason = squoted["reason"].as_str().unwrap();
+        let scli = extract_tick(sreason, "Run `");
+        if cfg!(windows) {
+            assert_eq!(scli, r"fastsh run --cwd 'D:\repo' 'rg ''foo bar'' src'", "{sreason}");
+        }
+        assert!(should_allow_native_shell_for_host(HookHost::Antigravity, &scli, false), "{scli}");
+
+        // Long command: stays within 2 lines and < 1000 bytes, mentions CLI fallback & allow-shell.
+        let long_cmd = format!("echo {}", "x".repeat(5000));
+        let long_res = eval(&long_cmd, r"D:\repo", &swarm_transcript);
+        let lreason = long_res["reason"].as_str().unwrap();
+        assert!(!lreason.contains("call_mcp_tool"), "{lreason}");
+        assert!(lreason.contains("`fastsh run`") && lreason.contains("`fastsh batch --stdin`"), "{lreason}");
+        assert!(lreason.contains("`# allow-shell`"), "{lreason}");
+        assert!(lreason.lines().count() <= 2 && lreason.len() < 1000, "{lreason}");
+
+        // Multi-line PowerShell script: keeps native PowerShell `# allow-shell` guidance.
+        let ps_multi = eval("$a = 1\nforeach ($i in 1..3) { $i }", r"D:\repo", &swarm_transcript);
+        let ps_reason = ps_multi["reason"].as_str().unwrap();
+        assert!(ps_reason.contains("This PowerShell script needs the native shell"), "{ps_reason}");
+        assert!(ps_reason.contains("`# allow-shell`"), "{ps_reason}");
+
+        // Non-swarm, missing, and invalid transcripts keep `call_mcp_tool` + CLI fallback.
+        for path in [&user_transcript, &invalid_transcript, &missing_transcript] {
+            let res = eval("git status", r"D:\repo", path);
+            let r = res["reason"].as_str().unwrap();
+            assert_eq!(res["decision"], "deny", "{path:?}: {res}");
+            assert!(r.contains("call_mcp_tool"), "{path:?}: {r}");
+            assert!(r.contains("`fastsh run`") && r.contains("`fastsh batch --stdin`"), "{path:?}: {r}");
+            assert!(r.contains("`# allow-shell`"), "{path:?}: {r}");
+            assert!(r.lines().count() <= 2 && r.len() < 1000, "{path:?}: {r}");
+        }
         let _ = fs::remove_dir_all(&base);
     }
 }

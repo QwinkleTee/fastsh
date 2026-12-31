@@ -197,6 +197,10 @@ enum StdinBatchItem {
     },
 }
 
+fn parse_stdin_batch_items(raw: &str) -> Result<Vec<StdinBatchItem>, serde_json::Error> {
+    serde_json::from_str(raw.trim_start_matches('\u{feff}'))
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct RunArgs {
     /// POSIX/bash command or multi-line script (/f/... and F:\... paths both work)
@@ -1420,7 +1424,7 @@ async fn async_main(cli: Cli) -> anyhow::Result<()> {
             if stdin {
                 let mut raw = String::new();
                 std::io::stdin().read_to_string(&mut raw)?;
-                let items: Vec<StdinBatchItem> = serde_json::from_str(&raw)?;
+                let items = parse_stdin_batch_items(&raw)?;
                 for item in items {
                     match item {
                         StdinBatchItem::Cmd(c) => jobs.push(BatchJob {
@@ -3202,5 +3206,36 @@ mod tests {
             .unwrap()
             .id
             .is_none());
+    }
+
+    #[test]
+    fn batch_stdin_strips_leading_utf8_bom() {
+        let bom_obj = parse_stdin_batch_items(
+            "\u{feff}[{\"cmd\":\"git status -sb\",\"cwd\":\"D:\\\\repo\"}]\r\n",
+        )
+        .unwrap();
+        assert_eq!(bom_obj.len(), 1);
+        match &bom_obj[0] {
+            StdinBatchItem::Obj { cmd, cwd, timeout_ms } => {
+                assert_eq!(cmd, "git status -sb");
+                assert_eq!(cwd.as_deref(), Some(r"D:\repo"));
+                assert_eq!(*timeout_ms, None);
+            }
+            StdinBatchItem::Cmd(c) => panic!("expected Obj, got Cmd({c})"),
+        }
+
+        let bom_cmd = parse_stdin_batch_items("\u{feff}[\"echo ok\"]").unwrap();
+        assert_eq!(bom_cmd.len(), 1);
+        match &bom_cmd[0] {
+            StdinBatchItem::Cmd(c) => assert_eq!(c, "echo ok"),
+            StdinBatchItem::Obj { cmd, .. } => panic!("expected Cmd, got Obj({cmd})"),
+        }
+
+        let plain = parse_stdin_batch_items(r#"["echo plain"]"#).unwrap();
+        assert_eq!(plain.len(), 1);
+        match &plain[0] {
+            StdinBatchItem::Cmd(c) => assert_eq!(c, "echo plain"),
+            StdinBatchItem::Obj { cmd, .. } => panic!("expected Cmd, got Obj({cmd})"),
+        }
     }
 }
