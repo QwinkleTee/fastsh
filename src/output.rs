@@ -2660,6 +2660,12 @@ fn format_slice_overflow(text: &str, budget: usize, hint: &JumpHint) -> String {
                     && s.body_start_idx < lines.len()
             })
             .and_then(|sec| {
+                // A later target can start on a fresh page. Do not advance past a line
+                // just because earlier targets used up this page's space. Still clip
+                // a truly oversized line, or the first target to guarantee progress.
+                if sec.header_idx > 0 && lines[sec.body_start_idx].len() <= budget {
+                    return None;
+                }
                 let prefix = render_lines_with_eol(&lines_with_eol[..sec.body_start_idx]);
                 let sep = if prefix.is_empty() || prefix.ends_with('\n') {
                     ""
@@ -6172,6 +6178,20 @@ test result: FAILED. 11 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;
             reserved_out.contains("[batch output capped at"),
             "missing batch spill footer:\n{reserved_out}"
         );
+    }
+
+    #[test]
+    fn slice_resume_does_not_skip_a_line_that_fits_on_a_fresh_page() {
+        let next = format!(
+            "==> my dir/b.txt:17-18 (of 18) <==\r\n17: {}END\r\n18: tail\r\n",
+            "界".repeat(120)
+        );
+        let text = format!("==> a.txt:1-1 (of 1) <==\r\n1: {}DONE\r\n\r\n{next}", "a".repeat(625));
+        let page = format_slice_overflow(&text, 1024, &JumpHint::None);
+        assert!(page.len() <= 1024 && page.contains("DONE"));
+        assert!(page.contains("continue: slice 'my dir/b.txt:17-18'"), "{page}");
+        assert!(!page.contains("==> my dir/b.txt") && !page.contains("clipped"));
+        assert_eq!(format_slice_overflow(&next, 1024, &JumpHint::None), next);
     }
 
     #[test]
