@@ -4099,7 +4099,8 @@ pub fn format_budgeted_batch_measured(
     let batch_footer = format!("\n\n[{}]", footer_parts.join(" · "));
 
     let body_lens: Vec<usize> = streams_list.iter().map(|s| s.combined_len()).collect();
-    let raw_len: usize = headers.iter().map(|h| h.len()).sum::<usize>()
+    let header_bytes = headers.iter().map(String::len).sum::<usize>();
+    let raw_len = header_bytes
         + body_lens.iter().sum::<usize>()
         + footers.iter().map(|f| f.len()).sum::<usize>()
         + jobs.len().saturating_sub(1) * 2
@@ -4176,20 +4177,24 @@ pub fn format_budgeted_batch_measured(
         out
     };
 
-    if total_budget == 0 || raw_len <= total_budget {
-        // Same bytes as `assemble_with` over rendered bodies, without per-job body copies
-        // (combined bodies always end with `\n` when non-empty).
-        let full_uncollapsed_len = headers.iter().map(|h| h.len()).sum::<usize>()
-            + body_lens.iter().sum::<usize>()
-            + footers.iter().map(|f| f.len()).sum::<usize>()
-            + jobs.len().saturating_sub(1) * 2
-            + batch_footer.len();
+    // Before spilling a near miss, try shorter command labels. Keep the original
+    // headers for the spill file if the full bodies (including fence repairs) do
+    // not fit. Skip rebuilding labels when even removing them would not help.
+    let short_headers = (total_budget > 0
+        && raw_len > total_budget
+        && raw_len - header_bytes < total_budget)
+        .then(|| build_headers(COMPACT_CMD_HEADER_CHARS))
+        .filter(|short| {
+            raw_len - header_bytes + short.iter().map(String::len).sum::<usize>() <= total_budget
+        });
+    if total_budget == 0 || raw_len <= total_budget || short_headers.is_some() {
+        let display_headers = short_headers.as_ref().unwrap_or(&headers);
         let mut text = String::with_capacity(raw_len);
         for i in 0..jobs.len() {
             if i > 0 {
                 text.push_str("\n\n");
             }
-            text.push_str(&headers[i]);
+            text.push_str(&display_headers[i]);
             let body_start = text.len();
             if compact {
                 if let Some(k) = dup_of.get(i).copied().flatten() {
@@ -4217,7 +4222,7 @@ pub fn format_budgeted_batch_measured(
             let len = text.len();
             return FormattedOutput {
                 text,
-                raw_bytes: full_uncollapsed_len.max(len),
+                raw_bytes: raw_len.max(len),
                 sent_bytes: len,
                 spilled: false,
             };
@@ -4633,6 +4638,53 @@ mod tests {
         );
         assert!(folded.contains("FAILED tests/test_mod0.py::test_case_0"), "{folded}");
         assert!(folded.len() < 800, "pytest log should fold to a few lines, got {}", folded.len());
+    }
+
+    #[test]
+    fn batch_preview_shortens_headers_only_when_the_complete_output_fits() {
+        let jobs: Vec<_> = (0..3)
+            .map(|i| BatchJob {
+                id: Some(format!("job{i}")),
+                cmd: format!("cat {}{i}.txt", "路径".repeat(29)),
+                cwd: None,
+                timeout_ms: None,
+                after: vec![],
+                after_any: vec![],
+                reserve_output_bytes: None,
+            })
+            .collect();
+        let body = "shared output line\n".repeat(12);
+        let batch = BatchOutput {
+            results: vec![Ok(mk_run(&body)), Ok(mk_run(&body)), Ok(mk_run("unique\n"))],
+            total_elapsed_ms: 12,
+        };
+        let render = |budget, compact| format_budgeted_batch_measured(&batch, &jobs, budget, compact);
+        let full = render(0, false);
+        assert_eq!(render(full.sent_bytes, false).text, full.text);
+        let saved: usize = jobs
+            .iter()
+            .map(|j| j.cmd.len() - truncate_cmd_header(&j.cmd, COMPACT_CMD_HEADER_CHARS).len())
+            .sum();
+        let cap = full.sent_bytes - saved;
+        for compact in [false, true] {
+            let out = render(cap, compact);
+            assert!(!out.spilled && out.sent_bytes <= cap, "{}", out.text);
+            assert_eq!(out.raw_bytes, full.sent_bytes);
+            assert_eq!(out.text.matches(&body).count(), if compact { 1 } else { 2 });
+            assert_eq!(out.text.contains("[same as #1]"), compact);
+            assert!(out.text.contains("job2") && out.text.contains("unique"));
+        }
+        let over = render(cap - 1, false);
+        cleanup_test_spill(&over.text);
+        assert!(over.spilled && over.sent_bytes < cap);
+
+        // A fence repair pushes the real response over the estimated size.
+        let mut fenced = batch;
+        fenced.results[2] = Ok(mk_run("```\nab\n"));
+        let out = format_budgeted_batch_measured(&fenced, &jobs, cap, false);
+        cleanup_test_spill(&out.text);
+        assert!(out.spilled && out.sent_bytes <= cap);
+        assert!(scan_unclosed_fence(&out.text).is_none());
     }
 
     #[test]
