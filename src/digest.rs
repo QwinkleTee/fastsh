@@ -1580,7 +1580,7 @@ fn format_jump_line(
                     format!("[see full batch file below (L{s}-{e})]")
                 }
             } else if let Some(id) = handle {
-                crate::ledger::format_spill_footer(*id, *bytes, *lines, s, path)
+                crate::ledger::format_spill_footer(*id, *bytes, *lines, s, path, false)
             } else if is_json {
                 format!("[full output saved to: {path} — inspect with `jq` / `rg`]")
             } else {

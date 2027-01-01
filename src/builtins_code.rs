@@ -2235,7 +2235,7 @@ fn missing_symbol_message(file: &str, ext: &str, lines: &[&str], symbol: &str) -
     message
 }
 
-const SLICE_SPECS: &[FlagSpec] = &[
+pub(crate) const SLICE_SPECS: &[FlagSpec] = &[
     FlagSpec::usize_range("context", Some('C'), Some("context"), 0, usize::MAX),
     FlagSpec::flag("no_line_number", Some('N'), Some("no-line-number")),
     FlagSpec::flag("help", Some('h'), Some("help")),

@@ -1448,7 +1448,9 @@ pub(crate) enum ExactReadKind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum OutputCodec {
-    Slice,
+    Slice {
+        no_line_number: bool,
+    },
     Search,
     ExactRead {
         kind: ExactReadKind,
@@ -1464,12 +1466,12 @@ impl OutputCodec {
     pub(crate) fn is_exact(&self) -> bool {
         matches!(
             self,
-            OutputCodec::Slice | OutputCodec::Search | OutputCodec::ExactRead { .. }
+            OutputCodec::Slice { .. } | OutputCodec::Search | OutputCodec::ExactRead { .. }
         )
     }
 
     pub(crate) fn is_exact_read(&self) -> bool {
-        matches!(self, OutputCodec::Slice | OutputCodec::ExactRead { .. })
+        matches!(self, OutputCodec::Slice { .. } | OutputCodec::ExactRead { .. })
     }
 
     fn preserve_warnings(&self) -> bool {
@@ -1846,7 +1848,13 @@ pub(crate) fn classify_command_codec(cmd: &str) -> OutputCodec {
     let args = &tokens[idx + 1..];
 
     match verb.as_str() {
-        "slice" => OutputCodec::Slice,
+        "slice" => {
+            use crate::args::{ParseOptions, PosixArgParser};
+            let no_line_number = args.iter().any(|arg| arg.starts_with('-'))
+                && PosixArgParser::parse("slice", crate::builtins_code::SLICE_SPECS, args, ParseOptions::default())
+                    .is_ok_and(|parsed| parsed.has("no_line_number"));
+            OutputCodec::Slice { no_line_number }
+        }
         "rg" | "grep" | "egrep" | "fgrep" | "ripgrep" => OutputCodec::Search,
         "diff" => OutputCodec::ExactRead {
             kind: ExactReadKind::Diff,
@@ -2340,6 +2348,10 @@ pub fn format_capped_run_measured_for_cmd(
 }
 
 fn spill_footer_for_hint(hint: &JumpHint, next_start: usize) -> String {
+    slice_spill_footer(hint, next_start, false)
+}
+
+fn slice_spill_footer(hint: &JumpHint, next_start: usize, no_line_number: bool) -> String {
     match hint {
         JumpHint::SpillFile {
             path,
@@ -2349,7 +2361,7 @@ fn spill_footer_for_hint(hint: &JumpHint, next_start: usize) -> String {
             lines,
         } => format!(
             "\n{}",
-            crate::ledger::format_spill_footer(*id, *bytes, *lines, next_start, path)
+            crate::ledger::format_spill_footer(*id, *bytes, *lines, next_start, path, no_line_number)
         ),
         JumpHint::SpillFile {
             path,
@@ -2391,44 +2403,36 @@ struct SliceSection<'a> {
 
 fn parse_slice_header_line(line: &str) -> Option<(&str, usize, usize, bool)> {
     let inner = line.strip_prefix("==> ")?.strip_suffix(" <==")?;
-    let (spec_part, meta_part) = inner.rsplit_once(" (of ")?;
-    let past_eof = meta_part.contains("past EOF");
-    let colon = spec_part.rfind(':')?;
-    let file = &spec_part[..colon];
-    let range = &spec_part[colon + 1..];
+    // Range headers use "file:12-20 (of 50)", symbols use "file:L12-L20 (name)".
+    let (spec, meta) = inner.rsplit_once(" (")?;
+    let (file, range) = spec.rsplit_once(':')?;
     if file.is_empty() {
         return None;
     }
-    let (s_str, e_str) = range.split_once('-')?;
-    let start = s_str.trim().parse::<usize>().ok()?;
-    let end = e_str.trim().parse::<usize>().ok()?;
-    Some((file, start, end, past_eof))
+    let (start, end, past_eof) = if let Some(symbol_range) = range.strip_prefix('L') {
+        let (start, end) = symbol_range.split_once("-L")?;
+        (start, end, false)
+    } else {
+        let (start, end) = range.split_once('-')?;
+        (start, end, meta.strip_prefix("of ")?.contains("past EOF"))
+    };
+    let start = start.parse::<usize>().ok()?;
+    let end = end.parse::<usize>().ok()?;
+    (start > 0 && start <= end).then_some((file, start, end, past_eof))
 }
 
 fn parse_slice_sections<'a>(lines: &[&'a str]) -> Vec<SliceSection<'a>> {
-    let mut raw: Vec<(usize, &'a str, usize, usize, bool)> = Vec::new();
-    for (idx, line) in lines.iter().enumerate() {
-        if let Some((file, s, e, past_eof)) = parse_slice_header_line(line) {
-            raw.push((idx, file, s, e, past_eof));
-        }
-    }
-    let mut sections = Vec::with_capacity(raw.len());
-    for i in 0..raw.len() {
-        let (header_idx, file, start_line, end_line, past_eof) = raw[i];
-        let body_start_idx = header_idx + 1;
-        let next_hdr = raw.get(i + 1).map(|r| r.0).unwrap_or(lines.len());
-        let body_end_idx = if past_eof {
-            body_start_idx.min(next_hdr)
-        } else {
-            let expected = end_line.saturating_sub(start_line).saturating_add(1);
-            let capped = body_start_idx.saturating_add(expected).min(next_hdr);
-            // Exclude the single blank separator line between multi-target sections if present.
-            if next_hdr < lines.len() && capped == next_hdr && next_hdr > body_start_idx && lines[next_hdr - 1].is_empty() {
-                next_hdr - 1
-            } else {
-                capped
-            }
+    let mut sections = Vec::new();
+    let mut header_idx = 0;
+    while header_idx < lines.len() {
+        let Some((file, start_line, end_line, past_eof)) = parse_slice_header_line(lines[header_idx]) else {
+            break;
         };
+        // With -N, source lines may look exactly like section headers. Walk the
+        // declared span, including blank source lines, before checking for another.
+        let body_start_idx = header_idx + 1;
+        let count = if past_eof { 0 } else { end_line - start_line + 1 };
+        let body_end_idx = body_start_idx.saturating_add(count).min(lines.len());
         sections.push(SliceSection {
             file,
             start_line,
@@ -2438,6 +2442,10 @@ fn parse_slice_sections<'a>(lines: &[&'a str]) -> Vec<SliceSection<'a>> {
             body_start_idx,
             body_end_idx,
         });
+        header_idx = body_end_idx;
+        if lines.get(header_idx) == Some(&"") {
+            header_idx += 1;
+        }
     }
     sections
 }
@@ -2551,6 +2559,7 @@ fn build_slice_cursor(
     sections: &[SliceSection<'_>],
     kept_lines: usize,
     max_cursor_bytes: usize,
+    no_line_number: bool,
 ) -> (usize, String) {
     // Avoid leaving an orphan `==> file:s-e <==` header with 0 body lines beneath it.
     let mut eff_kept = kept_lines;
@@ -2596,8 +2605,9 @@ fn build_slice_cursor(
     if rem_targets.is_empty() {
         return (eff_kept, String::new());
     }
+    let option = if no_line_number { "-N " } else { "" };
     let prefix = format!(
-        "[{} — continue: slice ",
+        "[{} — continue: slice {option}",
         cut_label.unwrap_or_else(|| "truncated".to_string())
     );
     let mut targets_str = String::new();
@@ -2623,7 +2633,7 @@ fn build_slice_cursor(
     (eff_kept, cursor)
 }
 
-fn format_slice_overflow(text: &str, budget: usize, hint: &JumpHint) -> String {
+fn format_slice_overflow(text: &str, budget: usize, hint: &JumpHint, no_line_number: bool) -> String {
     if budget == 0 || text.len() <= budget {
         return text.to_string();
     }
@@ -2634,7 +2644,7 @@ fn format_slice_overflow(text: &str, budget: usize, hint: &JumpHint) -> String {
         return format_exact_read_overflow(text, &ExactReadKind::Lines, None, budget, hint);
     }
 
-    let initial_spill_footer = spill_footer_for_hint(hint, 1);
+    let initial_spill_footer = slice_spill_footer(hint, 1, no_line_number);
     let cursor_cap = (budget / 4).clamp(96, 360);
     let mut reserve = initial_spill_footer.len() + cursor_cap.min(180) + 8;
     let mut fitting: Option<String> = None;
@@ -2645,7 +2655,7 @@ fn format_slice_overflow(text: &str, budget: usize, hint: &JumpHint) -> String {
             break;
         }
         let (kept_raw, mut body) = take_lossless_line_prefix(&lines_with_eol, body_cap);
-        let (eff_kept, mut cursor) = build_slice_cursor(&sections, kept_raw, cursor_cap);
+        let (eff_kept, mut cursor) = build_slice_cursor(&sections, kept_raw, cursor_cap, no_line_number);
         // A section header fit but its first body line alone exceeds the budget (e.g. a minified
         // 10 KB line 1): dropping the orphan header would emit 0 body bytes plus a self-referential
         // `continue: slice file:1-N` cursor that can never make progress. Clip that line instead
@@ -2675,7 +2685,7 @@ fn format_slice_overflow(text: &str, budget: usize, hint: &JumpHint) -> String {
                     return None;
                 }
                 let (_, next_cursor) =
-                    build_slice_cursor(&sections, sec.body_start_idx + 1, cursor_cap);
+                    build_slice_cursor(&sections, sec.body_start_idx + 1, cursor_cap, no_line_number);
                 let next_cursor = match next_cursor.strip_prefix('[') {
                     Some(rest) => format!("[L{} clipped mid-line; {rest}", sec.start_line),
                     None => format!("[truncated mid-line at {}:L{}]", sec.file, sec.start_line),
@@ -2688,14 +2698,16 @@ fn format_slice_overflow(text: &str, budget: usize, hint: &JumpHint) -> String {
         } else if eff_kept < kept_raw {
             // Trim orphan trailing header & preceding blank separator line.
             let mut trimmed_kept = eff_kept;
-            while trimmed_kept > 0 && lines[trimmed_kept - 1].is_empty() {
+            // Only the separator is synthetic. With -N the preceding section may
+            // itself end in empty source lines that the cursor counts as shown.
+            if trimmed_kept > 0 && lines[trimmed_kept - 1].is_empty() {
                 trimmed_kept -= 1;
             }
             let (_, rebuilt) =
                 take_lossless_line_prefix(&lines_with_eol[..trimmed_kept], body_cap);
             body = rebuilt;
         }
-        let spill_footer = spill_footer_for_hint(hint, eff_kept.saturating_add(1));
+        let spill_footer = slice_spill_footer(hint, eff_kept.saturating_add(1), no_line_number);
         let candidate = join_body_and_footer(&body, &cursor, &spill_footer);
         let footer_len = candidate.len().saturating_sub(body.len());
         if candidate.len() <= budget {
@@ -3463,7 +3475,9 @@ fn render_exact_stdout_body(
     hint: &JumpHint,
 ) -> String {
     match codec {
-        OutputCodec::Slice => format_slice_overflow(stdout_part, budget, hint),
+        OutputCodec::Slice { no_line_number } => {
+            format_slice_overflow(stdout_part, budget, hint, *no_line_number)
+        }
         OutputCodec::Search => format_search_overflow(stdout_part, budget, hint),
         OutputCodec::ExactRead { kind, single_file } => {
             format_exact_read_overflow(stdout_part, kind, single_file.as_deref(), budget, hint)
@@ -5423,8 +5437,8 @@ mod tests {
 
     #[test]
     fn classify_command_codec_uses_final_pipeline_stage_and_warning_flags() {
-        assert_eq!(classify_command_codec("slice a.rs:1-80 b.rs:20-90"), OutputCodec::Slice);
-        assert_eq!(classify_command_codec("cd src && slice a.rs:1-50 2>&1"), OutputCodec::Slice);
+        assert_eq!(classify_command_codec("slice a.rs:1-80 b.rs:20-90"), OutputCodec::Slice { no_line_number: false });
+        assert_eq!(classify_command_codec("cd src && slice a.rs:1-50 2>&1"), OutputCodec::Slice { no_line_number: false });
         assert_eq!(classify_command_codec("slice a.rs:1-300 | rg -n warning:"), OutputCodec::Search);
         assert_eq!(classify_command_codec("cargo test 2>&1 | rg FAILED"), OutputCodec::Search);
         assert_eq!(
@@ -6175,10 +6189,55 @@ test result: FAILED. 11 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;
     }
 
     #[test]
+    fn slice_symbol_cursor_preserves_source_coordinates_and_numbering_mode() {
+        let file = "src/my module.rs";
+        for (flag, option) in [("", ""), ("-N", "-N "), ("--no-line-number", "-N ")] {
+            let mut text = format!("==> {file}:L301-L360 (parse) <==\n");
+            for i in 301..=360 {
+                if option.is_empty() {
+                    text.push_str(&format!("{i}: "));
+                }
+                text.push_str(&format!("    let value = lookup({i});\n"));
+            }
+            let cmd = format!("slice {flag} '{file}#parse'");
+            let page = format_capped_run_for_cmd(&mk_run(&text), &cmd, 800, true);
+            assert!(page.len() <= 800);
+            let shown = page.matches("let value =").count();
+            assert!((1..60).contains(&shown), "{page}");
+            assert!(page.contains(&format!("continue: slice {option}'{file}:{}-360'", 301 + shown)), "{page}");
+            let handle = page.split_once("next: slice ").unwrap().1.split_once(" ·").unwrap().0;
+            assert!(handle.starts_with(&format!("{option}@")), "{page}");
+            assert!(handle.ends_with(&format!(":{}-61", shown + 2)), "{page}");
+            let path = page.rsplit_once("file: ").unwrap().1.split(']').next().unwrap();
+            assert_eq!(std::fs::read_to_string(path).unwrap(), text);
+            let _ = std::fs::remove_file(path);
+        }
+        assert_eq!(
+            classify_command_codec("slice -- -N foo:1-3"),
+            OutputCodec::Slice { no_line_number: false }
+        );
+    }
+
+    #[test]
+    fn slice_unnumbered_body_cannot_invent_a_continuation_target() {
+        let mut text = String::from("==> C:\\src\\a.rs:1-40 (of 50) <==\n");
+        text.push_str("==> other.rs:L5-L800 (other) <==\n\n==> bad.rs:1-50 (of 60) <==\n");
+        for i in 4..=40 {
+            text.push_str(&format!("    row {i} with enough text\n"));
+        }
+        text.push_str("\n==> empty:9-12 (of 2, past EOF) <==\n\n==> b.rs:L9-L10 (run) <==\na\nb\n");
+        let page = format_slice_overflow(&text, 540, &JumpHint::None, true);
+        let (shown, cursor) = page.split_once("[truncated").unwrap();
+        let next = shown.lines().count();
+        assert!(next > 4 && next < 40);
+        assert!(cursor.ends_with(&format!("continue: slice -N C:\\src\\a.rs:{next}-40 b.rs:9-10]")), "{page}");
+    }
+
+    #[test]
     fn slice_overflow_oversized_first_line_emits_clipped_content_not_self_loop() {
         let huge_line = "a".repeat(10_000);
         let text = format!("==> minified.js:1-2 (of 2) <==\n{huge_line}\nb\n");
-        let rendered = format_slice_overflow(&text, 1024, &JumpHint::None);
+        let rendered = format_slice_overflow(&text, 1024, &JumpHint::None, false);
         assert!(rendered.len() <= 1024, "exceeded budget: {}", rendered.len());
         assert!(rendered.contains("==> minified.js:1-2"), "missing header: {rendered}");
         assert!(rendered.contains("aaaaaaaaaa"), "missing clipped line content: {rendered}");
@@ -6197,7 +6256,7 @@ test result: FAILED. 11 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;
         let text2 = format!(
             "==> a.txt:1-1 (of 1) <==\nshort\n\n==> b.js:1-3 (of 3) <==\n{huge_line}\nx\ny\n"
         );
-        let rendered2 = format_slice_overflow(&text2, 1024, &JumpHint::None);
+        let rendered2 = format_slice_overflow(&text2, 1024, &JumpHint::None, false);
         assert!(rendered2.len() <= 1024, "exceeded budget: {}", rendered2.len());
         assert!(rendered2.contains("short"), "lost earlier section: {rendered2}");
         assert!(rendered2.contains("aaaaaaaaaa"), "missing clipped content: {rendered2}");
@@ -6208,7 +6267,7 @@ test result: FAILED. 11 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;
 
         // Single-line slice: nothing left to continue, so mark the mid-line truncation.
         let text3 = format!("==> one.js:1-1 (of 1) <==\n{huge_line}\n");
-        let rendered3 = format_slice_overflow(&text3, 1024, &JumpHint::None);
+        let rendered3 = format_slice_overflow(&text3, 1024, &JumpHint::None, false);
         assert!(rendered3.len() <= 1024, "exceeded budget: {}", rendered3.len());
         assert!(rendered3.contains("aaaaaaaaaa"), "{rendered3}");
         assert!(rendered3.contains("[truncated mid-line at one.js:L1]"), "{rendered3}");
@@ -6366,7 +6425,7 @@ test result: FAILED. 11 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;
         assert!(!exact.contains("beta_lf\r\n"), "LF was falsely converted to CRLF");
 
         let slice_in = format!("==> mixed.txt:1-84 (of 84) <==\r\n{mixed}");
-        let sliced = format_slice_overflow(&slice_in, 360, &JumpHint::None);
+        let sliced = format_slice_overflow(&slice_in, 360, &JumpHint::None, false);
         assert!(sliced.len() <= 360);
         assert!(
             sliced.starts_with(

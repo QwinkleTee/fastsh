@@ -144,12 +144,14 @@ pub fn format_spill_footer(
     lines: usize,
     next_start: usize,
     path: &str,
+    no_line_number: bool,
 ) -> String {
+    let option = if no_line_number { "-N " } else { "" };
     let total_lines = lines.max(1);
     let start = next_start.clamp(1, total_lines);
     let end = start.saturating_add(199).min(total_lines);
     format!(
-        "[spilled {bytes}B, {lines} lines → @{id} · next: slice @{id}:{start}-{end} · grep: rg -n PAT @{id} · file: {path}]"
+        "[spilled {bytes}B, {lines} lines → @{id} · next: slice {option}@{id}:{start}-{end} · grep: rg -n PAT @{id} · file: {path}]"
     )
 }
 
