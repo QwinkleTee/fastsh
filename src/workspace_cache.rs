@@ -758,6 +758,7 @@ impl Drop for DirWatcher {
 }
 
 pub struct WorkspaceCache {
+    pub(crate) function_scopes: crate::shell::search::ScopeCache,
     enabled: AtomicBool,
     trees: TreeCache,
     in_flight_trees: Arc<Mutex<InFlightTreeMap>>,
@@ -1304,6 +1305,7 @@ impl WorkspaceCache {
             (max_content_bytes / CACHE_SHARD_COUNT).max(1)
         };
         Self {
+            function_scopes: Default::default(),
             enabled: AtomicBool::new(enabled),
             trees: TreeCache {
                 map: Arc::new(RwLock::new(HashMap::new())),
@@ -1416,6 +1418,7 @@ impl WorkspaceCache {
 
     #[allow(dead_code)]
     pub fn clear_all(&self) {
+        self.function_scopes.clear();
         self.trees.map.write().clear();
         let stopped: Vec<Arc<DirWatcher>> = {
             let mut w = self.watchers.write();

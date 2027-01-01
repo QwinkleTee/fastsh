@@ -1538,6 +1538,11 @@ fn js_regex_end(bytes: &[u8], start: usize) -> Option<usize> {
 /// Braces inside strings and comments do not count. A block inside parentheses (a destructured
 /// parameter, a callback argument) is not the body of the declaration.
 fn find_brace_span_end(ext: &str, lines: &[&str], start_idx: usize) -> usize {
+    brace_span(ext, lines, start_idx).0
+}
+
+// The second value distinguishes a completed body from a prototype or EOF.
+fn brace_span(ext: &str, lines: &[&str], start_idx: usize) -> (usize, bool) {
     let js = matches!(ext, "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs");
     let rust = ext == "rs";
     let go = ext == "go";
@@ -1651,7 +1656,7 @@ fn find_brace_span_end(ext: &str, lines: &[&str], start_idx: usize) -> usize {
                             .get(idx + 1)
                             .is_some_and(|next| next.trim_start().starts_with('{'))
                     {
-                        return idx + 1;
+                        return (idx + 1, false);
                     }
                 }
                 b'{' => {
@@ -1670,17 +1675,91 @@ fn find_brace_span_end(ext: &str, lines: &[&str], start_idx: usize) -> usize {
                     } else if saw_body || saw_inner {
                         depth -= 1;
                         if depth <= 0 && saw_body && parens <= 0 {
-                            return idx + 1;
+                            return (idx + 1, true);
                         }
                     }
                 }
-                b';' if depth == 0 && parens <= 0 => return idx + 1,
+                b';' if depth == 0 && parens <= 0 => return (idx + 1, false),
                 _ => {}
             }
             i += 1;
         }
     }
-    lines.len()
+    (lines.len(), false)
+}
+
+fn scan_python_line(raw: &str, in_triple: &mut Option<&[u8; 3]>, paren_depth: &mut i32) {
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    let mut in_sq = false;
+    let mut in_dq = false;
+    while i < bytes.len() {
+        if let Some(delim) = *in_triple {
+            if bytes[i..].starts_with(delim) {
+                *in_triple = None;
+                i += 3;
+            } else if bytes[i] == b'\\' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if in_sq {
+            if bytes[i] == b'\\' {
+                i += 2;
+            } else {
+                if bytes[i] == b'\'' {
+                    in_sq = false;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if in_dq {
+            if bytes[i] == b'\\' {
+                i += 2;
+            } else {
+                if bytes[i] == b'"' {
+                    in_dq = false;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if bytes[i] == b'#' {
+            break;
+        }
+        if bytes[i..].starts_with(b"\"\"\"") {
+            *in_triple = Some(b"\"\"\"");
+            i += 3;
+            continue;
+        }
+        if bytes[i..].starts_with(b"'''") {
+            *in_triple = Some(b"'''");
+            i += 3;
+            continue;
+        }
+        match bytes[i] {
+            b'\'' => in_sq = true,
+            b'"' => in_dq = true,
+            b'(' | b'[' | b'{' => *paren_depth += 1,
+            b')' | b']' | b'}' => *paren_depth = (*paren_depth - 1).max(0),
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
+/// Ignore apparent declarations inside docstrings and continued expressions.
+pub(crate) fn python_statement_starts(lines: &[&str]) -> Vec<bool> {
+    let mut in_triple = None;
+    let mut parens = 0;
+    lines.iter().map(|line| {
+        let start = in_triple.is_none() && parens == 0;
+        scan_python_line(line, &mut in_triple, &mut parens);
+        start
+    }).collect()
 }
 
 fn find_python_span_end(lines: &[&str], start_idx: usize) -> usize {
@@ -1689,70 +1768,7 @@ fn find_python_span_end(lines: &[&str], start_idx: usize) -> usize {
     let mut in_triple: Option<&[u8; 3]> = None;
     let mut paren_depth: i32 = 0;
 
-    let scan_line_state = |raw: &str, in_triple: &mut Option<&[u8; 3]>, paren_depth: &mut i32| {
-        let bytes = raw.as_bytes();
-        let mut i = 0usize;
-        let mut in_sq = false;
-        let mut in_dq = false;
-        while i < bytes.len() {
-            if let Some(delim) = *in_triple {
-                if bytes[i..].starts_with(delim) {
-                    *in_triple = None;
-                    i += 3;
-                } else if bytes[i] == b'\\' {
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-                continue;
-            }
-            if in_sq {
-                if bytes[i] == b'\\' {
-                    i += 2;
-                } else {
-                    if bytes[i] == b'\'' {
-                        in_sq = false;
-                    }
-                    i += 1;
-                }
-                continue;
-            }
-            if in_dq {
-                if bytes[i] == b'\\' {
-                    i += 2;
-                } else {
-                    if bytes[i] == b'"' {
-                        in_dq = false;
-                    }
-                    i += 1;
-                }
-                continue;
-            }
-            if bytes[i] == b'#' {
-                break;
-            }
-            if bytes[i..].starts_with(b"\"\"\"") {
-                *in_triple = Some(b"\"\"\"");
-                i += 3;
-                continue;
-            }
-            if bytes[i..].starts_with(b"'''") {
-                *in_triple = Some(b"'''");
-                i += 3;
-                continue;
-            }
-            match bytes[i] {
-                b'\'' => in_sq = true,
-                b'"' => in_dq = true,
-                b'(' | b'[' | b'{' => *paren_depth += 1,
-                b')' | b']' | b'}' => *paren_depth = (*paren_depth - 1).max(0),
-                _ => {}
-            }
-            i += 1;
-        }
-    };
-
-    scan_line_state(lines[start_idx], &mut in_triple, &mut paren_depth);
+    scan_python_line(lines[start_idx], &mut in_triple, &mut paren_depth);
     for (idx, raw) in lines.iter().enumerate().skip(start_idx + 1) {
         let trimmed = raw.trim();
         if in_triple.is_none() && paren_depth == 0 && !trimmed.is_empty() && !trimmed.starts_with('#')
@@ -1765,7 +1781,7 @@ fn find_python_span_end(lines: &[&str], start_idx: usize) -> usize {
         if !trimmed.is_empty() {
             last_non_blank = idx;
         }
-        scan_line_state(raw, &mut in_triple, &mut paren_depth);
+        scan_python_line(raw, &mut in_triple, &mut paren_depth);
     }
     last_non_blank + 1
 }
@@ -2079,6 +2095,55 @@ fn code_span(ext: &str, lines: &[&str], idx: usize) -> (usize, usize) {
         find_brace_span_end(ext, lines, idx)
     };
     (idx + 1, end)
+}
+
+/// A candidate function starting at idx, using the same extent rules as
+/// symbol slices. Unlike a slice, never extend an unclosed brace to EOF.
+pub(crate) fn function_end(ext: &str, lines: &[&str], idx: usize, budget: &mut usize) -> Option<usize> {
+    let line = lines[idx].trim();
+    if line.is_empty() {
+        return None;
+    }
+    let function = match ext {
+        "py" | "pyi" => {
+            line.starts_with("def ") || line.starts_with("async def ")
+        }
+        "rs" => strip_rust_visibility(line)
+            .split_whitespace()
+            .find(|w| !w.starts_with('"') && !matches!(*w, "async" | "const" | "unsafe" | "extern")) == Some("fn"),
+        "go" => line.starts_with("func "),
+        "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" => {
+            let decl = line.strip_prefix("export ").unwrap_or(line);
+            let default = decl.starts_with("default ");
+            let decl = decl.strip_prefix("default ").unwrap_or(decl);
+            let decl = decl.strip_prefix("async ").unwrap_or(decl);
+            let binding = ["const ", "let ", "var "].iter().any(|kw| decl.starts_with(kw));
+            let named = |s: &str| s.starts_with("function ") || s.starts_with("function*");
+            // Look at the final arrow, not a callback type in the parameter list.
+            let arrow = decl.rsplit_once("=>").is_some_and(|(_, tail)| tail.trim_start().starts_with('{'));
+            let expression = binding && decl.split_once('=').is_some_and(|(_, rhs)| {
+                let rhs = rhs.trim_start();
+                let rhs = rhs.strip_prefix("async ").unwrap_or(rhs);
+                named(rhs) || rhs.starts_with("function(")
+            });
+            named(decl) || expression || ((binding || default) && arrow)
+                || ((!decl.contains("=>") || arrow) && member_decl_name(ext, lines, idx).is_some())
+        }
+        "c" | "cpp" | "cc" | "h" | "hpp" | "cs" | "java" => {
+            line.contains('(') && member_decl_name(ext, lines, idx).is_some()
+        }
+        _ => false,
+    };
+    if !function {
+        return None;
+    }
+    let (end, complete) = if matches!(ext, "py" | "pyi") {
+        (find_python_span_end(lines, idx), true)
+    } else {
+        brace_span(ext, lines, idx)
+    };
+    *budget = budget.saturating_sub(end - idx);
+    complete.then_some(end)
 }
 
 fn nested_spans(ext: &str, lines: &[&str], symbol: &str) -> Vec<(usize, usize)> {

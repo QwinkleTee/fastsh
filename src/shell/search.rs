@@ -1944,6 +1944,9 @@ pub(super) const RG_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("files_with_matches", Some('l'), Some("files-with-matches")),
     FlagSpec::flag("count", Some('c'), Some("count")),
     FlagSpec::flag("counts", None, Some("counts")),
+    FlagSpec::usize_range("examples", None, Some("examples"), 1, 10),
+    FlagSpec::str("scope", None, Some("scope")),
+    FlagSpec::str("diversity", None, Some("diversity")),
     FlagSpec::flag("files", None, Some("files")),
     FlagSpec::flag("quiet", Some('q'), Some("quiet")),
     FlagSpec::flag("only_matching", Some('o'), Some("only-matching")),
@@ -2838,7 +2841,31 @@ pub(super) fn run_search_sync(
     };
     let files_with_matches = parsed.has("files_with_matches");
     let count_only = parsed.has("count");
-    let per_pattern_counts = parsed.has("counts");
+    let function_scope = match parsed.last_str("scope") {
+        Some("function") => true,
+        Some(_) => return Err((2, "rg: --scope expects function".into())),
+        None => false,
+    };
+    let diversity = match parsed.last_str("diversity") {
+        Some("file") => Diversity::File,
+        Some("function") => Diversity::Function,
+        Some(_) => return Err((2, "rg: --diversity expects file or function".into())),
+        None => Diversity::Lines,
+    };
+    let sample = function_scope || diversity != Diversity::Lines;
+    let per_pattern_counts = sample || parsed.has("counts");
+    let examples = parsed.last_usize("examples").unwrap_or(if sample { 2 } else { 0 });
+    if examples > 0 {
+        if !per_pattern_counts {
+            return Err((2, "rg: --examples requires --counts".into()));
+        }
+        if multiline || [
+            "files", "files_with_matches", "count", "quiet", "only_matching", "invert_match",
+            "max_count", "max_columns", "context", "before_context", "after_context", "replace",
+        ].iter().any(|flag| parsed.has(flag)) {
+            return Err((2, "rg: --counts --examples cannot be combined with other output modes, context, -v or -U".into()));
+        }
+    }
     let files_mode = parsed.has("files");
     let quiet = parsed.has("quiet");
     let no_messages = parsed.has("no_messages");
@@ -3017,9 +3044,16 @@ pub(super) fn run_search_sync(
     };
 
     if per_pattern_counts {
+        if examples > 0 && stdin_operand && !path_args.is_empty() {
+            return Err((2, "rg: --counts --examples accepts either stdin or files, not both".into()));
+        }
         return run_rg_counts(
             cwd,
             &roots,
+            &real_path_args,
+            examples,
+            function_scope,
+            diversity,
             &patterns,
             matcher_patterns,
             fixed_strings,
@@ -3667,10 +3701,169 @@ pub(super) fn search_cached_tree(
     Ok((code, out, err_out))
 }
 
+mod function_scope;
+pub(crate) use function_scope::ScopeCache;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Diversity {
+    Lines,
+    File,
+    Function,
+}
+
+impl Diversity {
+    // A file is scanned in line order by one worker. Earlier rounds always
+    // outrank later ones, so an evicted row can never improve a future rank.
+    fn rank(self, rows: &[Example], path: &str, function: u16) -> (u8, usize) {
+        if self == Self::Lines {
+            return (0, 0);
+        }
+        let same_file = rows.iter().filter(|r| r.path == path);
+        if self == Self::File {
+            return (0, same_file.count());
+        }
+        // Take one representative per function, then unscoped lines, then
+        // repeated hits. Within each tier rotate files in display-path order.
+        let tier = if function == 0 {
+            1
+        } else if same_file.clone().any(|r| r.function == function) {
+            2
+        } else {
+            0
+        };
+        (tier, same_file.filter(|r| r.rank.0 == tier).count())
+    }
+}
+
+struct Example {
+    path: String,
+    number: usize,
+    text: String,
+    scope: Option<Arc<function_scope::Snippet>>,
+    function: u16,
+    rank: (u8, usize),
+}
+
+struct PatternCounts {
+    totals: Vec<usize>,
+    // Each worker keeps only the best N examples per pattern.
+    diversity: Diversity,
+    examples: Vec<Vec<Example>>,
+    limit: usize,
+}
+
+impl PatternCounts {
+    fn new(patterns: usize, limit: usize, diversity: Diversity) -> Self {
+        Self {
+            diversity,
+            totals: vec![0; patterns],
+            examples: if limit == 0 { Vec::new() } else { (0..patterns).map(|_| Vec::new()).collect() },
+            limit,
+        }
+    }
+
+    fn record(
+        &mut self,
+        id: usize,
+        path: &str,
+        number: usize,
+        line: &[u8],
+        source: Option<&function_scope::Index<'_>>,
+        match_start: impl FnOnce() -> usize,
+    ) {
+        self.totals[id] += 1;
+        let Some(rows) = self.examples.get_mut(id) else { return };
+        if rows.len() == self.limit {
+            let last = &rows[self.limit - 1];
+            if last.rank == (0, 0) && (path, number) >= (last.path.as_str(), last.number) {
+                return;
+            }
+        }
+        // Overlapping operands may revisit a file. Preserve counts but don't
+        // spend two diversity slots on the identical location.
+        if self.diversity != Diversity::Lines && rows.iter().any(|r| r.number == number && r.path == path) {
+            return;
+        }
+        let function = source.map_or(0, |s| s.owner(number));
+        let rank = self.diversity.rank(rows, path, function);
+        let key = (rank, path, number);
+        if rows.len() == self.limit {
+            let last = &rows[self.limit - 1];
+            if key >= (last.rank, last.path.as_str(), last.number) {
+                return;
+            }
+            rows.pop();
+        }
+        // Locate the match only for retained long lines. Do not decode or copy
+        // an entire minified file to show a hit near its end.
+        const WIDTH: usize = 240;
+        let preview = if line.len() <= WIDTH {
+            String::from_utf8_lossy(line).into_owned()
+        } else {
+            let mut start = match_start().saturating_sub(64).min(line.len() - WIDTH);
+            let mut end = start + WIDTH;
+            // Keep both cuts on UTF-8 boundaries, even for mixed-width text.
+            for _ in 0..3 {
+                if start > 0 && line[start] & 0xc0 == 0x80 {
+                    start -= 1;
+                }
+                if end < line.len() && line[end] & 0xc0 == 0x80 {
+                    end -= 1;
+                }
+            }
+            let left = if start > 0 { "…" } else { "" };
+            let right = if end < line.len() { "…" } else { "" };
+            format!("{left}{}{right}", String::from_utf8_lossy(&line[start..end]))
+        };
+        let at = rows.partition_point(|r| (r.rank, r.path.as_str(), r.number) <= key);
+        rows.insert(at, Example { path: path.to_owned(), number, text: preview, scope: None, function, rank });
+    }
+
+    fn merge(&mut self, other: Self) {
+        for (total, count) in self.totals.iter_mut().zip(other.totals) {
+            *total += count;
+        }
+        for (rows, more) in self.examples.iter_mut().zip(other.examples) {
+            rows.extend(more);
+            rows.sort_unstable_by(|a, b| {
+                (a.rank, &a.path, a.number, &a.text).cmp(&(b.rank, &b.path, b.number, &b.text))
+            });
+            if self.diversity != Diversity::Lines {
+                rows.dedup_by(|a, b| a.number == b.number && a.path == b.path);
+            }
+            rows.truncate(self.limit);
+        }
+    }
+
+    fn render(&self, patterns: &[String]) -> String {
+        let blocks = function_scope::Blocks::new(&self.examples);
+        let mut out = String::new();
+        for (id, (pattern, total)) in patterns.iter().zip(&self.totals).enumerate() {
+            let _ = writeln!(out, "{pattern}\t{total}");
+            if let Some(rows) = self.examples.get(id) {
+                for row in rows {
+                    let _ = write!(out, "  {}:{}", row.path, row.number);
+                    if !blocks.contains(row) {
+                        out.push(':');
+                        out.push_str(&row.text);
+                    }
+                    out.push('\n');
+                }
+            }
+        }
+        out.push_str(&blocks.text);
+        out
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_rg_counts(
     cwd: &Path,
     roots: &[PathBuf],
+    operands: &[String],
+    examples: usize,
+    function_scope: bool,
+    diversity: Diversity,
     patterns: &[String],
     matcher_patterns: &[String],
     fixed_strings: bool,
@@ -3691,7 +3884,13 @@ fn run_rg_counts(
     stdin: Option<&mut ShellPipeReader>,
     ctx: &ExecCtx,
 ) -> Result<(i32, String, String), (i32, String)> {
-    let mut counts = vec![0usize; patterns.len()];
+    let mut counts = PatternCounts::new(patterns.len(), examples, diversity);
+    let scope_cache = if (function_scope || diversity == Diversity::Function) && !ctx.stats.ephemeral {
+        let cache = workspace_cache::global();
+        cache.is_enabled().then_some(&cache.function_scopes)
+    } else {
+        None
+    };
     let all_lower = !patterns.iter().any(|p| p.chars().any(|c| c.is_uppercase()));
     let all_has_upper = patterns.iter().all(|p| p.chars().any(|c| c.is_uppercase()));
     let ac_ci = match case_mode {
@@ -3750,7 +3949,8 @@ fn run_rg_counts(
         Vec::new()
     };
 
-    let count_line = |raw_line: &[u8], acc: &mut [usize], seen: &mut [bool]| {
+    let count_line = |raw_line: &[u8], acc: &mut PatternCounts, seen: &mut [bool], path: &str,
+                      number: usize, source: Option<&function_scope::Index<'_>>| {
         let line = trim_crlf_bytes(raw_line);
         if let Some(ref automaton) = ac {
             seen.fill(false);
@@ -3758,28 +3958,35 @@ fn run_rg_counts(
                 let pid = m.pattern().as_usize();
                 if !seen[pid] {
                     seen[pid] = true;
-                    acc[pid] += 1;
+                    acc.record(pid, path, number, line, source, || m.start());
                 }
             }
         } else {
             for (idx, rm) in matchers.iter().enumerate() {
                 if rm.is_match(line).unwrap_or(false) {
-                    acc[idx] += 1;
+                    acc.record(idx, path, number, line, source, || {
+                        rm.find(line).ok().flatten().map_or(0, |m| m.start())
+                    });
                 }
             }
         }
     };
 
     let mut err_out = String::new();
+    let mut had_io_error = false;
     if roots.is_empty() && has_stdin {
         if let Some(stdin) = stdin {
             let mut seen = vec![false; patterns.len()];
+            let mut number = 0;
             for_each_decoded_line(
                 PipeReaderAdapter(stdin.clone()),
                 encoding_mode,
                 fallback_enc,
                 text_mode,
-                |line| count_line(line, &mut counts, &mut seen),
+                |line| {
+                    number += 1;
+                    count_line(line, &mut counts, &mut seen, "<stdin>", number, None);
+                },
             )
             .map_err(|e| (2, format!("rg: {e}")))?;
         }
@@ -3797,12 +4004,13 @@ fn run_rg_counts(
         };
         let ov_base = WorkspaceWalk::override_base(roots, cwd);
         let ov = WorkspaceWalk::compile_overrides(ov_base, globs).map_err(|e| (2, e))?;
-        let total_acc = Mutex::new(vec![0usize; patterns.len()]);
+        let prefixes = (examples > 0).then(|| OperandPrefixes::new(roots, operands, false));
+        let total_acc = Mutex::new(counts);
         let read_errors = Mutex::new(Vec::<String>::new());
         let n_pats = patterns.len();
 
         struct CountsWorkerState {
-            local: Vec<usize>,
+            local: PatternCounts,
             seen: Vec<bool>,
             local_errs: Vec<String>,
         }
@@ -3830,7 +4038,7 @@ fn run_rg_counts(
             true,
             Some(&trigram_query),
             || CountsWorkerState {
-                local: vec![0usize; n_pats],
+                local: PatternCounts::new(n_pats, examples, diversity),
                 seen: vec![false; n_pats],
                 local_errs: Vec::new(),
             },
@@ -3842,6 +4050,36 @@ fn run_rg_counts(
                 } else {
                     Ok(SearchReadResult::StreamFromDisk)
                 };
+                let display = prefixes.as_ref().and_then(|p| p.display(entry.abs_path, entry.multi_root_depth));
+                let path = display.as_deref().unwrap_or(&entry.rel_path);
+                let group_functions = diversity == Diversity::Function;
+                let mut source = if function_scope || group_functions {
+                    function_scope::Source::new(entry.abs_path)
+                } else {
+                    None
+                };
+                let mut number = 0;
+                let mut visit = |line: &[u8], n, index: Option<&function_scope::Index<'_>>| {
+                    count_line(line, &mut ws.local, &mut ws.seen, path, n, index);
+                };
+                let on_line = |line: &[u8]| {
+                    number += 1;
+                    if let Some(s) = source.as_mut() {
+                        if s.push(number, line) {
+                            if group_functions {
+                                return;
+                            }
+                        } else {
+                            // The file crossed the scope limit. Count its buffered
+                            // prefix exactly once before resuming streaming.
+                            if group_functions {
+                                s.index(None).visit(false, &mut visit);
+                            }
+                            source = None;
+                        }
+                    }
+                    visit(line, number, None);
+                };
                 let res = match bytes_res {
                     Ok(SearchReadResult::SkipBinary) => Ok(()),
                     Ok(SearchReadResult::Bytes(bytes)) => {
@@ -3850,7 +4088,7 @@ fn run_rg_counts(
                             encoding_mode,
                             fallback_enc,
                             text_mode,
-                            |line| count_line(line, &mut ws.local, &mut ws.seen),
+                            on_line,
                         );
                         Ok(())
                     }
@@ -3860,11 +4098,20 @@ fn run_rg_counts(
                             encoding_mode,
                             fallback_enc,
                             text_mode,
-                            |line| count_line(line, &mut ws.local, &mut ws.seen),
+                            on_line,
                         )
                     }),
                     Err(err) => Err(err),
                 };
+                if let Some(source) = source {
+                    let index = source.index(scope_cache);
+                    if group_functions {
+                        index.visit(res.is_ok(), &mut visit);
+                    }
+                    if function_scope && res.is_ok() {
+                        index.attach(path, &mut ws.local.examples);
+                    }
+                }
                 if let Err(err) = res {
                     ws.local_errs
                         .push(format!("rg: {}: {err}\n", entry.rel_path));
@@ -3872,9 +4119,7 @@ fn run_rg_counts(
             },
             |mut ws| {
                 if let Ok(mut g) = total_acc.lock() {
-                    for (dst, src) in g.iter_mut().zip(ws.local.iter()) {
-                        *dst += *src;
-                    }
+                    g.merge(ws.local);
                 }
                 if !ws.local_errs.is_empty() {
                     if let Ok(mut g) = read_errors.lock() {
@@ -3888,8 +4133,8 @@ fn run_rg_counts(
         if visit_outcome.aborted || ctx.stats.abort_flag.load(Ordering::Relaxed) {
             return Ok((124, String::new(), String::new()));
         }
-        counts = total_acc.into_inner().unwrap_or(counts);
-        let mut had_io_error = !visit_outcome.errors.is_empty();
+        counts = total_acc.into_inner().map_err(|_| (2, "lock poisoned".to_owned()))?;
+        had_io_error = !visit_outcome.errors.is_empty();
         for e in visit_outcome.errors {
             if !no_messages {
                 err_out.push_str(&format!("rg: {e}\n"));
@@ -3904,28 +4149,13 @@ fn run_rg_counts(
                 }
             }
         }
-        if ctx.stats.abort_flag.load(Ordering::Relaxed) {
-            return Ok((124, String::new(), String::new()));
-        }
-
-        let mut out = String::new();
-        let any = counts.iter().any(|&c| c > 0);
-        for (pat, c) in patterns.iter().zip(counts.iter()) {
-            out.push_str(&format!("{pat}\t{c}\n"));
-        }
-        return Ok((search_exit_code(any, false, had_io_error), out, err_out));
     }
 
     if ctx.stats.abort_flag.load(Ordering::Relaxed) {
         return Ok((124, String::new(), String::new()));
     }
-
-    let mut out = String::new();
-    let any = counts.iter().any(|&c| c > 0);
-    for (pat, c) in patterns.iter().zip(counts.iter()) {
-        out.push_str(&format!("{pat}\t{c}\n"));
-    }
-    Ok((search_exit_code(any, false, !err_out.is_empty()), out, err_out))
+    let any = counts.totals.iter().any(|&c| c > 0);
+    Ok((search_exit_code(any, false, had_io_error), counts.render(patterns), err_out))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7544,6 +7774,312 @@ mod tests {
             assert_eq!(String::from_utf8(ran.unwrap().stdout).unwrap(), stdout, "{expr}");
         }
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rg_scope_function_shares_bodies_and_keeps_per_pattern_locations() {
+        let dir = canonical_temp_dir("scope_hits");
+        write_file(&dir, "lib.rs", concat!(
+            "pub fn work(\r\n    n: usize,\r\n) {\r\n",
+            "    log(n); // }\r\n    log(2); let s = \"}\";\r\n}\r\n",
+            "fn other() { log(3); }\r\n"
+        ));
+        let args = ["--scope", "function", "-F", "-e", "log(", "-e", "log(2)", "-e", "none", "lib.rs"];
+        let (code, out, err) = search(true, &args, &dir);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(out, concat!(
+            "log(\t3\n  lib.rs:4\n  lib.rs:5\nlog(2)\t1\n  lib.rs:5\nnone\t0\n",
+            "==> lib.rs:1-6 <==\n  1: pub fn work(\n  2:     n: usize,\n  3: ) {\n",
+            "> 4:     log(n); // }\n> 5:     log(2); let s = \"}\";\n  6: }\n"
+        ));
+        let (code, out, _) = search(true, &["--counts", "--examples=3", "--scope=function", "-F", "log(", "lib.rs"], &dir);
+        assert_eq!(code, 0);
+        assert_eq!(out.matches("==>").count(), 2);
+        assert!(out.contains("==> lib.rs:7-7 <==\n> 7: fn other()"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rg_scope_function_handles_nested_methods_and_plain_fallback() {
+        let dir = canonical_temp_dir("scope_nested");
+        write_file(&dir, "a.py", "class A:\n    def outer(self):\n        def inner():\n            return '命中'\n        return inner()\nprint('命中')\n");
+        write_file(&dir, "b.txt", "命中\n");
+        let args = ["--scope=function", "--examples=3", "命中", "b.txt", "a.py"];
+        let (code, out, err) = search(true, &args, &dir);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(out, concat!(
+            "命中\t3\n  a.py:4\n  a.py:6:print('命中')\n  b.txt:1:命中\n",
+            "==> a.py:3-4 <==\n  3:         def inner():\n> 4:             return '命中'\n"
+        ));
+        for args in [
+            ["--scope=class", "命中", "a.py"],
+            ["--scope=function", "-v", "命中"],
+            ["--scope=function", "--files", "a.py"],
+        ] {
+            assert_eq!(search(true, &args, &dir).0, 2);
+        }
+        let (code, out, _) = search(true, &["--scope=function", "absent", "a.py"], &dir);
+        assert_eq!((code, out.as_str()), (1, "absent\t0\n"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rg_scope_function_uses_slice_boundaries_and_respects_filters() {
+        let dir = canonical_temp_dir("scope_methods");
+        for (ext, decl) in [
+            ("ts", "  async run(n: number) {"),
+            ("js", "export const run = (n) => {"),
+            ("go", "func (t *T) Run(n int) {"),
+            ("cpp", "int T::run(int n) {"),
+            ("java", "  public int run(int n) {"),
+            ("cs", "  public int Run(int n) {"),
+            ("rs", "    pub(crate) async fn run(n: u32) {"),
+        ] {
+            let file = format!("sample.{ext}");
+            write_file(&dir, &file, &format!("// header\n{decl}\n  if (n) {{\n    return needle;\n  }}\n}}\n"));
+            let glob = format!("*.{ext}");
+            let (code, out, err) = search(true, &["--scope=function", "-i", "-g", &glob, "^ +RETURN NEEDLE", "."], &dir);
+            assert_eq!(code, 0, "{err}");
+            assert!(out.contains(&format!("==> {file}:2-6 <==")), "{out}");
+            assert!(out.contains("> 4:     return needle;"), "{out}");
+            assert_eq!(out.matches("==>").count(), 1);
+        }
+        write_file(&dir, "broken.rs", "fn incomplete() {\n  needle();\n");
+        let (_, out, _) = search(true, &["--scope=function", "needle", "broken.rs"], &dir);
+        assert_eq!(out, "needle\t1\n  broken.rs:2:  needle();\n");
+        let (_, out, _) = search_stdin(true, &["--scope=function", "needle", "-"], &dir, b"needle\n");
+        assert_eq!(out, "needle\t1\n  <stdin>:1:needle\n");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rg_scope_function_distinguishes_docstrings_and_typed_callbacks() {
+        let dir = canonical_temp_dir("scope_declarations");
+        for (file, header) in [
+            ("a.rs", "pub unsafe extern \"system\" fn run() {"),
+            ("b.ts", "export const run = (cb: () => void) => {"),
+            ("c.js", "export default () => {"),
+            ("d.js", "const run = function work() {"),
+            ("e.js", "function* run() {"),
+        ] {
+            write_file(&dir, file, &format!("{header}\n    needle();\n}}\n"));
+            let (_, out, _) = search(true, &["--scope=function", "needle", file], &dir);
+            assert!(out.contains(&format!("==> {file}:1-3 <==")), "{out}");
+        }
+        write_file(&dir, "sample.py", "def real():\n    \"\"\"\n    def fake():\n        needle()\n    \"\"\"\n    pass\n");
+        let (_, out, _) = search(true, &["--scope=function", "needle", "sample.py"], &dir);
+        assert!(out.contains("==> sample.py:1-6 <=="), "{out}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rg_scope_cache_follows_same_size_rewrites_renames_and_recreation() {
+        let dir = canonical_temp_dir("scope_cache_edits");
+        let file = dir.join("sample.rs");
+        let a = "fn aaa() {\n    hit();\n}\n// note!\n";
+        let b = "// note!\nfn bbb() {\n    hit();\n}\n";
+        assert_eq!(a.len(), b.len());
+        fs::write(&file, a).unwrap();
+        let stamp = fs::metadata(&file).unwrap().modified().unwrap();
+        let preview = |name| {
+            let (code, out, err) = search(true, &["--diversity=function", "--scope=function", "hit", name], &dir);
+            assert_eq!(code, 0, "{err}");
+            out
+        };
+        assert!(preview("sample.rs").contains("==> sample.rs:1-3 <=="));
+        fs::write(&file, b).unwrap();
+        fs::File::options().write(true).open(&file).unwrap().set_modified(stamp).unwrap();
+        let current = preview("sample.rs");
+        assert!(current.contains("==> sample.rs:2-4 <==") && !current.contains("aaa"), "{current}");
+        let moved = dir.join("sample.txt");
+        fs::rename(&file, &moved).unwrap();
+        assert_eq!(preview("sample.txt"), "hit\t1\n  sample.txt:3:    hit();\n");
+        assert_eq!(search(true, &["--scope=function", "hit", "sample.rs"], &dir).0, 2);
+        fs::write(&file, a).unwrap();
+        assert!(preview("sample.rs").contains("fn aaa()"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rg_diversity_file_round_robins_per_pattern_and_keeps_defaults() {
+        let dir = canonical_temp_dir("diverse_files");
+        write_file(&dir, "a.txt", "hit one\nhit two\nhit three\nhit four\n");
+        write_file(&dir, "b.txt", "hit two\nhit one\n");
+        write_file(&dir, "c.txt", "hit two\n");
+        let args = ["--diversity", "file", "--examples=4", "-F", "-e", "hit", "-e", "two", "c.txt", "b.txt", "a.txt"];
+        let (code, out, err) = search(true, &args, &dir);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(out, concat!(
+            "hit\t7\n  a.txt:1:hit one\n  b.txt:1:hit two\n  c.txt:1:hit two\n  a.txt:2:hit two\n",
+            "two\t3\n  a.txt:2:hit two\n  b.txt:1:hit two\n  c.txt:1:hit two\n"
+        ));
+        let (_, out, _) = search(true, &["--counts", "--examples=2", "hit", "a.txt", "b.txt"], &dir);
+        assert_eq!(out, "hit\t6\n  a.txt:1:hit one\n  a.txt:2:hit two\n");
+        let (_, out, _) = search(true, &["--diversity=function", "hit", "a.txt", "b.txt"], &dir);
+        assert_eq!(out, "hit\t6\n  a.txt:1:hit one\n  b.txt:1:hit two\n");
+        assert_eq!(search(true, &["--diversity=invalid", "hit", "a.txt"], &dir).0, 2);
+        assert_eq!(search(true, &["--diversity=file", "-l", "hit", "a.txt"], &dir).0, 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rg_diversity_function_reaches_past_hot_functions_and_shares_previews() {
+        let dir = canonical_temp_dir("diverse_scopes");
+        let hot = "    hit();\n".repeat(1000);
+        write_file(&dir, "a.rs", &format!("fn a() {{\n{hot}}}\nfn b() {{ hit(); }}\n"));
+        write_file(&dir, "b.rs", "fn a() { hit(); }\nfn b() { hit(); }\n");
+        let args = ["--scope=function", "--diversity=function", "--examples=4", "-F", "-e", "hit", "-e", "hit()", "b.rs", "a.rs"];
+        let (code, out, err) = search(true, &args, &dir);
+        assert_eq!(code, 0, "{err}");
+        let locations = "\t1003\n  a.rs:2\n  b.rs:1\n  a.rs:1003\n  b.rs:2\n";
+        assert!(out.starts_with(&format!("hit{locations}hit(){locations}")), "{out}");
+        assert_eq!(out.matches("==>").count(), 4);
+        let (_, out, _) = search(true, &["--diversity=function", "--examples=3", "-i", "HIT", "a.rs"], &dir);
+        assert_eq!(out, "HIT\t1001\n  a.rs:2:    hit();\n  a.rs:1003:fn b() { hit(); }\n  a.rs:3:    hit();\n");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rg_diversity_keeps_nested_owners_and_stream_fallback_counts() {
+        let dir = canonical_temp_dir("diversity_fallback");
+        write_file(&dir, "a.py", "hit()\r\ndef outer():\r\n    hit()\r\n    def inner():\r\n        hit()\r\n    hit()\r\ndef last():\r\n    hit()\r\n");
+        let args = ["--diversity=function", "--examples=4", "hit", "a.py"];
+        let (code, out, _) = search(true, &args, &dir);
+        assert_eq!(code, 0);
+        assert_eq!(out, "hit\t5\n  a.py:3:    hit()\n  a.py:5:        hit()\n  a.py:8:    hit()\n  a.py:1:hit()\n");
+
+        for body in ["\n".repeat(32_768), "x".repeat(1024 * 1024)] {
+            write_file(&dir, "large.rs", &format!("hit1\n{body}\nhit2\nhit3\n"));
+            let (_, out, _) = search(true, &["--diversity=function", "--examples=3", "hit", "large.rs"], &dir);
+            assert!(out.starts_with("hit\t3\n  large.rs:1:hit1\n"), "{out}");
+            assert!(out.contains(":hit2\n") && out.contains(":hit3\n"));
+        }
+        let (_, out, _) = search_stdin(true, &["--diversity=function", "hit", "-"], &dir, b"hit1\nhit2\nhit3\n");
+        assert_eq!(out, "hit\t3\n  <stdin>:1:hit1\n  <stdin>:2:hit2\n");
+        let (code, out, _) = search(true, &["--diversity=function", "absent", "a.py"], &dir);
+        assert_eq!((code, out.as_str()), (1, "absent\t0\n"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rg_diversity_merge_is_stable_with_overlapping_roots() {
+        for mode in [Diversity::File, Diversity::Function] {
+            for paths in [["z", "b", "a", "a"], ["a", "b", "a", "z"]] {
+                let mut all = PatternCounts::new(1, 5, mode);
+                for path in paths {
+                    let mut worker = PatternCounts::new(1, 5, mode);
+                    for n in 1..=10 {
+                        worker.record(0, path, n, b"x", None, || 0);
+                    }
+                    all.merge(worker);
+                }
+                assert_eq!(all.render(&["x".into()]), "x\t40\n  a:1:x\n  b:1:x\n  z:1:x\n  a:2:x\n  b:2:x\n");
+            }
+        }
+    }
+
+    #[test]
+    fn rg_scope_function_bounds_code_without_dangling_references() {
+        let dir = canonical_temp_dir("scope_budget");
+        let fill = "    // 界".repeat(80);
+        let body = format!("fn long() {{\n{}    needle();\n{}}}\n", "    first();\n".repeat(99), "    last();\n".repeat(60));
+        write_file(&dir, "long.rs", &body);
+        let (_, out, _) = search(true, &["--scope=function", "needle", "long.rs"], &dir);
+        assert!(out.contains("==> long.rs:1-162 <==\n  1: fn long() {"), "{out}");
+        assert!(out.contains("> 101:     needle();") && out.contains("…") && out.len() < 350);
+        let mut many = String::new();
+        for i in 0..10 {
+            many.push_str(&format!("fn f{i}() {{\n{}    needle();\n}}\n", (fill.clone() + "\n").repeat(8)));
+        }
+        write_file(&dir, "many.rs", &many);
+        let (_, out, _) = search(true, &["--scope=function", "--examples=10", "needle", "many.rs"], &dir);
+        assert!(out.starts_with("needle\t10\n") && !out.contains('�'));
+        let (_, blocks) = out.split_once("==>").unwrap();
+        assert!(blocks.len() + 3 <= 6144);
+        assert!(out.contains(":    needle();") && out.contains("> 10:     needle();"));
+        assert_eq!(out.matches("needle();").count(), 10);
+        let distant = format!("fn wide() {{\n  // left{}right\n}}\n", "界".repeat(200));
+        write_file(&dir, "wide.rs", &distant);
+        let (_, out, _) = search(true, &["--scope=function", "-e", "left", "-e", "right", "wide.rs"], &dir);
+        assert!(out.contains("left界") && out.contains("界right") && !out.contains('�'));
+        write_file(&dir, "large.rs", &format!("fn f() {{\n    needle();\n{}\n}}\n", " ".repeat(1024 * 1024)));
+        let (_, out, _) = search(true, &["--scope=function", "needle", "large.rs"], &dir);
+        assert_eq!(out, "needle\t1\n  large.rs:2:    needle();\n");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rg_counts_examples_merge_by_path_and_numeric_line_not_worker_order() {
+        let mut counts = PatternCounts::new(1, 2, Diversity::Lines);
+        let mut other = PatternCounts::new(1, 2, Diversity::Lines);
+        for (path, n) in [("z", 1), ("a", 10), ("a", 11)] {
+            counts.record(0, path, n, b"x", None, || 0);
+        }
+        for n in [2, 9, 12] {
+            other.record(0, "a", n, b"x", None, || 0);
+        }
+        counts.merge(other);
+        assert_eq!(counts.render(&["x".into()]), "x\t6\n  a:2:x\n  a:9:x\n");
+    }
+
+    #[test]
+    fn rg_counts_examples_bound_long_lines_around_the_match() {
+        let dir = canonical_temp_dir("counts_examples_long");
+        let text = format!("{}needle{}\n", "界".repeat(100_000), "后".repeat(200));
+        write_file(&dir, "long.txt", &text);
+        for flag in ["-F", "-i"] {
+            let args = ["--counts", "--examples=1", flag, "needle", "long.txt"];
+            let (code, out, err) = search(true, &args, &dir);
+            assert_eq!(code, 0, "{err}");
+            assert!(out.starts_with("needle\t1\n  long.txt:1:…") && out.ends_with("…\n"));
+            assert!(out.contains("needle后") && !out.contains('�') && out.len() < 300);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rg_counts_examples_keep_exact_totals_and_in_order_samples() {
+        let dir = canonical_temp_dir("counts_examples");
+        write_file(&dir, "src/z.txt", "abc late\nabc last\n");
+        write_file(&dir, "src/a.txt", "none\r\nabc abc\r\n中文 abc\r\n");
+        write_file(&dir, "src/no.rs", "abc ignored\n");
+        let args = [
+            "--counts", "--examples", "2", "-F", "-g", "*.txt",
+            "-e", "abc", "-e", "bc", "-e", "missing", "src",
+        ];
+        for _ in 0..3 {
+            let (code, out, err) = search(true, &args, &dir);
+            assert_eq!(code, 0, "{err}");
+            assert_eq!(out, concat!(
+                "abc\t4\n  src/a.txt:2:abc abc\n  src/a.txt:3:中文 abc\n",
+                "bc\t4\n  src/a.txt:2:abc abc\n  src/a.txt:3:中文 abc\n",
+                "missing\t0\n"
+            ));
+        }
+        let (code, out, _) = search(true, &["--counts", "--examples=1", "-e", "^abc", "src/z.txt"], &dir);
+        assert_eq!(code, 0);
+        assert_eq!(out, "^abc\t2\n  src/z.txt:1:abc late\n");
+        let args = ["--counts", "--examples=1", "-i", "-e", "^hit", "-e", "tail$"];
+        let (code, out, _) = search_stdin(true, &args, &dir, b"\nHit tail\nhit\n");
+        assert_eq!(code, 0);
+        assert_eq!(out, "^hit\t2\n  <stdin>:2:Hit tail\ntail$\t1\n  <stdin>:2:Hit tail\n");
+        let mut explicit = args.to_vec();
+        explicit.push("-");
+        let (code, stdin_out, err) = search_stdin(true, &explicit, &dir, b"\nHit tail\nhit\n");
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(stdin_out, out);
+        let (code, out, _) = search(true, &["--counts", "--examples=1", "never", "src"], &dir);
+        assert_eq!((code, out.as_str()), (1, "never\t0\n"));
+        for flags in [
+            &["--examples=1", "abc"][..],
+            &["--counts", "--examples=0", "abc"],
+            &["--counts", "--examples=11", "abc"],
+            &["--counts", "--examples=1", "-v", "abc"],
+            &["--counts", "--examples=1", "abc", "-", "src"],
+        ] {
+            assert_eq!(search(true, flags, &dir).0, 2, "{flags:?}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
