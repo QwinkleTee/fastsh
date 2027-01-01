@@ -2281,6 +2281,19 @@ pub fn format_capped_run_measured_for_cmd(
         }
     }
 
+    if compact && codec == OutputCodec::Search && raw_bytes > max_bytes && max_bytes != 0 {
+        let budget = max_bytes.saturating_sub(timing_footer.len());
+        if let Some(mut text) = compact_numbered_rg(out, cmd.unwrap_or_default(), &streams.stdout, budget) {
+            text.push_str(&timing_footer);
+            return FormattedOutput {
+                sent_bytes: text.len(),
+                text,
+                raw_bytes,
+                spilled: false,
+            };
+        }
+    }
+
     let is_web_source = out.source_ref.is_some();
     let reserved_footer = if streams.is_empty() {
         timing_footer.clone()
@@ -2727,6 +2740,93 @@ fn format_slice_overflow(text: &str, budget: usize, hint: &JumpHint) -> String {
         footer: &format!("\n{footer}"),
     }
     .render(budget, CutMode::Head)
+}
+
+// Presentation only: preserve the original streams for pipes, job references and spills.
+// Allow known matching/filtering flags only. A path-looking line alone is not evidence
+// of a numbered rg record (especially with context, replacements or shell composition).
+fn compact_numbered_rg(out: &RunOutput, cmd: &str, stdout: &str, budget: usize) -> Option<String> {
+    use crate::args::{ParseOptions, PosixArgParser};
+    use crate::shell::search::RG_FLAGS;
+
+    if !out.used_builtin
+        || out.used_external
+        || out.timed_out
+        || out.exit_code != 0
+        || !out.stderr.is_empty()
+        || out.source_ref.is_some()
+        || !stdout.ends_with('\n')
+        || !cmd.trim_start().starts_with("rg ")
+        || cmd.contains(['$', '\x60', '<', '>', '&', ';', '\r', '\n'])
+        || split_shell_top_level(cmd, true).len() != 1
+    {
+        return None;
+    }
+    let tokens = tokenize_stage_without_redirects(cmd);
+    let args = PosixArgParser::parse("rg", RG_FLAGS, tokens.get(1..)?, ParseOptions::default()).ok()?;
+    if !args.has("line_number")
+        || !args.occurrences().all(|(flag, _)| {
+            matches!(
+                flag,
+                "line_number"
+                    | "with_filename"
+                    | "fixed_strings"
+                    | "regexp"
+                    | "word_regexp"
+                    | "line_regexp"
+                    | "ignore_case"
+                    | "smart_case"
+                    | "case_sensitive"
+                    | "invert_match"
+                    | "glob"
+                    | "type"
+                    | "type_not"
+                    | "hidden"
+                    | "no_ignore"
+                    | "max_count"
+                    | "max_depth"
+            )
+        })
+    {
+        return None;
+    }
+
+    let mut grouped = String::new();
+    let mut previous = None;
+    for line in stdout.split_terminator('\n') {
+        let file = extract_grep_file_prefix(line)?;
+        let record = &line[file.len() + 1..];
+        let (number, _) = record.split_once(':')?;
+        if file.starts_with("~~~")
+            || file.starts_with("```")
+            || number.is_empty()
+            || number.starts_with('0')
+            || !number.bytes().all(|b| b.is_ascii_digit())
+            || line.contains('\r')
+        {
+            return None;
+        }
+        let new_file = previous != Some(file);
+        let header_len = if new_file {
+            file.len() + 1 + usize::from(previous.is_some())
+        } else {
+            0
+        };
+        if header_len + record.len() + 1 > budget - grouped.len() {
+            return None;
+        }
+        if new_file {
+            if previous.is_some() {
+                grouped.push('\n');
+            }
+            grouped.push_str(file);
+            grouped.push('\n');
+            previous = Some(file);
+        }
+        grouped.push_str(record);
+        grouped.push('\n');
+    }
+    (grouped.len() < stdout.len() && scan_unclosed_fence(&grouped).is_none()).then_some(grouped)
 }
 
 fn extract_grep_file_prefix(line: &str) -> Option<&str> {
@@ -4176,7 +4276,31 @@ pub fn format_budgeted_batch_measured(
         out
     };
 
-    if total_budget == 0 || raw_len <= total_budget {
+    // Only use headings if the complete batch fits. Bound scratch space by the
+    // shared budget and leave the original bodies and spill line offsets untouched.
+    let mut display_len = raw_len;
+    let mut grouped = Vec::new();
+    if compact && total_budget > 0 && raw_len > total_budget && codecs.contains(&OutputCodec::Search) {
+        grouped.resize_with(jobs.len(), || None);
+        let mut remaining = total_budget;
+        for (i, job) in jobs.iter().enumerate() {
+            // A duplicate may have requested a different format (e.g. --no-heading).
+            if codecs[i] != OutputCodec::Search || dup_of[i].is_some() || dup_of.contains(&Some(i)) {
+                continue;
+            }
+            if let Some(Ok(out)) = batch.results.get(i) {
+                if let Some(body) = compact_numbered_rg(out, &job.cmd, &streams_list[i].stdout, remaining) {
+                    remaining -= body.len();
+                    display_len -= body_lens[i] - body.len();
+                    grouped[i] = Some(body);
+                    if display_len <= total_budget {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    if total_budget == 0 || display_len <= total_budget {
         // Same bytes as `assemble_with` over rendered bodies, without per-job body copies
         // (combined bodies always end with `\n` when non-empty).
         let full_uncollapsed_len = headers.iter().map(|h| h.len()).sum::<usize>()
@@ -4184,7 +4308,7 @@ pub fn format_budgeted_batch_measured(
             + footers.iter().map(|f| f.len()).sum::<usize>()
             + jobs.len().saturating_sub(1) * 2
             + batch_footer.len();
-        let mut text = String::with_capacity(raw_len);
+        let mut text = String::with_capacity(display_len);
         for i in 0..jobs.len() {
             if i > 0 {
                 text.push_str("\n\n");
@@ -4194,6 +4318,8 @@ pub fn format_budgeted_batch_measured(
             if compact {
                 if let Some(k) = dup_of.get(i).copied().flatten() {
                     text.push_str(&format!("[same as #{}]\n", k + 1));
+                } else if let Some(Some(body)) = grouped.get(i) {
+                    text.push_str(body);
                 } else {
                     streams_list[i].push_combined_into(&mut text);
                 }
@@ -4223,6 +4349,8 @@ pub fn format_budgeted_batch_measured(
             };
         }
     }
+
+    drop(grouped);
 
     // Record the exact 0-based line offset of each job body, then stream the raw output straight
     // into the spill file (no full-batch render copy). `raw_full_bytes` is exact: `body_lens`
@@ -5419,6 +5547,116 @@ mod tests {
         assert_eq!(host_default_run_mtu("claude-desktop"), 16_384);
         assert_eq!(host_default_run_mtu("codex"), 16_384);
         assert_eq!(host_default_run_mtu("cursor"), 16_384);
+    }
+
+    #[test]
+    fn compact_rg_only_groups_complete_numbered_matches() {
+        let flat = "C:\\src\\一.rs:1:  a:b\nC:\\src\\一.rs:2:\nsrc/b.rs:7:b\nC:\\src\\一.rs:9:c\n";
+        let grouped = "C:\\src\\一.rs\n1:  a:b\n2:\n\nsrc/b.rs\n7:b\n\nC:\\src\\一.rs\n9:c\n";
+        let cmd = "rg -nF -e a -e b src";
+        let out = mk_run(flat);
+        let render = |cap, compact| format_capped_run_measured_for_cmd(&out, Some(cmd), cap, compact);
+        let raw = render(0, false);
+        let cap = grouped.len() + out.timing_footer().len();
+        let fit = render(cap, true);
+        assert_eq!(fit.text, format!("{grouped}{}", out.timing_footer()));
+        assert_eq!(fit.raw_bytes, raw.text.len());
+        assert_eq!(fit.sent_bytes, cap);
+        assert!(!fit.spilled);
+        assert_eq!(render(0, true).text, raw.text);
+        assert_eq!(render(raw.text.len(), true).text, raw.text);
+        assert!(compact_numbered_rg(&out, cmd, flat, grouped.len() - 1).is_none());
+    }
+
+    #[test]
+    fn compact_rg_rejects_ambiguous_commands_rows_and_failures() {
+        let rows = "src/a.rs:1:x\nsrc/a.rs:2:x\n";
+        let cmd = "rg -n x src";
+        let mut out = mk_run(rows);
+        for other in [
+            "grep -n x src",
+            "rg x src",
+            "rg -nI x src",
+            "rg -n --no-heading x src",
+            "rg -n -C1 x src",
+            "rg -nU x src",
+            "rg -no x src",
+            "rg -nc x src",
+            "rg -n x src | rg -n x",
+            "rg -n x src > log",
+            "rg -n x && rg -n y",
+        ] {
+            assert!(compact_numbered_rg(&out, other, rows, 512).is_none(), "{other}");
+        }
+        for bad in ["--", "3:x", "x:0:x", "x:y:x", "x:2", "x:1:a\r", ""] {
+            let mixed = format!("{rows}{bad}\n");
+            assert!(compact_numbered_rg(&out, cmd, &mixed, 512).is_none(), "{bad}");
+        }
+        out.used_external = true;
+        assert!(compact_numbered_rg(&out, cmd, rows, 512).is_none());
+        out.used_external = false;
+        out.stderr = "warning\n".into();
+        assert!(compact_numbered_rg(&out, cmd, rows, 512).is_none());
+        out.stderr.clear();
+        out.exit_code = 2;
+        assert!(compact_numbered_rg(&out, cmd, rows, 512).is_none());
+    }
+
+    #[test]
+    fn compact_rg_preserves_raw_spills_and_fits_mixed_batches() {
+        let path = "src/long/path/to/a.rs";
+        let rows: String = (1..=90).map(|i| format!("{path}:{i}:hit\n")).collect();
+        let grouped = format!("{path}\n") + &(1..=90).map(|i| format!("{i}:hit\n")).collect::<String>();
+        let cmd = "rg --line-number hit src";
+        let out = mk_run(&rows);
+        for (cap, compact) in [(512, true), (1200, false)] {
+            let spill = format_capped_run_measured_for_cmd(&out, Some(cmd), cap, compact);
+            assert!(spill.spilled && spill.sent_bytes <= cap);
+            let file = spill
+                .text
+                .rsplit_once("file: ")
+                .unwrap()
+                .1
+                .split(']')
+                .next()
+                .unwrap();
+            assert_eq!(std::fs::read_to_string(file).unwrap(), rows);
+            let _ = std::fs::remove_file(file);
+        }
+
+        let jobs = [cmd, "echo ok"].map(|cmd| BatchJob {
+            id: None,
+            cmd: cmd.into(),
+            cwd: None,
+            timeout_ms: None,
+            after: vec![],
+            after_any: vec![],
+            reserve_output_bytes: None,
+        });
+        let batch = BatchOutput {
+            results: vec![Ok(out), Ok(mk_run("ok\n"))],
+            total_elapsed_ms: 1,
+        };
+        let render = |cap| format_budgeted_batch_measured(&batch, &jobs, cap, true);
+        let full = render(0);
+        let expected = full.text.replace(&rows, &grouped);
+        assert!(expected.len() < full.text.len());
+        let fit = render(expected.len());
+        assert!(!fit.spilled);
+        assert_eq!(fit.text, expected);
+        assert_eq!(fit.raw_bytes, full.raw_bytes);
+        let spill = render(512);
+        assert!(spill.spilled && spill.sent_bytes <= 512);
+        let file = spill
+            .text
+            .rsplit_once("file: ")
+            .unwrap()
+            .1
+            .split(']')
+            .next()
+            .unwrap();
+        assert!(std::fs::read_to_string(file).unwrap().contains(&rows));
+        let _ = std::fs::remove_file(file);
     }
 
     #[test]

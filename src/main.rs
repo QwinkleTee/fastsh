@@ -205,7 +205,7 @@ struct RunArgs {
     cwd: Option<String>,
     /// Optional timeout in milliseconds for the command itself (the MCP client may end the call sooner; use `session` for work that may pass 2 minutes)
     timeout_ms: Option<u64>,
-    /// Fold repetitive build/test chatter and duplicate lines (default false)
+    /// Fold chatter and duplicates. May group numbered rg hits by file to avoid truncation (default false)
     compact: Option<bool>,
     /// Max response bytes before content-typed framing + %TEMP% spill (default 8800 on Antigravity/unknown, 16384 on Claude/Codex/Cursor; >9500 spills in Antigravity; 0 disables)
     max_output_bytes: Option<usize>,
@@ -246,7 +246,7 @@ struct RunBatchArgs {
     max_concurrency: Option<usize>,
     /// Total batch response byte cap (auto-sized to host client budget; 0 disables)
     max_output_bytes: Option<usize>,
-    /// Fold repetitive build/test chatter and duplicate lines (default false)
+    /// Fold chatter and duplicates. May group numbered rg hits by file to avoid truncation (default false)
     compact: Option<bool>,
     /// Skip unstarted non-`after_any` jobs on first failure; already-running jobs and `after_any` cleanup jobs continue (default false)
     fail_fast: Option<bool>,

@@ -1932,7 +1932,7 @@ impl WorkspaceWalk {
 // Built-in: `rg` / `grep` (parallel `WorkspaceWalk` + `grep-searcher` + `grep-regex`)
 // ============================================================================
 
-pub(super) const RG_FLAGS: &[FlagSpec] = &[
+pub(crate) const RG_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("ignore_case", Some('i'), Some("ignore-case")),
     FlagSpec::flag("smart_case", Some('S'), Some("smart-case")),
     FlagSpec::flag("case_sensitive", Some('s'), Some("case-sensitive")),
