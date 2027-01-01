@@ -4011,6 +4011,50 @@ pub fn format_budgeted_batch(
     format_budgeted_batch_measured(batch, jobs, total_budget, compact).text
 }
 
+/// Line cuts and digests leave some of the grants unspent. After reservations
+/// settle, use only those bytes to finish whole jobs. Prefer failures, then
+/// the smallest gaps. Keep old bodies for rollback at the envelope check.
+fn complete_batch_previews(
+    bodies: &mut [String],
+    budget: usize,
+    grants: &[usize],
+    full_lens: &[usize],
+    failed: &[bool],
+    dup_of: &[Option<usize>],
+    render_full: impl Fn(usize) -> String,
+) -> Vec<(usize, String)> {
+    let mut available = budget.saturating_sub(bodies.iter().map(String::len).sum());
+    if available == 0 {
+        return Vec::new();
+    }
+    let mut candidates = Vec::new();
+    for (i, body) in bodies.iter().enumerate() {
+        if dup_of[i].is_none() && grants[i] < full_lens[i] {
+            let gap = full_lens[i].saturating_sub(body.len());
+            if gap <= available {
+                candidates.push((!failed[i], gap, i));
+            }
+        }
+    }
+    candidates.sort_unstable();
+    let mut replaced = Vec::new();
+    let mut work_left = budget;
+    for (_, gap, i) in candidates {
+        if gap > available || full_lens[i] > work_left {
+            continue;
+        }
+        // Verbatim render only, bounded even if several fence repairs fail to fit.
+        work_left -= full_lens[i];
+        let full = render_full(i);
+        let cost = full.len().saturating_sub(bodies[i].len());
+        if cost <= available {
+            available -= cost;
+            replaced.push((i, std::mem::replace(&mut bodies[i], full)));
+        }
+    }
+    replaced
+}
+
 pub fn format_budgeted_batch_measured(
     batch: &BatchOutput,
     jobs: &[BatchJob],
@@ -4398,7 +4442,22 @@ pub fn format_budgeted_batch_measured(
         }
     }
 
-    let assembled = assemble_with(&headers, &capped_bodies, Some(&footer_hint));
+    let replaced = complete_batch_previews(
+        &mut capped_bodies, body_budget, &plan.alloc, &body_lens,
+        &exit_failed_flags, &dup_of, |i| render_body(i, body_lens[i]),
+    );
+    let mut assembled = assemble_with(&headers, &capped_bodies, Some(&footer_hint));
+    // Extra quotes or backslashes could trigger a tighter wire-budget retry.
+    // Do not let an optional completion displace another preview.
+    if !replaced.is_empty() && (assembled.len() > total_budget
+        || antigravity_wire_cap(total_budget).is_some_and(|cap| json_escaped_len(&assembled) > cap)
+        || scan_unclosed_fence(&assembled).is_some())
+    {
+        for (i, old) in replaced {
+            capped_bodies[i] = old;
+        }
+        assembled = assemble_with(&headers, &capped_bodies, Some(&footer_hint));
+    }
     if assembled.len() <= total_budget && scan_unclosed_fence(&assembled).is_none() {
         let sent_bytes = assembled.len();
         return FormattedOutput {
@@ -4633,6 +4692,116 @@ mod tests {
         );
         assert!(folded.contains("FAILED tests/test_mod0.py::test_case_0"), "{folded}");
         assert!(folded.len() < 800, "pytest log should fold to a few lines, got {}", folded.len());
+    }
+
+    #[test]
+    fn batch_slack_finishes_smallest_gaps_without_displacing_siblings() {
+        let mut bodies = vec!["aaa".into(), "bbb".into(), "ccc".into(), "dup".into()];
+        let replaced = complete_batch_previews(
+            &mut bodies,
+            17,
+            &[4, 4, 5, 4],
+            &[6, 5, 6, 4],
+            &[false, false, true, false],
+            &[None, None, None, Some(0)],
+            |i| ["aaaaaa", "bbbbb", "cccccc", "dddd"][i].into(),
+        );
+        assert_eq!(bodies, ["aaa", "bbbbb", "cccccc", "dup"]);
+        assert_eq!(replaced, [(2, "ccc".to_owned()), (1, "bbb".to_owned())]);
+        // No credit from grants already spent on a deferred reservation.
+        let unchanged = complete_batch_previews(
+            &mut bodies,
+            17,
+            &[4, 4, 5, 4],
+            &[6, 5, 6, 4],
+            &[false; 4],
+            &[None; 4],
+            |_| panic!("no remaining budget"),
+        );
+        assert!(unchanged.is_empty());
+    }
+
+    #[test]
+    fn batch_slack_counts_fence_repairs_and_skips_oversized_jobs() {
+        let mut bodies = vec!["abc".into(), "def".into()];
+        let replaced = complete_batch_previews(
+            &mut bodies,
+            9,
+            &[4, 5],
+            &[6, usize::MAX],
+            &[false; 2],
+            &[None; 2],
+            |i| {
+                assert_eq!(i, 0);
+                close_unclosed_fence("~~~\nx\n".to_string())
+            },
+        );
+        assert!(replaced.is_empty());
+        assert_eq!(bodies, ["abc", "def"]);
+    }
+
+    #[test]
+    fn batch_slack_recovers_complete_read_between_long_lines() {
+        let jobs: Vec<_> = ["cat left", "cat middle", "cat right"]
+            .into_iter()
+            .map(|cmd| BatchJob {
+                id: None,
+                cmd: cmd.into(),
+                cwd: None,
+                timeout_ms: None,
+                after: vec![],
+                after_any: vec![],
+                reserve_output_bytes: None,
+            })
+            .collect();
+        // Two 600-byte lines cannot both fit in a roughly 1,100-byte grant.
+        // Give the remaining space to the middle job, preserving both siblings.
+        let long = |c: char| format!("{}\n", c.to_string().repeat(599)).repeat(6);
+        let middle = (0..60)
+            .map(|n| format!("row-{n:02}-abcdefghijklm\n"))
+            .collect::<String>();
+        let batch = BatchOutput {
+            results: vec![
+                Ok(mk_run(&long('L'))),
+                Ok(mk_run(&middle)),
+                Ok(mk_run(&long('R'))),
+            ],
+            total_elapsed_ms: 1,
+        };
+        for compact in [false, true] {
+            let result = format_budgeted_batch_measured(&batch, &jobs, 3600, compact);
+            assert!(result.spilled && result.sent_bytes <= 3600);
+            assert_eq!(result.sent_bytes, result.text.len());
+            let path = result
+                .text
+                .rsplit_once("file: ")
+                .unwrap()
+                .1
+                .trim_end_matches(']');
+            let saved = std::fs::read_to_string(path).unwrap();
+            let _ = std::fs::remove_file(path);
+            assert!(saved.contains(&long('L')) && saved.contains(&long('R')));
+            assert!(result.text.contains(&middle));
+            assert!(result.text.contains(&"L".repeat(599)));
+            assert!(result.text.contains(&"R".repeat(599)));
+        }
+
+        // The complete middle body would fit raw, but quoting it would force
+        // a wire retry. Keep the original previews, including the long rows.
+        let quoted = format!("{}\n{}\n", "a".repeat(1899), "\"".repeat(1499));
+        let long = |c: char| format!("{}\n", c.to_string().repeat(2299)).repeat(3);
+        let batch = BatchOutput {
+            results: vec![Ok(mk_run(&long('L'))), Ok(mk_run(&quoted)), Ok(mk_run(&long('R')))],
+            total_elapsed_ms: 1,
+        };
+        let result = format_budgeted_batch_measured(&batch, &jobs, 8800, false);
+        let path = result.text.rsplit_once("file: ").unwrap().1.trim_end_matches(']');
+        let _ = std::fs::remove_file(path);
+        assert!(json_escaped_len(&result.text) <= 9200);
+        assert!(!result.text.contains(&quoted));
+        for c in ['L', 'R'] {
+            assert!(result.text.contains(&c.to_string().repeat(2299)));
+        }
     }
 
     #[test]
