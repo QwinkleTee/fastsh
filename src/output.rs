@@ -4011,6 +4011,45 @@ pub fn format_budgeted_batch(
     format_budgeted_batch_measured(batch, jobs, total_budget, compact).text
 }
 
+/// Only skip a contiguous prefix of complete lines identical to the spill.
+/// A digest, clipped line or duplicate marker cannot establish further coverage.
+/// Offsets are zero-based and exclude the job's header and timing footer.
+fn batch_resume_targets(
+    id: u64,
+    spans: &[std::ops::Range<usize>],
+    streams: &[StreamBody<'_>],
+    previews: &[String],
+    max_bytes: usize,
+) -> String {
+    let mut targets = String::new();
+    let mut remaining = 200;
+    for ((span, stream), preview) in spans.iter().zip(streams).zip(previews) {
+        let raw = stream
+            .stdout
+            .lines()
+            .chain(stream.has_both_streams().then_some("[stderr]"))
+            .chain(stream.stderr.lines());
+        let shown = preview.lines().zip(raw).take_while(|(a, b)| a == b).count();
+        let missing = span.len().saturating_sub(shown).min(remaining);
+        if missing == 0 {
+            continue;
+        }
+        let start = span.start + shown + 1;
+        let end = start + missing - 1;
+        let sep = if targets.is_empty() { "" } else { " " };
+        let target = format!("{sep}@{id}:{start}-{end}");
+        if targets.len() + target.len() > max_bytes {
+            break;
+        }
+        targets.push_str(&target);
+        remaining -= missing;
+        if remaining == 0 {
+            break;
+        }
+    }
+    targets
+}
+
 pub fn format_budgeted_batch_measured(
     batch: &BatchOutput,
     jobs: &[BatchJob],
@@ -4227,15 +4266,16 @@ pub fn format_budgeted_batch_measured(
     // Record the exact 0-based line offset of each job body, then stream the raw output straight
     // into the spill file (no full-batch render copy). `raw_full_bytes` is exact: `body_lens`
     // are the byte lengths `write_combined_to` emits.
-    let mut job_line_offsets = Vec::with_capacity(jobs.len());
+    let mut job_spans = Vec::with_capacity(jobs.len());
     let mut cur_lines = 0usize;
     for i in 0..jobs.len() {
         if i > 0 {
             cur_lines += 2;
         }
         cur_lines += headers[i].bytes().filter(|&c| c == b'\n').count();
-        job_line_offsets.push(cur_lines);
+        let start = cur_lines;
         cur_lines += streams_list[i].combined_line_count();
+        job_spans.push(start..cur_lines);
         cur_lines += footers[i].bytes().filter(|&c| c == b'\n').count();
     }
     let raw_full_bytes = headers.iter().map(|h| h.len()).sum::<usize>()
@@ -4254,11 +4294,14 @@ pub fn format_budgeted_batch_measured(
         }
         w.write_all(batch_footer.as_bytes())
     });
+    let mut default_next = String::new();
     let (spill_meta, footer_hint) = match &spill_res {
         Ok((p, Some(id), bytes, lines)) => {
             let s = p.display().to_string();
-            let footer =
-                crate::ledger::format_batch_spill_footer(total_budget, raw_len, *lines, *id, &s);
+            default_next = format!("@{id}:1-{}", (*lines).clamp(1, 200));
+            let footer = crate::ledger::format_batch_spill_footer(
+                total_budget, raw_len, *lines, *id, &s, &default_next,
+            );
             (Some((s, Some(*id), *bytes, *lines)), footer)
         }
         Ok((p, None, bytes, lines)) => {
@@ -4358,7 +4401,7 @@ pub fn format_budgeted_batch_measured(
                 codec,
                 exit_failed_flags[i],
                 share,
-                job_line_offsets[i],
+                job_spans[i].start,
                 &hint,
             )
         }
@@ -4398,15 +4441,29 @@ pub fn format_budgeted_batch_measured(
         }
     }
 
+    // Refine only a preview that already fits, using its final bodies and spare
+    // bytes. A whole-output trim below cannot guarantee which lines survived.
+    let finish = |mut text: String, bodies: &[String]| {
+        if let Some((path, Some(id), _, lines)) = &spill_meta {
+            let available = total_budget - text.len() + default_next.len();
+            let next = batch_resume_targets(*id, &job_spans, &streams_list, bodies, available);
+            if !next.is_empty() {
+                text.truncate(text.len() - footer_hint.len());
+                text.push_str(&crate::ledger::format_batch_spill_footer(
+                    total_budget, raw_len, *lines, *id, path, &next,
+                ));
+            }
+        }
+        FormattedOutput {
+            sent_bytes: text.len(),
+            text,
+            raw_bytes: raw_full_bytes,
+            spilled: true,
+        }
+    };
     let assembled = assemble_with(&headers, &capped_bodies, Some(&footer_hint));
     if assembled.len() <= total_budget && scan_unclosed_fence(&assembled).is_none() {
-        let sent_bytes = assembled.len();
-        return FormattedOutput {
-            text: assembled,
-            raw_bytes: raw_full_bytes,
-            sent_bytes,
-            spilled: true,
-        };
+        return finish(assembled, &capped_bodies);
     }
 
     // Tight budget fallback 1: if reservations are active, trim only non-reserved headroom first
@@ -4442,13 +4499,7 @@ pub fn format_budgeted_batch_measured(
         }
         let retry_reserved = assemble_with(&headers, &trimmed, Some(&footer_hint));
         if retry_reserved.len() <= total_budget && scan_unclosed_fence(&retry_reserved).is_none() {
-            let sent_bytes = retry_reserved.len();
-            return FormattedOutput {
-                text: retry_reserved,
-                raw_bytes: raw_full_bytes,
-                sent_bytes,
-                spilled: true,
-            };
+            return finish(retry_reserved, &trimmed);
         }
     }
 
@@ -4473,13 +4524,7 @@ pub fn format_budgeted_batch_measured(
         .collect();
     let retry = assemble_with(&headers, &compacted_bodies, Some(&footer_hint));
     if retry.len() <= total_budget && scan_unclosed_fence(&retry).is_none() {
-        let sent_bytes = retry.len();
-        return FormattedOutput {
-            text: retry,
-            raw_bytes: raw_full_bytes,
-            sent_bytes,
-            spilled: true,
-        };
+        return finish(retry, &compacted_bodies);
     }
     let spill_note = match &spill_meta {
         Some((p, Some(id), bytes, lines)) => {
@@ -4633,6 +4678,68 @@ mod tests {
         );
         assert!(folded.contains("FAILED tests/test_mod0.py::test_case_0"), "{folded}");
         assert!(folded.len() < 800, "pytest log should fold to a few lines, got {}", folded.len());
+    }
+
+    #[test]
+    fn batch_resume_only_skips_matching_whole_lines() {
+        let streams = [
+            StreamBody { stdout: "猫\r\n猫\r\nlast".into(), stderr: "err\nmore".into() },
+            StreamBody::from_error("complete"),
+            StreamBody::from_error("one\ntwo\nthree"),
+        ];
+        let spans = [1..7, 9..10, 13..16];
+        let mut previews = ["猫\n猫\nla".into(), "complete\n".into(), "one\n[...]\nthree".into()];
+        let targets = |b: &[String], cap| batch_resume_targets(12, &spans, &streams, b, cap);
+        assert_eq!(targets(&previews, 80), "@12:4-7 @12:15-16");
+        assert_eq!(targets(&previews, 7), "@12:4-7");
+        assert_eq!(targets(&previews, 6), "");
+        previews[0] = "猫\n猫\nlast\n[stderr]\nerr".into();
+        previews[2] = "[same as #1]".into();
+        assert_eq!(targets(&previews, 80), "@12:7-7 @12:14-16");
+        previews[0].clear();
+        assert_eq!(targets(&previews, 80), "@12:2-7 @12:14-16");
+    }
+
+    #[test]
+    fn batch_resume_caps_the_combined_page_at_200_lines() {
+        let streams = [StreamBody::from_error("a"), StreamBody::from_error(&"b\n".repeat(300))];
+        assert_eq!(
+            batch_resume_targets(1, &[1..2, 5..306], &streams, &["".into(), "b\n".into()], 80),
+            "@1:2-2 @1:7-205"
+        );
+    }
+
+    #[test]
+    fn batch_resume_ranges_recover_two_partial_reads_from_the_spill() {
+        let jobs: Vec<_> = ["cat a", "echo ok", "cat b"].into_iter().map(|cmd| BatchJob {
+            id: None, cmd: cmd.into(), cwd: None, timeout_ms: None,
+            after: vec![], after_any: vec![], reserve_output_bytes: None,
+        }).collect();
+        let rows = |tag| (0..90).map(|i| format!("row-{tag}-{i:03}-abcdefghij\n")).collect::<String>();
+        let batch = BatchOutput {
+            results: vec![Ok(mk_run(&rows('a'))), Ok(mk_run("ok")), Ok(mk_run(&rows('b')))],
+            total_elapsed_ms: 1,
+        };
+        for compact in [false, true] {
+            let out = format_budgeted_batch_measured(&batch, &jobs, 2700, compact);
+            assert_eq!(out.sent_bytes, out.text.len());
+            assert!(out.spilled && out.sent_bytes <= 2700);
+            let path = out.text.rsplit_once("file: ").unwrap().1.trim_end_matches(']');
+            let spill = std::fs::read_to_string(path).unwrap();
+            let _ = std::fs::remove_file(path);
+            let next = out.text.rsplit_once("next: slice ").unwrap().1.split(" · ").next().unwrap();
+            let lines: Vec<_> = spill.lines().collect();
+            let mut recovered = Vec::new();
+            assert_eq!(next.split_whitespace().count(), 2);
+            for range in next.split_whitespace() {
+                let (a, b) = range.split_once(':').unwrap().1.split_once('-').unwrap();
+                recovered.extend_from_slice(&lines[a.parse::<usize>().unwrap() - 1..b.parse().unwrap()]);
+            }
+            let missed: Vec<_> = lines.iter().copied()
+                .filter(|l| l.starts_with("row-") && !out.text.contains(l)).collect();
+            assert!(!missed.is_empty());
+            assert_eq!(recovered, missed);
+        }
     }
 
     #[test]

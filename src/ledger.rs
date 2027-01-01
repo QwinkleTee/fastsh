@@ -159,11 +159,10 @@ pub fn format_batch_spill_footer(
     lines: usize,
     id: u64,
     path: &str,
+    next: &str,
 ) -> String {
-    let total_lines = lines.max(1);
-    let end = 200usize.min(total_lines);
     format!(
-        "[batch output capped at {total_budget}B from {raw_bytes}B, {lines} lines → @{id} · next: slice @{id}:1-{end} · grep: rg -n PAT @{id} · file: {path}]"
+        "[batch output capped at {total_budget}B from {raw_bytes}B, {lines} lines → @{id} · next: slice {next} · grep: rg -n PAT @{id} · file: {path}]"
     )
 }
 
