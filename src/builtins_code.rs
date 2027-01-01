@@ -2241,6 +2241,46 @@ const SLICE_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
+/// Count lines for the headers but retain offsets only for requested starts.
+/// Scan individual newlines only in blocks containing a requested boundary.
+/// Positions refer to the decoded UTF-8 text and always follow an ASCII LF.
+fn slice_line_offsets(text: &str, ranges: &[(usize, usize)]) -> (usize, Vec<usize>) {
+    let mut offsets = vec![0; ranges.len()];
+    let mut starts: Vec<_> = ranges
+        .iter()
+        .enumerate()
+        .filter(|(_, range)| range.0 > 1)
+        .map(|(i, range)| (range.0, i))
+        .collect();
+    starts.sort_unstable();
+    let mut pending = starts.as_slice();
+    let mut line = 1;
+    let mut base = 0;
+    for block in text.as_bytes().chunks(16 * 1024) {
+        let next = line + memchr::memchr_iter(b'\n', block).count();
+        if pending.first().is_some_and(|&(start, _)| start <= next) {
+            for pos in memchr::memchr_iter(b'\n', block) {
+                line += 1;
+                while let Some(&(start, i)) = pending.first() {
+                    if start != line {
+                        break;
+                    }
+                    offsets[i] = base + pos + 1;
+                    pending = &pending[1..];
+                }
+                if pending.first().is_none_or(|&(start, _)| start > next) {
+                    break;
+                }
+            }
+        }
+        base += block.len();
+        line = next;
+    }
+    // Like str::lines, a trailing LF does not create an extra empty line.
+    let total = line - usize::from(text.is_empty() || text.ends_with('\n'));
+    (total, offsets)
+}
+
 pub(crate) fn run_slice_sync(
     args: &[String],
     cwd: &Path,
@@ -2280,7 +2320,8 @@ pub(crate) fn run_slice_sync(
     let mut code = 0;
     // Sections printed so far: a blank line goes between sections, never before the first.
     let mut sections = 0usize;
-    for raw in &specs {
+    let mut specs = specs.iter().peekable();
+    while let Some(raw) = specs.next() {
         let Some(target) = parse_slice_target(raw, context) else {
             err.push_str(&format!(
                 "slice: invalid spec '{raw}' (expected file:start-end, file:start-end,start-end, file:line, or file#symbol)\n"
@@ -2311,40 +2352,43 @@ pub(crate) fn run_slice_sync(
                     crate::encoding::decode_bytes_smart(&bytes, ctx.fallback_preference(), true);
                 ctx.record_lossy_replacements(decoded.invalid_sequences);
                 let text = decoded.text;
-                let lines: Vec<&str> = text.lines().collect();
                 match target {
-                    SliceTarget::LineRanges(_, ranges) => {
-                        // The file is read and decoded once; every range is its own headed section,
-                        // in the order given.
-                        for (start_l, end_l) in ranges {
+                    SliceTarget::LineRanges(_, mut ranges) => {
+                        // Adjacent specs with the same literal path share this successful
+                        // read, like comma-separated ranges. Never retain data across calls.
+                        while let Some((file, more)) = specs.peek()
+                            .and_then(|arg| parse_slice_spec(arg, context))
+                        {
+                            if file != file_str {
+                                break;
+                            }
+                            specs.next();
+                            ctx.record_lossy_replacements(decoded.invalid_sequences);
+                            ranges.extend(more);
+                        }
+                        let (total, offsets) = slice_line_offsets(&text, &ranges);
+                        for ((start_l, end_l), offset) in ranges.into_iter().zip(offsets) {
                             if sections > 0 {
                                 out.push('\n');
                             }
                             sections += 1;
-                            if lines.is_empty() || start_l > lines.len() {
-                                out.push_str(&format!(
-                                    "==> {file_str}:{start_l}-{end_l} (of {}, past EOF) <==\n",
-                                    lines.len()
-                                ));
+                            if start_l > total {
+                                let _ = writeln!(out, "==> {file_str}:{start_l}-{end_l} (of {total}, past EOF) <==");
                                 continue;
                             }
-                            let s = start_l;
-                            let e = end_l.min(lines.len());
-                            out.push_str(&format!(
-                                "==> {file_str}:{s}-{e} (of {}) <==\n",
-                                lines.len()
-                            ));
-                            for lnum in s..=e {
-                                let line = lines[lnum - 1].trim_end_matches('\r');
+                            let end = end_l.min(total);
+                            let _ = writeln!(out, "==> {file_str}:{start_l}-{end} (of {total}) <==");
+                            for (lnum, line) in (start_l..=end).zip(text[offset..].lines()) {
                                 if show_nums {
-                                    out.push_str(&format!("{lnum}: {line}\n"));
-                                } else {
-                                    out.push_str(&format!("{line}\n"));
+                                    let _ = write!(out, "{lnum}: ");
                                 }
+                                out.push_str(line.trim_end_matches('\r'));
+                                out.push('\n');
                             }
                         }
                     }
                     SliceTarget::Symbol(_, symbol) => {
+                        let lines: Vec<&str> = text.lines().collect();
                         let ext = Path::new(file_str)
                             .extension()
                             .and_then(|e| e.to_str())
@@ -3105,6 +3149,74 @@ mod tests {
         assert!(!is_outline_line("rs", "pub(crate) use foo::bar;"));
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn slice_sparse_offsets_match_lines_across_blocks() {
+        let samples = [
+            String::new(),
+            "\n".to_owned(),
+            "a\r\n\r\nb\rc\n\n".to_owned(),
+            format!("{}\n\nβ\nend", "x".repeat(16383)),
+            format!("{}猫\r\nβ\n\n", "y".repeat(16383)),
+            format!("a\n{}z\nend", "界".repeat(24000)),
+            "ab\nc\r\n\nδ\n".repeat(5000),
+        ];
+        for text in samples {
+            let lines: Vec<_> = text.lines().collect();
+            let mut ranges: Vec<_> = (1..=lines.len() + 2)
+                .rev()
+                .step_by(3)
+                .map(|n| (n, n))
+                .collect();
+            ranges.extend([(1, 1), (2, 9), (2, 2), (usize::MAX, usize::MAX)]);
+            let (total, offsets) = slice_line_offsets(&text, &ranges);
+            assert_eq!(total, lines.len());
+            assert_eq!(offsets.len(), ranges.len());
+            for ((n, _), pos) in ranges.into_iter().zip(offsets) {
+                if n <= total {
+                    assert_eq!(text[pos..].lines().next(), Some(lines[n - 1]));
+                    assert_eq!(text[pos..].as_ptr(), lines[n - 1].as_ptr());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn slice_adjacent_ranges_preserve_order_errors_and_fresh_reads() {
+        let dir =
+            std::env::temp_dir().join(format!("fastsh_slice_adjacent_{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a,b#1.txt");
+        let ctx = test_ctx();
+        let run = |args: &[&str]| {
+            let args: Vec<_> = args.iter().map(|s| s.to_string()).collect();
+            run_slice_sync(&args, &dir, &ctx)
+        };
+        fs::write(&path, "α\r\nβ\r\nγ").unwrap();
+        let separate = ["-N", "a,b#1.txt:3-5", "a,b#1.txt:1-2,2-2", "a,b#1.txt:9-10"];
+        let together = ["-N", "a,b#1.txt:3-5,1-2,2-2,9-10"];
+        let first = run(&separate);
+        assert_eq!(first, run(&together));
+        assert_eq!(first.0, 0);
+        assert!(first.1.contains("\nγ\n\n"));
+        fs::write(&path, "δ\r\nε\r\nζ").unwrap();
+        let second = run(&separate);
+        assert_eq!(second, run(&together));
+        assert!(second.1.contains("\nζ\n\n") && !second.1.contains('γ'));
+        let (code, out, err) = run(&[
+            "a,b#1.txt:1-1",
+            "bad:",
+            "a,b#1.txt:2-2",
+            "missing:1-1",
+            "missing:2-2",
+        ]);
+        assert_eq!(code, 1);
+        assert!(out.contains("1: δ") && out.contains("2: ε"));
+        assert!(err.contains("invalid spec 'bad:'"));
+        assert_eq!(err.matches("slice: missing:").count(), 2);
+        let _ = fs::remove_file(path);
+        let _ = fs::remove_dir(dir);
     }
 
     #[test]
