@@ -158,6 +158,7 @@ fn unfinished(id: &str, text: String, dropped: u64, elapsed: Duration) -> RunOut
         web_tag: None,
         hint: Some(format!("{STILL_RUNNING}{id}")),
         source_ref: None,
+        spill_slice: false,
         web_raw_bytes: 0,
         web_hits: 0,
         web_cached_hits: 0,

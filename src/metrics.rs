@@ -4767,6 +4767,7 @@ mod tests {
             web_tag: if web_raw > 0 { Some("web · cached".into()) } else { None },
             hint: None,
             source_ref: None,
+            spill_slice: false,
             web_raw_bytes: web_raw,
             web_hits: usize::from(web_raw > 0),
             web_cached_hits: cached,

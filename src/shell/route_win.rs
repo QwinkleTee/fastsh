@@ -1335,6 +1335,7 @@ fn output(start: Instant, stdout: String, stderr: String, exit_code: i32) -> Run
         web_tag: None,
         hint: None,
         source_ref: None,
+        spill_slice: false,
         web_raw_bytes: 0,
         web_hits: 0,
         web_cached_hits: 0,

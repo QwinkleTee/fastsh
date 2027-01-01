@@ -2280,6 +2280,7 @@ pub(crate) fn run_slice_sync(
     let mut code = 0;
     // Sections printed so far: a blank line goes between sections, never before the first.
     let mut sections = 0usize;
+    let mut spill_slice = show_nums;
     for raw in &specs {
         let Some(target) = parse_slice_target(raw, context) else {
             err.push_str(&format!(
@@ -2303,6 +2304,12 @@ pub(crate) fn run_slice_sync(
                     continue;
                 }
             };
+            // An existing file named @1 wins over the ledger. Only reuse an
+            // actual handle read, never infer provenance from a printed header.
+            spill_slice = spill_slice && matches!(
+                crate::shell::fence::resolve_spill_operand(file_str, PathAccess::Read),
+                Some(Ok(path)) if path == full
+            );
             workspace_cache::global().read_file_verified(&full)
         };
         match read {
@@ -2393,6 +2400,9 @@ pub(crate) fn run_slice_sync(
                 code = 1;
             }
         }
+    }
+    if spill_slice && code == 0 {
+        ctx.stats.meta.lock().spill_slice = true;
     }
     (code, out, err)
 }

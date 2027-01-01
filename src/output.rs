@@ -2289,6 +2289,24 @@ pub fn format_capped_run_measured_for_cmd(
     };
     let body_budget = max_bytes.saturating_sub(reserved_footer.len());
 
+    if out.spill_slice
+        && out.exit_code == 0
+        && !out.timed_out
+        && !out.used_external
+        && streams.stderr.is_empty()
+        && matches!(codec, OutputCodec::Slice)
+    {
+        if let Some(mut text) = cmd.and_then(|c| spill_slice_page(c, &streams.stdout, body_budget)) {
+            text.push_str(&reserved_footer);
+            return FormattedOutput {
+                sent_bytes: text.len(),
+                text,
+                raw_bytes,
+                spilled: false,
+            };
+        }
+    }
+
     let digested_body = if body_budget >= 32 {
         digest_for_run_with_codec(out, &streams, &codec, body_budget)
     } else {
@@ -2621,6 +2639,80 @@ fn build_slice_cursor(
         format!("{prefix}{targets_str}]")
     };
     (eff_kept, cursor)
+}
+
+/// A page of an existing spill is already backed by the ledger. Keep the
+/// original line coordinates instead of spilling the numbered view again.
+/// Accept only plain, explicit ranges as emitted by our own next hints.
+fn spill_slice_page(cmd: &str, text: &str, budget: usize) -> Option<String> {
+    let targets = cmd.trim().strip_prefix("slice ")?;
+    if targets.contains(['\r', '\n']) {
+        return None;
+    }
+    let lines: Vec<_> = text.lines().collect();
+    let sections = parse_slice_sections(&lines);
+    let mut args = targets.split_ascii_whitespace();
+    for sec in &sections {
+        let arg = args.next()?;
+        if sec.past_eof
+            || sec.start_line == 0
+            || sec.end_line < sec.start_line
+            || sec.body_end_idx - sec.body_start_idx != sec.end_line - sec.start_line + 1
+            || !matches!(
+                crate::ledger::classify_spill_token(sec.file),
+                Some(crate::ledger::ParsedSpillToken::Valid(_))
+            )
+            || arg != format!("{}:{}-{}", sec.file, sec.start_line, sec.end_line)
+        {
+            return None;
+        }
+    }
+    if args.next().is_some()
+        || sections.first()?.header_idx != 0
+        || sections.last()?.body_end_idx != lines.len()
+    {
+        return None;
+    }
+
+    // Reserve space for every remaining range. Never lose a later target
+    // or advance past a partial row, even with a very small output cap.
+    // The next start can gain digits at e.g. 99 -> 100.
+    let growth = sections
+        .iter()
+        .map(|s| s.end_line.ilog10() - s.start_line.ilog10())
+        .max()? as usize;
+    let cap = budget.checked_sub("[next: slice ]".len() + targets.len() + growth)?;
+    let mut used = 0;
+    let kept = text
+        .split_inclusive('\n')
+        .take_while(|line| {
+            used += line.len();
+            used <= cap
+        })
+        .count();
+    let pending = sections.iter().position(|sec| sec.body_end_idx > kept)?;
+    let sec = &sections[pending];
+    let shown = kept.saturating_sub(sec.body_start_idx);
+    let complete = if shown == 0 {
+        sections.get(pending.checked_sub(1)?)?.body_end_idx
+    } else {
+        kept
+    };
+    let mut page: String = text.split_inclusive('\n').take(complete).collect();
+    page.push_str(&format!(
+        "[next: slice {}:{}-{}",
+        sec.file,
+        sec.start_line + shown,
+        sec.end_line
+    ));
+    for rest in &sections[pending + 1..] {
+        page.push_str(&format!(
+            " {}:{}-{}",
+            rest.file, rest.start_line, rest.end_line
+        ));
+    }
+    page.push(']');
+    (page.len() <= budget).then_some(page)
 }
 
 fn format_slice_overflow(text: &str, budget: usize, hint: &JumpHint) -> String {
@@ -4522,6 +4614,7 @@ mod tests {
             web_tag: None,
             hint: None,
             source_ref: None,
+            spill_slice: false,
             web_raw_bytes: 0,
             web_hits: 0,
             web_cached_hits: 0,
@@ -5494,6 +5587,86 @@ mod tests {
                 preserve_warnings: true,
             }
         );
+    }
+
+    #[tokio::test]
+    async fn spill_slice_pages_keep_original_coordinates_across_ranges() {
+        let rows = (1..=100)
+            .map(|n| format!("row-{n:03}-猫-abcdefghij\r\n"))
+            .collect::<String>();
+        let (path, id, _, _) = save_overflow_file_registered(&rows).unwrap();
+        let id = id.unwrap();
+        let mut cmd = format!("slice @{id}:3-30 @{id}:61-100");
+        let mut seen = Vec::new();
+        for _ in 0..20 {
+            let out = crate::shell::run_command(&cmd, None, None).await.unwrap();
+            assert!(out.spill_slice && out.exit_code == 0, "{out:?}");
+            let page = format_capped_run_measured_for_cmd(&out, Some(&cmd), 350, true);
+            assert_eq!(page.sent_bytes, page.text.len());
+            assert!(!page.spilled && page.sent_bytes <= 350, "{}", page.text);
+            for line in page.text.lines() {
+                if let Some((n, row)) = line.split_once(": row-") {
+                    let n = n.parse::<usize>().unwrap();
+                    assert_eq!(row, format!("{n:03}-猫-abcdefghij"));
+                    seen.push(n);
+                }
+            }
+            let Some((_, next)) = page.text.split_once("[next: ") else {
+                break;
+            };
+            let next = next.split_once(']').unwrap().0;
+            assert!(next.starts_with(&format!("slice @{id}:")) && next != cmd);
+            cmd = next.to_owned();
+        }
+        assert_eq!(seen, (3..=30).chain(61..=100).collect::<Vec<_>>());
+
+        // A real file with the same spelling takes precedence over the handle.
+        let dir = path.with_extension("shadow");
+        std::fs::create_dir(&dir).unwrap();
+        let local = dir.join(format!("@{id}"));
+        std::fs::write(&local, "local row\n".repeat(100)).unwrap();
+        let cmd = format!("slice @{id}:1-100");
+        let out = crate::shell::run_command(&cmd, dir.to_str(), None)
+            .await
+            .unwrap();
+        let _ = std::fs::remove_file(local);
+        let _ = std::fs::remove_dir(dir);
+        let _ = std::fs::remove_file(path);
+        assert!(!out.spill_slice && out.stdout.contains("local row"));
+    }
+
+    #[test]
+    fn spill_slice_pages_require_complete_rows_and_plain_targets() {
+        let rows = "==> @5:1-3 (of 3) <==\n1: first\n2: second\n3: third\n";
+        assert!(spill_slice_page("slice @5:1-3", rows, 38).is_none());
+        assert!(spill_slice_page("slice @5:1-4", rows, 48).is_none());
+        assert!(spill_slice_page("slice @5:1-3 | cat", rows, 48).is_none());
+        assert!(spill_slice_page("slice @5:1-3", &rows[..32], 48).is_none());
+        let crossing = "==> @5:9-11 (of 11) <==\n9: first\n10: second\n11: third\n";
+        let cap = "==> @5:9-11 (of 11) <==\n9: first\n[next: slice @5:10-11]".len();
+        let page = spill_slice_page("slice @5:9-11", crossing, cap).unwrap();
+        assert!(page.ends_with("[next: slice @5:10-11]") && page.len() <= cap);
+        let mut out = mk_run(&format!(
+            "==> @5:1-80 (of 80) <==\n{}",
+            "1: local\n".repeat(80)
+        ));
+        for error in [false, true] {
+            out.spill_slice = error;
+            if error {
+                out.stderr = "a warning\n".into();
+            }
+            let page = format_capped_run_measured_for_cmd(&out, Some("slice @5:1-80"), 450, true);
+            assert!(page.spilled);
+            let path = page
+                .text
+                .rsplit_once("file: ")
+                .unwrap()
+                .1
+                .split(']')
+                .next()
+                .unwrap();
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     #[test]

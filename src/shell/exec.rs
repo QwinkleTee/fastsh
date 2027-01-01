@@ -5153,6 +5153,7 @@ fn quick_error_output(start: Instant, msg: &str, exit_code: i32) -> RunOutput {
         web_tag: None,
         hint: None,
         source_ref: None,
+        spill_slice: false,
         web_raw_bytes: 0,
         web_hits: 0,
         web_cached_hits: 0,
@@ -5202,13 +5203,14 @@ fn direct_run_output(
         stats.lossy_replacements.load(Ordering::Relaxed),
     );
     let elapsed = start.elapsed();
-    let (raw_stdout_bytes, web_tag, hint, source_ref) = {
+    let (raw_stdout_bytes, web_tag, hint, source_ref, spill_slice) = {
         let mut meta = stats.meta.lock();
         (
             meta.raw_stdout_bytes.take(),
             meta.web_tag.clone(),
             meta.hint.clone(),
             meta.source_ref.clone(),
+            meta.spill_slice,
         )
     };
     RunOutput {
@@ -5225,6 +5227,7 @@ fn direct_run_output(
         web_tag,
         hint,
         source_ref,
+        spill_slice,
         web_raw_bytes: stats.web_raw_bytes.load(Ordering::Relaxed),
         web_hits: stats.web_hits.load(Ordering::Relaxed),
         web_cached_hits: stats.web_cached_hits.load(Ordering::Relaxed),
@@ -6965,9 +6968,9 @@ async fn run_command_core(
     let elapsed = start.elapsed();
     let elapsed_ms = elapsed.as_millis();
     let elapsed_us = elapsed.as_micros();
-    let (web_tag, hint, source_ref) = {
+    let (web_tag, hint, source_ref, spill_slice) = {
         let meta = stats.meta.lock();
-        (meta.web_tag.clone(), meta.hint.clone(), meta.source_ref.clone())
+        (meta.web_tag.clone(), meta.hint.clone(), meta.source_ref.clone(), meta.spill_slice)
     };
     Ok(RunOutput {
         stdout,
@@ -6983,6 +6986,7 @@ async fn run_command_core(
         web_tag,
         hint,
         source_ref,
+        spill_slice,
         web_raw_bytes: stats.web_raw_bytes.load(Ordering::Relaxed),
         web_hits: stats.web_hits.load(Ordering::Relaxed),
         web_cached_hits: stats.web_cached_hits.load(Ordering::Relaxed),

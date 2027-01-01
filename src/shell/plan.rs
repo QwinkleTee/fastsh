@@ -12810,6 +12810,7 @@ pub(crate) fn run_compound_plan_sync(
             web_tag: None,
             hint: None,
             source_ref: None,
+            spill_slice: false,
             web_raw_bytes: 0,
             web_hits: 0,
             web_cached_hits: 0,
@@ -12895,7 +12896,7 @@ pub(crate) fn run_compound_plan_sync(
         &mut stderr,
         stats.lossy_replacements.load(Ordering::Relaxed),
     );
-    let (web_tag, hint, source_ref) = {
+    let (web_tag, hint, source_ref, spill_slice) = {
         let meta = stats.meta.lock();
         let hidden = meta.hidden_failure.clone().filter(|_| exit_code == 0);
         let notes: Vec<String> = meta.hint.iter().cloned().chain(hidden).collect();
@@ -12903,6 +12904,7 @@ pub(crate) fn run_compound_plan_sync(
             meta.web_tag.clone(),
             (!notes.is_empty()).then(|| notes.join(" · ")),
             meta.source_ref.clone(),
+            meta.spill_slice,
         )
     };
     Ok(RunOutput {
@@ -12919,6 +12921,7 @@ pub(crate) fn run_compound_plan_sync(
         web_tag,
         hint,
         source_ref,
+        spill_slice,
         web_raw_bytes: stats.web_raw_bytes.load(Ordering::Relaxed),
         web_hits: stats.web_hits.load(Ordering::Relaxed),
         web_cached_hits: stats.web_cached_hits.load(Ordering::Relaxed),

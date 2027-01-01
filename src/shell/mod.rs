@@ -135,6 +135,7 @@ pub(crate) struct ExecMeta {
     pub web_tag: Option<String>,
     pub hint: Option<String>,
     pub source_ref: Option<SourceRef>,
+    pub(crate) spill_slice: bool,
     pub fallback_pref: Option<crate::encoding::FallbackPreference>,
     /// The first pipeline step whose failure the last step's success hid.
     pub hidden_failure: Option<String>,
@@ -193,6 +194,7 @@ pub struct RunOutput {
     pub web_tag: Option<String>,
     pub hint: Option<String>,
     pub source_ref: Option<SourceRef>,
+    pub(crate) spill_slice: bool,
     pub web_raw_bytes: usize,
     pub web_hits: usize,
     pub web_cached_hits: usize,
