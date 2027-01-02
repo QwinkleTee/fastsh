@@ -20,7 +20,7 @@ use futures::FutureExt;
 
 use crate::args::{FlagSpec, ParseOptions, PosixArgParser};
 use crate::builtins_code::{
-    run_jq_sync, run_outline_sync, run_slice_sync, JqCommand, OutlineCommand, SliceCommand,
+    run_jq_sync, run_outline_sync, run_slice_sync_with_stdin, JqCommand, OutlineCommand, SliceCommand,
 };
 use crate::builtins_text::{
     run_awk_sync, run_compact_sync, run_cut_sync, run_date_sync, run_du_sync, run_env_sync,
@@ -604,9 +604,9 @@ fn d_slice(
     cwd: &Path,
     _env: &HashMap<OsString, OsString>,
     ctx: &ExecCtx,
-    _stdin: Option<ShellPipeReader>,
+    stdin: Option<ShellPipeReader>,
 ) -> (i32, String, String) {
-    run_slice_sync(args, cwd, ctx)
+    run_slice_sync_with_stdin(args, cwd, ctx, stdin)
 }
 
 fn d_jq(
