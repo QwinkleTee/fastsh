@@ -218,11 +218,13 @@ fn emit_skipped_hint(stats: &ExecStats, skipped: usize, flag_hint: &str) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_walk(
     roots: &[PathBuf],
     standard_filters: bool,
     hidden: bool,
     no_ignore: bool,
+    follow: bool,
     max_depth: Option<usize>,
     apply_default_noise: bool,
     threads: usize,
@@ -238,6 +240,7 @@ fn build_walk(
         .git_global(!no_ignore)
         .git_exclude(!no_ignore)
         .ignore(!no_ignore)
+        .follow_links(follow)
         .max_depth(max_depth)
         .threads(threads);
     if apply_default_noise {
@@ -486,6 +489,7 @@ pub(crate) struct WalkConfig<'a> {
     pub standard_filters: bool,
     pub hidden: bool,
     pub no_ignore: bool,
+    pub follow: bool,
     pub max_depth: Option<usize>,
     pub globs: &'a [String],
     pub types: &'a FileTypes,
@@ -842,6 +846,7 @@ impl WorkspaceWalk {
         // An ignore file above the root lies outside the watched tree, so ignore-aware walks
         // compare the current content of those files before trusting a cached snapshot.
         let cache_usable = cache_active
+            && !cfg.follow
             && (cfg.standard_filters || cfg.no_ignore)
             && cfg.roots.len() == 1
             && cfg.roots[0].is_dir()
@@ -1187,6 +1192,7 @@ impl WorkspaceWalk {
         // directory named as a search root is always walked (see `build_walk`).
         let apply_default_noise = cfg.standard_filters && !cfg.no_ignore;
         let canon_single_root: Option<PathBuf> = if cache.is_enabled()
+            && !cfg.follow
             && (cfg.standard_filters || cfg.no_ignore)
             && cfg.roots.len() == 1
             && cfg.roots[0].is_dir()
@@ -1263,6 +1269,7 @@ impl WorkspaceWalk {
             cfg.standard_filters,
             cfg.hidden,
             cfg.no_ignore,
+            cfg.follow,
             cfg.max_depth,
             apply_default_noise,
             permit.threads(),
@@ -1955,6 +1962,8 @@ pub(super) const RG_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("text", Some('a'), Some("text")),
     FlagSpec::flag("recursive", Some('r'), Some("recursive")),
     FlagSpec::flag("recursive", Some('R'), None),
+    FlagSpec::flag("follow", Some('L'), Some("follow")),
+    FlagSpec::flag("no_follow", None, Some("no-follow")),
     FlagSpec::flag("extended_regexp", None, Some("extended-regexp")),
     FlagSpec::flag("no_heading", None, Some("no-heading")),
     FlagSpec::opt_str("color", None, Some("color")),
@@ -2869,6 +2878,9 @@ pub(super) fn run_search_sync(
     } else {
         true
     };
+    // `rg -L` / `--follow` (last of `--follow` / `--no-follow` wins, as in ripgrep).
+    // GNU `grep -L` means something else entirely, so this stays `rg`-only.
+    let follow = is_rg && parsed.last_of(&["follow", "no_follow"]) == Some("follow");
     let force_heading = match parsed.last_of(&["with_filename", "no_filename"]) {
         Some("with_filename") => Some(true),
         Some("no_filename") => Some(false),
@@ -2968,14 +2980,50 @@ pub(super) fn run_search_sync(
         .cloned()
         .partition(|p| is_null_device(p));
 
+    // An unmatched glob stays literal after shell expansion (POSIX default), and
+    // `*` / `?` can never appear in a Windows file name, so handing such an operand
+    // to the walker surfaces `os error 123` (`ERROR_INVALID_NAME`) instead of the
+    // plain "No such file" a POSIX `rg` reports. Split those operands out here and
+    // report them cleanly, keeping the exit code at the usual search-error value.
+    // Operands that resolve through `--root` errors keep their existing path: only
+    // a successful resolve with nothing behind it is treated as a glob miss.
+    let mut glob_miss_errors: Vec<String> = Vec::new();
+    let mut real_path_args: Vec<String> = Vec::with_capacity(real_path_args.len());
+    for operand in &path_args {
+        if is_null_device(operand) {
+            continue;
+        }
+        let is_glob_miss = operand.contains(['*', '?'])
+            && ctx.resolve_path(cwd, operand, PathAccess::Read).is_ok_and(|resolved| {
+                if fs::symlink_metadata(&resolved).is_err() {
+                    glob_miss_errors.push(format!(
+                        "{cmd_name}: {}: No such file or directory\n",
+                        resolved.display()
+                    ));
+                    true
+                } else {
+                    false
+                }
+            });
+        if !is_glob_miss {
+            real_path_args.push(operand.clone());
+        }
+    }
+    let kept_path_args: Vec<String> = path_args
+        .iter()
+        .filter(|p| is_null_device(p) || real_path_args.iter().any(|r| r == *p))
+        .cloned()
+        .collect();
+    let glob_miss_text: String = glob_miss_errors.concat();
+
     let path_error_code = if is_rg { 2 } else { 1 };
     if files_mode {
-        let roots: Vec<PathBuf> = if path_args.is_empty() {
+        let roots: Vec<PathBuf> = if kept_path_args.is_empty() && glob_miss_errors.is_empty() {
             vec![ctx
                 .resolve_path(cwd, ".", PathAccess::Read)
                 .map_err(|m| (path_error_code, m))?]
         } else {
-            path_args
+            kept_path_args
                 .iter()
                 .map(|p| {
                     ctx.resolve_path(cwd, p, PathAccess::Read)
@@ -2986,9 +3034,39 @@ pub(super) fn run_search_sync(
         .into_iter()
         .map(|p| if p.is_dir() { canonicalize_clean(&p).unwrap_or(p) } else { p })
         .collect();
-        return run_rg_files(
-            &roots, &path_args, cwd, hidden, no_ignore, max_depth, &globs, &types, ctx,
-        );
+        if roots.is_empty() {
+            let err_out = if no_messages {
+                String::new()
+            } else {
+                glob_miss_text.clone()
+            };
+            return Ok((2, String::new(), err_out));
+        }
+        let (code, out, err) = run_rg_files(
+            &roots,
+            &kept_path_args,
+            cwd,
+            hidden,
+            no_ignore,
+            follow,
+            max_depth,
+            &globs,
+            &types,
+            ctx,
+        )?;
+        let (code, err_out) = if glob_miss_errors.is_empty() {
+            (code, err)
+        } else {
+            let merged = if no_messages {
+                String::new()
+            } else {
+                let mut text = glob_miss_text.clone();
+                text.push_str(&err);
+                text
+            };
+            (2, merged)
+        };
+        return Ok((code, out, err_out));
     }
 
     let roots: Vec<PathBuf> = if path_args.is_empty() && search_stdin {
@@ -3038,6 +3116,8 @@ pub(super) fn run_search_sync(
             name_filter.as_ref(),
             search_stdin,
             stdin,
+            follow,
+            &glob_miss_errors,
             ctx,
         );
     }
@@ -3231,6 +3311,7 @@ pub(super) fn run_search_sync(
         standard_filters: is_rg,
         hidden,
         no_ignore,
+        follow,
         max_depth,
         globs: &globs,
         types: &types,
@@ -3420,7 +3501,10 @@ pub(super) fn run_search_sync(
     }
 
     let mut err_out = String::new();
-    let mut had_io_error = !visit_outcome.errors.is_empty();
+    let mut had_io_error = !visit_outcome.errors.is_empty() || !glob_miss_errors.is_empty();
+    if !no_messages {
+        err_out.push_str(&glob_miss_text);
+    }
     for e in visit_outcome.errors {
         if !no_messages {
             err_out.push_str(&format!("{cmd_name}: {e}\n"));
@@ -3689,6 +3773,8 @@ fn run_rg_counts(
     name_filter: Option<&NameFilter>,
     has_stdin: bool,
     stdin: Option<&mut ShellPipeReader>,
+    follow: bool,
+    glob_miss_errors: &[String],
     ctx: &ExecCtx,
 ) -> Result<(i32, String, String), (i32, String)> {
     let mut counts = vec![0usize; patterns.len()];
@@ -3771,6 +3857,11 @@ fn run_rg_counts(
     };
 
     let mut err_out = String::new();
+    if !no_messages {
+        for e in glob_miss_errors {
+            err_out.push_str(e);
+        }
+    }
     if roots.is_empty() && has_stdin {
         if let Some(stdin) = stdin {
             let mut seen = vec![false; patterns.len()];
@@ -3790,6 +3881,7 @@ fn run_rg_counts(
             standard_filters: true,
             hidden,
             no_ignore,
+            follow,
             max_depth,
             globs,
             types,
@@ -3889,7 +3981,7 @@ fn run_rg_counts(
             return Ok((124, String::new(), String::new()));
         }
         counts = total_acc.into_inner().unwrap_or(counts);
-        let mut had_io_error = !visit_outcome.errors.is_empty();
+        let mut had_io_error = !visit_outcome.errors.is_empty() || !glob_miss_errors.is_empty();
         for e in visit_outcome.errors {
             if !no_messages {
                 err_out.push_str(&format!("rg: {e}\n"));
@@ -3925,7 +4017,11 @@ fn run_rg_counts(
     for (pat, c) in patterns.iter().zip(counts.iter()) {
         out.push_str(&format!("{pat}\t{c}\n"));
     }
-    Ok((search_exit_code(any, false, !err_out.is_empty()), out, err_out))
+    Ok((
+        search_exit_code(any, false, !err_out.is_empty() || !glob_miss_errors.is_empty()),
+        out,
+        err_out,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3935,6 +4031,7 @@ fn run_rg_files(
     cwd: &Path,
     hidden: bool,
     no_ignore: bool,
+    follow: bool,
     max_depth: Option<usize>,
     globs: &[String],
     types: &FileTypes,
@@ -3946,6 +4043,7 @@ fn run_rg_files(
         standard_filters: true,
         hidden,
         no_ignore,
+        follow,
         max_depth,
         globs,
         types,
@@ -4997,6 +5095,7 @@ pub(super) fn run_fd_raw_sync(
         standard_filters: true,
         hidden,
         no_ignore,
+        follow: false,
         max_depth,
         globs: &excludes,
         types: &no_types,
@@ -5929,6 +6028,7 @@ pub(super) fn run_find_raw_sync(
             false,
             true,
             true,
+            false,
             max_depth,
             false,
             permit.threads(),

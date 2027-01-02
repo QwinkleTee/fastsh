@@ -910,6 +910,169 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn rg_follow_searches_symlinked_dir_and_file() {
+        let base = std::env::temp_dir().join(format!("fastsh_rg_follow_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("real")).unwrap();
+        fs::write(base.join("real").join("a.txt"), "needle_follow\n").unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+
+        // The flag is accepted by the built-in itself, never an external fallback.
+        for flag in ["-L", "--follow"] {
+            let plain = run_command(
+                &format!("rg {flag} -n needle_follow real/a.txt"),
+                Some(&cwd),
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(plain.exit_code, 0, "{flag}: {}", plain.stderr);
+            assert!(plain.stdout.contains("needle_follow"), "{flag}: {}", plain.stdout);
+            assert!(!plain.used_external, "{flag} must stay in-process");
+        }
+
+        #[cfg(windows)]
+        {
+            let link_dir_ok =
+                std::os::windows::fs::symlink_dir(base.join("real"), base.join("linkdir")).is_ok();
+            let link_file_ok = std::os::windows::fs::symlink_file(
+                base.join("real").join("a.txt"),
+                base.join("link.txt"),
+            )
+            .is_ok();
+            if link_dir_ok || link_file_ok {
+                workspace_cache::global().unwatch_root(&base);
+                for flag in ["-L", "--follow"] {
+                    let followed = run_command(
+                        &format!("rg {flag} -n needle_follow ."),
+                        Some(&cwd),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(followed.exit_code, 0, "{flag}: {}", followed.stderr);
+                    if link_dir_ok {
+                        assert!(
+                            followed.stdout.contains("linkdir"),
+                            "{flag} must descend symlinked dirs: {}",
+                            followed.stdout
+                        );
+                    }
+                    if link_file_ok {
+                        assert!(
+                            followed.stdout.contains("link.txt"),
+                            "{flag} must search symlinked files: {}",
+                            followed.stdout
+                        );
+                    }
+                }
+                if link_dir_ok {
+                    let plain = run_command("rg -n needle_follow .", Some(&cwd), None)
+                        .await
+                        .unwrap();
+                    assert!(
+                        !plain.stdout.contains("linkdir"),
+                        "without -L the symlinked dir stays unwalked: {}",
+                        plain.stdout
+                    );
+                }
+                // Last flag wins, as in ripgrep: `--follow --no-follow` does not follow.
+                if link_dir_ok {
+                    let off = run_command(
+                        "rg -L --no-follow -n needle_follow .",
+                        Some(&cwd),
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(off.exit_code, 0, "{}", off.stderr);
+                    assert!(
+                        !off.stdout.contains("linkdir"),
+                        "--no-follow must win over -L: {}",
+                        off.stdout
+                    );
+                }
+            }
+        }
+
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn rg_unmatched_glob_is_a_clean_no_such_file_not_os_error_123() {
+        let base = std::env::temp_dir().join(format!("fastsh_rg_glob_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("top.md"), "needle_glob\n").unwrap();
+        let cwd = base.to_string_lossy().into_owned();
+
+        // Unmatched glob (stays literal, as POSIX shells leave it): clean error, exit 2.
+        for cmd in [
+            "rg -n needle_glob *.yml",
+            "rg -n needle_glob '*.yml'",
+            "rg -n needle_glob sub/*.yml",
+        ] {
+            let r = run_command(cmd, Some(&cwd), None).await.unwrap();
+            assert_eq!(r.exit_code, 2, "{cmd}: {}", r.stderr);
+            assert!(
+                r.stderr.contains("No such file") && r.stderr.contains("*.yml"),
+                "{cmd} must report a plain missing file, got: {}",
+                r.stderr
+            );
+            assert!(
+                !r.stderr.contains("os error 123"),
+                "{cmd} must not leak ERROR_INVALID_NAME: {}",
+                r.stderr
+            );
+            assert!(!r.used_external, "{cmd}");
+        }
+
+        // Mixed operands: the real file still searches, the glob miss still errors.
+        let mixed = run_command("rg -n needle_glob *.yml top.md", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(mixed.exit_code, 2, "{}", mixed.stderr);
+        assert!(mixed.stdout.contains("needle_glob"), "{}", mixed.stdout);
+        assert!(!mixed.stderr.contains("os error 123"), "{}", mixed.stderr);
+
+        // `--no-messages` suppresses the glob-miss line too, but keeps exit code 2.
+        let silenced = run_command(
+            "rg --no-messages -n needle_glob *.yml top.md",
+            Some(&cwd),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(silenced.exit_code, 2, "{}", silenced.stderr);
+        assert!(silenced.stderr.is_empty(), "{}", silenced.stderr);
+        assert!(silenced.stdout.contains("needle_glob"), "{}", silenced.stdout);
+
+        // `--files` and `--counts` share the same operand handling.
+        let files = run_command("rg --files *.yml", Some(&cwd), None).await.unwrap();
+        assert_eq!(files.exit_code, 2, "{}", files.stderr);
+        assert!(files.stderr.contains("No such file"), "{}", files.stderr);
+        assert!(!files.stderr.contains("os error 123"), "{}", files.stderr);
+
+        let counts = run_command("rg --counts -F needle_glob *.yml top.md", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(counts.exit_code, 2, "{}", counts.stderr);
+        assert!(counts.stdout.contains("needle_glob\t1"), "{}", counts.stdout);
+        assert!(!counts.stderr.contains("os error 123"), "{}", counts.stderr);
+
+        // A genuinely missing file keeps its real error (no glob characters involved).
+        let missing = run_command("rg -n needle_glob missing.txt", Some(&cwd), None)
+            .await
+            .unwrap();
+        assert_eq!(missing.exit_code, 2, "{}", missing.stderr);
+        assert!(missing.stderr.contains("missing.txt"), "{}", missing.stderr);
+
+        workspace_cache::global().unwatch_root(&base);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
     async fn rg_reports_unreadable_files_by_name() {
         use std::os::windows::fs::OpenOptionsExt;
 
