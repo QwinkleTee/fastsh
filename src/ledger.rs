@@ -148,8 +148,18 @@ pub fn format_spill_footer(
     let total_lines = lines.max(1);
     let start = next_start.clamp(1, total_lines);
     let end = start.saturating_add(199).min(total_lines);
+    format_spill_footer_targets(id, bytes, lines, path, format_args!("@{id}:{start}-{end}"))
+}
+
+pub(crate) fn format_spill_footer_targets(
+    id: u64,
+    bytes: usize,
+    lines: usize,
+    path: &str,
+    targets: impl std::fmt::Display,
+) -> String {
     format!(
-        "[spilled {bytes}B, {lines} lines → @{id} · next: slice @{id}:{start}-{end} · grep: rg -n PAT @{id} · file: {path}]"
+        "[spilled {bytes}B, {lines} lines → @{id} · next: slice {targets} · grep: rg -n PAT @{id} · file: {path}]"
     )
 }
 
