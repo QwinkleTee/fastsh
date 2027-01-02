@@ -1932,7 +1932,10 @@ impl WorkspaceWalk {
 // Built-in: `rg` / `grep` (parallel `WorkspaceWalk` + `grep-searcher` + `grep-regex`)
 // ============================================================================
 
+mod log_groups;
+
 pub(super) const RG_FLAGS: &[FlagSpec] = &[
+    FlagSpec::usize_range("log_groups", None, Some("log-groups"), 1, 20),
     FlagSpec::flag("ignore_case", Some('i'), Some("ignore-case")),
     FlagSpec::flag("smart_case", Some('S'), Some("smart-case")),
     FlagSpec::flag("case_sensitive", Some('s'), Some("case-sensitive")),
@@ -2819,6 +2822,14 @@ pub(super) fn run_search_sync(
         Some("smart_case") => CaseMode::Smart,
         _ => CaseMode::Sensitive,
     };
+    let log_limit = parsed.last_usize("log_groups");
+    if log_limit.is_some() && parsed.occurrences().any(|(flag, _)| !matches!(flag,
+        "log_groups" | "ignore_case" | "case_sensitive" | "smart_case" | "fixed_strings"
+        | "word_regexp" | "line_regexp" | "regexp" | "encoding" | "text" | "line_number"
+        | "context" | "before_context" | "after_context"
+    )) {
+        return Err((2, "rg: --log-groups accepts only pattern, case, encoding, context and text flags".into()));
+    }
     let fixed_strings = parsed.has("fixed_strings");
     // GNU `grep` defaults to POSIX basic regex syntax (`-G`); `-E`, `-F`,
     // and `rg` keep extended / literal syntax untouched.
@@ -2880,6 +2891,9 @@ pub(super) fn run_search_sync(
     let both = parsed.last_usize("context").unwrap_or(0);
     let before_ctx = parsed.last_usize("before_context").unwrap_or(both);
     let after_ctx = parsed.last_usize("after_context").unwrap_or(both);
+    if log_limit.is_some() && before_ctx.max(after_ctx) > 5 {
+        return Err((2, "rg: --log-groups context is limited to 5 lines per side".into()));
+    }
     let mut globs: Vec<String> = parsed
         .strs("glob")
         .into_iter()
@@ -2968,6 +2982,11 @@ pub(super) fn run_search_sync(
         .cloned()
         .partition(|p| is_null_device(p));
 
+    if log_limit.is_some()
+        && (operand_count > 1 || !null_operands.is_empty() || (path_args.is_empty() && !has_stdin))
+    {
+        return Err((2, "rg: --log-groups requires one log file, spill handle or stdin".into()));
+    }
     let path_error_code = if is_rg { 2 } else { 1 };
     if files_mode {
         let roots: Vec<PathBuf> = if path_args.is_empty() {
@@ -3091,6 +3110,23 @@ pub(super) fn run_search_sync(
                 invalid_pattern_message(&format!("{cmd_name}: invalid pattern"), &e, fixed_strings),
             )
         })?;
+
+    if let Some(limit) = log_limit {
+        let keep_cr = matcher_patterns.iter().any(|p| pattern_mentions_cr(p, fixed_strings));
+        let scan = |reader: &mut dyn Read, label: &str| {
+            log_groups::run(reader, label, &matcher, encoding_mode, fallback_enc, text_mode, keep_cr, limit, (before_ctx, after_ctx), &stats.abort_flag)
+        };
+        if let Some(path) = roots.first() {
+            if !path.is_file() {
+                return Err((2, "rg: --log-groups requires a regular file".into()));
+            }
+            let label = &real_path_args[0];
+            let mut input = File::open(path).map_err(|e| (2, format!("rg: {label}: {e}")))?;
+            return scan(&mut input, label);
+        }
+        let reader = stdin.ok_or_else(|| (2, "rg: --log-groups requires stdin".into()))?;
+        return scan(&mut PipeReaderAdapter(reader.clone()), "<stdin>");
+    }
 
     let explicit_grep_enc = match encoding_mode {
         EncodingMode::Explicit(enc) => to_grep_encoding(enc),
@@ -7544,6 +7580,100 @@ mod tests {
             assert_eq!(String::from_utf8(ran.unwrap().stdout).unwrap(), stdout, "{expr}");
         }
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rg_log_groups_preserve_rare_and_common_with_exact_source_lines() {
+        let dir = canonical_temp_dir("log_groups");
+        let input = concat!(
+            "info\n",
+            "2024-01-02T03:04:05Z ERROR timeout 502\n",
+            "2024-01-02T03:04:06Z ERROR timeout 503\n",
+            "2024-01-02T03:04:07Z ERROR timeout 502\n",
+            "skip\n",
+            "2024-01-02T03:04:08Z ERROR timeout 502\n",
+            "2024-01-02T03:04:09Z ERROR timeout 503\n",
+            "2024-01-02T03:04:10Z ERROR read only"
+        );
+        write_file(&dir, "data.log", input);
+        let args = ["--log-groups", "2", "-i", "-e", "error", "-e", "timeout", "data.log"];
+        let (code, out, err) = search(true, &args, &dir);
+        assert_eq!(code, 0, "{err}");
+        assert!(out.starts_with("data.log: 6 matching lines, showing 2/3"), "{out}");
+        assert!(out.ends_with("1x L8 ERROR read only\n3x L2 last L6 ERROR timeout 502\n"));
+        let (code, out, err) = search_stdin(true, &["--log-groups=4", "-F", "ERROR", "-"], &dir, input.as_bytes());
+        assert_eq!(code, 0, "{err}");
+        assert!(out.contains("2x L3 last L7 ERROR timeout 503"));
+        let (code, out, _) = search(true, &["--log-groups=1", "absent", "data.log"], &dir);
+        assert_eq!(code, 1);
+        assert!(out.contains("0 matching lines"));
+        for args in [
+            &["--log-groups=0", "ERROR", "data.log"][..],
+            &["--log-groups=21", "ERROR", "data.log"],
+            &["--log-groups=2", "ERROR", "."],
+            &["--log-groups=2", "ERROR", "data.log", "data.log"],
+            &["--log-groups=2", "ERROR", "-", "data.log"],
+            &["--log-groups=2", "-C6", "ERROR", "data.log"],
+            &["--log-groups=2", "--counts", "ERROR", "data.log"],
+            &["--log-groups=2", "-U", "ERROR", "data.log"],
+        ] {
+            assert_eq!(search(true, args, &dir).0, 2, "{args:?}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rg_log_groups_merge_only_selected_endpoint_neighbors() {
+        let dir = canonical_temp_dir("log_group_windows");
+        let input = "起点\r\nERROR A\r\nretry\r\nold\r\nERROR A\r\nold\r\ncheckpoint\r\nERROR A\r\nshared\r\nERROR B\r\nrecovered".as_bytes();
+        let query = |opts: &[&str]| {
+            let mut args = vec!["--log-groups=2"];
+            args.extend_from_slice(opts);
+            args.push("ERROR");
+            let (code, out, err) = search_stdin(true, &args, &dir, input);
+            assert_eq!(code, 0, "{err}");
+            out
+        };
+        let summary = query(&[]);
+        assert!(summary.ends_with("1x L10 ERROR B\n3x L2 last L8 ERROR A\n"));
+        assert_eq!(query(&["-C0"]), summary);
+        assert_eq!(query(&["-C1"]), format!("{summary}L1- 起点\nL3- retry\nL7- checkpoint\nL9- shared\nL11- recovered\n"));
+        assert_eq!(query(&["-B0", "-C1"]), format!("{summary}L3- retry\nL9- shared\nL11- recovered\n"));
+        assert_eq!(query(&["-C1", "-A0"]), format!("{summary}L1- 起点\nL7- checkpoint\nL9- shared\n"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rg_log_groups_handle_adjacent_hits_at_input_edges() {
+        let dir = canonical_temp_dir("log_group_edges");
+        let input = b"ERROR A\nERROR B\nERROR A";
+        for (limit, expected) in [
+            ("1", "1x L2 ERROR B\nL1- ERROR A\nL3- ERROR A\n"),
+            ("2", "1x L2 ERROR B\n2x L1 last L3 ERROR A\n"),
+        ] {
+            let args = ["--log-groups", limit, "--context=5", "ERROR"];
+            let (code, out, err) = search_stdin(true, &args, &dir, input);
+            assert_eq!(code, 0, "{err}");
+            assert!(out.ends_with(expected), "{out}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rg_log_groups_search_original_lines_and_keep_body_identity() {
+        let dir = canonical_temp_dir("log_group_crlf");
+        let input = b"2024-01-02 03:04:05 ERROR A\r\n2024-01-03 03:04:05 ERROR A\r\nERROR a\r\n";
+        for pattern in [r"A\r$", "A$"] {
+            let args = ["--log-groups=2", pattern];
+            let (code, out, err) = search_stdin(true, &args, &dir, input);
+            assert_eq!(code, 0, "{err}");
+            assert!(out.contains("2x L1 last L2 ERROR A"), "{out}");
+        }
+        let (_, out, _) = search_stdin(true, &["--log-groups=2", "^2024-01-03"], &dir, input);
+        assert!(out.contains("1x L2 ERROR A"), "{out}");
+        let (_, out, _) = search_stdin(true, &["--log-groups=2", "-i", "error"], &dir, input);
+        assert!(out.contains("3 matching lines, showing 2/2"), "{out}");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
