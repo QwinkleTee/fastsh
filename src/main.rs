@@ -1133,7 +1133,7 @@ impl FastshMcp {
 impl ServerHandler for FastshMcp {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            "Fast cached Windows shell MCP with native POSIX/Bash scripting (`for`/`if`/`while`/`until`/`case`, functions, heredocs `<<`/`<<'`/`<<-`, `<<<`, arrays, `${X/a/b}`, `diff <(...)`, `set -o pipefail`; no PowerShell cmdlets; built-in `ls` omits `total`). Commands may be multi-line scripts. Start work that may pass 2 minutes with `session`, then `read` with `wait_for=\"@exit\"` and `timeout_ms` up to 170000. Use `run_batch` (`cwd` + `cmds` or `jobs` DAG) for parallel multi-command checks. Built-ins: `rg --counts`, `fd --max-results N`, `awk`, `jq`, `cut`, `tr`, `outline`, `slice file:1-80` or `slice file#symbol`, `diff`, `fetch`, `@N` read-only spill handles, and `session(wait_for=...)`.",
+            "Fast cached Windows shell MCP with native POSIX/Bash scripting (`for`/`if`/`while`/`until`/`case`, functions, heredocs `<<`/`<<'`/`<<-`, `<<<`, arrays, `${X/a/b}`, `diff <(...)`, `set -o pipefail`; no PowerShell cmdlets; built-in `ls` omits `total`). Commands may be multi-line scripts. Start work that may pass 2 minutes with `session`, then `read` with `wait_for=\"@exit\"` and `timeout_ms` up to 170000. Use `run_batch` (`cwd` + `cmds` or `jobs` DAG) for parallel multi-command checks. Built-ins: `rg --counts`, `rg --log-groups 6 ERROR @1` (rare and frequent log messages), `fd --max-results N`, `awk`, `jq`, `cut`, `tr`, `outline`, `slice file:1-80` or `slice file#symbol`, `diff`, `fetch`, `@N` read-only spill handles, and `session(wait_for=...)`.",
         )
     }
 
