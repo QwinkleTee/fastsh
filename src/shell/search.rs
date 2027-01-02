@@ -1944,6 +1944,7 @@ pub(super) const RG_FLAGS: &[FlagSpec] = &[
     FlagSpec::flag("files_with_matches", Some('l'), Some("files-with-matches")),
     FlagSpec::flag("count", Some('c'), Some("count")),
     FlagSpec::flag("counts", None, Some("counts")),
+    FlagSpec::usize_range("examples", None, Some("examples"), 1, 10),
     FlagSpec::flag("files", None, Some("files")),
     FlagSpec::flag("quiet", Some('q'), Some("quiet")),
     FlagSpec::flag("only_matching", Some('o'), Some("only-matching")),
@@ -2839,6 +2840,18 @@ pub(super) fn run_search_sync(
     let files_with_matches = parsed.has("files_with_matches");
     let count_only = parsed.has("count");
     let per_pattern_counts = parsed.has("counts");
+    let examples = parsed.last_usize("examples").unwrap_or(0);
+    if examples > 0 {
+        if !per_pattern_counts {
+            return Err((2, "rg: --examples requires --counts".into()));
+        }
+        if multiline || [
+            "files", "files_with_matches", "count", "quiet", "only_matching", "invert_match",
+            "max_count", "max_columns", "replace",
+        ].iter().any(|flag| parsed.has(flag)) {
+            return Err((2, "rg: --counts --examples cannot be combined with other output modes, -v or -U".into()));
+        }
+    }
     let files_mode = parsed.has("files");
     let quiet = parsed.has("quiet");
     let no_messages = parsed.has("no_messages");
@@ -3017,9 +3030,18 @@ pub(super) fn run_search_sync(
     };
 
     if per_pattern_counts {
+        if examples > 0 && (before_ctx > 5 || after_ctx > 5) {
+            return Err((2, "rg: --counts --examples accepts up to 5 context lines per side".into()));
+        }
+        if examples > 0 && stdin_operand && !path_args.is_empty() {
+            return Err((2, "rg: --counts --examples accepts either stdin or files, not both".into()));
+        }
         return run_rg_counts(
             cwd,
             &roots,
+            &real_path_args,
+            examples,
+            if examples > 0 { (before_ctx, after_ctx) } else { (0, 0) },
             &patterns,
             matcher_patterns,
             fixed_strings,
@@ -3667,10 +3689,119 @@ pub(super) fn search_cached_tree(
     Ok((code, out, err_out))
 }
 
+mod example_context;
+
+struct Example {
+    window: Option<Arc<example_context::Window>>,
+    path: String,
+    number: usize,
+    text: String,
+}
+
+struct PatternCounts {
+    context: Option<example_context::Context>,
+    totals: Vec<usize>,
+    // Each worker keeps only its first N (display path, line number, preview)
+    // tuples per pattern. Merging those lists is independent of walk order.
+    examples: Vec<Vec<Example>>,
+    limit: usize,
+}
+
+impl PatternCounts {
+    fn new(patterns: usize, limit: usize) -> Self {
+        Self {
+            context: None,
+            totals: vec![0; patterns],
+            examples: if limit == 0 { Vec::new() } else { (0..patterns).map(|_| Vec::new()).collect() },
+            limit,
+        }
+    }
+
+    fn with_context(mut self, size: (usize, usize)) -> Self {
+        self.context = example_context::Context::new(size);
+        self
+    }
+
+    fn record(
+        &mut self,
+        id: usize,
+        path: &str,
+        number: usize,
+        line: &[u8],
+        match_start: impl FnOnce() -> usize,
+    ) {
+        self.totals[id] += 1;
+        let Some(rows) = self.examples.get_mut(id) else { return };
+        if rows.len() == self.limit {
+            let last = &rows[self.limit - 1];
+            if (path, number) >= (last.path.as_str(), last.number) {
+                return;
+            }
+            rows.pop();
+        }
+        // Locate the match only for retained long lines. Do not decode or copy
+        // an entire minified file to show a hit near its end.
+        const WIDTH: usize = 240;
+        let preview = if line.len() <= WIDTH {
+            String::from_utf8_lossy(line).into_owned()
+        } else {
+            let mut start = match_start().saturating_sub(64).min(line.len() - WIDTH);
+            let mut end = start + WIDTH;
+            // Keep both cuts on UTF-8 boundaries, even for mixed-width text.
+            for _ in 0..3 {
+                if start > 0 && line[start] & 0xc0 == 0x80 {
+                    start -= 1;
+                }
+                if end < line.len() && line[end] & 0xc0 == 0x80 {
+                    end -= 1;
+                }
+            }
+            let left = if start > 0 { "…" } else { "" };
+            let right = if end < line.len() { "…" } else { "" };
+            format!("{left}{}{right}", String::from_utf8_lossy(&line[start..end]))
+        };
+        let at = rows.partition_point(|r| (r.path.as_str(), r.number) <= (path, number));
+        let window = self.context.as_mut().map(example_context::Context::capture);
+        rows.insert(at, Example { window, path: path.to_owned(), number, text: preview });
+    }
+
+    fn merge(&mut self, other: Self) {
+        for (total, count) in self.totals.iter_mut().zip(other.totals) {
+            *total += count;
+        }
+        for (rows, more) in self.examples.iter_mut().zip(other.examples) {
+            rows.extend(more);
+            rows.sort_unstable_by(|a, b| {
+                (&a.path, a.number, &a.text).cmp(&(&b.path, b.number, &b.text))
+            });
+            rows.truncate(self.limit);
+        }
+    }
+
+    fn render(&self, patterns: &[String]) -> String {
+        if self.context.is_some() {
+            return example_context::render(patterns, &self.totals, &self.examples);
+        }
+        let mut out = String::new();
+        for (id, (pattern, total)) in patterns.iter().zip(&self.totals).enumerate() {
+            let _ = writeln!(out, "{pattern}\t{total}");
+            if let Some(rows) = self.examples.get(id) {
+                for row in rows {
+                    let _ = writeln!(out, "  {}:{}:{}", row.path, row.number, row.text);
+                }
+            }
+        }
+        out
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_rg_counts(
     cwd: &Path,
     roots: &[PathBuf],
+    operands: &[String],
+    examples: usize,
+    context: (usize, usize),
     patterns: &[String],
     matcher_patterns: &[String],
     fixed_strings: bool,
@@ -3691,7 +3822,7 @@ fn run_rg_counts(
     stdin: Option<&mut ShellPipeReader>,
     ctx: &ExecCtx,
 ) -> Result<(i32, String, String), (i32, String)> {
-    let mut counts = vec![0usize; patterns.len()];
+    let mut counts = PatternCounts::new(patterns.len(), examples).with_context(context);
     let all_lower = !patterns.iter().any(|p| p.chars().any(|c| c.is_uppercase()));
     let all_has_upper = patterns.iter().all(|p| p.chars().any(|c| c.is_uppercase()));
     let ac_ci = match case_mode {
@@ -3750,36 +3881,49 @@ fn run_rg_counts(
         Vec::new()
     };
 
-    let count_line = |raw_line: &[u8], acc: &mut [usize], seen: &mut [bool]| {
+    let count_line = |raw_line: &[u8], acc: &mut PatternCounts, seen: &mut [bool], path: &str, number: usize| {
         let line = trim_crlf_bytes(raw_line);
+        if let Some(c) = &mut acc.context {
+            c.begin(number, line);
+        }
         if let Some(ref automaton) = ac {
             seen.fill(false);
             for m in automaton.find_overlapping_iter(line) {
                 let pid = m.pattern().as_usize();
                 if !seen[pid] {
                     seen[pid] = true;
-                    acc[pid] += 1;
+                    acc.record(pid, path, number, line, || m.start());
                 }
             }
         } else {
             for (idx, rm) in matchers.iter().enumerate() {
                 if rm.is_match(line).unwrap_or(false) {
-                    acc[idx] += 1;
+                    acc.record(idx, path, number, line, || {
+                        rm.find(line).ok().flatten().map_or(0, |m| m.start())
+                    });
                 }
             }
+        }
+        if let Some(c) = &mut acc.context {
+            c.finish(line);
         }
     };
 
     let mut err_out = String::new();
+    let mut had_io_error = false;
     if roots.is_empty() && has_stdin {
         if let Some(stdin) = stdin {
             let mut seen = vec![false; patterns.len()];
+            let mut number = 0;
             for_each_decoded_line(
                 PipeReaderAdapter(stdin.clone()),
                 encoding_mode,
                 fallback_enc,
                 text_mode,
-                |line| count_line(line, &mut counts, &mut seen),
+                |line| {
+                    number += 1;
+                    count_line(line, &mut counts, &mut seen, "<stdin>", number);
+                },
             )
             .map_err(|e| (2, format!("rg: {e}")))?;
         }
@@ -3797,12 +3941,13 @@ fn run_rg_counts(
         };
         let ov_base = WorkspaceWalk::override_base(roots, cwd);
         let ov = WorkspaceWalk::compile_overrides(ov_base, globs).map_err(|e| (2, e))?;
-        let total_acc = Mutex::new(vec![0usize; patterns.len()]);
+        let prefixes = (examples > 0).then(|| OperandPrefixes::new(roots, operands, false));
+        let total_acc = Mutex::new(counts);
         let read_errors = Mutex::new(Vec::<String>::new());
         let n_pats = patterns.len();
 
         struct CountsWorkerState {
-            local: Vec<usize>,
+            local: PatternCounts,
             seen: Vec<bool>,
             local_errs: Vec<String>,
         }
@@ -3830,7 +3975,7 @@ fn run_rg_counts(
             true,
             Some(&trigram_query),
             || CountsWorkerState {
-                local: vec![0usize; n_pats],
+                local: PatternCounts::new(n_pats, examples).with_context(context),
                 seen: vec![false; n_pats],
                 local_errs: Vec::new(),
             },
@@ -3842,6 +3987,21 @@ fn run_rg_counts(
                 } else {
                     Ok(SearchReadResult::StreamFromDisk)
                 };
+                let display = prefixes.as_ref().and_then(|p| p.display(entry.abs_path, entry.multi_root_depth));
+                // Preserve a single explicit handle as the heading. Resolution
+                // (including precedence of a local file named @1) is unchanged.
+                let path = if ws.local.context.is_some() && operands.len() == 1
+                    && operands[0].starts_with('@') && roots[0] == entry.abs_path
+                {
+                    &operands[0]
+                } else {
+                    display.as_deref().unwrap_or(&entry.rel_path)
+                };
+                let mut number = 0;
+                let on_line = |line: &[u8]| {
+                    number += 1;
+                    count_line(line, &mut ws.local, &mut ws.seen, path, number);
+                };
                 let res = match bytes_res {
                     Ok(SearchReadResult::SkipBinary) => Ok(()),
                     Ok(SearchReadResult::Bytes(bytes)) => {
@@ -3850,7 +4010,7 @@ fn run_rg_counts(
                             encoding_mode,
                             fallback_enc,
                             text_mode,
-                            |line| count_line(line, &mut ws.local, &mut ws.seen),
+                            on_line,
                         );
                         Ok(())
                     }
@@ -3860,7 +4020,7 @@ fn run_rg_counts(
                             encoding_mode,
                             fallback_enc,
                             text_mode,
-                            |line| count_line(line, &mut ws.local, &mut ws.seen),
+                            on_line,
                         )
                     }),
                     Err(err) => Err(err),
@@ -3872,9 +4032,7 @@ fn run_rg_counts(
             },
             |mut ws| {
                 if let Ok(mut g) = total_acc.lock() {
-                    for (dst, src) in g.iter_mut().zip(ws.local.iter()) {
-                        *dst += *src;
-                    }
+                    g.merge(ws.local);
                 }
                 if !ws.local_errs.is_empty() {
                     if let Ok(mut g) = read_errors.lock() {
@@ -3888,8 +4046,8 @@ fn run_rg_counts(
         if visit_outcome.aborted || ctx.stats.abort_flag.load(Ordering::Relaxed) {
             return Ok((124, String::new(), String::new()));
         }
-        counts = total_acc.into_inner().unwrap_or(counts);
-        let mut had_io_error = !visit_outcome.errors.is_empty();
+        counts = total_acc.into_inner().map_err(|_| (2, "lock poisoned".to_owned()))?;
+        had_io_error = !visit_outcome.errors.is_empty();
         for e in visit_outcome.errors {
             if !no_messages {
                 err_out.push_str(&format!("rg: {e}\n"));
@@ -3904,28 +4062,13 @@ fn run_rg_counts(
                 }
             }
         }
-        if ctx.stats.abort_flag.load(Ordering::Relaxed) {
-            return Ok((124, String::new(), String::new()));
-        }
-
-        let mut out = String::new();
-        let any = counts.iter().any(|&c| c > 0);
-        for (pat, c) in patterns.iter().zip(counts.iter()) {
-            out.push_str(&format!("{pat}\t{c}\n"));
-        }
-        return Ok((search_exit_code(any, false, had_io_error), out, err_out));
     }
 
     if ctx.stats.abort_flag.load(Ordering::Relaxed) {
         return Ok((124, String::new(), String::new()));
     }
-
-    let mut out = String::new();
-    let any = counts.iter().any(|&c| c > 0);
-    for (pat, c) in patterns.iter().zip(counts.iter()) {
-        out.push_str(&format!("{pat}\t{c}\n"));
-    }
-    Ok((search_exit_code(any, false, !err_out.is_empty()), out, err_out))
+    let any = counts.totals.iter().any(|&c| c > 0);
+    Ok((search_exit_code(any, false, had_io_error), counts.render(patterns), err_out))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7544,6 +7687,128 @@ mod tests {
             assert_eq!(String::from_utf8(ran.unwrap().stdout).unwrap(), stdout, "{expr}");
         }
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rg_counts_examples_context_merges_neighbors_and_keeps_exact_totals() {
+        let dir = canonical_temp_dir("counts_context");
+        let args = [
+            "--counts", "--examples", "2", "-C1", "-F",
+            "-e", "err", "-e", "timeout", "-e", "none",
+        ];
+        let input = b"start\r\nerr timeout err\r\ntimeout\r\nerr\r\n\r\nskip\r\nerr\r\n";
+        let (code, out, err) = search_stdin(true, &args, &dir, input);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(out, concat!(
+            "err\t3\tL2 L4\ntimeout\t2\tL2 L3\nnone\t0\n<stdin>\n",
+            "1-start\n2:err timeout err\n3:timeout\n4:err\n5-\n"
+        ));
+        let args = ["--counts", "--examples=2", "-B0", "-C2", "-A1", "-i", "^err"];
+        let (_, out, _) = search_stdin(true, &args, &dir, b"ERR\none\nskip\nerr");
+        assert_eq!(out, "^err\t2\tL1 L4\n<stdin>\n1:ERR\n2-one\n--\n4:err\n");
+        let (_, out, _) = search_stdin(true, &args, &dir, b"normal\n");
+        assert_eq!(out, "^err\t0\n");
+        for flag in ["-B6", "-A6", "-C9999999"] {
+            assert_eq!(search(true, &["--counts", "--examples=1", flag, "err"], &dir).0, 2);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rg_counts_examples_context_isolates_files_and_bounds_long_rows() {
+        let dir = canonical_temp_dir("counts_context_files");
+        write_file(&dir, "logs/z", "hit\nlast\n");
+        write_file(&dir, "logs/a", "first\nhit\n");
+        write_file(&dir, "logs/zz", "other\nhit\n");
+        let args = ["--counts", "--examples=2", "-C2", "hit", "logs"];
+        for _ in 0..3 {
+            let (code, out, err) = search(true, &args, &dir);
+            assert_eq!(code, 0, "{err}");
+            assert_eq!(out, "hit\t3\n  logs/a:2\n  logs/z:1\nlogs/a\n1-first\n2:hit\nlogs/z\n1:hit\n2-last\n");
+        }
+        let long = "界".repeat(5000);
+        let input = format!("a{long}\nstart{long}end\nb{long}");
+        let args = ["--counts", "--examples=1", "-C1", "-e", "^start", "-e", "end$", "wide.txt"];
+        write_file(&dir, "wide.txt", &input);
+        let (_, out, _) = search(true, &args, &dir);
+        assert!(out.contains("2:start界") && out.contains("界end\n"), "{out}");
+        assert!(out.contains("1-a界") && out.contains("3-b界") && !out.contains('�'));
+        assert!(out.len() < 1100);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rg_counts_examples_merge_by_path_and_numeric_line_not_worker_order() {
+        let mut counts = PatternCounts::new(1, 2);
+        let mut other = PatternCounts::new(1, 2);
+        for (path, n) in [("z", 1), ("a", 10), ("a", 11)] {
+            counts.record(0, path, n, b"x", || 0);
+        }
+        for n in [2, 9, 12] {
+            other.record(0, "a", n, b"x", || 0);
+        }
+        counts.merge(other);
+        assert_eq!(counts.render(&["x".into()]), "x\t6\n  a:2:x\n  a:9:x\n");
+    }
+
+    #[test]
+    fn rg_counts_examples_bound_long_lines_around_the_match() {
+        let dir = canonical_temp_dir("counts_examples_long");
+        let text = format!("{}needle{}\n", "界".repeat(100_000), "后".repeat(200));
+        write_file(&dir, "long.txt", &text);
+        for flag in ["-F", "-i"] {
+            let args = ["--counts", "--examples=1", flag, "needle", "long.txt"];
+            let (code, out, err) = search(true, &args, &dir);
+            assert_eq!(code, 0, "{err}");
+            assert!(out.starts_with("needle\t1\n  long.txt:1:…") && out.ends_with("…\n"));
+            assert!(out.contains("needle后") && !out.contains('�') && out.len() < 300);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rg_counts_examples_keep_exact_totals_and_in_order_samples() {
+        let dir = canonical_temp_dir("counts_examples");
+        write_file(&dir, "src/z.txt", "abc late\nabc last\n");
+        write_file(&dir, "src/a.txt", "none\r\nabc abc\r\n中文 abc\r\n");
+        write_file(&dir, "src/no.rs", "abc ignored\n");
+        let args = [
+            "--counts", "--examples", "2", "-F", "-g", "*.txt",
+            "-e", "abc", "-e", "bc", "-e", "missing", "src",
+        ];
+        for _ in 0..3 {
+            let (code, out, err) = search(true, &args, &dir);
+            assert_eq!(code, 0, "{err}");
+            assert_eq!(out, concat!(
+                "abc\t4\n  src/a.txt:2:abc abc\n  src/a.txt:3:中文 abc\n",
+                "bc\t4\n  src/a.txt:2:abc abc\n  src/a.txt:3:中文 abc\n",
+                "missing\t0\n"
+            ));
+        }
+        let (code, out, _) = search(true, &["--counts", "--examples=1", "-e", "^abc", "src/z.txt"], &dir);
+        assert_eq!(code, 0);
+        assert_eq!(out, "^abc\t2\n  src/z.txt:1:abc late\n");
+        let args = ["--counts", "--examples=1", "-i", "-e", "^hit", "-e", "tail$"];
+        let (code, out, _) = search_stdin(true, &args, &dir, b"\nHit tail\nhit\n");
+        assert_eq!(code, 0);
+        assert_eq!(out, "^hit\t2\n  <stdin>:2:Hit tail\ntail$\t1\n  <stdin>:2:Hit tail\n");
+        let mut explicit = args.to_vec();
+        explicit.push("-");
+        let (code, stdin_out, err) = search_stdin(true, &explicit, &dir, b"\nHit tail\nhit\n");
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(stdin_out, out);
+        let (code, out, _) = search(true, &["--counts", "--examples=1", "never", "src"], &dir);
+        assert_eq!((code, out.as_str()), (1, "never\t0\n"));
+        for flags in [
+            &["--examples=1", "abc"][..],
+            &["--counts", "--examples=0", "abc"],
+            &["--counts", "--examples=11", "abc"],
+            &["--counts", "--examples=1", "-v", "abc"],
+            &["--counts", "--examples=1", "abc", "-", "src"],
+        ] {
+            assert_eq!(search(true, flags, &dir).0, 2, "{flags:?}");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
