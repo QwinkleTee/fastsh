@@ -728,34 +728,35 @@ fn render_antigravity_always_on_rule(always_on_frontmatter: bool, include_allow_
     let mut out = String::new();
     if always_on_frontmatter {
         out.push_str(
-            "---\ntrigger: always_on\ndescription: \"Route Windows shell, search, and web doc tasks to fastsh MCP.\"\n---\n\n",
+            "---\ntrigger: always_on\ndescription: \"Task-based Windows shell, search, and web doc routing.\"\n---\n\n",
         );
     }
     out.push_str(RULE_CONTENT_HEADING);
     out.push('\n');
     out.push_str(&format!(
-        "- Use fastsh MCP instead of `run_command` for local searches, file/log inspection, git/build/test runs, and web doc fetches: {ANTIGRAVITY_TOOL_ROUTE}.\n"
+        "- Task-based routing: single Windows-native commands use `run_command` (PowerShell `;`); batches, searches, POSIX pipes, and HTTP GETs use fastsh: {ANTIGRAVITY_TOOL_ROUTE}.\n"
     ));
     out.push_str(
-        "- Batch independent lookups in 1 `run_batch` call; pass `compact: true` or `max_output_bytes`, and narrow reads with `outline`/`slice`/`rg --counts`.\n",
+        "- Signatures: `run { cmd, cwd?, timeout_ms?, compact?, max_output_bytes? }`; `run_batch { cwd?, cmds?: string[], jobs?: [{ id?, cmd, cwd?, after?, after_any? }], compact? }`; `session { action: \"start\"|\"read\"|\"write\"|\"list\"|\"kill\", ... }`.\n",
     );
     out.push_str(
-        "- Prefer built-in `which` over `where`, and `fetch` over `curl`/`Invoke-WebRequest` for plain HTTP GETs only (POST, custom headers, auth, and binary downloads still use `curl`).\n",
+        "- Batch lookups in 1 `run_batch`; use `compact: true`/`max_output_bytes` and `outline`/`slice`/`rg --counts`.\n",
+    );
+    out.push_str(
+        "- Prefer built-in `which` over `where`, and `fetch` over `curl` for plain HTTP GETs only (POST, custom headers, auth, and binary downloads still use `curl`).\n",
     );
     out.push_str(&format!(
-        "- Subagents & `/swarm` workers: set `EnableMCPTools: true` (or `TypeName: \"self\"`) and use `call_mcp_tool` (`ServerName: \"fastsh\"`); without MCP tools, {FASTSH_CLI_FALLBACK}.\n"
+        "- Subagents/`/swarm`: `EnableMCPTools: true` + `call_mcp_tool` (`ServerName: \"fastsh\"`); without MCP, {FASTSH_CLI_FALLBACK}.\n"
     ));
     out.push_str(&format!("- {SHELL_SUPPORT}.\n"));
     out.push_str(
-        "- Antigravity drops any call after 3 minutes, output included. For work that may pass 2 minutes, `session` `start`, then `read` with `wait_for: \"@exit\"`.\n",
+        "- 3-min host cutoff: for >2-min work, `session` `start` then `read` (`wait_for: \"@exit\"`).\n",
     );
     if include_allow_shell {
-        out.push_str(
-            "- For `run_command` itself (interactive TTYs, host-only shell env), add `# allow-shell`.\n",
-        );
+        out.push_str("- Add `# allow-shell` for `run_command` (TTYs, host env).\n");
     }
     out.push_str(
-        "- Use the `/fastsh` skill (`skills/fastsh/SKILL.md`) for built-ins, `run_batch` DAG jobs, 2-step `fetch` cache queries, and `session` workflows.\n",
+        "- `/fastsh` skill (`skills/fastsh/SKILL.md`) has built-ins, DAG jobs, `fetch`, and `session`.\n",
     );
     out
 }
@@ -9442,6 +9443,10 @@ model:
         assert!(agy_rule.contains("call_mcp_tool"), "{agy_rule}");
         assert!(agy_rule.contains("ServerName: \"fastsh\""), "{agy_rule}");
         assert!(agy_rule.contains("ToolName: \"run\""), "{agy_rule}");
+        assert!(agy_rule.contains("Task-based routing"), "{agy_rule}");
+        assert!(agy_rule.contains("run { cmd, cwd?, timeout_ms?, compact?, max_output_bytes? }"), "{agy_rule}");
+        assert!(agy_rule.contains("run_batch { cwd?, cmds?: string[], jobs?:"), "{agy_rule}");
+        assert!(agy_rule.contains("session { action: \"start\"|\"read\"|\"write\"|\"list\"|\"kill\""), "{agy_rule}");
         assert!(agy_rule.contains("EnableMCPTools: true"), "{agy_rule}");
         assert!(agy_rule.contains("fastsh run"), "{agy_rule}");
         assert!(agy_rule.contains("fastsh batch"), "{agy_rule}");
