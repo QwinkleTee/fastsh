@@ -4334,7 +4334,7 @@ pub fn format_budgeted_batch_measured(
             String::new()
         } else if let Some(src) = src_refs[i] {
             render_source_ref(src, &s.render_combined(), share)
-        } else if has_reservations
+        } else if (has_reservations || s.has_both_streams())
             && exit_failed_flags[i]
             && codec.is_exact()
             && share < MIN_SPLIT_STREAM_BYTES
@@ -6023,6 +6023,42 @@ test result: FAILED. 11 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;
                 "failed sibling lost its error with request={request:?}:\n{job2}"
             );
             assert!(out.contains("0: bulk line"), "reserved job lost its head:\n{out}");
+        }
+    }
+
+    #[test]
+    fn tight_unreserved_batch_keeps_failed_exact_read_stderr() {
+        let mut jobs = Vec::new();
+        let mut batch = BatchOutput {
+            results: Vec::new(),
+            total_elapsed_ms: 2,
+        };
+        for i in 0..5 {
+            jobs.push(BatchJob {
+                id: None,
+                cmd: format!("cat data{i}.txt"),
+                cwd: None,
+                timeout_ms: None,
+                after: vec![],
+                after_any: vec![],
+                reserve_output_bytes: None,
+            });
+            let mut run = mk_run("ready\n");
+            if i > 0 {
+                run.stdout = "row of output\n".repeat(100);
+                run.stderr = format!("failed {i}: 無法開啟檔案\n");
+                run.exit_code = 1;
+            }
+            batch.results.push(Ok(run));
+        }
+        // Even error-weighted allocation leaves each failure less than 240 B.
+        for compact in [false, true] {
+            let out = format_budgeted_batch(&batch, &jobs, 1250, compact);
+            cleanup_test_spill(&out);
+            assert!(out.len() <= 1250 && out.contains("ready\n"), "{out}");
+            for i in 1..5 {
+                assert!(out.contains(&format!("[stderr]\nfailed {i}: 無法開啟檔案")), "{out}");
+            }
         }
     }
 
