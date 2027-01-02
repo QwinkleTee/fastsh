@@ -674,6 +674,7 @@ pub(crate) fn run_outline_sync(
                 standard_filters: true,
                 hidden: false,
                 no_ignore: false,
+                follow: false,
                 max_depth: None,
                 globs: &[],
                 types: &no_types,
