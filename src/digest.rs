@@ -2604,10 +2604,18 @@ fn digest_build_log_with_profile(
 ) -> String {
     let folded = output::fold_compact(text);
     let total_lines = profile.total_lines.max(1);
+    let start = if profile.kind == DocKind::Flat
+        && FlatSpill::from_output(jump_hint, text, line_offset).is_some()
+    {
+        // A compact diagnostics card has no verbatim lead.
+        1
+    } else {
+        total_lines.saturating_sub(60).max(1) + line_offset
+    };
     let jump = format_jump_line(
         jump_hint,
         budget_bytes,
-        Some((total_lines.saturating_sub(60).max(1) + line_offset, total_lines + line_offset)),
+        Some((start, total_lines + line_offset)),
         None,
         false,
     );
@@ -2981,6 +2989,92 @@ fn format_gist_map(
     (out, fallback_level)
 }
 
+// Only a whole, handle-backed output has the same coordinates as its spill.
+// A sampled diagnostic, a clipped row or a synthetic fence is not a complete prefix.
+struct FlatSpill<'a> {
+    id: u64,
+    path: &'a str,
+    bytes: usize,
+    lines: usize,
+    middle: Vec<(usize, usize)>,
+}
+
+impl<'a> FlatSpill<'a> {
+    fn from_output(hint: &'a JumpHint, text: &str, offset: usize) -> Option<Self> {
+        match hint {
+            JumpHint::SpillFile {
+                path,
+                is_batch: false,
+                handle: Some(id),
+                bytes,
+                lines,
+            } if offset == 0 && text.len() == *bytes && *lines > 0 => Some(Self {
+                id: *id,
+                path,
+                bytes: *bytes,
+                lines: *lines,
+                middle: Vec::new(),
+            }),
+            _ => None,
+        }
+    }
+
+    fn footer(&self, start: usize, end: usize) -> String {
+        self.targets(format_args!("@{}:{start}-{end}", self.id))
+    }
+
+    fn targets(&self, targets: impl std::fmt::Display) -> String {
+        crate::ledger::format_spill_footer_targets(self.id, self.bytes, self.lines, self.path, targets)
+    }
+
+    fn resume(&self, text: &str, lead: &str, last: usize, budget: usize) -> String {
+        let shown = text.lines().zip(lead.lines()).take_while(|(a, b)| a == b).count();
+        // Keep a single 200-line window across all ranges, matching ordinary spill hints.
+        let start = (shown + 1).min(self.lines);
+        let end = last.max(start).min(start.saturating_add(199));
+        if self.middle.is_empty() {
+            return self.footer(start, end);
+        }
+        let mut next = start;
+        let mut targets = Vec::new();
+        for &(first, after) in &self.middle {
+            if first > end {
+                break;
+            }
+            if first > next {
+                targets.push(format!("@{}:{next}-{}", self.id, first - 1));
+            }
+            next = next.max(after);
+        }
+        if next <= end {
+            targets.push(format!("@{}:{next}-{end}", self.id));
+        }
+        if !targets.is_empty() {
+            let precise = self.targets(targets.join(" "));
+            if precise.len() <= budget {
+                return precise;
+            }
+        }
+        // Never trade a missing row for a shorter hint.
+        self.footer(start, end)
+    }
+
+    fn record_middle(&mut self, lines: &[&str], first: usize, rendered: &str) {
+        let Some(source) = lines.get(first.saturating_sub(1)..) else {
+            return;
+        };
+        let n = source
+            .iter()
+            .copied()
+            .zip(rendered.lines())
+            .take_while(|(a, b)| a == b)
+            .count();
+        if n > 0 {
+            self.middle.push((first, first + n));
+        }
+    }
+}
+
 fn digest_flat_thread_with_profile(
     profile: &DocProfile<'_>,
     text: &str,
@@ -2990,18 +3084,24 @@ fn digest_flat_thread_with_profile(
 ) -> String {
     let chunks = &profile.chunks;
     let total_lines = profile.total_lines.max(1);
-    let est_lead_cap = (budget_bytes * 36) / 100;
-    let est_lead = truncate_utf8_fence_safe(text.trim_start(), est_lead_cap);
-    let est_lead_end = est_lead.lines().count().max(1);
-    let js = (est_lead_end + 1).min(total_lines);
-    let je = (est_lead_end + 60).min(total_lines);
-    let jump = format_jump_line(
-        jump_hint,
-        budget_bytes,
-        Some((js + line_offset, je + line_offset)),
-        None,
-        false,
-    );
+    let mut spill = FlatSpill::from_output(jump_hint, text, line_offset);
+    let mut jump = if let Some(ref file) = spill {
+        // Reserve the widest possible cursor before splitting the budget.
+        file.footer(file.lines, file.lines)
+    } else {
+        let est_lead_cap = (budget_bytes * 36) / 100;
+        let est_lead = truncate_utf8_fence_safe(text.trim_start(), est_lead_cap);
+        let est_lead_end = est_lead.lines().count().max(1);
+        let js = (est_lead_end + 1).min(total_lines);
+        let je = (est_lead_end + 60).min(total_lines);
+        format_jump_line(
+            jump_hint,
+            budget_bytes,
+            Some((js + line_offset, je + line_offset)),
+            None,
+            false,
+        )
+    };
     let all_lines = profile.trimmed_lines();
     let error_blocks = if !matches!(jump_hint, JumpHint::Web { .. }) {
         extract_diagnostic_blocks_with_signals(&all_lines, Some(&profile.line_signals)).0
@@ -3078,6 +3178,14 @@ fn digest_flat_thread_with_profile(
             "error",
         );
         if !rendered.is_empty() {
+            // Only the first block is guaranteed to precede any omission marker.
+            if let Some(file) = &mut spill {
+                let first = mid_errors[0].start_idx + 1;
+                if let Some(body) = rendered.strip_prefix(&format!("L{first}: ")) {
+                    let end = (mid_errors[0].end_idx + 1).min(all_lines.len());
+                    file.record_middle(&all_lines[..end], first, body);
+                }
+            }
             mid_diag_header = Some(mid_errors.len());
             anchors = format!("\n{rendered}");
         }
@@ -3144,6 +3252,9 @@ fn digest_flat_thread_with_profile(
             let skipped_lines = raw_full[..slice_start].bytes().filter(|&b| b == b'\n').count();
             let snip = truncate_utf8_fence_safe(&raw_full[slice_start..], max_snip);
             if !snip.is_empty() {
+                if let Some(file) = &mut spill {
+                    file.record_middle(&all_lines, c.start_line + skipped_lines, &snip);
+                }
                 anchors.push_str(&format!(
                     "\n[L{}-{}]\n{}\n",
                     c.start_line + line_offset + skipped_lines,
@@ -3167,6 +3278,7 @@ fn digest_flat_thread_with_profile(
         let omit_end = tail_start_line.saturating_sub(1).max(omit_start);
         out.push_str(&format!("\n\n... [middle omitted; lines L{omit_start}-L{omit_end}] ...\n"));
     }
+    let mut last_needed = total_lines;
     if !tail_slice.is_empty() && tail_start > lead.len() {
         out.push_str(&format!("\n--- closing (L{tail_start_line}-L{tail_end_line}) ---\n"));
         let tail_with_fence = if text.contains("```") || text.contains("~~~") {
@@ -3182,10 +3294,22 @@ fn digest_flat_thread_with_profile(
         } else {
             tail_slice.to_string()
         };
-        out.push_str(&truncate_utf8_fence_safe(
+        let closing = truncate_utf8_fence_safe(
             &tail_with_fence,
             budget_bytes.saturating_sub(out.len() + jump.len() + 4),
-        ));
+        );
+        // Do not skip a partial, trimmed or fence-repaired suffix. The body can
+        // also start mid-row when the final line is wider than its allocation.
+        if spill.is_some()
+            && text[..tail_start].ends_with('\n')
+            && text[tail_start..].lines().eq(closing.lines())
+        {
+            last_needed = tail_start_line - 1;
+        }
+        out.push_str(&closing);
+    }
+    if let Some(file) = spill {
+        jump = file.resume(text, &lead, last_needed, budget_bytes.saturating_sub(out.len() + 2));
     }
     if !jump.is_empty() && out.len() + jump.len() + 2 <= budget_bytes {
         out.push('\n');
@@ -3418,13 +3542,17 @@ fn smart_digest_with_policy_and_structure(
     let approx_lead_end = ((budget_bytes * 36 / 100) / 80).clamp(1, total_lines);
     let (sample_range, sample_sec) =
         pick_jump_target(chunks, 0, approx_lead_end, total_lines, line_offset);
-    let jump = format_jump_line(
-        jump_hint,
-        budget_bytes,
-        sample_range,
-        sample_sec,
-        kind == DocKind::Json,
-    );
+    let flat_card = if budget_bytes < 1_200 && kind == DocKind::Flat {
+        FlatSpill::from_output(jump_hint, text, line_offset)
+    } else {
+        None
+    };
+    let mut jump = if let Some(ref file) = flat_card {
+        let start = if budget_bytes < 300 { 1 } else { file.lines };
+        file.footer(start, file.lines)
+    } else {
+        format_jump_line(jump_hint, budget_bytes, sample_range, sample_sec, kind == DocKind::Json)
+    };
 
     // Zoom 3: ultra-tight micro-budget (< 300 B)
     if budget_bytes < 300 {
@@ -3505,6 +3633,9 @@ fn smart_digest_with_policy_and_structure(
         if !lead.is_empty() {
             out.push_str(&lead);
             out.push('\n');
+        }
+        if let Some(file) = flat_card {
+            jump = file.resume(text, &lead, file.lines, budget_bytes);
         }
         if !landmarks.is_empty() {
             out.push_str(&landmarks);
@@ -4064,6 +4195,79 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn log_hint(text: &str) -> JumpHint {
+        JumpHint::SpillFile {
+            path: "log.txt".into(),
+            is_batch: false,
+            handle: Some(17),
+            bytes: text.len(),
+            lines: text.lines().count(),
+        }
+    }
+
+    #[test]
+    fn flat_spill_next_covers_every_unseen_row_with_tight_budgets() {
+        for eol in ["\n", "\r\n"] {
+            for marker in [false, true] {
+                let mut rows: Vec<_> = (1..=80)
+                    .map(|i| {
+                        format!("diag {i:03} status=plain payload-{i:03} abcdefghijklmnopqrstuvwxyz0123")
+                    })
+                    .collect();
+                if marker {
+                    rows[40] = "diag 041 ERROR-MARKER-UNIQUE-41 payload-041 abcdefghijklmnopqrst".into();
+                }
+                let text = rows.join(eol) + eol;
+                let hint = log_hint(&text);
+                for cap in [390, 850, 1199, 1200, 1450, 1800, 2600, 4100] {
+                    let out = smart_digest(&text, cap, None, 0, &hint);
+                    assert!(out.len() <= cap);
+                    let cmd = out
+                        .rsplit_once("next: slice ")
+                        .unwrap()
+                        .1
+                        .split_once(" ·")
+                        .unwrap()
+                        .0;
+                    let mut requested = [false; 80];
+                    for target in cmd.split_whitespace() {
+                        let (a, b) = target.strip_prefix("@17:").unwrap().split_once('-').unwrap();
+                        let range = a.parse::<usize>().unwrap() - 1..b.parse::<usize>().unwrap();
+                        for flag in &mut requested[range] {
+                            assert!(!*flag);
+                            *flag = true;
+                        }
+                    }
+                    for (i, row) in rows.iter().enumerate() {
+                        let diagnostic = format!("L{}: {row}", i + 1);
+                        let seen = out.lines().any(|line| line == row || line == diagnostic);
+                        assert!(seen || requested[i], "cap={cap} missed row {}: {out}", i + 1);
+                    }
+                    if marker && cap == 1800 {
+                        assert!(!requested[40] && !requested[79], "{out}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn flat_spill_cursor_is_bounded_and_keeps_partial_rows() {
+        let text = format!("一\n二 partly shown\n三\n{}", "extra\n".repeat(300));
+        let hint = log_hint(&text);
+        assert!(FlatSpill::from_output(&hint, &text, 2).is_none());
+        assert!(FlatSpill::from_output(&hint, &text[3..], 0).is_none());
+        assert!(FlatSpill::from_output(&JumpHint::None, &text, 0).is_none());
+        let mut file = FlatSpill::from_output(&hint, &text, 0).unwrap();
+        let lead = "一\n二 part";
+        file.record_middle(&["一", "二 partly shown", "三", "extra"], 3, "三\next");
+        assert!(file
+            .resume(&text, lead, file.lines, 500)
+            .contains("slice @17:2-2 @17:4-201 ·"));
+        let broad = file.footer(2, 201);
+        assert_eq!(file.resume(&text, lead, file.lines, broad.len()), broad);
     }
 
     #[test]
