@@ -10633,7 +10633,6 @@ fn stmt_may_read_stdin(stmt: &Stmt, frame: &PlanFrame) -> bool {
                     | "dirname"
                     | "realpath"
                     | "which"
-                    | "slice"
                     | "outline"
                     | "pwd"
                     | "fetch"
@@ -10700,12 +10699,22 @@ fn cmd_actually_reads_stdin(cmd_name: &str, rest_args: &[String]) -> bool {
         | "dirname"
         | "realpath"
         | "which"
-        | "slice"
         | "outline"
         | "sleep"
         | "pwd"
         | "fetch"
         | "websearch" => false,
+        "slice" => {
+            !rest_args.iter().any(|a| a == "-h" || a == "--help")
+                && rest_args.iter().any(|a| {
+                    a == "-"
+                        || a == "/dev/stdin"
+                        || a.starts_with("-:")
+                        || a.starts_with("-#")
+                        || a.starts_with("/dev/stdin:")
+                        || a.starts_with("/dev/stdin#")
+                })
+        }
         "rg" | "grep" => {
             let specs = if lower == "rg" { RG_FLAGS } else { GREP_FLAGS };
             let Ok(parsed) = PosixArgParser::parse(&lower, specs, rest_args, ParseOptions::default())

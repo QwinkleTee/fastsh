@@ -3,7 +3,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 
-use deno_task_shell::{ExecuteResult, ShellCommand, ShellCommandContext};
+use deno_task_shell::{ExecuteResult, ShellCommand, ShellCommandContext, ShellPipeReader};
 use futures::future::LocalBoxFuture;
 use futures::FutureExt;
 use grep_matcher::Matcher;
@@ -1159,10 +1159,11 @@ impl ShellCommand for SliceCommand {
         async move {
             let args = arg_strings(&context.args);
             let cwd = context.state.cwd().clone();
+            let stdin = context.stdin;
             let mut stdout = context.stdout;
             let mut stderr = context.stderr;
             let code = tokio::task::spawn_blocking(move || {
-                let (c, out, err) = run_slice_sync(&args, &cwd, &ctx);
+                let (c, out, err) = run_slice_sync_with_stdin(&args, &cwd, &ctx, Some(stdin));
                 if !out.is_empty() {
                     let _ = stdout.write_all(out.as_bytes());
                 }
@@ -2241,15 +2242,46 @@ const SLICE_SPECS: &[FlagSpec] = &[
     FlagSpec::flag("help", Some('h'), Some("help")),
 ];
 
+#[cfg(test)]
 pub(crate) fn run_slice_sync(
     args: &[String],
     cwd: &Path,
     ctx: &ExecCtx,
 ) -> (i32, String, String) {
-    let parsed = match PosixArgParser::parse("slice", SLICE_SPECS, args, ParseOptions::default()) {
-        Ok(p) => p,
-        Err(e) => return (1, String::new(), format!("{e}\n")),
-    };
+    run_slice_sync_with_stdin(args, cwd, ctx, None)
+}
+
+pub(crate) fn run_slice_sync_with_stdin(
+    args: &[String],
+    cwd: &Path,
+    ctx: &ExecCtx,
+    mut stdin: Option<ShellPipeReader>,
+) -> (i32, String, String) {
+    // Allow `-:range` / `-#symbol` stdin specs without PosixArgParser treating `-:`/`-#` as flags.
+    let mut dash_specs = std::collections::VecDeque::new();
+    let mut norm_args: Option<Vec<String>> = None;
+    let mut after_dd = false;
+    for (i, a) in args.iter().enumerate() {
+        if !after_dd && a == "--" {
+            after_dd = true;
+        } else if !after_dd && (a.starts_with("-:") || a.starts_with("-#")) {
+            let v = norm_args.get_or_insert_with(|| args[..i].to_vec());
+            dash_specs.push_back(a.clone());
+            v.push("-".to_string());
+            continue;
+        } else if !after_dd && a == "-" {
+            dash_specs.push_back(a.clone());
+        }
+        if let Some(v) = norm_args.as_mut() {
+            v.push(a.clone());
+        }
+    }
+    let parse_slice = norm_args.as_deref().unwrap_or(args);
+    let parsed =
+        match PosixArgParser::parse("slice", SLICE_SPECS, parse_slice, ParseOptions::default()) {
+            Ok(p) => p,
+            Err(e) => return (1, String::new(), format!("{e}\n")),
+        };
     if parsed.has("help") {
         return (
             0,
@@ -2264,7 +2296,21 @@ pub(crate) fn run_slice_sync(
     }
     let context = parsed.last_usize("context").unwrap_or(10);
     let show_nums = !parsed.has("no_line_number");
-    let specs = parsed.into_positionals();
+    let specs: Vec<String> = if dash_specs.is_empty() {
+        parsed.into_positionals()
+    } else {
+        parsed
+            .into_positionals()
+            .into_iter()
+            .map(|p| {
+                if p == "-" {
+                    dash_specs.pop_front().unwrap_or(p)
+                } else {
+                    p
+                }
+            })
+            .collect()
+    };
 
     if specs.is_empty() {
         return (
@@ -2280,6 +2326,7 @@ pub(crate) fn run_slice_sync(
     let mut code = 0;
     // Sections printed so far: a blank line goes between sections, never before the first.
     let mut sections = 0usize;
+    let mut stdin_bytes: Option<std::sync::Arc<Vec<u8>>> = None;
     for raw in &specs {
         let Some(target) = parse_slice_target(raw, context) else {
             err.push_str(&format!(
@@ -2294,6 +2341,28 @@ pub(crate) fn run_slice_sync(
         let read = if crate::shell::fence::is_null_device(file_str) {
             // `/dev/null` / `NUL`: an empty file (reported as past EOF), never a path lookup.
             Ok(std::sync::Arc::new(Vec::new()))
+        } else if matches!(file_str, "/dev/stdin" | "-") {
+            // Read piped stdin once so multiple `/dev/stdin` specs share the same content.
+            if let Some(cached) = &stdin_bytes {
+                Ok(std::sync::Arc::clone(cached))
+            } else {
+                use std::io::Read as _;
+                let mut buf = Vec::new();
+                let read_res = match stdin.take() {
+                    Some(reader) => {
+                        crate::encoding::PipeReaderAdapter(reader).read_to_end(&mut buf)
+                    }
+                    None => Ok(0),
+                };
+                match read_res {
+                    Ok(_) => {
+                        let arc = std::sync::Arc::new(buf);
+                        stdin_bytes = Some(std::sync::Arc::clone(&arc));
+                        Ok(arc)
+                    }
+                    Err(e) => Err(e),
+                }
+            }
         } else {
             let full = match ctx.resolve_path(cwd, file_str, PathAccess::Read) {
                 Ok(p) => p,
@@ -3103,6 +3172,69 @@ mod tests {
         assert!(is_outline_line("rs", "unsafe fn danger() {}"));
         assert!(is_outline_line("rs", "const fn cval() -> usize { 1 }"));
         assert!(!is_outline_line("rs", "pub(crate) use foo::bar;"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn slice_reads_dev_stdin_and_dash() {
+        let base = std::env::temp_dir().join(format!("fastsh_slice_stdin_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let ctx = test_ctx();
+
+        // Single spec via /dev/stdin and reuse across two specs
+        let (r, mut w) = deno_task_shell::pipe();
+        w.write_all(b"a\nb\nc\n").unwrap();
+        drop(w);
+        let (code, out, err) = run_slice_sync_with_stdin(
+            &["/dev/stdin:1-2".into(), "/dev/stdin:3-3".into()],
+            &base,
+            &ctx,
+            Some(r),
+        );
+        assert_eq!(code, 0, "err={err}");
+        assert!(out.contains("==> /dev/stdin:1-2 (of 3) <==\n1: a\n2: b\n"), "out={out}");
+        assert!(out.contains("==> /dev/stdin:3-3 (of 3) <==\n3: c\n"), "out={out}");
+
+        // `-` alias
+        let (r2, mut w2) = deno_task_shell::pipe();
+        w2.write_all(b"x\ny\nz\n").unwrap();
+        drop(w2);
+        let (code2, out2, err2) =
+            run_slice_sync_with_stdin(&["-:2-2".into()], &base, &ctx, Some(r2));
+        assert_eq!(code2, 0, "err={err2}");
+        assert!(out2.contains("==> -:2-2 (of 3) <==\n2: y\n"), "out={out2}");
+
+        // Empty/absent stdin reports past EOF cleanly
+        let (code3, out3, err3) = run_slice_sync(&["/dev/stdin:1-2".into()], &base, &ctx);
+        assert_eq!(code3, 0, "err={err3}");
+        assert!(out3.contains("(of 0, past EOF)"), "out={out3}");
+
+        // End-to-end piped commands matching issue #315 (`/dev/stdin` and `-`).
+        let res = crate::shell::run_command(
+            "printf \"a\\nb\\nc\\n\" | slice /dev/stdin:1-2",
+            Some(&base.to_string_lossy()),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res.exit_code, 0, "stderr={}", res.stderr);
+        assert!(res.stdout.contains("1: a\n2: b\n"), "stdout={}", res.stdout);
+
+        let res_dash = crate::shell::run_command(
+            "printf \"x\\ny\\nz\\n\" | slice -:2-3",
+            Some(&base.to_string_lossy()),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res_dash.exit_code, 0, "stderr={}", res_dash.stderr);
+        assert!(
+            res_dash.stdout.contains("2: y\n3: z\n"),
+            "stdout={}",
+            res_dash.stdout
+        );
 
         let _ = fs::remove_dir_all(&base);
     }
